@@ -1,0 +1,60 @@
+# Maintainer: PrismLink Contributors
+pkgname=prismlink
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Cross-platform, competitive low-latency remote desktop & game streaming system (Host + Client + Embedded WebRTC)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/prismlink/prismlink"
+license=('MPL-2.0')
+depends=(
+  'ffmpeg'
+  'libpipewire'
+  'libva'
+  'opus'
+  'sdl3'
+  'vulkan-icd-loader'
+  'webrtc-audio-processing-1'
+)
+makedepends=(
+  'cargo'
+  'clang'
+  'nodejs'
+  'pkgconf'
+  'pnpm'
+  'protobuf'
+  'webkit2gtk-4.1'
+)
+optdepends=(
+  'tailscale: zero-touch Tailscale P2P discovery, WhoIs auto-trust, and HTTPS certs'
+  'mesa: AMD/Intel zero-copy VA-API & Vulkan DMA-BUF support'
+  'webkit2gtk-4.1: required for optional Tauri v2 Desktop Launcher (prismlink-launcher)'
+)
+
+build() {
+  cd "$startdir/../.."
+  if [ -f pnpm-workspace.yaml ]; then
+    pnpm install --frozen-lockfile
+    pnpm --filter @prismlink/web build
+    pnpm --filter @prismlink/desktop-launcher build
+  fi
+  cargo build --release --locked --bin prismlink-host --bin prismlink-client
+  if [ -f apps/desktop-launcher/src-tauri/Cargo.toml ]; then
+    cargo build --release --manifest-path apps/desktop-launcher/src-tauri/Cargo.toml
+  fi
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 target/release/prismlink-host "$pkgdir/usr/bin/prismlink-host"
+  install -Dm755 target/release/prismlink-client "$pkgdir/usr/bin/prismlink-client"
+  if [ -f apps/desktop-launcher/src-tauri/target/release/prismlink-launcher ]; then
+    install -Dm755 apps/desktop-launcher/src-tauri/target/release/prismlink-launcher \
+      "$pkgdir/usr/bin/prismlink-launcher"
+  fi
+  install -Dm644 packaging/linux/org.prismlink.Host.desktop \
+    "$pkgdir/usr/share/applications/org.prismlink.Host.desktop"
+  install -Dm644 packaging/linux/prismlink-host.service \
+    "$pkgdir/usr/lib/systemd/user/prismlink-host.service"
+  install -Dm644 packaging/linux/99-prismlink-uinput.rules \
+    "$pkgdir/usr/lib/udev/rules.d/99-prismlink-uinput.rules"
+}

@@ -1,0 +1,294 @@
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use prismlink_protocol::{LinkProfile, ProbePacket, UdpPacketType};
+use tokio::net::UdpSocket;
+use tokio::task::JoinSet;
+
+use crate::NetError;
+use crate::discovery::{CandidateEndpoint, EndpointSource};
+
+/// Explicit client-facing link warning emitted when a suboptimal path (such as DERP relay) is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkWarning {
+    DerpRelayActive { region: Option<String> },
+    ReducedPathMtu { probed_payload: u16 },
+}
+
+/// Measured Happy Eyeballs probe result for a single candidate endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathProbeResult {
+    pub endpoint: CandidateEndpoint,
+    pub rtt_min: Duration,
+    pub rtt_avg: Duration,
+    /// Largest UDP payload size confirmed reachable (`1420`, `1180`, or `1150`).
+    pub path_mtu_payload: u16,
+    pub resolved_profile: LinkProfile,
+    pub warning: Option<LinkWarning>,
+}
+
+/// Final winning path chosen by Happy Eyeballs selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedPath {
+    pub winner: PathProbeResult,
+    pub alternatives: Vec<PathProbeResult>,
+}
+
+/// Determine the appropriate `LinkProfile` & optional `LinkWarning` for a candidate endpoint
+/// given its source, Tailscale DERP metadata, and probed Path MTU payload.
+pub fn resolve_link_profile(
+    endpoint: &CandidateEndpoint,
+    probed_mtu_payload: u16,
+) -> (LinkProfile, Option<LinkWarning>) {
+    match endpoint.source {
+        EndpointSource::Tailscale => {
+            if let Some(region) = &endpoint.tailscale_derp_region {
+                (
+                    LinkProfile::tailscale_derp(Some(region.clone())),
+                    Some(LinkWarning::DerpRelayActive {
+                        region: Some(region.clone()),
+                    }),
+                )
+            } else {
+                // Hard lock: Tailscale P2P NEVER exceeds 1180B payload (strict MTU 1280 WireGuard rule).
+                (LinkProfile::tailscale_p2p(), None)
+            }
+        }
+        EndpointSource::LanMdns => {
+            if probed_mtu_payload >= LinkProfile::LAN_MAX_UDP_PAYLOAD as u16 {
+                (LinkProfile::lan_direct(), None)
+            } else {
+                (
+                    LinkProfile::tailscale_p2p(),
+                    Some(LinkWarning::ReducedPathMtu {
+                        probed_payload: probed_mtu_payload,
+                    }),
+                )
+            }
+        }
+        EndpointSource::StaticManual => {
+            if is_tailscale_cgnat_ip(endpoint.udp_addr.ip()) {
+                if let Some(region) = &endpoint.tailscale_derp_region {
+                    (
+                        LinkProfile::tailscale_derp(Some(region.clone())),
+                        Some(LinkWarning::DerpRelayActive {
+                            region: Some(region.clone()),
+                        }),
+                    )
+                } else {
+                    (LinkProfile::tailscale_p2p(), None)
+                }
+            } else if probed_mtu_payload >= LinkProfile::LAN_MAX_UDP_PAYLOAD as u16 {
+                let mut profile = LinkProfile::lan_direct();
+                profile.wol_capable = is_rfc1918_lan_ip(endpoint.udp_addr.ip());
+                (profile, None)
+            } else {
+                (
+                    LinkProfile::tailscale_p2p(),
+                    Some(LinkWarning::ReducedPathMtu {
+                        probed_payload: probed_mtu_payload,
+                    }),
+                )
+            }
+        }
+    }
+}
+
+/// Deterministic Happy Eyeballs selection rule:
+/// 1. Reachable physical **LAN Direct** (`LinkProfile::LanDirect`, bypasses TUN) ALWAYS wins over Tailscale.
+/// 2. Next, reachable **Tailscale P2P** (`1180B` ceiling).
+/// 3. Finally, **Tailscale DERP** (`1150B` ceiling + explicit `DerpRelayActive` warning).
+///
+/// Within the same tier, lowest average RTT wins.
+pub fn select_best_path(mut results: Vec<PathProbeResult>) -> Option<SelectedPath> {
+    if results.is_empty() {
+        return None;
+    }
+
+    results.sort_by_key(|r| {
+        let tier: u8 = match r.resolved_profile.kind {
+            prismlink_protocol::LinkProfileKind::LanDirect => 0,
+            prismlink_protocol::LinkProfileKind::TailscaleP2p => 1,
+            prismlink_protocol::LinkProfileKind::TailscaleDerp => 2,
+        };
+        (tier, r.rtt_avg, r.rtt_min)
+    });
+
+    let winner = results.remove(0);
+    Some(SelectedPath {
+        winner,
+        alternatives: results,
+    })
+}
+
+/// Concurrent Happy Eyeballs prober executing RTT + stepped Path MTU probes across all candidate endpoints.
+pub struct PathProber {
+    probe_timeout: Duration,
+}
+
+impl Default for PathProber {
+    fn default() -> Self {
+        Self::new(Duration::from_millis(450))
+    }
+}
+
+impl PathProber {
+    pub fn new(probe_timeout: Duration) -> Self {
+        Self { probe_timeout }
+    }
+
+    pub async fn probe_and_select(
+        &self,
+        candidates: &[CandidateEndpoint],
+    ) -> Result<SelectedPath, NetError> {
+        let mut tasks = JoinSet::new();
+        for (idx, ep) in candidates.iter().cloned().enumerate() {
+            let timeout = self.probe_timeout;
+            tasks.spawn(async move { probe_single_endpoint(ep, idx as u64 + 1, timeout).await });
+        }
+
+        let mut reachable = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok(Ok(result)) = joined {
+                reachable.push(result);
+            }
+        }
+
+        select_best_path(reachable).ok_or(NetError::NoReachableEndpoint)
+    }
+}
+
+async fn probe_single_endpoint(
+    endpoint: CandidateEndpoint,
+    nonce_base: u64,
+    timeout: Duration,
+) -> Result<PathProbeResult, NetError> {
+    let bind_addr: SocketAddr = match endpoint.udp_addr {
+        SocketAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
+        SocketAddr::V6(_) => "[::]:0".parse().unwrap(),
+    };
+    let sock = UdpSocket::bind(bind_addr).await?;
+    sock.connect(endpoint.udp_addr).await?;
+
+    // Stepped Path MTU probe targets matching the 3 locked LinkProfile ceilings.
+    let probe_sizes: &[u16] = match endpoint.source {
+        EndpointSource::Tailscale => &[
+            LinkProfile::TAILSCALE_P2P_MAX_UDP_PAYLOAD as u16,
+            LinkProfile::TAILSCALE_DERP_MAX_UDP_PAYLOAD as u16,
+        ],
+        _ => &[
+            LinkProfile::LAN_MAX_UDP_PAYLOAD as u16,
+            LinkProfile::TAILSCALE_P2P_MAX_UDP_PAYLOAD as u16,
+            LinkProfile::TAILSCALE_DERP_MAX_UDP_PAYLOAD as u16,
+        ],
+    };
+
+    let mut rtts = Vec::new();
+    let mut max_confirmed_mtu = 0u16;
+    let mut recv_buf = vec![0u8; 2048];
+
+    for (i, &size) in probe_sizes.iter().enumerate() {
+        let nonce = (nonce_base << 16) | (i as u64 + 1);
+        let ping = ProbePacket {
+            pkt_type: UdpPacketType::ProbePing,
+            probe_nonce: nonce,
+            sent_at_us: 0,
+            target_payload_bytes: size,
+        };
+        let wire = ping.encode_padded();
+        let start = Instant::now();
+        if sock.send(&wire).await.is_err() {
+            continue;
+        }
+
+        if let Ok(Ok(n)) = tokio::time::timeout(timeout, sock.recv(&mut recv_buf)).await
+            && let Ok(pong) = ProbePacket::decode(&recv_buf[..n])
+            && pong.pkt_type == UdpPacketType::ProbePong
+            && pong.probe_nonce == nonce
+        {
+            rtts.push(start.elapsed());
+            max_confirmed_mtu = max_confirmed_mtu.max(size);
+            // Once highest target size succeeds on the first try, take one quick second sample for avg RTT.
+            if i == 0 {
+                let nonce2 = nonce + 1000;
+                let ping2 = ProbePacket {
+                    pkt_type: UdpPacketType::ProbePing,
+                    probe_nonce: nonce2,
+                    sent_at_us: 0,
+                    target_payload_bytes: ProbePacket::MIN_LEN as u16,
+                };
+                let t2 = Instant::now();
+                if sock.send(&ping2.encode_padded()).await.is_ok()
+                    && let Ok(Ok(n2)) =
+                        tokio::time::timeout(timeout, sock.recv(&mut recv_buf)).await
+                    && let Ok(pong2) = ProbePacket::decode(&recv_buf[..n2])
+                    && pong2.pkt_type == UdpPacketType::ProbePong
+                    && pong2.probe_nonce == nonce2
+                {
+                    rtts.push(t2.elapsed());
+                }
+                break;
+            }
+        }
+    }
+
+    if rtts.is_empty() {
+        return Err(NetError::NoReachableEndpoint);
+    }
+
+    let rtt_min = *rtts.iter().min().unwrap();
+    let total_nanos: u128 = rtts.iter().map(|d| d.as_nanos()).sum();
+    let rtt_avg = Duration::from_nanos((total_nanos / rtts.len() as u128) as u64);
+
+    let (resolved_profile, warning) = resolve_link_profile(&endpoint, max_confirmed_mtu);
+    Ok(PathProbeResult {
+        endpoint,
+        rtt_min,
+        rtt_avg,
+        path_mtu_payload: max_confirmed_mtu,
+        resolved_profile,
+        warning,
+    })
+}
+
+/// Host-side UDP probe echo responder: replies to `ProbePing` with a matching `ProbePong`.
+pub async fn handle_probe_datagram(
+    sock: &UdpSocket,
+    datagram: &[u8],
+    from: SocketAddr,
+) -> Result<bool, NetError> {
+    let Ok(ping) = ProbePacket::decode(datagram) else {
+        return Ok(false);
+    };
+    if ping.pkt_type != UdpPacketType::ProbePing {
+        return Ok(false);
+    }
+    let pong = ProbePacket {
+        pkt_type: UdpPacketType::ProbePong,
+        probe_nonce: ping.probe_nonce,
+        sent_at_us: ping.sent_at_us,
+        target_payload_bytes: ProbePacket::MIN_LEN as u16,
+    };
+    sock.send_to(&pong.encode_padded(), from).await?;
+    Ok(true)
+}
+
+pub fn is_tailscale_cgnat_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 100 && (64..=127).contains(&b)
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0
+        }
+    }
+}
+
+pub fn is_rfc1918_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_loopback() || ((v6.segments()[0] & 0xfe00) == 0xfc00),
+    }
+}

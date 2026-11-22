@@ -1,0 +1,31 @@
+[package]
+name = "prismlink-host-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+prismlink-host-core.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+crossbeam-channel.workspace = true
+futures-util = "0.3"
+ksni = { version = "0.3", default-features = false, features = ["tokio"] }
+libc = "0.2"
+prismlink-media-common.workspace = true
+prismlink-protocol.workspace = true
+reis = { version = "0.7", features = ["tokio"] }
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[target.'cfg(target_os = "linux")'.build-dependencies]
+cc = "1"
+pkg-config = "0.3"

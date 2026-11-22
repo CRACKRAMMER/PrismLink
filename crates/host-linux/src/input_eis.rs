@@ -1,0 +1,793 @@
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{RecvTimeoutError, Sender};
+use prismlink_host_core::{HostError, InputInjector};
+use prismlink_media_common::MouseButton;
+use reis::ei;
+use reis::event::{Device, DeviceCapability, EiEvent, EiEventConverter};
+use tracing::{debug, info, warn};
+
+use crate::clipboard_wayland::WaylandClipboardBackend;
+
+/// Linux input-event-codes button constants.
+const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
+const BTN_MIDDLE: u32 = 0x112;
+const BTN_SIDE: u32 = 0x113;
+const BTN_EXTRA: u32 = 0x114;
+
+enum EisCmd {
+    MouseRel(f32, f32),
+    MouseAbs(f32, f32, u32),
+    MouseBtn(u32, bool),
+    MouseScroll(f32, f32),
+    Key(u32, bool),
+}
+
+struct EisState {
+    context: ei::Context,
+    converter: EiEventConverter,
+    /// Dedicated relative pointer device (`ei_pointer`), e.g. KWin `"prismlink-host eis pointer"`.
+    pointer_rel_dev: Option<Device>,
+    /// Dedicated absolute pointer device (`ei_pointer_absolute` + `regions()`), e.g. KWin
+    /// `"prismlink-host eis absolute device"`. MUST be tracked separately from relative pointer!
+    pointer_abs_dev: Option<Device>,
+    /// Fallback button/scroll devices if exposed separately from pointer devices.
+    button_dev: Option<Device>,
+    scroll_dev: Option<Device>,
+    keyboard_dev: Option<Device>,
+    /// Devices that currently have an active `start_emulating` transaction.
+    emulating_devs: Vec<Device>,
+    emulation_seq: u32,
+    last_pointer_abs: bool,
+    last_abs_norm: Option<(f32, f32)>,
+    fallback_width: u32,
+    fallback_height: u32,
+    warned_missing_kbd: bool,
+    serial: u32,
+    epoch: Instant,
+}
+
+impl EisState {
+    fn now_us(&self) -> u64 {
+        self.epoch.elapsed().as_micros() as u64
+    }
+
+    fn flush(&self) {
+        let _ = self.context.flush();
+    }
+
+    fn register_device(&mut self, dev: &Device) {
+        let has_rel = dev.has_capability(DeviceCapability::Pointer);
+        let has_abs = dev.has_capability(DeviceCapability::PointerAbsolute);
+        let has_btn = dev.has_capability(DeviceCapability::Button);
+        let has_scroll = dev.has_capability(DeviceCapability::Scroll);
+        let has_kbd = dev.has_capability(DeviceCapability::Keyboard);
+
+        if has_rel {
+            self.pointer_rel_dev = Some(dev.clone());
+        }
+        if has_abs {
+            self.pointer_abs_dev = Some(dev.clone());
+        }
+        if has_btn {
+            self.button_dev = Some(dev.clone());
+        }
+        if has_scroll {
+            self.scroll_dev = Some(dev.clone());
+        }
+        if has_kbd {
+            self.keyboard_dev = Some(dev.clone());
+        }
+    }
+
+    fn unregister_device(&mut self, dev: &Device) {
+        if self.pointer_rel_dev.as_ref() == Some(dev) {
+            self.pointer_rel_dev = None;
+        }
+        if self.pointer_abs_dev.as_ref() == Some(dev) {
+            self.pointer_abs_dev = None;
+        }
+        if self.button_dev.as_ref() == Some(dev) {
+            self.button_dev = None;
+        }
+        if self.scroll_dev.as_ref() == Some(dev) {
+            self.scroll_dev = None;
+        }
+        if self.keyboard_dev.as_ref() == Some(dev) {
+            self.keyboard_dev = None;
+        }
+        self.emulating_devs.retain(|d| d != dev);
+    }
+
+    fn ensure_emulating(&mut self, dev: &Device) {
+        if !self.emulating_devs.iter().any(|d| d == dev) {
+            self.emulation_seq = self.emulation_seq.wrapping_add(1).max(1);
+            dev.device()
+                .start_emulating(self.serial, self.emulation_seq);
+            self.emulating_devs.push(dev.clone());
+            self.flush();
+        }
+    }
+
+    fn map_norm_to_abs_region(
+        &self,
+        dev: &Device,
+        norm_x: f32,
+        norm_y: f32,
+        display_id: u32,
+    ) -> (f32, f32) {
+        let nx = norm_x.clamp(0.0, 1.0);
+        let ny = norm_y.clamp(0.0, 1.0);
+        let regions = dev.regions();
+        if !regions.is_empty() {
+            if let Some(reg) = regions.get(display_id as usize)
+                && reg.width > 0
+                && reg.height > 0
+            {
+                let px = reg.x as f32 + nx * reg.width as f32;
+                let py = reg.y as f32 + ny * reg.height as f32;
+                return (px, py);
+            }
+            let mut min_x = u32::MAX;
+            let mut min_y = u32::MAX;
+            let mut max_x = 0u32;
+            let mut max_y = 0u32;
+            for r in regions {
+                if r.width > 0 && r.height > 0 {
+                    min_x = min_x.min(r.x);
+                    min_y = min_y.min(r.y);
+                    max_x = max_x.max(r.x.saturating_add(r.width));
+                    max_y = max_y.max(r.y.saturating_add(r.height));
+                }
+            }
+            if max_x > min_x && max_y > min_y {
+                let px = min_x as f32 + nx * (max_x - min_x) as f32;
+                let py = min_y as f32 + ny * (max_y - min_y) as f32;
+                return (px, py);
+            }
+        }
+        let w = self.fallback_width.max(1) as f32;
+        let h = self.fallback_height.max(1) as f32;
+        (nx * w, ny * h)
+    }
+
+    fn pick_button_device(&self) -> Option<Device> {
+        if self.last_pointer_abs
+            && let Some(dev) = &self.pointer_abs_dev
+            && dev.interface::<ei::Button>().is_some()
+        {
+            return Some(dev.clone());
+        }
+        if let Some(dev) = &self.pointer_rel_dev
+            && dev.interface::<ei::Button>().is_some()
+        {
+            return Some(dev.clone());
+        }
+        if let Some(dev) = &self.pointer_abs_dev
+            && dev.interface::<ei::Button>().is_some()
+        {
+            return Some(dev.clone());
+        }
+        self.button_dev.clone()
+    }
+
+    fn pick_scroll_device(&self) -> Option<Device> {
+        if self.last_pointer_abs
+            && let Some(dev) = &self.pointer_abs_dev
+            && dev.interface::<ei::Scroll>().is_some()
+        {
+            return Some(dev.clone());
+        }
+        if let Some(dev) = &self.pointer_rel_dev
+            && dev.interface::<ei::Scroll>().is_some()
+        {
+            return Some(dev.clone());
+        }
+        if let Some(dev) = &self.pointer_abs_dev
+            && dev.interface::<ei::Scroll>().is_some()
+        {
+            return Some(dev.clone());
+        }
+        self.scroll_dev.clone()
+    }
+
+    fn pump_pending(&mut self) {
+        // Drain all available non-blocking bytes from the EIS socket.
+        loop {
+            match self.context.read() {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        while let Some(res) = self.context.pending_event() {
+            if let reis::PendingRequestResult::Request(proto_ev) = res {
+                let _ = self.converter.handle_event(proto_ev);
+            }
+        }
+        while let Some(ev) = self.converter.next_event() {
+            match ev {
+                EiEvent::SeatAdded(seat_ev) => {
+                    let caps = DeviceCapability::Pointer
+                        | DeviceCapability::PointerAbsolute
+                        | DeviceCapability::Button
+                        | DeviceCapability::Scroll
+                        | DeviceCapability::Keyboard;
+                    seat_ev.seat.bind_capabilities(caps);
+                    self.flush();
+                }
+                EiEvent::SeatRemoved(_) => {}
+                EiEvent::DeviceAdded(dev_ev) => {
+                    let dev = dev_ev.device;
+                    let regions_desc: Vec<String> = dev
+                        .regions()
+                        .iter()
+                        .map(|r| format!("{}x{}+{}+{}", r.width, r.height, r.x, r.y))
+                        .collect();
+                    info!(
+                        name = ?dev.name(),
+                        rel = dev.has_capability(DeviceCapability::Pointer),
+                        abs = dev.has_capability(DeviceCapability::PointerAbsolute),
+                        btn = dev.has_capability(DeviceCapability::Button),
+                        scroll = dev.has_capability(DeviceCapability::Scroll),
+                        kbd = dev.has_capability(DeviceCapability::Keyboard),
+                        regions = ?regions_desc,
+                        "EIS device added"
+                    );
+                    self.register_device(&dev);
+                }
+                EiEvent::DeviceResumed(resumed) => {
+                    self.serial = resumed.serial;
+                    let dev = resumed.device;
+                    self.register_device(&dev);
+                    self.ensure_emulating(&dev);
+                    debug!(
+                        name = ?dev.name(),
+                        serial = self.serial,
+                        seq = self.emulation_seq,
+                        "EIS device resumed & emulating"
+                    );
+                }
+                EiEvent::DevicePaused(paused) => {
+                    self.serial = paused.serial;
+                    self.emulating_devs.retain(|d| d != &paused.device);
+                    debug!(name = ?paused.device.name(), "EIS device paused");
+                }
+                EiEvent::DeviceRemoved(rem) => {
+                    self.unregister_device(&rem.device);
+                }
+                EiEvent::Disconnected(disc) => {
+                    warn!(
+                        reason = ?disc.reason,
+                        explanation = ?disc.explanation,
+                        "EIS server disconnected"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_cmd(&mut self, cmd: EisCmd) {
+        self.pump_pending();
+        match cmd {
+            EisCmd::MouseRel(dx, dy) => {
+                self.last_pointer_abs = false;
+                if let Some(dev) = self.pointer_rel_dev.clone()
+                    && let Some(ptr) = dev.interface::<ei::Pointer>()
+                {
+                    self.ensure_emulating(&dev);
+                    ptr.motion_relative(dx, dy);
+                    let ts = self.now_us();
+                    dev.device().frame(self.serial, ts);
+                    self.flush();
+                }
+            }
+            EisCmd::MouseAbs(norm_x, norm_y, display_id) => {
+                let nx = norm_x.clamp(0.0, 1.0);
+                let ny = norm_y.clamp(0.0, 1.0);
+                if let Some(dev) = self.pointer_abs_dev.clone()
+                    && let Some(abs) = dev.interface::<ei::PointerAbsolute>()
+                {
+                    self.last_pointer_abs = true;
+                    self.last_abs_norm = Some((nx, ny));
+                    self.ensure_emulating(&dev);
+                    let (px, py) = self.map_norm_to_abs_region(&dev, nx, ny, display_id);
+                    abs.motion_absolute(px, py);
+                    let ts = self.now_us();
+                    dev.device().frame(self.serial, ts);
+                    self.flush();
+                } else if let Some(dev) = self.pointer_rel_dev.clone()
+                    && let Some(ptr) = dev.interface::<ei::Pointer>()
+                {
+                    // Fallback for compositors without PointerAbsolute: synthesize relative delta
+                    if let Some((prev_x, prev_y)) = self.last_abs_norm {
+                        let dx = (nx - prev_x) * self.fallback_width.max(1) as f32;
+                        let dy = (ny - prev_y) * self.fallback_height.max(1) as f32;
+                        if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                            self.ensure_emulating(&dev);
+                            ptr.motion_relative(dx, dy);
+                            let ts = self.now_us();
+                            dev.device().frame(self.serial, ts);
+                            self.flush();
+                        }
+                    }
+                    self.last_abs_norm = Some((nx, ny));
+                }
+            }
+            EisCmd::MouseBtn(code, pressed) => {
+                if let Some(dev) = self.pick_button_device()
+                    && let Some(btn) = dev.interface::<ei::Button>()
+                {
+                    self.ensure_emulating(&dev);
+                    let state = if pressed {
+                        ei::button::ButtonState::Press
+                    } else {
+                        ei::button::ButtonState::Released
+                    };
+                    btn.button(code, state);
+                    let ts = self.now_us();
+                    dev.device().frame(self.serial, ts);
+                    self.flush();
+                }
+            }
+            EisCmd::MouseScroll(dx, dy) => {
+                if let Some(dev) = self.pick_scroll_device()
+                    && let Some(scroll) = dev.interface::<ei::Scroll>()
+                {
+                    self.ensure_emulating(&dev);
+                    scroll.scroll(dx * 15.0, -dy * 15.0);
+                    let ts = self.now_us();
+                    dev.device().frame(self.serial, ts);
+                    self.flush();
+                }
+            }
+            EisCmd::Key(evdev_code, pressed) => {
+                if let Some(dev) = self.keyboard_dev.clone()
+                    && let Some(kbd) = dev.interface::<ei::Keyboard>()
+                {
+                    self.ensure_emulating(&dev);
+                    let state = if pressed {
+                        ei::keyboard::KeyState::Press
+                    } else {
+                        ei::keyboard::KeyState::Released
+                    };
+                    kbd.key(evdev_code, state);
+                    let ts = self.now_us();
+                    dev.device().frame(self.serial, ts);
+                    self.flush();
+                } else if !self.warned_missing_kbd {
+                    self.warned_missing_kbd = true;
+                    warn!("EIS keyboard device unavailable; key event dropped");
+                }
+            }
+        }
+    }
+}
+
+/// Unified Linux `libei` (`reis`) input injector consuming the EIS `OwnedFd` provided by
+/// either P1 KDE KWin (`org.kde.KWin.EIS.RemoteDesktop`), P2 GNOME Mutter, or P4 XDG Portal (`ConnectToEIS`).
+///
+/// Owns a dedicated OS thread pinning `!Send` `EiEventConverter`, fed via lock-free `crossbeam_channel`.
+pub struct EisInputInjector {
+    tx: Sender<EisCmd>,
+    clipboard_helper: Option<Arc<WaylandClipboardBackend>>,
+}
+
+impl EisInputInjector {
+    pub fn with_clipboard_helper(mut self, clip: Arc<WaylandClipboardBackend>) -> Self {
+        self.clipboard_helper = Some(clip);
+        self
+    }
+
+    pub fn from_eis_fd(eis_fd: OwnedFd) -> Result<Self, HostError> {
+        Self::from_eis_fd_with_fallback(eis_fd, 1920, 1080)
+    }
+
+    pub fn from_eis_fd_with_fallback(
+        eis_fd: OwnedFd,
+        fallback_width: u32,
+        fallback_height: u32,
+    ) -> Result<Self, HostError> {
+        let (tx, rx) = crossbeam_channel::bounded::<EisCmd>(1024);
+        let (init_tx, init_rx) = crossbeam_channel::bounded::<Result<(), HostError>>(1);
+
+        thread::Builder::new()
+            .name("prismlink-eis-input".into())
+            .spawn(move || {
+                let init_res = (|| -> Result<EisState, HostError> {
+                    let stream = UnixStream::from(eis_fd);
+                    let stream_nonblock = stream.try_clone().map_err(|e| {
+                        HostError::Input(format!("clone EIS UnixStream failed: {e}"))
+                    })?;
+
+                    let context = ei::Context::new(stream).map_err(|e| {
+                        HostError::Input(format!("reis ei::Context::new failed: {e}"))
+                    })?;
+
+                    let resp = reis::handshake::ei_handshake_blocking(
+                        &context,
+                        "prismlink-host",
+                        ei::handshake::ContextType::Sender,
+                    )
+                    .map_err(|e| HostError::Input(format!("EIS handshake failed: {e}")))?;
+
+                    let _ = stream_nonblock.set_nonblocking(true);
+                    let converter = EiEventConverter::new(&context, resp);
+                    let mut state = EisState {
+                        context,
+                        converter,
+                        pointer_rel_dev: None,
+                        pointer_abs_dev: None,
+                        button_dev: None,
+                        scroll_dev: None,
+                        keyboard_dev: None,
+                        emulating_devs: Vec::new(),
+                        emulation_seq: 0,
+                        last_pointer_abs: false,
+                        last_abs_norm: None,
+                        fallback_width: fallback_width.max(1),
+                        fallback_height: fallback_height.max(1),
+                        warned_missing_kbd: false,
+                        serial: 1,
+                        epoch: Instant::now(),
+                    };
+
+                    // Wait for SeatAdded -> DeviceAdded -> DeviceResumed across relative, absolute, and keyboard devices
+                    for _ in 0..35 {
+                        state.pump_pending();
+                        let ready = state.keyboard_dev.is_some()
+                            && state.pointer_rel_dev.is_some()
+                            && state.pointer_abs_dev.is_some()
+                            && state.emulating_devs.len() >= 3;
+                        if ready {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+
+                    info!(
+                        has_pointer_rel = state.pointer_rel_dev.is_some(),
+                        has_pointer_abs = state.pointer_abs_dev.is_some(),
+                        has_keyboard = state.keyboard_dev.is_some(),
+                        emulating_count = state.emulating_devs.len(),
+                        "EIS input injector initialized via reis"
+                    );
+                    Ok(state)
+                })();
+
+                match init_res {
+                    Ok(mut state) => {
+                        let _ = init_tx.send(Ok(()));
+                        loop {
+                            match rx.recv_timeout(Duration::from_millis(50)) {
+                                Ok(cmd) => state.handle_cmd(cmd),
+                                Err(RecvTimeoutError::Timeout) => state.pump_pending(),
+                                Err(RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                    }
+                }
+            })
+            .map_err(HostError::Io)?;
+
+        init_rx
+            .recv()
+            .map_err(|_| HostError::Input("EIS worker thread exited unexpectedly".into()))??;
+
+        Ok(Self {
+            tx,
+            clipboard_helper: None,
+        })
+    }
+}
+
+impl InputInjector for EisInputInjector {
+    fn move_mouse_relative(&self, dx: f32, dy: f32) -> Result<(), HostError> {
+        let _ = self.tx.try_send(EisCmd::MouseRel(dx, dy));
+        Ok(())
+    }
+
+    fn move_mouse_absolute(
+        &self,
+        norm_x: f32,
+        norm_y: f32,
+        display_id: u32,
+    ) -> Result<(), HostError> {
+        let _ = self
+            .tx
+            .try_send(EisCmd::MouseAbs(norm_x, norm_y, display_id));
+        Ok(())
+    }
+
+    fn mouse_button(&self, button: MouseButton, pressed: bool) -> Result<(), HostError> {
+        let code = match button {
+            MouseButton::Left => BTN_LEFT,
+            MouseButton::Right => BTN_RIGHT,
+            MouseButton::Middle => BTN_MIDDLE,
+            MouseButton::SideBack => BTN_SIDE,
+            MouseButton::SideForward => BTN_EXTRA,
+        };
+        let _ = self.tx.try_send(EisCmd::MouseBtn(code, pressed));
+        Ok(())
+    }
+
+    fn mouse_scroll(&self, delta_x: f32, delta_y: f32) -> Result<(), HostError> {
+        let _ = self.tx.try_send(EisCmd::MouseScroll(delta_x, delta_y));
+        Ok(())
+    }
+
+    fn key_event(&self, hid_usage: u16, pressed: bool) -> Result<(), HostError> {
+        if let Some(evdev_code) = hid_usage_to_evdev(hid_usage) {
+            let _ = self.tx.try_send(EisCmd::Key(evdev_code, pressed));
+        }
+        Ok(())
+    }
+
+    fn inject_utf8_text(&self, text: &str) -> Result<(), HostError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        // Pure printable ASCII -> type directly via EIS keyboard without touching clipboard
+        if text.chars().all(|c| ascii_to_evdev(c).is_some()) {
+            const KEY_LEFTSHIFT: u32 = 42;
+            for ch in text.chars() {
+                if let Some((code, shift)) = ascii_to_evdev(ch) {
+                    if shift {
+                        let _ = self.tx.send(EisCmd::Key(KEY_LEFTSHIFT, true));
+                    }
+                    let _ = self.tx.send(EisCmd::Key(code, true));
+                    let _ = self.tx.send(EisCmd::Key(code, false));
+                    if shift {
+                        let _ = self.tx.send(EisCmd::Key(KEY_LEFTSHIFT, false));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        // Multi-byte Unicode / CJK / Emoji -> anti-loop Wayland clipboard write + Ctrl+V paste
+        if let Some(clip) = &self.clipboard_helper {
+            clip.set_direct_utf8_for_paste(text.to_owned());
+            thread::sleep(Duration::from_millis(25));
+            const KEY_LEFTCTRL: u32 = 29;
+            const KEY_V: u32 = 47;
+            let _ = self.tx.send(EisCmd::Key(KEY_LEFTCTRL, true));
+            let _ = self.tx.send(EisCmd::Key(KEY_V, true));
+            let _ = self.tx.send(EisCmd::Key(KEY_V, false));
+            let _ = self.tx.send(EisCmd::Key(KEY_LEFTCTRL, false));
+            return Ok(());
+        }
+        warn!(
+            len = text.len(),
+            "UTF-8 non-ASCII ASR text injection requires Wayland ext-data-control clipboard"
+        );
+        Ok(())
+    }
+}
+
+fn ascii_to_evdev(c: char) -> Option<(u32, bool)> {
+    let pair = match c {
+        'a' => (30, false),
+        'b' => (48, false),
+        'c' => (46, false),
+        'd' => (32, false),
+        'e' => (18, false),
+        'f' => (33, false),
+        'g' => (34, false),
+        'h' => (35, false),
+        'i' => (23, false),
+        'j' => (36, false),
+        'k' => (37, false),
+        'l' => (38, false),
+        'm' => (50, false),
+        'n' => (49, false),
+        'o' => (24, false),
+        'p' => (25, false),
+        'q' => (16, false),
+        'r' => (19, false),
+        's' => (31, false),
+        't' => (20, false),
+        'u' => (22, false),
+        'v' => (47, false),
+        'w' => (17, false),
+        'x' => (45, false),
+        'y' => (21, false),
+        'z' => (44, false),
+        'A'..='Z' => {
+            let (code, _) = ascii_to_evdev(c.to_ascii_lowercase())?;
+            (code, true)
+        }
+        '1' => (2, false),
+        '2' => (3, false),
+        '3' => (4, false),
+        '4' => (5, false),
+        '5' => (6, false),
+        '6' => (7, false),
+        '7' => (8, false),
+        '8' => (9, false),
+        '9' => (10, false),
+        '0' => (11, false),
+        '!' => (2, true),
+        '@' => (3, true),
+        '#' => (4, true),
+        '$' => (5, true),
+        '%' => (6, true),
+        '^' => (7, true),
+        '&' => (8, true),
+        '*' => (9, true),
+        '(' => (10, true),
+        ')' => (11, true),
+        '-' => (12, false),
+        '_' => (12, true),
+        '=' => (13, false),
+        '+' => (13, true),
+        '[' => (26, false),
+        '{' => (26, true),
+        ']' => (27, false),
+        '}' => (27, true),
+        ';' => (39, false),
+        ':' => (39, true),
+        '\'' => (40, false),
+        '"' => (40, true),
+        ',' => (51, false),
+        '<' => (51, true),
+        '.' => (52, false),
+        '>' => (52, true),
+        '/' => (53, false),
+        '?' => (53, true),
+        '\\' => (43, false),
+        '|' => (43, true),
+        ' ' => (57, false),
+        '\n' => (28, false),
+        '\t' => (15, false),
+        _ => return None,
+    };
+    Some(pair)
+}
+
+/// Fallback no-op input injector used exclusively in `--test-pattern` headless benchmark mode.
+#[derive(Debug, Default)]
+pub struct NoopInputInjector;
+
+impl InputInjector for NoopInputInjector {
+    fn move_mouse_relative(&self, _dx: f32, _dy: f32) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn move_mouse_absolute(&self, _x: f32, _y: f32, _d: u32) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn mouse_button(&self, _b: MouseButton, _p: bool) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn mouse_scroll(&self, _dx: f32, _dy: f32) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn key_event(&self, _hid: u16, _p: bool) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn inject_utf8_text(&self, _t: &str) -> Result<(), HostError> {
+        Ok(())
+    }
+}
+
+/// Complete USB HID Usage Page 0x07 (also native SDL3 Scancode!) -> Linux `evdev` keycode mapping.
+pub fn hid_usage_to_evdev(hid: u16) -> Option<u32> {
+    match hid {
+        0x04 => Some(30),  // A
+        0x05 => Some(48),  // B
+        0x06 => Some(46),  // C
+        0x07 => Some(32),  // D
+        0x08 => Some(18),  // E
+        0x09 => Some(33),  // F
+        0x0A => Some(34),  // G
+        0x0B => Some(35),  // H
+        0x0C => Some(23),  // I
+        0x0D => Some(36),  // J
+        0x0E => Some(37),  // K
+        0x0F => Some(38),  // L
+        0x10 => Some(50),  // M
+        0x11 => Some(49),  // N
+        0x12 => Some(24),  // O
+        0x13 => Some(25),  // P
+        0x14 => Some(16),  // Q
+        0x15 => Some(19),  // R
+        0x16 => Some(31),  // S
+        0x17 => Some(20),  // T
+        0x18 => Some(22),  // U
+        0x19 => Some(47),  // V
+        0x1A => Some(17),  // W
+        0x1B => Some(45),  // X
+        0x1C => Some(21),  // Y
+        0x1D => Some(44),  // Z
+        0x1E => Some(2),   // 1
+        0x1F => Some(3),   // 2
+        0x20 => Some(4),   // 3
+        0x21 => Some(5),   // 4
+        0x22 => Some(6),   // 5
+        0x23 => Some(7),   // 6
+        0x24 => Some(8),   // 7
+        0x25 => Some(9),   // 8
+        0x26 => Some(10),  // 9
+        0x27 => Some(11),  // 0
+        0x28 => Some(28),  // Enter
+        0x29 => Some(1),   // Esc
+        0x2A => Some(14),  // Backspace
+        0x2B => Some(15),  // Tab
+        0x2C => Some(57),  // Space
+        0x2D => Some(12),  // Minus
+        0x2E => Some(13),  // Equal
+        0x2F => Some(26),  // LeftBrace
+        0x30 => Some(27),  // RightBrace
+        0x31 => Some(43),  // Backslash
+        0x32 => Some(43),  // Non-US Hash
+        0x33 => Some(39),  // Semicolon
+        0x34 => Some(40),  // Apostrophe
+        0x35 => Some(41),  // Grave
+        0x36 => Some(51),  // Comma
+        0x37 => Some(52),  // Dot
+        0x38 => Some(53),  // Slash
+        0x39 => Some(58),  // CapsLock
+        0x3A => Some(59),  // F1
+        0x3B => Some(60),  // F2
+        0x3C => Some(61),  // F3
+        0x3D => Some(62),  // F4
+        0x3E => Some(63),  // F5
+        0x3F => Some(64),  // F6
+        0x40 => Some(65),  // F7
+        0x41 => Some(66),  // F8
+        0x42 => Some(67),  // F9
+        0x43 => Some(68),  // F10
+        0x44 => Some(87),  // F11
+        0x45 => Some(88),  // F12
+        0x46 => Some(99),  // PrintScreen (KEY_SYSRQ)
+        0x47 => Some(70),  // ScrollLock
+        0x48 => Some(119), // Pause
+        0x49 => Some(110), // Insert
+        0x4A => Some(102), // Home
+        0x4B => Some(104), // PageUp
+        0x4C => Some(111), // Delete
+        0x4D => Some(107), // End
+        0x4E => Some(109), // PageDown
+        0x4F => Some(106), // Right
+        0x50 => Some(105), // Left
+        0x51 => Some(108), // Down
+        0x52 => Some(103), // Up
+        0x53 => Some(69),  // NumLock
+        0x54 => Some(98),  // KP /
+        0x55 => Some(55),  // KP *
+        0x56 => Some(74),  // KP -
+        0x57 => Some(78),  // KP +
+        0x58 => Some(96),  // KP Enter
+        0x59 => Some(79),  // KP 1
+        0x5A => Some(80),  // KP 2
+        0x5B => Some(81),  // KP 3
+        0x5C => Some(75),  // KP 4
+        0x5D => Some(76),  // KP 5
+        0x5E => Some(77),  // KP 6
+        0x5F => Some(71),  // KP 7
+        0x60 => Some(72),  // KP 8
+        0x61 => Some(73),  // KP 9
+        0x62 => Some(82),  // KP 0
+        0x63 => Some(83),  // KP .
+        0x64 => Some(86),  // Non-US Backslash (KEY_102ND)
+        0x65 => Some(127), // Application / Menu (KEY_COMPOSE)
+        0xE0 => Some(29),  // LCtrl
+        0xE1 => Some(42),  // LShift
+        0xE2 => Some(56),  // LAlt
+        0xE3 => Some(125), // LMeta / Super
+        0xE4 => Some(97),  // RCtrl
+        0xE5 => Some(54),  // RShift
+        0xE6 => Some(100), // RAlt
+        0xE7 => Some(126), // RMeta / Super
+        _ => None,
+    }
+}

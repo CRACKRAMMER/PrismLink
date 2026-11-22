@@ -1,0 +1,28 @@
+[package]
+name = "prismlink-client-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "prismlink_client_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = []
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+bytes.workspace = true
+prismlink-client-core.workspace = true
+prismlink-media-common.workspace = true
+prismlink-protocol.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uniffi = { version = "0.32", default-features = false }

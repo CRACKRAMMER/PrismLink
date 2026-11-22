@@ -1,0 +1,253 @@
+syntax = "proto3";
+
+package prismlink.v1;
+
+import "common.proto";
+
+message StartStreamRequest {
+  ScenePresetKind preset = 1;
+  VideoStreamConfig video = 2;
+  AudioStreamConfig audio = 3;
+  bool enable_voice_uplink = 4;
+  bool enable_clipboard_sync = 5;
+  bool mute_host_speakers = 6;
+  bool abr_enabled = 7;
+  bool enable_camera_uplink = 8;
+  string app_id = 9;
+  bool quit_app_on_disconnect = 10;
+  // 0 = Bidirectional, 1 = Client -> Host only, 2 = Host -> Client only
+  uint32 clipboard_direction = 11;
+}
+
+message StopStreamRequest {
+  string reason = 1;
+}
+
+message ReconfigureStreamRequest {
+  ScenePresetKind preset = 1;
+  VideoStreamConfig video = 2;
+  AudioStreamConfig audio = 3;
+  bool abr_enabled = 4;
+  uint32 clipboard_direction = 5;
+}
+
+message RequestIdr {
+  uint32 stream_id = 1;
+  uint32 last_received_frame_id = 2;
+  string reason = 3;
+}
+
+message LinkProfileUpdate {
+  LinkProfileKind profile = 1;
+  uint32 max_udp_payload_bytes = 2;
+  uint32 recommended_bitrate_kbps = 3;
+  uint32 fec_ratio_permille = 4;
+  uint32 mouse_coalesce_us = 5;
+  string derp_region = 6;
+}
+
+message TelemetrySnapshot {
+  uint64 timestamp_us = 1;
+  uint32 rtt_us = 2;
+  uint32 jitter_us = 3;
+  uint32 packet_loss_permille = 4;
+  uint32 fec_recovered_packets = 5;
+  uint32 capture_us = 6;
+  uint32 encode_us = 7;
+  uint32 decode_us = 8;
+  uint32 render_fps_x10 = 9;
+  uint32 bitrate_kbps = 10;
+  uint32 convert_us = 11;
+  bool is_software_encoder = 12;
+  string encoder_label = 13;
+}
+
+message ClipboardMimeMeta {
+  string mime_type = 1;
+  uint64 byte_len = 2;
+}
+
+message ClipboardOffer {
+  uint64 offer_id = 1;
+  bytes sha256_hash = 2;
+  repeated ClipboardMimeMeta formats = 3;
+}
+
+message ClipboardFetchRequest {
+  uint64 offer_id = 1;
+  string mime_type = 2;
+  uint64 max_bytes = 3;
+}
+
+message ClipboardFetchChunk {
+  uint64 offer_id = 1;
+  string mime_type = 2;
+  uint64 offset = 3;
+  uint64 total_bytes = 4;
+  bytes data = 5;
+  bool is_last = 6;
+}
+
+message ClipboardFetchCancel {
+  uint64 offer_id = 1;
+  string reason = 2;
+}
+
+message AsrTextInject {
+  uint64 sequence = 1;
+  string utf8_text = 2;
+  bool commit_final = 3;
+}
+
+message VirtualDisplayCommand {
+  oneof command {
+    CreateVirtualDisplay create = 1;
+    DestroyVirtualDisplay destroy = 2;
+  }
+}
+
+message CreateVirtualDisplay {
+  uint32 width = 1;
+  uint32 height = 2;
+  uint32 refresh_mhz = 3;
+  bool hdr = 4;
+}
+
+message DestroyVirtualDisplay {
+  uint32 display_id = 1;
+}
+
+message KeepalivePing {
+  uint64 nonce = 1;
+  uint64 sent_at_us = 2;
+}
+
+message KeepalivePong {
+  uint64 nonce = 1;
+  uint64 echoed_sent_at_us = 2;
+  uint64 responder_at_us = 3;
+}
+
+enum GamepadKindProto {
+  GAMEPAD_KIND_UNSPECIFIED = 0;
+  GAMEPAD_KIND_XBOX360 = 1;
+  GAMEPAD_KIND_DUALSENSE = 2;
+  GAMEPAD_KIND_SWITCH_PRO = 3;
+}
+
+message GamepadLifecycle {
+  uint32 slot = 1;
+  bool attached = 2;
+  GamepadKindProto kind = 3;
+}
+
+message SwitchDisplayRequest {
+  uint32 display_id = 1;
+}
+
+message HostAudioMuteRequest {
+  bool muted = 1;
+}
+
+message CameraUplinkConfig {
+  bool enabled = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  uint32 fps = 4;
+  VideoCodec codec = 5;
+}
+
+enum RemotePowerAction {
+  REMOTE_POWER_ACTION_UNSPECIFIED = 0;
+  REMOTE_POWER_ACTION_LOCK = 1;
+  REMOTE_POWER_ACTION_SLEEP = 2;
+  REMOTE_POWER_ACTION_RESTART = 3;
+  REMOTE_POWER_ACTION_SHUTDOWN = 4;
+}
+
+message RemotePowerCommand {
+  RemotePowerAction action = 1;
+  bool dry_run = 2;
+}
+
+message RemotePowerResult {
+  bool accepted = 1;
+  string message = 2;
+}
+
+enum SpecialKeyAction {
+  SPECIAL_KEY_ACTION_UNSPECIFIED = 0;
+  SPECIAL_KEY_ACTION_CTRL_ALT_DEL = 1;
+  SPECIAL_KEY_ACTION_ALT_F4 = 2;
+  SPECIAL_KEY_ACTION_WIN_SUPER = 3;
+  SPECIAL_KEY_ACTION_ESC = 4;
+}
+
+message SpecialKeyCommand {
+  SpecialKeyAction key = 1;
+}
+
+message FileTransferOffer {
+  uint64 transfer_id = 1;
+  string filename = 2;
+  uint64 total_bytes = 3;
+  bytes sha256 = 4;
+  bool from_host = 5;
+}
+
+message FileTransferAccept {
+  uint64 transfer_id = 1;
+  bool accepted = 2;
+  string reason = 3;
+  uint32 rate_limit_mbps = 4;
+}
+
+message FileTransferChunk {
+  uint64 transfer_id = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+  bool is_last = 4;
+}
+
+message FileTransferComplete {
+  uint64 transfer_id = 1;
+  bool verified = 2;
+  string saved_path = 3;
+  string error = 4;
+}
+
+message FileTransferCancel {
+  uint64 transfer_id = 1;
+  string reason = 2;
+}
+
+message ControlEnvelope {
+  oneof payload {
+    StartStreamRequest start_stream = 1;
+    StopStreamRequest stop_stream = 2;
+    ReconfigureStreamRequest reconfigure_stream = 3;
+    RequestIdr request_idr = 4;
+    LinkProfileUpdate link_profile_update = 5;
+    TelemetrySnapshot telemetry = 6;
+    ClipboardOffer clipboard_offer = 7;
+    ClipboardFetchRequest clipboard_fetch_request = 8;
+    ClipboardFetchChunk clipboard_fetch_chunk = 9;
+    ClipboardFetchCancel clipboard_fetch_cancel = 10;
+    AsrTextInject asr_text_inject = 11;
+    VirtualDisplayCommand virtual_display = 12;
+    KeepalivePing ping = 13;
+    KeepalivePong pong = 14;
+    GamepadLifecycle gamepad_lifecycle = 15;
+    SwitchDisplayRequest switch_display = 16;
+    HostAudioMuteRequest host_audio_mute = 17;
+    CameraUplinkConfig camera_uplink_config = 18;
+    RemotePowerCommand remote_power = 19;
+    RemotePowerResult remote_power_result = 20;
+    SpecialKeyCommand special_key = 21;
+    FileTransferOffer file_offer = 22;
+    FileTransferAccept file_accept = 23;
+    FileTransferChunk file_chunk = 24;
+    FileTransferComplete file_complete = 25;
+    FileTransferCancel file_cancel = 26;
+  }
+}

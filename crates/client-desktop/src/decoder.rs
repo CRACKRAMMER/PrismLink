@@ -1,0 +1,407 @@
+use std::ffi::{CStr, c_char, c_int};
+use std::ptr;
+use std::slice;
+use std::time::Instant;
+
+use prismlink_client_core::DecoderPreference;
+use prismlink_media_common::VideoCodec;
+use tracing::warn;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PlDecodedDmaBufInfo {
+    pub width: u32,
+    pub height: u32,
+    pub drm_fourcc: u32,
+    pub num_objects: u32,
+    pub num_layers: u32,
+    pub object_fds: [i32; 4],
+    pub object_modifiers: [u64; 4],
+    pub object_sizes: [u32; 4],
+    pub layer_formats: [u32; 4],
+    pub layer_num_planes: [u32; 4],
+    pub layer_object_idx: [[u32; 4]; 4],
+    pub layer_offsets: [[u32; 4]; 4],
+    pub layer_pitches: [[u32; 4]; 4],
+}
+
+#[repr(C)]
+struct PlDecodedPlanesInfo {
+    width: u32,
+    height: u32,
+    pixel_layout: u32,
+    plane0_ptr: *const u8,
+    plane0_stride: u32,
+    plane1_ptr: *const u8,
+    plane1_stride: u32,
+    plane2_ptr: *const u8,
+    plane2_stride: u32,
+}
+
+#[repr(C)]
+struct PlDecodedFrameOpaque {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct PlVideoDecoderOpaque {
+    _private: [u8; 0],
+}
+
+unsafe extern "C" {
+    fn pl_dec_create(
+        codec_id: u32,
+        backend_mode: c_int,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> *mut PlVideoDecoderOpaque;
+
+    fn pl_dec_backend_name(dec: *const PlVideoDecoderOpaque) -> *const c_char;
+
+    fn pl_dec_decode_packet(
+        dec: *mut PlVideoDecoderOpaque,
+        data: *const u8,
+        len: usize,
+        pts_us: i64,
+        out_frame: *mut *mut PlDecodedFrameOpaque,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+
+    fn pl_dec_frame_map_planes(
+        frame: *mut PlDecodedFrameOpaque,
+        out_planes: *mut PlDecodedPlanesInfo,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+
+    fn pl_dec_frame_width(frame: *const PlDecodedFrameOpaque) -> u32;
+    fn pl_dec_frame_height(frame: *const PlDecodedFrameOpaque) -> u32;
+    fn pl_dec_frame_color_matrix(frame: *const PlDecodedFrameOpaque) -> u32;
+    fn pl_dec_frame_full_range(frame: *const PlDecodedFrameOpaque) -> u32;
+    fn pl_dec_frame_transfer_fn(frame: *const PlDecodedFrameOpaque) -> u32;
+    fn pl_dec_frame_pixel_layout(frame: *const PlDecodedFrameOpaque) -> u32;
+    fn pl_dec_frame_has_drm_prime(frame: *const PlDecodedFrameOpaque) -> u32;
+    fn pl_dec_frame_drm_info(frame: *const PlDecodedFrameOpaque) -> *const PlDecodedDmaBufInfo;
+    fn pl_dec_frame_release(frame: *mut PlDecodedFrameOpaque);
+    fn pl_dec_destroy(dec: *mut PlVideoDecoderOpaque);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorMatrix {
+    Bt709 = 0,
+    Bt2020 = 1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferFn {
+    SdrBt709 = 0,
+    Hdr10Pq = 1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelLayout {
+    Nv12 = 0,
+    P010 = 1,
+    Yuv444p = 2,
+}
+
+/// Borrowed multi-plane video frame view valid strictly for the lifetime of `DecodedVideoFrame`.
+pub struct MappedPlanesView<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub layout: PixelLayout,
+    pub plane0: &'a [u8],
+    pub plane0_stride: u32,
+    pub plane1: &'a [u8],
+    pub plane1_stride: u32,
+    pub plane2: Option<(&'a [u8], u32)>,
+}
+
+/// RAII handle to one decoded hardware/software `AVFrame`.
+///
+/// Ownership guarantee: any exported `AVDRMFrameDescriptor` (DMA-BUF fd) remains strictly alive
+/// for as long as this `DecodedVideoFrame` exists, and is freed cleanly via `av_frame_free` on `Drop`
+/// ONLY after GPU sampling completes (pinned via `queue.on_submitted_work_done`).
+pub struct DecodedVideoFrame {
+    raw: *mut PlDecodedFrameOpaque,
+    pub decode_duration_us: u32,
+}
+
+// `PlDecodedFrameOpaque` owns its self-contained AVFrame refcounts safely across threads.
+unsafe impl Send for DecodedVideoFrame {}
+unsafe impl Sync for DecodedVideoFrame {}
+
+impl DecodedVideoFrame {
+    pub fn width(&self) -> u32 {
+        unsafe { pl_dec_frame_width(self.raw) }
+    }
+
+    pub fn height(&self) -> u32 {
+        unsafe { pl_dec_frame_height(self.raw) }
+    }
+
+    pub fn color_matrix(&self) -> ColorMatrix {
+        match unsafe { pl_dec_frame_color_matrix(self.raw) } {
+            1 => ColorMatrix::Bt2020,
+            _ => ColorMatrix::Bt709,
+        }
+    }
+
+    pub fn full_range(&self) -> bool {
+        unsafe { pl_dec_frame_full_range(self.raw) != 0 }
+    }
+
+    pub fn transfer_fn(&self) -> TransferFn {
+        match unsafe { pl_dec_frame_transfer_fn(self.raw) } {
+            1 => TransferFn::Hdr10Pq,
+            _ => TransferFn::SdrBt709,
+        }
+    }
+
+    pub fn pixel_layout(&self) -> PixelLayout {
+        match unsafe { pl_dec_frame_pixel_layout(self.raw) } {
+            1 => PixelLayout::P010,
+            2 => PixelLayout::Yuv444p,
+            _ => PixelLayout::Nv12,
+        }
+    }
+
+    /// Returns the zero-copy Linux `DRM_PRIME` DMA-BUF descriptor if available on this frame.
+    pub fn drm_prime_info(&self) -> Option<PlDecodedDmaBufInfo> {
+        if unsafe { pl_dec_frame_has_drm_prime(self.raw) } == 0 {
+            return None;
+        }
+        let ptr = unsafe { pl_dec_frame_drm_info(self.raw) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { *ptr })
+        }
+    }
+
+    /// Map CPU-uploadable planes (`NV12`, `P010`, or `YUV444P`).
+    pub fn map_planes(&mut self) -> Result<MappedPlanesView<'_>, String> {
+        let mut info = PlDecodedPlanesInfo {
+            width: 0,
+            height: 0,
+            pixel_layout: 0,
+            plane0_ptr: ptr::null(),
+            plane0_stride: 0,
+            plane1_ptr: ptr::null(),
+            plane1_stride: 0,
+            plane2_ptr: ptr::null(),
+            plane2_stride: 0,
+        };
+        let mut err_buf = [0 as c_char; 512];
+        let rc = unsafe {
+            pl_dec_frame_map_planes(self.raw, &mut info, err_buf.as_mut_ptr(), err_buf.len())
+        };
+        if rc < 0 {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(msg);
+        }
+        let layout = match info.pixel_layout {
+            1 => PixelLayout::P010,
+            2 => PixelLayout::Yuv444p,
+            _ => PixelLayout::Nv12,
+        };
+        let p0_len = (info.plane0_stride as usize) * (info.height as usize);
+        let p1_rows = if layout == PixelLayout::Yuv444p {
+            info.height as usize
+        } else {
+            (info.height as usize) / 2
+        };
+        let p1_len = (info.plane1_stride as usize) * p1_rows;
+        let plane0 = unsafe { slice::from_raw_parts(info.plane0_ptr, p0_len) };
+        let plane1 = unsafe { slice::from_raw_parts(info.plane1_ptr, p1_len) };
+        let plane2 = if layout == PixelLayout::Yuv444p && !info.plane2_ptr.is_null() {
+            let p2_len = (info.plane2_stride as usize) * (info.height as usize);
+            Some((
+                unsafe { slice::from_raw_parts(info.plane2_ptr, p2_len) },
+                info.plane2_stride,
+            ))
+        } else {
+            None
+        };
+        Ok(MappedPlanesView {
+            width: info.width,
+            height: info.height,
+            layout,
+            plane0,
+            plane0_stride: info.plane0_stride,
+            plane1,
+            plane1_stride: info.plane1_stride,
+            plane2,
+        })
+    }
+}
+
+impl Drop for DecodedVideoFrame {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { pl_dec_frame_release(self.raw) };
+            self.raw = ptr::null_mut();
+        }
+    }
+}
+
+/// RAII low-latency `libavcodec` hardware/software decoder (`AV_CODEC_FLAG_LOW_DELAY`,
+/// `thread_count = 1`, NO `FF_THREAD_FRAME`).
+///
+/// Automatically falls back to symmetric low-delay software decode (`sw-low-delay`) if the GPU
+/// hardware decoder rejects a 4:4:4 profile bitstream so the user never sees a black screen.
+pub struct VideoDecoder {
+    raw: *mut PlVideoDecoderOpaque,
+    codec: VideoCodec,
+    pref: DecoderPreference,
+    consecutive_hw_errors: u32,
+}
+
+unsafe impl Send for VideoDecoder {}
+
+impl VideoDecoder {
+    pub fn new(codec: VideoCodec, pref: DecoderPreference) -> Result<Self, String> {
+        let raw = Self::create_raw(codec, pref)?;
+        Ok(Self {
+            raw,
+            codec,
+            pref,
+            consecutive_hw_errors: 0,
+        })
+    }
+
+    fn pref_to_c_mode(pref: DecoderPreference) -> c_int {
+        match pref {
+            DecoderPreference::Auto => 0,
+            DecoderPreference::Vaapi => 1,
+            DecoderPreference::Vulkan => 2,
+            DecoderPreference::Software => 3,
+        }
+    }
+
+    fn create_raw(
+        codec: VideoCodec,
+        pref: DecoderPreference,
+    ) -> Result<*mut PlVideoDecoderOpaque, String> {
+        let codec_id = match codec {
+            VideoCodec::H264 => 1,
+            VideoCodec::Hevc => 2,
+            VideoCodec::Av1 => 3,
+        };
+        let mut err_buf = [0 as c_char; 512];
+        let raw = unsafe {
+            pl_dec_create(
+                codec_id,
+                Self::pref_to_c_mode(pref),
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if raw.is_null() {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(format!("libavcodec decoder init failed: {msg}"));
+        }
+        Ok(raw)
+    }
+
+    pub fn backend_name(&self) -> String {
+        unsafe { CStr::from_ptr(pl_dec_backend_name(self.raw)) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    pub fn decode_packet(
+        &mut self,
+        annexb_payload: &[u8],
+        pts_us: i64,
+        is_idr: bool,
+    ) -> Result<Option<DecodedVideoFrame>, String> {
+        match self.decode_once(annexb_payload, pts_us) {
+            Ok(frame) => {
+                self.consecutive_hw_errors = 0;
+                Ok(frame)
+            }
+            Err(err) => {
+                // Symmetric SW fallback ONLY when a hardware decoder rejects a full keyframe/IDR
+                // (e.g. H.264 High 4:4:4 Predictive SPS rejected by AMD VCN 4 or Vulkan Video).
+                // On a non-IDR P-frame error (e.g. missing initial AV1 Sequence Header before PLI),
+                // keep the HW decoder intact and let the caller trigger PLI RequestIdr!
+                if self.pref != DecoderPreference::Software && is_idr {
+                    self.consecutive_hw_errors += 1;
+                    if self.consecutive_hw_errors >= 1
+                        && let Ok(sw_raw) =
+                            Self::create_raw(self.codec, DecoderPreference::Software)
+                    {
+                        warn!(
+                            codec = ?self.codec,
+                            prev_pref = ?self.pref,
+                            hw_err = %err,
+                            "HW decoder rejected IDR/keyframe (e.g. 4:4:4 or unsupported driver profile); seamlessly switching to symmetric sw-low-delay decoder"
+                        );
+                        unsafe { pl_dec_destroy(self.raw) };
+                        self.raw = sw_raw;
+                        self.pref = DecoderPreference::Software;
+                        self.consecutive_hw_errors = 0;
+                        return self.decode_once(annexb_payload, pts_us);
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn decode_once(
+        &mut self,
+        annexb_payload: &[u8],
+        pts_us: i64,
+    ) -> Result<Option<DecodedVideoFrame>, String> {
+        let mut out_frame: *mut PlDecodedFrameOpaque = ptr::null_mut();
+        let mut err_buf = [0 as c_char; 512];
+
+        let t0 = Instant::now();
+        let rc = unsafe {
+            pl_dec_decode_packet(
+                self.raw,
+                annexb_payload.as_ptr(),
+                annexb_payload.len(),
+                pts_us,
+                &mut out_frame,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        let decode_duration_us = t0.elapsed().as_micros() as u32;
+
+        if rc < 0 {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(msg);
+        }
+        if rc == 0 || out_frame.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(DecodedVideoFrame {
+            raw: out_frame,
+            decode_duration_us,
+        }))
+    }
+}
+
+impl Drop for VideoDecoder {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { pl_dec_destroy(self.raw) };
+            self.raw = ptr::null_mut();
+        }
+    }
+}

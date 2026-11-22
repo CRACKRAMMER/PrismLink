@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="pl-bg" x1="120" y1="64" x2="904" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#171C30" />
+      <stop offset="52%" stop-color="#101320" />
+      <stop offset="100%" stop-color="#090B12" />
+    </linearGradient>
+    <radialGradient id="pl-glow" cx="512" cy="512" r="420" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5E6AD2" stop-opacity="0.30" />
+      <stop offset="55%" stop-color="#0EA5E9" stop-opacity="0.12" />
+      <stop offset="100%" stop-color="#090B12" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="pl-remote" x1="368" y1="196" x2="836" y2="588" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67E8F9" />
+      <stop offset="55%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#0284C7" />
+    </linearGradient>
+    <linearGradient id="pl-local" x1="188" y1="436" x2="656" y2="828" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="48%" stop-color="#C7D2FE" />
+      <stop offset="100%" stop-color="#5E6AD2" />
+    </linearGradient>
+    <linearGradient id="pl-spark" x1="474" y1="474" x2="550" y2="550" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#67E8F9" />
+    </linearGradient>
+    <mask id="pl-cut-remote">
+      <rect width="1024" height="1024" fill="#FFFFFF" />
+      <rect x="280" y="388" width="180" height="112" fill="#000000" />
+    </mask>
+    <mask id="pl-cut-local">
+      <rect width="1024" height="1024" fill="#FFFFFF" />
+      <rect x="564" y="524" width="180" height="112" fill="#000000" />
+    </mask>
+  </defs>
+  <rect x="24" y="24" width="976" height="976" rx="232" fill="url(#pl-bg)" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="20" />
+  <rect x="24" y="24" width="976" height="976" rx="232" fill="url(#pl-glow)" />
+  <rect x="368" y="204" width="464" height="376" rx="96" fill="#0EA5E9" fill-opacity="0.11" stroke="url(#pl-remote)" stroke-width="64" mask="url(#pl-cut-remote)" />
+  <rect x="192" y="444" width="464" height="376" rx="96" fill="#5E6AD2" fill-opacity="0.13" stroke="url(#pl-local)" stroke-width="64" mask="url(#pl-cut-local)" />
+  <path d="M512 474 C517 501 523 507 550 512 C523 517 517 523 512 550 C507 523 501 517 474 512 C501 507 507 501 512 474 Z" fill="url(#pl-spark)" />
+</svg>

@@ -1,0 +1,409 @@
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use prismlink_protocol::NodeId;
+use serde::{Deserialize, Serialize};
+
+use crate::NetError;
+use crate::tailscale::TailscaleLocalApi;
+
+pub const PRISMLINK_MDNS_SERVICE_TYPE: &str = "_prismlink._tcp.local.";
+/// Default PrismLink ports intentionally separated from Sunshine/Moonlight (47989/47990) for zero-conflict coexistence.
+pub const DEFAULT_TCP_PORT: u16 = 48989;
+pub const DEFAULT_UDP_PORT: u16 = 48990;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EndpointSource {
+    LanMdns,
+    Tailscale,
+    StaticManual,
+}
+
+/// A single network candidate reaching a `HostID` (TCP control port + UDP media/probe port).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CandidateEndpoint {
+    pub source: EndpointSource,
+    pub tcp_addr: SocketAddr,
+    pub udp_addr: SocketAddr,
+    /// Populated when Tailscale LocalAPI indicates this peer is currently relayed through DERP.
+    pub tailscale_derp_region: Option<String>,
+}
+
+/// Record returned by an individual `DiscoveryProvider`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredRecord {
+    pub host_id: NodeId,
+    pub display_name: String,
+    pub platform_os: String,
+    pub wol_mac: Option<[u8; 6]>,
+    pub endpoints: Vec<CandidateEndpoint>,
+}
+
+/// Aggregated Host view merging all candidate paths for a single `HostID`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredHost {
+    pub host_id: NodeId,
+    pub display_name: String,
+    pub platform_os: String,
+    pub wol_mac: Option<[u8; 6]>,
+    pub endpoints: Vec<CandidateEndpoint>,
+}
+
+/// Pluggable discovery provider trait (mDNS, Tailscale LocalAPI, Static IP, etc.).
+#[async_trait]
+pub trait DiscoveryProvider: Send + Sync {
+    fn provider_name(&self) -> &'static str;
+    async fn discover(&self) -> Result<Vec<DiscoveredRecord>, NetError>;
+}
+
+/// Aggregates all registered `DiscoveryProvider`s into `HostID`-deduplicated `DiscoveredHost` entries.
+pub struct DiscoveryAggregator {
+    providers: Vec<Arc<dyn DiscoveryProvider>>,
+}
+
+impl Default for DiscoveryAggregator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DiscoveryAggregator {
+    pub fn new() -> Self {
+        Self {
+            providers: Vec::new(),
+        }
+    }
+
+    pub fn add_provider(&mut self, provider: Arc<dyn DiscoveryProvider>) {
+        self.providers.push(provider);
+    }
+
+    /// Run all providers concurrently and merge endpoints sharing the same `HostID`.
+    pub async fn discover_all(&self) -> Vec<DiscoveredHost> {
+        let mut by_host: BTreeMap<NodeId, DiscoveredHost> = BTreeMap::new();
+
+        for provider in &self.providers {
+            if let Ok(records) = provider.discover().await {
+                Self::merge_records(&mut by_host, records);
+            }
+        }
+
+        by_host.into_values().collect()
+    }
+
+    /// Pure deterministic merge helper (ideal for unit testing aggregation without live sockets).
+    pub fn merge_records(
+        by_host: &mut BTreeMap<NodeId, DiscoveredHost>,
+        records: Vec<DiscoveredRecord>,
+    ) {
+        for rec in records {
+            let entry = by_host
+                .entry(rec.host_id)
+                .or_insert_with(|| DiscoveredHost {
+                    host_id: rec.host_id,
+                    display_name: rec.display_name.clone(),
+                    platform_os: rec.platform_os.clone(),
+                    wol_mac: rec.wol_mac,
+                    endpoints: Vec::new(),
+                });
+
+            if entry.wol_mac.is_none() && rec.wol_mac.is_some() {
+                entry.wol_mac = rec.wol_mac;
+            }
+            if entry.display_name.is_empty() && !rec.display_name.is_empty() {
+                entry.display_name = rec.display_name;
+            }
+            if entry.platform_os.is_empty() && !rec.platform_os.is_empty() {
+                entry.platform_os = rec.platform_os;
+            }
+
+            for ep in rec.endpoints {
+                if !entry.endpoints.contains(&ep) {
+                    entry.endpoints.push(ep);
+                }
+            }
+        }
+    }
+}
+
+/// Manual static IP / hostname provider.
+pub struct StaticHostProvider {
+    records: Vec<DiscoveredRecord>,
+}
+
+impl StaticHostProvider {
+    pub fn new(records: Vec<DiscoveredRecord>) -> Self {
+        Self { records }
+    }
+}
+
+#[async_trait]
+impl DiscoveryProvider for StaticHostProvider {
+    fn provider_name(&self) -> &'static str {
+        "static-manual"
+    }
+
+    async fn discover(&self) -> Result<Vec<DiscoveredRecord>, NetError> {
+        Ok(self.records.clone())
+    }
+}
+
+/// Tailscale LocalAPI provider discovering `100.x` / `fd7a::` peers along with direct-vs-DERP status.
+pub struct TailscaleDiscoveryProvider {
+    api: TailscaleLocalApi,
+    default_tcp_port: u16,
+    default_udp_port: u16,
+    /// Optional mapping from Tailscale peer DNS/hostname to known paired `HostID`.
+    known_peer_ids: BTreeMap<String, NodeId>,
+}
+
+impl TailscaleDiscoveryProvider {
+    pub fn new(api: TailscaleLocalApi) -> Self {
+        Self {
+            api,
+            default_tcp_port: DEFAULT_TCP_PORT,
+            default_udp_port: DEFAULT_UDP_PORT,
+            known_peer_ids: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_known_peer(mut self, host_name: impl Into<String>, host_id: NodeId) -> Self {
+        self.known_peer_ids.insert(host_name.into(), host_id);
+        self
+    }
+}
+
+#[async_trait]
+impl DiscoveryProvider for TailscaleDiscoveryProvider {
+    fn provider_name(&self) -> &'static str {
+        "tailscale-localapi"
+    }
+
+    async fn discover(&self) -> Result<Vec<DiscoveredRecord>, NetError> {
+        let status = self.api.status().await?;
+        let mut out = Vec::new();
+        for peer in status.peers {
+            if !peer.online {
+                continue;
+            }
+            // Only emit Tailscale peers we can map to a HostID (paired or pre-known).
+            let Some(&host_id) = self
+                .known_peer_ids
+                .get(&peer.host_name)
+                .or_else(|| self.known_peer_ids.get(&peer.dns_name))
+            else {
+                continue;
+            };
+            let derp_region = peer.active_derp_region();
+            let endpoints = peer
+                .tailscale_ips
+                .into_iter()
+                .map(|ip| CandidateEndpoint {
+                    source: EndpointSource::Tailscale,
+                    tcp_addr: SocketAddr::new(ip, self.default_tcp_port),
+                    udp_addr: SocketAddr::new(ip, self.default_udp_port),
+                    tailscale_derp_region: derp_region.clone(),
+                })
+                .collect();
+            out.push(DiscoveredRecord {
+                host_id,
+                display_name: peer.host_name,
+                platform_os: String::new(),
+                wol_mac: None,
+                endpoints,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// Pure-Rust LAN mDNS provider (`_prismlink._tcp.local.`) supporting both discovery and advertisement.
+pub struct MdnsDiscoveryProvider {
+    browse_timeout: Duration,
+}
+
+impl MdnsDiscoveryProvider {
+    pub fn new(browse_timeout: Duration) -> Self {
+        Self { browse_timeout }
+    }
+
+    /// Advertise a local PrismLink Host via mDNS (including optional WoL MAC in TXT records).
+    pub fn advertise_host(
+        host_id: NodeId,
+        display_name: &str,
+        platform_os: &str,
+        tcp_port: u16,
+        udp_port: u16,
+        wol_mac: Option<[u8; 6]>,
+    ) -> Result<ServiceDaemon, NetError> {
+        let mdns = ServiceDaemon::new().map_err(|e| NetError::Mdns(e.to_string()))?;
+        let mut props = vec![
+            ("host_id".to_owned(), host_id.to_string()),
+            ("os".to_owned(), platform_os.to_owned()),
+            ("udp_port".to_owned(), udp_port.to_string()),
+            ("ver".to_owned(), "1".to_owned()),
+        ];
+        if let Some(mac) = wol_mac {
+            props.push(("wol_mac".to_owned(), format_mac(mac)));
+        }
+        let host_fqdn = format!("{}.local.", display_name.replace(' ', "-"));
+        let service = ServiceInfo::new(
+            PRISMLINK_MDNS_SERVICE_TYPE,
+            display_name,
+            &host_fqdn,
+            "",
+            tcp_port,
+            props.as_slice(),
+        )
+        .map_err(|e| NetError::Mdns(e.to_string()))?
+        .enable_addr_auto();
+
+        mdns.register(service)
+            .map_err(|e| NetError::Mdns(e.to_string()))?;
+        Ok(mdns)
+    }
+}
+
+#[async_trait]
+impl DiscoveryProvider for MdnsDiscoveryProvider {
+    fn provider_name(&self) -> &'static str {
+        "lan-mdns"
+    }
+
+    async fn discover(&self) -> Result<Vec<DiscoveredRecord>, NetError> {
+        let timeout = self.browse_timeout;
+        tokio::task::spawn_blocking(move || {
+            let mdns = ServiceDaemon::new().map_err(|e| NetError::Mdns(e.to_string()))?;
+            let receiver = mdns
+                .browse(PRISMLINK_MDNS_SERVICE_TYPE)
+                .map_err(|e| NetError::Mdns(e.to_string()))?;
+
+            let deadline = std::time::Instant::now() + timeout;
+            let mut records = Vec::new();
+
+            while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+                match receiver.recv_timeout(remaining.min(Duration::from_millis(50))) {
+                    Ok(ServiceEvent::ServiceResolved(info)) => {
+                        let Some(host_id_str) = info.get_property_val_str("host_id") else {
+                            continue;
+                        };
+                        let Ok(host_id) = host_id_str.parse::<NodeId>() else {
+                            continue;
+                        };
+                        let platform_os = info
+                            .get_property_val_str("os")
+                            .unwrap_or("unknown")
+                            .to_owned();
+                        let udp_port: u16 = info
+                            .get_property_val_str("udp_port")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(DEFAULT_UDP_PORT);
+                        let wol_mac = info.get_property_val_str("wol_mac").and_then(parse_mac);
+
+                        let tcp_port = info.get_port();
+                        let endpoints: Vec<CandidateEndpoint> = info
+                            .get_addresses()
+                            .iter()
+                            .copied()
+                            .map(|ip: IpAddr| CandidateEndpoint {
+                                source: EndpointSource::LanMdns,
+                                tcp_addr: SocketAddr::new(ip, tcp_port),
+                                udp_addr: SocketAddr::new(ip, udp_port),
+                                tailscale_derp_region: None,
+                            })
+                            .collect();
+
+                        records.push(DiscoveredRecord {
+                            host_id,
+                            display_name: info.get_fullname().to_owned(),
+                            platform_os,
+                            wol_mac,
+                            endpoints,
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+            }
+            let _ = mdns.shutdown();
+            Ok(records)
+        })
+        .await
+        .map_err(|e| NetError::Mdns(e.to_string()))?
+    }
+}
+
+pub fn format_mac(mac: [u8; 6]) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
+pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let parts: Vec<&str> = s.split([':', '-']).collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    for (i, part) in parts.iter().enumerate() {
+        mac[i] = u8::from_str_radix(part, 16).ok()?;
+    }
+    Some(mac)
+}
+
+/// Best-effort detection of the primary physical LAN NIC MAC address for Wake-on-LAN advertisement.
+/// Excludes loopback, virtual bridges, WireGuard/Tailscale tunnels, Docker and container veths.
+pub fn detect_primary_lan_mac() -> Option<[u8; 6]> {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+            return None;
+        };
+        let mut candidates: Vec<(bool, String, [u8; 6])> = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "lo"
+                || name.starts_with("tailscale")
+                || name.starts_with("tun")
+                || name.starts_with("tap")
+                || name.starts_with("virbr")
+                || name.starts_with("docker")
+                || name.starts_with("br-")
+                || name.starts_with("veth")
+                || name.starts_with("waydroid")
+                || name.starts_with("wg")
+            {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(addr_str) = std::fs::read_to_string(path.join("address")) else {
+                continue;
+            };
+            let Some(mac) = parse_mac(addr_str.trim()) else {
+                continue;
+            };
+            if mac == [0; 6] || (mac[0] & 0x01) != 0 {
+                continue;
+            }
+            let is_up = std::fs::read_to_string(path.join("operstate"))
+                .map(|s| s.trim() == "up")
+                .unwrap_or(false);
+            candidates.push((is_up, name, mac));
+        }
+        // Prefer currently-up wired Ethernet (`en*`/`eth*`) over Wi-Fi (`wl*`) over down links
+        candidates.sort_by_key(|(is_up, name, _)| {
+            let wired = name.starts_with("en") || name.starts_with("eth");
+            (!*is_up, !wired, name.clone())
+        });
+        candidates.first().map(|(_, _, mac)| *mac)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}

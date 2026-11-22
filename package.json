@@ -1,0 +1,10 @@
+{
+  "name": "prismlink-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "typecheck": "pnpm -r typecheck",
+    "build:web": "pnpm --filter @prismlink/web build",
+    "build:launcher": "pnpm --filter @prismlink/desktop-launcher build"
+  }
+}

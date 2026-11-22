@@ -1,0 +1,43 @@
+[package]
+name = "prismlink-client-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "prismlink-client"
+path = "src/main.rs"
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+bytes.workspace = true
+clap.workspace = true
+egui = "0.33"
+egui-wgpu = "0.33"
+png = "0.18"
+prismlink-client-core.workspace = true
+prismlink-media-common.workspace = true
+prismlink-net.workspace = true
+prismlink-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wgpu = "27"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = "0.38"
+libc = "0.2"
+sdl3 = { version = "0.22", features = ["hidapi", "raw-window-handle", "use-pkg-config"] }
+wgpu-hal = "27"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sdl3 = { version = "0.22", features = ["hidapi", "raw-window-handle"] }
+
+[build-dependencies]
+cc = "1"
+
+[target.'cfg(not(target_os = "windows"))'.build-dependencies]
+pkg-config = "0.3"

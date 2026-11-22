@@ -1,0 +1,22 @@
+[package]
+name = "prismlink-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+ed25519-dalek.workspace = true
+prost.workspace = true
+rand.workspace = true
+reed-solomon-simd.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true

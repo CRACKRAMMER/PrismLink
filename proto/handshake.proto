@@ -1,0 +1,98 @@
+syntax = "proto3";
+
+package prismlink.v1;
+
+import "common.proto";
+
+message VideoCodecCapability {
+  VideoCodec codec = 1;
+  uint32 max_width = 2;
+  uint32 max_height = 3;
+  uint32 max_fps = 4;
+  // Hardware-accelerated YUV 4:4:4 support (strictly `hw_444`, NEVER falsely reported).
+  bool supports_yuv444 = 5;
+  bool supports_hdr10 = 6;
+  bool hardware_accelerated = 7;
+  // Explicit software YUV 4:4:4 ("Sharp Text") support (`sw_444`), separated from `hw_444`.
+  bool supports_sw_yuv444 = 8;
+}
+
+message Capabilities {
+  uint32 min_protocol_version = 1;
+  uint32 max_protocol_version = 2;
+  repeated VideoCodecCapability video_codecs = 3;
+  repeated AudioChannelLayout audio_layouts = 4;
+  bool supports_voice_uplink_opus = 5;
+  bool supports_aec3 = 6;
+  bool supports_asr_text_inject = 7;
+  bool supports_relative_mouse = 8;
+  uint32 max_gamepads = 9;
+  bool supports_gamepad_haptics = 10;
+  bool supports_gamepad_gyro = 11;
+  bool supports_clipboard_lazy_fetch = 12;
+  uint32 clipboard_max_chunk_bytes = 13;
+  bool supports_virtual_display = 14;
+  bool supports_webrtc_str0m = 15;
+  bool supports_virtual_camera = 16;
+  bool supports_file_transfer = 17;
+  uint32 max_file_transfer_mb = 18;
+  bool supports_remote_power = 19;
+  bool supports_host_speaker_mute = 20;
+}
+
+message ClientAuthClaim {
+  oneof method {
+    bool already_paired = 1;
+    string pairing_pin = 2;
+    bool tailscale_whois = 3;
+  }
+}
+
+message ClientHello {
+  uint32 protocol_version = 1;
+  bytes client_id = 2;
+  string client_name = 3;
+  PlatformOs platform = 4;
+  bytes client_ed25519_pubkey = 5;
+  Capabilities capabilities = 6;
+  ClientAuthClaim auth = 7;
+  LinkProfileKind detected_link_profile = 8;
+  uint32 probed_mtu_payload = 9;
+  string tailscale_derp_region = 10;
+}
+
+enum AuthStatus {
+  AUTH_STATUS_UNSPECIFIED = 0;
+  AUTH_STATUS_ACCEPTED = 1;
+  AUTH_STATUS_PIN_REQUIRED = 2;
+  AUTH_STATUS_PIN_INVALID = 3;
+  AUTH_STATUS_REJECTED = 4;
+}
+
+message HealthCheckItem {
+  string component = 1;
+  bool ok = 2;
+  string detail = 3;
+}
+
+message NegotiatedSession {
+  uint32 negotiated_protocol_version = 1;
+  uint32 host_udp_port = 2;
+  LinkProfileKind active_link_profile = 3;
+  uint32 max_udp_payload_bytes = 4;
+  Capabilities effective_capabilities = 5;
+  repeated DisplayInfo displays = 6;
+  bool virtual_mic_ready = 7;
+  repeated HealthCheckItem health_checks = 8;
+}
+
+message HostHello {
+  uint32 protocol_version = 1;
+  bytes host_id = 2;
+  string host_name = 3;
+  PlatformOs platform = 4;
+  bytes host_ed25519_pubkey = 5;
+  AuthStatus auth_status = 6;
+  string auth_message = 7;
+  NegotiatedSession session = 8;
+}

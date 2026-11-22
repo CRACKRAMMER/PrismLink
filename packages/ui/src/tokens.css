@@ -1,0 +1,711 @@
+/* Prism Family Design System (PrismLink × PrismRay Alignment)
+ * Obsidian Indigo Dark + Crisp Slate Light
+ * Uses strictly system UI + system CJK font stacks (zero bundled font binaries).
+ * Canonical token source: packages/ui/tokens.json
+ */
+
+:root {
+  color-scheme: light dark;
+
+  --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC",
+    "Microsoft YaHei UI", "Hiragino Sans GB", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "Noto Sans Mono CJK SC", ui-monospace,
+    SFMono-Regular, Menlo, Consolas, monospace;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+  --radius-xl: 12px;
+  --ease-snappy: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* Prism Family Light defaults (Crisp Slate Light — aligned with PrismRay) */
+  --bg-canvas: #f8f9fa;
+  --bg-sidebar: #f1f3f5;
+  --bg-surface: #ffffff;
+  --bg-surface-hover: #f4f6f8;
+  --bg-elevated: #eef0f4;
+  --bg-hud-glass: rgb(255 255 255 / 0.90);
+  --bg-input: #ffffff;
+
+  --border-subtle: rgb(0 0 0 / 0.08);
+  --border-strong: rgb(0 0 0 / 0.14);
+
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --text-muted: #6b7280;
+
+  --accent-primary: #4f46e5;
+  --accent-hover: #4338ca;
+  --accent-soft: rgb(79 70 229 / 0.10);
+  --accent-fg: #ffffff;
+  --accent-text: #4338ca;
+
+  --status-lan: #059669;
+  --status-lan-soft: rgb(5 150 105 / 0.12);
+  --status-p2p: #0284c7;
+  --status-p2p-soft: rgb(2 132 199 / 0.12);
+  --status-derp: #d97706;
+  --status-derp-soft: rgb(217 119 6 / 0.12);
+  --status-offline: #6b7280;
+  --status-offline-soft: rgb(107 114 128 / 0.12);
+  --status-danger: #dc2626;
+  --status-danger-soft: rgb(220 38 38 / 0.11);
+
+  --shadow-card: 0 1px 2px rgb(17 24 39 / 0.05), 0 6px 20px rgb(17 24 39 / 0.04);
+  --shadow-modal: 0 20px 56px rgb(17 24 39 / 0.16);
+
+  accent-color: var(--accent-primary);
+  scrollbar-color: rgb(107 114 128 / 0.42) transparent;
+}
+
+/* System dark preference (honored when user selects "system" / default) */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg-canvas: #0d0e11;
+    --bg-sidebar: #111217;
+    --bg-surface: #141519;
+    --bg-surface-hover: #181a20;
+    --bg-elevated: #1c1e24;
+    --bg-hud-glass: rgb(20 21 25 / 0.88);
+    --bg-input: #101217;
+
+    --border-subtle: rgb(255 255 255 / 0.08);
+    --border-strong: rgb(255 255 255 / 0.14);
+
+    --text-primary: #f3f4f6;
+    --text-secondary: #9ca3af;
+    --text-muted: #6b7280;
+
+    --accent-primary: #5e6ad2;
+    --accent-hover: #6d78e0;
+    --accent-soft: rgb(94 106 210 / 0.16);
+    --accent-fg: #ffffff;
+    --accent-text: #c7d2fe;
+
+    --status-lan: #10b981;
+    --status-lan-soft: rgb(16 185 129 / 0.14);
+    --status-p2p: #38bdf8;
+    --status-p2p-soft: rgb(56 189 248 / 0.14);
+    --status-derp: #f59e0b;
+    --status-derp-soft: rgb(245 158 11 / 0.15);
+    --status-offline: #6b7280;
+    --status-offline-soft: rgb(107 114 128 / 0.14);
+    --status-danger: #ef4444;
+    --status-danger-soft: rgb(239 68 68 / 0.14);
+
+    --shadow-card: 0 1px 0 rgb(255 255 255 / 0.03) inset, 0 8px 24px rgb(0 0 0 / 0.34);
+    --shadow-modal: 0 24px 64px rgb(0 0 0 / 0.68);
+  }
+}
+
+/* Explicit dark pin (works both via meta[name="color-scheme"] and data-theme) */
+:root:has(> head > meta[name="color-scheme"][content="dark"]),
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-canvas: #0d0e11;
+  --bg-sidebar: #111217;
+  --bg-surface: #141519;
+  --bg-surface-hover: #181a20;
+  --bg-elevated: #1c1e24;
+  --bg-hud-glass: rgb(20 21 25 / 0.88);
+  --bg-input: #101217;
+
+  --border-subtle: rgb(255 255 255 / 0.08);
+  --border-strong: rgb(255 255 255 / 0.14);
+
+  --text-primary: #f3f4f6;
+  --text-secondary: #9ca3af;
+  --text-muted: #6b7280;
+
+  --accent-primary: #5e6ad2;
+  --accent-hover: #6d78e0;
+  --accent-soft: rgb(94 106 210 / 0.16);
+  --accent-fg: #ffffff;
+  --accent-text: #c7d2fe;
+
+  --status-lan: #10b981;
+  --status-lan-soft: rgb(16 185 129 / 0.14);
+  --status-p2p: #38bdf8;
+  --status-p2p-soft: rgb(56 189 248 / 0.14);
+  --status-derp: #f59e0b;
+  --status-derp-soft: rgb(245 158 11 / 0.15);
+  --status-offline: #6b7280;
+  --status-offline-soft: rgb(107 114 128 / 0.14);
+  --status-danger: #ef4444;
+  --status-danger-soft: rgb(239 68 68 / 0.14);
+
+  --shadow-card: 0 1px 0 rgb(255 255 255 / 0.03) inset, 0 8px 24px rgb(0 0 0 / 0.34);
+  --shadow-modal: 0 24px 64px rgb(0 0 0 / 0.68);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]),
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-block-size: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Native <dialog> guidance: never set unconditional display; stop scroll chaining on modal & backdrop */
+dialog.pl-dialog {
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xl);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-modal);
+  inline-size: min(29rem, calc(100vw - 2rem));
+  max-inline-size: 100%;
+}
+
+dialog.pl-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.pl-dialog:modal::backdrop {
+  background: rgb(6 7 11 / 0.72);
+  backdrop-filter: blur(6px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+dialog[popover].pl-popover::backdrop {
+  background: transparent;
+}
+
+/* Native <dialog> right-hand slide-over drawer (scoped to [open] per dialog guidance!) */
+dialog.pl-drawer {
+  margin: 0;
+  margin-inline-start: auto;
+  inset-block: 0;
+  inset-inline-end: 0;
+  inline-size: min(30rem, 100vw);
+  max-inline-size: 100vw;
+  block-size: 100dvh;
+  max-block-size: 100dvh;
+  border-radius: var(--radius-xl) 0 0 var(--radius-xl);
+  border-inline-end: none;
+  border-block: none;
+}
+
+dialog.pl-drawer[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+/* Native <input type="range"> — separate WebKit & Firefox blocks (never comma-combined) */
+.pl-range {
+  --control-value: var(--range-val, 50);
+  --attr-min: var(--range-min, 0);
+  --attr-max: var(--range-max, 100);
+  --range-progress: calc(
+    (var(--control-value) - var(--attr-min)) / max(1, (var(--attr-max) - var(--attr-min))) * 100%
+  );
+  appearance: none;
+  -webkit-appearance: none;
+  inline-size: 100%;
+  block-size: 24px;
+  margin: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+@supports (opacity: progress(1, 0, 100)) {
+  .pl-range {
+    --range-progress: calc(progress(var(--control-value), var(--attr-min), var(--attr-max)) * 100%);
+  }
+}
+
+.pl-range::-webkit-slider-runnable-track {
+  block-size: 6px;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    var(--accent-primary) 0%,
+    var(--accent-primary) var(--range-progress),
+    var(--border-strong) var(--range-progress),
+    var(--border-strong) 100%
+  );
+}
+
+.pl-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  inline-size: 16px;
+  block-size: 16px;
+  margin-block-start: -5px;
+  border-radius: 999px;
+  border: 2px solid var(--bg-surface);
+  background: var(--accent-primary);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.35);
+}
+
+.pl-range::-moz-range-track {
+  block-size: 6px;
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+
+.pl-range::-moz-range-progress {
+  block-size: 6px;
+  border-radius: 999px;
+  background: var(--accent-primary);
+}
+
+.pl-range::-moz-range-thumb {
+  inline-size: 16px;
+  block-size: 16px;
+  border-radius: 999px;
+  border: 2px solid var(--bg-surface);
+  background: var(--accent-primary);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.35);
+}
+
+.pl-range:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 4px;
+  border-radius: var(--radius-md);
+}
+
+/* Custom pixel-crisp vector checkbox (eliminates Linux WebKitGTK native checkmark clipping/overflow) */
+input[type="checkbox"].pl-check {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-grid;
+  place-content: center;
+  inline-size: 16px;
+  block-size: 16px;
+  margin: 0;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  border: 1.5px solid var(--border-strong);
+  background-color: var(--bg-input);
+  cursor: pointer;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
+input[type="checkbox"].pl-check::before {
+  content: "";
+  inline-size: 10px;
+  block-size: 10px;
+  background-color: var(--accent-fg);
+  transform: scale(0);
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2 6.2L4.7 8.9L10 3.1' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2 6.2L4.7 8.9L10 3.1' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-size: contain;
+  mask-size: contain;
+}
+
+input[type="checkbox"].pl-check:checked,
+input[type="checkbox"].pl-check:indeterminate {
+  border-color: var(--accent-primary);
+  background-color: var(--accent-primary);
+}
+
+input[type="checkbox"].pl-check:checked::before {
+  transform: scale(1);
+}
+
+input[type="checkbox"].pl-check:indeterminate::before {
+  transform: scale(1);
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.5 6H9.5' stroke='%23000' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.5 6H9.5' stroke='%23000' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+
+@media (hover: hover) {
+  input[type="checkbox"].pl-check:not(:checked):not(:disabled):hover {
+    border-color: var(--accent-primary);
+  }
+  input[type="checkbox"].pl-check:checked:not(:disabled):hover {
+    border-color: var(--accent-hover);
+    background-color: var(--accent-hover);
+  }
+}
+
+input[type="checkbox"].pl-check:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+input[type="checkbox"].pl-check:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+progress.pl-progress {
+  inline-size: 100%;
+  block-size: 7px;
+  border-radius: 999px;
+  accent-color: var(--accent-primary);
+}
+
+@supports not (accent-color: #4f46e5) {
+  progress.pl-progress {
+    appearance: none;
+    background: var(--border-subtle);
+  }
+  progress.pl-progress::-webkit-progress-bar {
+    background: var(--border-subtle);
+    border-radius: 999px;
+  }
+  progress.pl-progress::-webkit-progress-value {
+    background: var(--accent-primary);
+    border-radius: 999px;
+  }
+}
+
+/* Shared form & settings layout primitives (Prism Family geometry) */
+.pl-section {
+  display: grid;
+  gap: 14px;
+  padding: 18px 20px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+}
+
+.pl-section-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.pl-input,
+.pl-select {
+  inline-size: 100%;
+  min-block-size: 32px;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 13px;
+}
+
+.pl-select {
+  cursor: pointer;
+}
+
+.pl-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.pl-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.pl-dropzone {
+  display: grid;
+  place-items: center;
+  gap: 8px;
+  padding: 20px 16px;
+  border-radius: var(--radius-lg);
+  border: 1.5px dashed var(--border-strong);
+  background: var(--bg-input);
+  text-align: center;
+  cursor: pointer;
+}
+
+.pl-dropzone[data-active="true"] {
+  border-color: var(--accent-primary);
+  background: var(--accent-soft);
+}
+
+dialog[popover].pl-popover:is(:popover-open, .\:popover-open) {
+  display: grid;
+  gap: 0.75rem;
+  inset: auto 1rem 5.25rem auto;
+  margin: 0;
+}
+
+/* Accessible tab underline using border on pseudo-element (visible in forced-colors mode, zero layout jump) */
+.pl-tablist {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  border-block-end: 1px solid var(--border-subtle);
+  scrollbar-width: none;
+}
+
+.pl-tablist::-webkit-scrollbar {
+  display: none;
+}
+
+.pl-tab {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 13px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.pl-tab:hover {
+  color: var(--text-primary);
+}
+
+.pl-tab[aria-selected="true"] {
+  color: var(--text-primary);
+  font-weight: 580;
+}
+
+.pl-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 8px 0 8px;
+  border-block-end: 2px solid var(--accent-primary);
+  border-radius: 2px 2px 0 0;
+}
+
+/* Accessible buttons, focus rings & motion preference */
+.pl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-block-size: 32px;
+  min-inline-size: 32px;
+  padding: 5px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pl-btn-primary {
+  background: var(--accent-primary);
+  border-color: transparent;
+  color: var(--accent-fg);
+  font-weight: 580;
+}
+
+.pl-btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.pl-btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-secondary);
+}
+
+.pl-btn-ghost:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.pl-btn-danger {
+  background: var(--status-danger-soft);
+  border-color: transparent;
+  color: var(--status-danger);
+}
+
+.pl-btn:disabled,
+.pl-btn[aria-disabled="true"] {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.pl-btn[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent-primary);
+  color: var(--accent-text);
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) {
+  .pl-btn:hover:not(.pl-btn-primary):not(.pl-btn-ghost):not(.pl-btn-danger):not(:disabled) {
+    border-color: var(--border-strong);
+    background: var(--bg-surface-hover);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .pl-btn,
+  .pl-card,
+  .pl-tab,
+  .pl-pin-cell,
+  input[type="checkbox"].pl-check,
+  input[type="checkbox"].pl-check::before {
+    transition:
+      background-color 150ms var(--ease-snappy),
+      border-color 150ms var(--ease-snappy),
+      color 150ms var(--ease-snappy),
+      box-shadow 150ms var(--ease-snappy),
+      transform 120ms var(--ease-snappy);
+  }
+}
+
+/* Status live region (opacity hide preserves AT announcements) */
+.pl-live-toast {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms ease;
+}
+
+.pl-live-toast[data-visible="true"] {
+  opacity: 1;
+}
+
+@media (forced-colors: active) {
+  .pl-btn[aria-pressed="true"] {
+    outline: 2px solid Highlight;
+  }
+  .pl-tab[aria-selected="true"]::after {
+    border-block-end-color: Highlight;
+  }
+  input[type="checkbox"].pl-check {
+    forced-color-adjust: none;
+    border-color: ButtonText;
+    background-color: Canvas;
+  }
+  input[type="checkbox"].pl-check:checked,
+  input[type="checkbox"].pl-check:indeterminate {
+    border-color: Highlight;
+    background-color: Highlight;
+  }
+  input[type="checkbox"].pl-check::before {
+    background-color: HighlightText;
+  }
+}
+
+/* Responsive Desktop Launcher shell (PrismRay unified sidebar geometry) */
+.pl-app-shell {
+  display: grid;
+  grid-template-columns: 224px minmax(0, 1fr);
+  min-block-size: 100dvh;
+  background: var(--bg-canvas);
+}
+
+.pl-sidebar {
+  position: sticky;
+  inset-block-start: 0;
+  block-size: 100dvh;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 16px 12px;
+  border-inline-end: 1px solid var(--border-subtle);
+  background: var(--bg-sidebar);
+}
+
+.pl-sidebar-top {
+  display: grid;
+  gap: 20px;
+}
+
+.pl-sidebar-nav {
+  display: grid;
+  gap: 3px;
+}
+
+.pl-main-pad {
+  display: grid;
+  gap: 20px;
+  padding: 24px 28px;
+}
+
+@media (max-width: 720px) {
+  .pl-app-shell {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr;
+  }
+  .pl-sidebar {
+    position: static;
+    block-size: auto;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 14px;
+    border-inline-end: none;
+    border-block-end: 1px solid var(--border-subtle);
+  }
+  .pl-sidebar-top {
+    gap: 10px;
+  }
+  .pl-sidebar-nav {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    gap: 6px;
+  }
+  .pl-sidebar-nav > button {
+    inline-size: auto !important;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .pl-sidebar-footer {
+    display: none !important;
+  }
+  .pl-main-pad {
+    padding: 16px 14px;
+    gap: 16px;
+  }
+}

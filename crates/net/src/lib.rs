@@ -1,0 +1,387 @@
+pub mod discovery;
+pub mod error;
+pub mod prober;
+pub mod socket;
+pub mod tailscale;
+pub mod tls;
+pub mod transport;
+
+pub use discovery::{
+    CandidateEndpoint, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, DiscoveredHost, DiscoveredRecord,
+    DiscoveryAggregator, DiscoveryProvider, EndpointSource, MdnsDiscoveryProvider,
+    PRISMLINK_MDNS_SERVICE_TYPE, StaticHostProvider, TailscaleDiscoveryProvider,
+    detect_primary_lan_mac, format_mac, parse_mac,
+};
+pub use error::NetError;
+pub use prober::{
+    LinkWarning, PathProbeResult, PathProber, SelectedPath, handle_probe_datagram,
+    resolve_link_profile, select_best_path,
+};
+pub use socket::{
+    MIN_UDP_BUF_BYTES, RECOMMENDED_UDP_BUF_BYTES, SocketBufReport, bind_tuned_udp_socket,
+    build_wol_magic_packet, send_wol_magic_packet,
+};
+pub use tailscale::{
+    TailscaleLocalApi, TailscalePeer, TailscaleStatus, TailscaleWhoIs, parse_status_json,
+    parse_whois_json,
+};
+pub use tls::{
+    PeerTrustPolicy, build_tls13_client_config, build_tls13_server_config,
+    export_udp_session_secrets, extract_peer_ed25519_identity, generate_ed25519_tls_identity,
+};
+pub use transport::{
+    NativeTransport, Transport, TransportEvent, read_tcp_mux_frame, write_tcp_mux_frame,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use prismlink_protocol::{
+        ChannelId, IdentityKeypair, LinkProfile, LinkProfileKind, SessionRole, UdpCipherSession,
+        UdpPacketType,
+    };
+    use rustls::pki_types::ServerName;
+    use tokio::net::{TcpListener, TcpStream, UdpSocket};
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+    use super::*;
+
+    #[test]
+    fn happy_eyeballs_prefers_lan_over_tailscale_and_flags_derp() {
+        let lan_ep = CandidateEndpoint {
+            source: EndpointSource::LanMdns,
+            tcp_addr: "192.168.1.50:47989".parse().unwrap(),
+            udp_addr: "192.168.1.50:47990".parse().unwrap(),
+            tailscale_derp_region: None,
+        };
+        let ts_p2p_ep = CandidateEndpoint {
+            source: EndpointSource::Tailscale,
+            tcp_addr: "100.88.10.5:47989".parse().unwrap(),
+            udp_addr: "100.88.10.5:47990".parse().unwrap(),
+            tailscale_derp_region: None,
+        };
+        let ts_derp_ep = CandidateEndpoint {
+            source: EndpointSource::Tailscale,
+            tcp_addr: "100.88.10.5:47989".parse().unwrap(),
+            udp_addr: "100.88.10.5:47990".parse().unwrap(),
+            tailscale_derp_region: Some("hkg".into()),
+        };
+
+        // Case 1: LAN + Tailscale P2P both reachable -> physical LAN MUST win (bypassing TUN copy)
+        let (lan_prof, lan_warn) = resolve_link_profile(&lan_ep, 1420);
+        let (ts_prof, ts_warn) = resolve_link_profile(&ts_p2p_ep, 1180);
+        assert_eq!(lan_prof.kind, LinkProfileKind::LanDirect);
+        assert_eq!(lan_prof.max_udp_payload_bytes, 1420);
+        assert_eq!(ts_prof.kind, LinkProfileKind::TailscaleP2p);
+        assert_eq!(ts_prof.max_udp_payload_bytes, 1180);
+
+        let selected = select_best_path(vec![
+            PathProbeResult {
+                endpoint: ts_p2p_ep.clone(),
+                rtt_min: Duration::from_micros(500),
+                rtt_avg: Duration::from_micros(600),
+                path_mtu_payload: 1180,
+                resolved_profile: ts_prof.clone(),
+                warning: ts_warn,
+            },
+            PathProbeResult {
+                endpoint: lan_ep.clone(),
+                rtt_min: Duration::from_millis(1),
+                rtt_avg: Duration::from_millis(2),
+                path_mtu_payload: 1420,
+                resolved_profile: lan_prof,
+                warning: lan_warn,
+            },
+        ])
+        .unwrap();
+        assert_eq!(selected.winner.endpoint, lan_ep);
+        assert_eq!(
+            selected.winner.resolved_profile.kind,
+            LinkProfileKind::LanDirect
+        );
+
+        // Case 2: Only Tailscale DERP reachable -> triggers 1150B downgrade + explicit DerpRelayActive warning
+        let (derp_prof, derp_warn) = resolve_link_profile(&ts_derp_ep, 1150);
+        assert_eq!(derp_prof.kind, LinkProfileKind::TailscaleDerp);
+        assert_eq!(derp_prof.max_udp_payload_bytes, 1150);
+        assert_eq!(
+            derp_warn,
+            Some(LinkWarning::DerpRelayActive {
+                region: Some("hkg".into())
+            })
+        );
+    }
+
+    #[test]
+    fn tailscale_status_and_whois_json_parsing() {
+        let status_json = r#"{
+            "BackendState": "Running",
+            "Self": {
+                "HostName": "my-laptop",
+                "DNSName": "my-laptop.tailnet.ts.net.",
+                "UserID": 1001,
+                "TailscaleIPs": ["100.64.0.1"]
+            },
+            "Peer": {
+                "nodekey:aaa": {
+                    "HostName": "workstation-direct",
+                    "DNSName": "workstation.tailnet.ts.net.",
+                    "UserID": 1001,
+                    "TailscaleIPs": ["100.64.0.2"],
+                    "CurAddr": "198.51.100.2:41641",
+                    "Relay": "hkg",
+                    "Online": true,
+                    "Active": true
+                },
+                "nodekey:bbb": {
+                    "HostName": "macbook-relayed",
+                    "DNSName": "macbook.tailnet.ts.net.",
+                    "UserID": 1001,
+                    "TailscaleIPs": ["100.64.0.3"],
+                    "CurAddr": "",
+                    "Relay": "tok",
+                    "Online": true,
+                    "Active": true
+                }
+            }
+        }"#;
+        let status = parse_status_json(status_json).unwrap();
+        assert_eq!(status.self_user_id, 1001);
+        let direct = status
+            .peers
+            .iter()
+            .find(|p| p.host_name == "workstation-direct")
+            .unwrap();
+        assert!(direct.is_direct_p2p());
+        assert_eq!(direct.active_derp_region(), None);
+
+        let relayed = status
+            .peers
+            .iter()
+            .find(|p| p.host_name == "macbook-relayed")
+            .unwrap();
+        assert!(!relayed.is_direct_p2p());
+        assert_eq!(relayed.active_derp_region().as_deref(), Some("tok"));
+
+        let whois_json = r#"{
+            "Node": { "Name": "my-laptop.tailnet.ts.net.", "ShareeNode": false },
+            "UserProfile": { "ID": 1001, "LoginName": "alice@example.com", "DisplayName": "Alice" }
+        }"#;
+        let whois = parse_whois_json(whois_json).unwrap();
+        assert_eq!(whois.user_id, 1001);
+        assert_eq!(whois.login_name, "alice@example.com");
+        assert!(!whois.is_shared_in);
+    }
+
+    #[test]
+    fn discovery_aggregator_merges_by_host_id() {
+        let host_id = IdentityKeypair::generate().node_id();
+        let mut map = BTreeMap::new();
+        DiscoveryAggregator::merge_records(
+            &mut map,
+            vec![
+                DiscoveredRecord {
+                    host_id,
+                    display_name: "Arch-Desktop".into(),
+                    platform_os: "linux".into(),
+                    wol_mac: Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+                    endpoints: vec![CandidateEndpoint {
+                        source: EndpointSource::LanMdns,
+                        tcp_addr: "192.168.1.10:47989".parse().unwrap(),
+                        udp_addr: "192.168.1.10:47990".parse().unwrap(),
+                        tailscale_derp_region: None,
+                    }],
+                },
+                DiscoveredRecord {
+                    host_id,
+                    display_name: "arch-desktop".into(),
+                    platform_os: String::new(),
+                    wol_mac: None,
+                    endpoints: vec![CandidateEndpoint {
+                        source: EndpointSource::Tailscale,
+                        tcp_addr: "100.64.0.10:47989".parse().unwrap(),
+                        udp_addr: "100.64.0.10:47990".parse().unwrap(),
+                        tailscale_derp_region: None,
+                    }],
+                },
+            ],
+        );
+
+        assert_eq!(map.len(), 1);
+        let merged = map.get(&host_id).unwrap();
+        assert_eq!(merged.endpoints.len(), 2);
+        assert_eq!(merged.wol_mac, Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]));
+    }
+
+    #[tokio::test]
+    async fn live_tls13_mutual_ed25519_ekm_to_encrypted_udp_and_path_migration() {
+        let host_id_kp = IdentityKeypair::generate();
+        let client_id_kp = IdentityKeypair::generate();
+        let host_node_id = host_id_kp.node_id();
+        let client_node_id = client_id_kp.node_id();
+
+        let server_cfg =
+            build_tls13_server_config(&host_id_kp, PeerTrustPolicy::Pinned(client_node_id))
+                .unwrap();
+        let client_cfg =
+            build_tls13_client_config(&client_id_kp, PeerTrustPolicy::Pinned(host_node_id))
+                .unwrap();
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = tcp_listener.local_addr().unwrap();
+
+        let (host_udp, _report) =
+            bind_tuned_udp_socket("127.0.0.1:0".parse().unwrap(), RECOMMENDED_UDP_BUF_BYTES)
+                .unwrap();
+        let host_udp = Arc::new(host_udp);
+        let host_udp_addr = host_udp.local_addr().unwrap();
+
+        let (client_udp_1, _) =
+            bind_tuned_udp_socket("127.0.0.1:0".parse().unwrap(), RECOMMENDED_UDP_BUF_BYTES)
+                .unwrap();
+        let client_udp_1 = Arc::new(client_udp_1);
+        let client_udp_1_addr = client_udp_1.local_addr().unwrap();
+
+        let acceptor = TlsAcceptor::from(server_cfg);
+        let host_udp_clone = host_udp.clone();
+
+        let host_task = tokio::spawn(async move {
+            let (tcp, _) = tcp_listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let (_io, server_conn) = tls.get_ref();
+            let peer_cert = server_conn.peer_certificates().unwrap()[0].clone();
+            let (_, verified_client_id) = extract_peer_ed25519_identity(&peer_cert).unwrap();
+            assert_eq!(verified_client_id, client_node_id);
+
+            let secrets = export_udp_session_secrets(server_conn).unwrap();
+            let profile = LinkProfile::lan_direct();
+            let cipher = UdpCipherSession::new(SessionRole::Host, &secrets, &profile);
+
+            let (transport, mut tcp_rx) =
+                NativeTransport::split_new(tls, host_udp_clone, client_udp_1_addr, cipher, profile);
+
+            // Receive reliable frame over TLS 1.3 TCP
+            let frame = read_tcp_mux_frame(&mut tcp_rx).await.unwrap();
+            assert_eq!(frame.channel, ChannelId::ControlSignaling);
+            assert_eq!(frame.payload.as_ref(), b"start-stream");
+
+            // Receive first UDP datagram from client_udp_1
+            let (_outer1, data1, migrated1) = transport.recv_udp_datagram().await.unwrap();
+            assert_eq!(data1.as_ref(), b"fps-mouse-before-roam");
+            assert!(migrated1.is_none());
+
+            // Receive second UDP datagram from a brand-new migrated UDP socket (same SessionID!)
+            let (_outer2, data2, migrated2) = transport.recv_udp_datagram().await.unwrap();
+            assert_eq!(data2.as_ref(), b"fps-mouse-after-roam");
+            assert_eq!(migrated2, Some(client_udp_1_addr));
+
+            // Reply back to the NEW migrated socket address automatically!
+            transport
+                .send_datagram(UdpPacketType::EncryptedData, 0, b"video-shard-to-new-addr")
+                .await
+                .unwrap();
+
+            secrets
+        });
+
+        let connector = TlsConnector::from(client_cfg);
+        let tcp = TcpStream::connect(tcp_addr).await.unwrap();
+        let server_name = ServerName::try_from("localhost").unwrap();
+        let tls = connector.connect(server_name, tcp).await.unwrap();
+        let (_io, client_conn) = tls.get_ref();
+        let peer_cert = client_conn.peer_certificates().unwrap()[0].clone();
+        let (_, verified_host_id) = extract_peer_ed25519_identity(&peer_cert).unwrap();
+        assert_eq!(verified_host_id, host_node_id);
+
+        let secrets = export_udp_session_secrets(client_conn).unwrap();
+        assert_ne!(secrets.c2s_key, [0u8; 16]);
+        assert_ne!(secrets.s2c_key, [0u8; 16]);
+        assert_ne!(secrets.c2s_key, secrets.s2c_key);
+        assert_ne!(secrets.c2s_nonce_salt, secrets.s2c_nonce_salt);
+        let profile = LinkProfile::lan_direct();
+        let mut client_cipher = UdpCipherSession::new(SessionRole::Client, &secrets, &profile);
+
+        // Send reliable control frame over TLS 1.3 TCP
+        let (transport, _tcp_rx) = NativeTransport::split_new(
+            tls,
+            client_udp_1.clone(),
+            host_udp_addr,
+            UdpCipherSession::new(SessionRole::Client, &secrets, &profile),
+            profile.clone(),
+        );
+        transport
+            .send_reliable(
+                ChannelId::ControlSignaling,
+                Bytes::from_static(b"start-stream"),
+            )
+            .await
+            .unwrap();
+
+        // Send packet 1 from client_udp_1 using our client_cipher
+        let (_, pkt1) = client_cipher
+            .seal_packet(UdpPacketType::EncryptedData, 0, b"fps-mouse-before-roam")
+            .unwrap();
+        client_udp_1.send_to(&pkt1, host_udp_addr).await.unwrap();
+
+        // Simulate NAT/network roaming: bind a brand-new local UDP port and keep sending with same SessionID!
+        let client_udp_2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (_, pkt2) = client_cipher
+            .seal_packet(UdpPacketType::EncryptedData, 0, b"fps-mouse-after-roam")
+            .unwrap();
+        client_udp_2.send_to(&pkt2, host_udp_addr).await.unwrap();
+
+        // Verify Host seamlessly migrated its reply target to client_udp_2!
+        let mut buf = [0u8; 512];
+        let (n, _) = client_udp_2.recv_from(&mut buf).await.unwrap();
+        let (_outer, reply) = client_cipher.open_packet(&buf[..n]).unwrap();
+        assert_eq!(reply, b"video-shard-to-new-addr");
+
+        let host_secrets = host_task.await.unwrap();
+        assert_eq!(host_secrets.session_id, secrets.session_id);
+        assert_eq!(host_secrets.c2s_key, secrets.c2s_key);
+        assert_eq!(host_secrets.s2c_key, secrets.s2c_key);
+        assert_eq!(host_secrets.c2s_nonce_salt, secrets.c2s_nonce_salt);
+        assert_eq!(host_secrets.s2c_nonce_salt, secrets.s2c_nonce_salt);
+    }
+
+    #[tokio::test]
+    async fn live_happy_eyeballs_udp_probe_roundtrip() {
+        let host_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let host_addr = host_sock.local_addr().unwrap();
+
+        let responder_sock = host_sock.clone();
+        let responder = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            for _ in 0..4 {
+                if let Ok(Ok((n, from))) =
+                    tokio::time::timeout(Duration::from_secs(2), responder_sock.recv_from(&mut buf))
+                        .await
+                {
+                    let _ = handle_probe_datagram(&responder_sock, &buf[..n], from).await;
+                }
+            }
+        });
+
+        let prober = PathProber::new(Duration::from_millis(300));
+        let selected = prober
+            .probe_and_select(&[CandidateEndpoint {
+                source: EndpointSource::LanMdns,
+                tcp_addr: host_addr,
+                udp_addr: host_addr,
+                tailscale_derp_region: None,
+            }])
+            .await
+            .unwrap();
+
+        assert_eq!(selected.winner.path_mtu_payload, 1420);
+        assert_eq!(
+            selected.winner.resolved_profile.kind,
+            LinkProfileKind::LanDirect
+        );
+        responder.abort();
+    }
+}

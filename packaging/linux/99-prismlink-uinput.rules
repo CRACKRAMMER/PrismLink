@@ -1,0 +1,3 @@
+# Allow users in the `input` group to create virtual gamepads via inputtino (/dev/uinput & /dev/uhid)
+KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", MODE="0660", GROUP="input", TAG+="uaccess"
+KERNEL=="uhid", SUBSYSTEM=="misc", MODE="0660", GROUP="input", TAG+="uaccess"

@@ -1,0 +1,29 @@
+[package]
+name = "prismlink-launcher"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+description = "PrismLink Modern Desktop Launcher (Tauri v2 shell for native SDL3/wgpu zero-copy client)"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+prismlink-client-core = { path = "../../../crates/client-core" }
+prismlink-host-core = { path = "../../../crates/host-core" }
+prismlink-media-common = { path = "../../../crates/media-common" }
+prismlink-net = { path = "../../../crates/net" }
+prismlink-protocol = { path = "../../../crates/protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["image-png"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[features]
+# Embed `../dist` by default so plain `cargo build --release` produces a standalone binary
+# that loads bundled assets via `tauri://localhost` instead of trying to reach `devUrl` (:1420).
+# For live Vite HMR development, run with `--no-default-features`.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

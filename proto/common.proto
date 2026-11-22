@@ -1,0 +1,84 @@
+syntax = "proto3";
+
+package prismlink.v1;
+
+enum PlatformOs {
+  PLATFORM_OS_UNSPECIFIED = 0;
+  PLATFORM_OS_LINUX = 1;
+  PLATFORM_OS_WINDOWS = 2;
+  PLATFORM_OS_MACOS = 3;
+  PLATFORM_OS_ANDROID = 4;
+  PLATFORM_OS_WEB = 5;
+}
+
+enum VideoCodec {
+  VIDEO_CODEC_UNSPECIFIED = 0;
+  VIDEO_CODEC_H264 = 1;
+  VIDEO_CODEC_HEVC = 2;
+  VIDEO_CODEC_AV1 = 3;
+}
+
+enum ChromaSubsampling {
+  CHROMA_SUBSAMPLING_UNSPECIFIED = 0;
+  CHROMA_SUBSAMPLING_YUV420 = 1;
+  CHROMA_SUBSAMPLING_YUV444 = 2;
+}
+
+enum ColorSpace {
+  COLOR_SPACE_UNSPECIFIED = 0;
+  COLOR_SPACE_BT709_SDR = 1;
+  COLOR_SPACE_BT2020_HDR10 = 2;
+}
+
+enum AudioChannelLayout {
+  AUDIO_CHANNEL_LAYOUT_UNSPECIFIED = 0;
+  AUDIO_CHANNEL_LAYOUT_STEREO_2_0 = 1;
+  AUDIO_CHANNEL_LAYOUT_SURROUND_5_1 = 2;
+  AUDIO_CHANNEL_LAYOUT_SURROUND_7_1 = 3;
+}
+
+enum LinkProfileKind {
+  LINK_PROFILE_KIND_UNSPECIFIED = 0;
+  LINK_PROFILE_KIND_LAN_DIRECT = 1;
+  LINK_PROFILE_KIND_TAILSCALE_P2P = 2;
+  LINK_PROFILE_KIND_TAILSCALE_DERP = 3;
+}
+
+enum ScenePresetKind {
+  SCENE_PRESET_KIND_UNSPECIFIED = 0;
+  SCENE_PRESET_KIND_FPS_ESPORTS = 1;
+  SCENE_PRESET_KIND_STUDIO_444 = 2;
+  SCENE_PRESET_KIND_MOBILE_ECO = 3;
+  SCENE_PRESET_KIND_CUSTOM = 4;
+}
+
+message DisplayInfo {
+  uint32 display_id = 1;
+  string name = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  uint32 refresh_mhz = 5;
+  bool primary = 6;
+  bool hdr_capable = 7;
+  bool virtual_display = 8;
+}
+
+message VideoStreamConfig {
+  uint32 display_id = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  uint32 fps = 4;
+  VideoCodec codec = 5;
+  ChromaSubsampling chroma = 6;
+  ColorSpace color_space = 7;
+  uint32 target_bitrate_kbps = 8;
+  bool intra_refresh = 9;
+  bool static_frame_downclock = 10;
+}
+
+message AudioStreamConfig {
+  AudioChannelLayout layout = 1;
+  uint32 sample_rate_hz = 2;
+  uint32 bitrate_kbps = 3;
+  uint32 frame_duration_ms = 4;
+}

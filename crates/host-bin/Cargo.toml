@@ -1,0 +1,26 @@
+[package]
+name = "prismlink-host-bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "prismlink-host"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+prismlink-host-core.workspace = true
+prismlink-net.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+prismlink-host-linux.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+prismlink-host-windows.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+prismlink-host-macos.workspace = true

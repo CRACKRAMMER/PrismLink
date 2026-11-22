@@ -1,0 +1,26 @@
+[package]
+name = "prismlink-host-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+crossbeam-channel.workspace = true
+prismlink-media-common.workspace = true
+prismlink-net.workspace = true
+prismlink-protocol.workspace = true
+prost.workspace = true
+rand.workspace = true
+rust-embed = { version = "8", features = ["debug-embed"] }
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+str0m = { version = "0.24", default-features = false, features = ["rust-crypto"] }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+toml.workspace = true
+tracing.workspace = true

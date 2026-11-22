@@ -1,0 +1,7 @@
+packages:
+  - "packages/*"
+  - "apps/web"
+  - "apps/desktop-launcher"
+
+allowBuilds:
+  esbuild: true
