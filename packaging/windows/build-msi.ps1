@@ -63,6 +63,13 @@ try {
       }
     }
   }
+  if (-not [string]::IsNullOrWhiteSpace($env:SDL3_DIR)) {
+    $SdlDll = Join-Path $env:SDL3_DIR "lib\x64\SDL3.dll"
+    if (Test-Path $SdlDll) {
+      Copy-Item $SdlDll -Destination $DllStage -Force
+      $RuntimeDlls += (Join-Path $DllStage "SDL3.dll")
+    }
+  }
 
   $DllWxs = Join-Path $DllStage "runtime-dlls.wxs"
   $DllLines = @(
