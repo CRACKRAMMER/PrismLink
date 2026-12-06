@@ -36,13 +36,22 @@ fn main() {
             build.include(root.join("include").join("opus"));
             let lib_dir = root.join("lib");
             link_paths.push(lib_dir.clone());
-            if lib_dir.join("libopus.a").is_file() {
+            if lib_dir.join("libopus.a").is_file()
+                || (is_msvc
+                    && lib_dir.join("opus.lib").is_file()
+                    && !root.join("bin").join("opus.dll").is_file())
+            {
                 link_libs.push("static=opus".to_owned());
             } else {
                 link_libs.push("opus".to_owned());
             }
         } else if let Ok(lib) = pkg_config::Config::new().probe("opus") {
             for inc in lib.include_paths {
+                if inc.file_name().and_then(|n| n.to_str()) == Some("opus")
+                    && let Some(parent) = inc.parent()
+                {
+                    build.include(parent);
+                }
                 build.include(inc);
             }
             link_paths.extend(lib.link_paths);

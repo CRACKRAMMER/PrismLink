@@ -210,6 +210,7 @@ pub fn parse_whois_json(json_str: &str) -> Result<TailscaleWhoIs, NetError> {
 /// Cross-platform client for the local Tailscale daemon (`tailscaled`) LocalAPI.
 #[derive(Debug, Clone)]
 pub struct TailscaleLocalApi {
+    #[cfg_attr(not(unix), allow(dead_code))]
     socket_path: String,
 }
 

@@ -10,8 +10,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__has_include)
+#if __has_include(<opus/opus.h>)
 #include <opus/opus.h>
 #include <opus/opus_multistream.h>
+#else
+#include <opus.h>
+#include <opus_multistream.h>
+#endif
+#else
+#include <opus/opus.h>
+#include <opus/opus_multistream.h>
+#endif
 
 typedef struct PlOpusEncoder {
     OpusMSEncoder *enc;

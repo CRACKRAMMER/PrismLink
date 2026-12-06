@@ -106,9 +106,12 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Install protoc
+      - name: Install protoc and static libopus
         shell: pwsh
-        run: choco install protoc -y --no-progress
+        run: |
+          choco install protoc -y --no-progress
+          C:\vcpkg\vcpkg.exe install opus:x64-windows-static-md
+          "OPUS_DIR=C:\vcpkg\installed\x64-windows-static-md" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Build Web assets
         run: |
           pnpm install --frozen-lockfile

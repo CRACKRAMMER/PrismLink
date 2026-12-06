@@ -3046,10 +3046,8 @@ where
                         });
                     }
                 }
-                Event::TextInput { text, .. } => {
-                    if ui_blocks_host_input {
-                        egui_events.push(egui::Event::Text(text));
-                    }
+                Event::TextInput { text, .. } if ui_blocks_host_input => {
+                    egui_events.push(egui::Event::Text(text));
                 }
                 Event::MouseMotion {
                     window_id,

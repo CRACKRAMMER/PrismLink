@@ -145,11 +145,13 @@ for abi in "${REQUESTED_ABIS[@]}"; do
   for so in \
     "apps/android/app/src/main/jniLibs/$abi/libprismlink_client_ffi.so" \
     "apps/android/app/src/main/jniLibs/$abi/libprismlink_aaudio.so"; do
-    "$NDK_BIN/llvm-readelf" -l "$so" | grep LOAD | grep -q "0x4000" || {
+    phdrs="$("$NDK_BIN/llvm-readelf" -l "$so")"
+    grep "LOAD" <<< "$phdrs" | grep -q "0x4000" || {
       echo "ERROR: $so is NOT 16 KB page aligned!" >&2
       exit 1
     }
-    if "$NDK_BIN/llvm-readelf" -d "$so" | grep -q "libc++_shared.so"; then
+    dyn="$("$NDK_BIN/llvm-readelf" -d "$so")"
+    if grep -q "libc++_shared.so" <<< "$dyn"; then
       echo "ERROR: $so dynamically links libc++_shared.so (must use -static-libstdc++)!" >&2
       exit 1
     fi
@@ -158,11 +160,11 @@ for abi in "${REQUESTED_ABIS[@]}"; do
 
   ffi_so="apps/android/app/src/main/jniLibs/$abi/libprismlink_client_ffi.so"
   syms="$("$NDK_BIN/llvm-nm" "$ffi_so" 2>/dev/null || true)"
-  echo "$syms" | grep -q "opus_multistream_decode_float" || {
+  grep -q "opus_multistream_decode_float" <<< "$syms" || {
     echo "ERROR: $ffi_so missing real libopus decoder symbols!" >&2
     exit 1
   }
-  echo "$syms" | grep -q "opus_multistream_encode_float" || {
+  grep -q "opus_multistream_encode_float" <<< "$syms" || {
     echo "ERROR: $ffi_so missing real libopus encoder symbols!" >&2
     exit 1
   }

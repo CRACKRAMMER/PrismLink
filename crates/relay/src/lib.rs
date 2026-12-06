@@ -703,10 +703,8 @@ async fn handle_udp_packet(state: &RelayState, sock: &UdpSocket, pkt: &[u8], fro
                     fwd[13..RELAY_UDP_HEADER_LEN].fill(0);
                     let _ = sock.send_to(&fwd[..pkt.len()], dest).await;
                 }
-                RelayUdpAction::Challenge(ch) => {
-                    if state.check_udp_control_rate(from.ip()) {
-                        let _ = sock.send_to(&ch, from).await;
-                    }
+                RelayUdpAction::Challenge(ch) if state.check_udp_control_rate(from.ip()) => {
+                    let _ = sock.send_to(&ch, from).await;
                 }
                 _ => {}
             }
