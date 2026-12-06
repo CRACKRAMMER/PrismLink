@@ -170,7 +170,8 @@ impl AudioBackend for WindowsWasapiAudioBackend {
                 let is_float = mix.wFormatTag == 3
                     || (mix.wFormatTag as u32 == WAVE_FORMAT_EXTENSIBLE && {
                         let ext = *mix_ptr.cast::<WAVEFORMATEXTENSIBLE>();
-                        ext.SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+                        let sub_format = std::ptr::addr_of!(ext.SubFormat).read_unaligned();
+                        sub_format == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
                     });
                 let buf_duration_100ns: i64 = 200_000; // 20 ms
                 let init_res = client.Initialize(

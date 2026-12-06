@@ -69,7 +69,8 @@ build_android_libopus() {
   fi
 
   mkdir -p "$OPUS_ROOT"
-  if [ ! -d "$OPUS_SRC" ]; then
+  if [ ! -f "$OPUS_SRC/CMakeLists.txt" ]; then
+    rm -rf "$OPUS_SRC"
     if [ ! -f "$OPUS_TARBALL" ]; then
       echo "  Downloading libopus ${OPUS_VER}..."
       curl -fSL "https://downloads.xiph.org/releases/opus/opus-${OPUS_VER}.tar.gz" -o "$OPUS_TARBALL.tmp"

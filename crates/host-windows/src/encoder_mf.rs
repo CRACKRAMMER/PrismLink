@@ -294,7 +294,7 @@ impl D3d11MfEncoder {
                 CPUAccessFlags: 0,
                 MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
             };
-            let mut create_nv12_pair =
+            let create_nv12_pair =
                 || -> Result<(ID3D11Texture2D, ID3D11VideoProcessorOutputView), HostError> {
                     let mut nv12_opt = None;
                     device
@@ -654,7 +654,7 @@ impl D3d11MfEncoder {
                 })?;
             let in_view = in_view_opt
                 .ok_or_else(|| HostError::Encoder("null VideoProcessorInputView".into()))?;
-            let mut stream_guard = VPStreamGuard(D3D11_VIDEO_PROCESSOR_STREAM {
+            let stream_guard = VPStreamGuard(D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 pInputSurface: ManuallyDrop::new(Some(in_view)),
                 ..Default::default()
