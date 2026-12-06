@@ -923,13 +923,24 @@ impl Str0mWebRtcGateway {
         }
 
         // Atomically reserve a WebRTC peer slot (eliminates TOCTOU race and panic slot leaks; R2-H1).
-        if self
-            .active_peers
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                (cur < MAX_WEBRTC_PEERS).then_some(cur + 1)
-            })
-            .is_err()
-        {
+        let reserved = {
+            let mut cur = self.active_peers.load(Ordering::Acquire);
+            loop {
+                if cur >= MAX_WEBRTC_PEERS {
+                    break false;
+                }
+                match self.active_peers.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break true,
+                    Err(actual) => cur = actual,
+                }
+            }
+        };
+        if !reserved {
             return Err((
                 503,
                 serde_json::json!({

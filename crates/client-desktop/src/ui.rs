@@ -53,7 +53,7 @@ fn paint_status_dot(ui: &mut egui::Ui, color: Color32, hollow: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
     let p = ui.painter();
     if hollow {
-        p.circle_stroke(rect.center(), 3.6, Stroke::new(1.4, color));
+        p.circle_stroke(rect.center(), 3.6, Stroke::new(1.4_f32, color));
     } else {
         let halo = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), color.a() / 4);
         p.circle_filled(rect.center(), 5.0, halo);
@@ -79,7 +79,7 @@ fn paint_folder_icon(ui: &mut egui::Ui, color: Color32) {
     p.rect_stroke(
         body,
         CornerRadius::same(2),
-        Stroke::new(1.2, color),
+        Stroke::new(1.2_f32, color),
         egui::StrokeKind::Inside,
     );
 }
@@ -95,11 +95,11 @@ fn paint_file_icon(ui: &mut egui::Ui, color: Color32) {
     p.rect_stroke(
         page,
         CornerRadius::same(2),
-        Stroke::new(1.15, color),
+        Stroke::new(1.15_f32, color),
         egui::StrokeKind::Inside,
     );
     let line_stroke = Stroke::new(
-        1.0,
+        1.0_f32,
         Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 170),
     );
     p.line_segment(
@@ -123,7 +123,7 @@ fn paint_chevron(ui: &mut egui::Ui, expanded: bool, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
     let p = ui.painter();
     let c = rect.center();
-    let stroke = Stroke::new(1.5, color);
+    let stroke = Stroke::new(1.5_f32, color);
     if expanded {
         p.line_segment(
             [Pos2::new(c.x - 3.2, c.y - 1.5), Pos2::new(c.x, c.y + 2.0)],
@@ -151,7 +151,7 @@ fn paint_status_glyph(ui: &mut egui::Ui, ok: bool, ok_col: Color32, warn_col: Co
     let p = ui.painter();
     let c = rect.center();
     if ok {
-        let s = Stroke::new(1.7, ok_col);
+        let s = Stroke::new(1.7_f32, ok_col);
         p.line_segment(
             [
                 Pos2::new(c.x - 3.6, c.y + 0.2),
@@ -167,7 +167,7 @@ fn paint_status_glyph(ui: &mut egui::Ui, ok: bool, ok_col: Color32, warn_col: Co
             s,
         );
     } else {
-        let s = Stroke::new(1.4, warn_col);
+        let s = Stroke::new(1.4_f32, warn_col);
         let top = Pos2::new(c.x, c.y - 4.4);
         let bl = Pos2::new(c.x - 4.4, c.y + 3.8);
         let br = Pos2::new(c.x + 4.4, c.y + 3.8);
@@ -184,7 +184,7 @@ fn paint_arrow_dir(ui: &mut egui::Ui, up: bool, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(11.0), egui::Sense::hover());
     let p = ui.painter();
     let c = rect.center();
-    let s = Stroke::new(1.5, color);
+    let s = Stroke::new(1.5_f32, color);
     p.line_segment([Pos2::new(c.x, c.y - 3.6), Pos2::new(c.x, c.y + 3.6)], s);
     if up {
         p.line_segment(
@@ -212,7 +212,7 @@ fn vector_close_button(ui: &mut egui::Ui, color: Color32, hover_color: Color32) 
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
     let c = rect.center();
     let col = if resp.hovered() { hover_color } else { color };
-    let s = Stroke::new(1.6, col);
+    let s = Stroke::new(1.6_f32, col);
     ui.painter().line_segment(
         [
             Pos2::new(c.x - 3.5, c.y - 3.5),
@@ -290,7 +290,7 @@ fn prism_checkbox(
                     painter.rect_stroke(
                         rect.expand(1.0),
                         CornerRadius::same(5),
-                        Stroke::new(1.2, c32(pal.accent, 180)),
+                        Stroke::new(1.2_f32, c32(pal.accent, 180)),
                         egui::StrokeKind::Outside,
                     );
                 }
@@ -298,7 +298,7 @@ fn prism_checkbox(
                 let p0 = Pos2::new(rect.left() + 3.6, rect.top() + 8.2);
                 let p1 = Pos2::new(rect.left() + 6.7, rect.top() + 11.4);
                 let p2 = Pos2::new(rect.left() + 12.4, rect.top() + 4.9);
-                let stroke = Stroke::new(2.0, c32(pal.accent_fg, alpha));
+                let stroke = Stroke::new(2.0_f32, c32(pal.accent_fg, alpha));
                 painter.line_segment([p0, p1], stroke);
                 painter.line_segment([p1, p2], stroke);
             } else {
@@ -311,7 +311,7 @@ fn prism_checkbox(
                 painter.rect_stroke(
                     rect,
                     CornerRadius::same(4),
-                    Stroke::new(1.4, border_color),
+                    Stroke::new(1.4_f32, border_color),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -691,23 +691,23 @@ pub fn apply_hud_theme_style(ctx: &egui::Context, theme: HudTheme) {
         HudTheme::Light => c32(pal.hairline, 185),
     };
     visuals.slider_trailing_fill = true;
-    visuals.window_stroke = Stroke::new(1.0, c32(pal.hairline, 255));
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, c32(pal.hairline, 230));
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, c32(pal.text_primary, 255));
+    visuals.window_stroke = Stroke::new(1.0_f32, c32(pal.hairline, 255));
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, c32(pal.hairline, 230));
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, c32(pal.text_primary, 255));
     visuals.widgets.inactive.bg_fill = c32(pal.elevated_bg, 225);
     visuals.widgets.inactive.weak_bg_fill = c32(pal.elevated_bg, 210);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, c32(pal.hairline, 235));
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, c32(pal.text_primary, 245));
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, c32(pal.hairline, 235));
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, c32(pal.text_primary, 245));
     visuals.widgets.inactive.corner_radius = CornerRadius::same(7);
     visuals.widgets.hovered.bg_fill = c32(pal.elevated_bg, 255);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, c32(pal.accent, 210));
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, c32(pal.text_primary, 255));
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, c32(pal.accent, 210));
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, c32(pal.text_primary, 255));
     visuals.widgets.hovered.corner_radius = CornerRadius::same(7);
     visuals.widgets.active.bg_fill = c32(pal.accent, 55);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, c32(pal.accent, 255));
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, c32(pal.accent, 255));
     visuals.widgets.active.corner_radius = CornerRadius::same(7);
     visuals.selection.bg_fill = c32(pal.accent, 48);
-    visuals.selection.stroke = Stroke::new(1.0, c32(pal.accent, 255));
+    visuals.selection.stroke = Stroke::new(1.0_f32, c32(pal.accent, 255));
     ctx.set_visuals(visuals);
 
     ctx.style_mut(|s| {
@@ -811,7 +811,7 @@ fn subcard_frame(pal: HudPalette) -> egui::Frame {
     egui::Frame::new()
         .fill(c32(pal.elevated_bg, 155))
         .corner_radius(CornerRadius::same(8))
-        .stroke(Stroke::new(1.0, c32(pal.hairline, 180)))
+        .stroke(Stroke::new(1.0_f32, c32(pal.hairline, 180)))
         .inner_margin(egui::Margin::symmetric(10, 8))
 }
 
@@ -828,7 +828,7 @@ pub fn draw_dashboard(ctx: &egui::Context, state: &mut DashboardState) -> Vec<Ui
             egui::Frame::new()
                 .fill(c32(pal.surface_bg, 255))
                 .inner_margin(egui::Margin::symmetric(16, 10))
-                .stroke(Stroke::new(1.0, c32(pal.hairline, 255))),
+                .stroke(Stroke::new(1.0_f32, c32(pal.hairline, 255))),
         )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -875,7 +875,7 @@ pub fn draw_dashboard(ctx: &egui::Context, state: &mut DashboardState) -> Vec<Ui
             egui::Frame::new()
                 .fill(c32(pal.surface_bg, 255))
                 .corner_radius(CornerRadius::same(10))
-                .stroke(Stroke::new(1.0, c32(pal.hairline, 255)))
+                .stroke(Stroke::new(1.0_f32, c32(pal.hairline, 255)))
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.label(
@@ -1031,7 +1031,7 @@ pub fn draw_dashboard(ctx: &egui::Context, state: &mut DashboardState) -> Vec<Ui
                         egui::Frame::new()
                             .fill(c32(pal.surface_bg, 255))
                             .corner_radius(CornerRadius::same(10))
-                            .stroke(Stroke::new(1.0, c32(pal.hairline, 255)))
+                            .stroke(Stroke::new(1.0_f32, c32(pal.hairline, 255)))
                             .inner_margin(egui::Margin::same(12))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -1334,7 +1334,7 @@ pub fn draw_in_stream_osd(
                 egui::Frame::new()
                     .fill(c32(pal.surface_bg, 240))
                     .corner_radius(CornerRadius::same(10))
-                    .stroke(Stroke::new(1.0, c32(pal.accent, 220)))
+                    .stroke(Stroke::new(1.0_f32, c32(pal.accent, 220)))
                     .inner_margin(egui::Margin::symmetric(14, 10))
                     .show(ui, |ui| {
                         for offer in stream_ctx.pending_file_offers.iter().take(3) {
@@ -1397,7 +1397,7 @@ pub fn draw_in_stream_osd(
                 let frame_resp = egui::Frame::new()
                     .fill(c32(pal.surface_bg, compact_alpha))
                     .corner_radius(CornerRadius::same(99))
-                    .stroke(Stroke::new(1.0, c32(pal.hairline, compact_alpha)))
+                    .stroke(Stroke::new(1.0_f32, c32(pal.hairline, compact_alpha)))
                     .inner_margin(egui::Margin::symmetric(10, 5))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1440,7 +1440,7 @@ pub fn draw_in_stream_osd(
                 let frame_resp = egui::Frame::new()
                     .fill(c32(pal.surface_bg, compact_alpha))
                     .corner_radius(CornerRadius::same(16))
-                    .stroke(Stroke::new(1.0, c32(pal.hairline, compact_alpha)))
+                    .stroke(Stroke::new(1.0_f32, c32(pal.hairline, compact_alpha)))
                     .inner_margin(egui::Margin::symmetric(14, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1495,7 +1495,7 @@ pub fn draw_in_stream_osd(
                                     Vec2::new(10.0, 10.0),
                                     egui::Sense::hover(),
                                 );
-                                let stroke = Stroke::new(1.5, c32(pal.text_secondary, 235));
+                                let stroke = Stroke::new(1.5_f32, c32(pal.text_secondary, 235));
                                 let p = ui.painter();
                                 let cx = chev_rect.center().x;
                                 let cy = chev_rect.center().y;
@@ -1535,7 +1535,7 @@ pub fn draw_in_stream_osd(
                 let frame_resp = egui::Frame::new()
                     .fill(c32(pal.surface_bg, compact_alpha))
                     .corner_radius(CornerRadius::same(10))
-                    .stroke(Stroke::new(1.0, c32(pal.hairline, compact_alpha)))
+                    .stroke(Stroke::new(1.0_f32, c32(pal.hairline, compact_alpha)))
                     .inner_margin(egui::Margin::symmetric(14, 7))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1615,7 +1615,7 @@ pub fn draw_in_stream_osd(
                     egui::Frame::new()
                         .fill(c32(pal.surface_bg, drawer_alpha))
                         .corner_radius(CornerRadius::same(12))
-                        .stroke(Stroke::new(1.0, c32(pal.hairline, 255)))
+                        .stroke(Stroke::new(1.0_f32, c32(pal.hairline, 255)))
                         .shadow(egui::epaint::Shadow {
                             offset: [0, 12],
                             blur: 28,
@@ -2728,7 +2728,7 @@ pub fn draw_in_stream_osd(
                                     painter.rect_stroke(
                                         rect,
                                         CornerRadius::same(7),
-                                        Stroke::new(1.0, c32(pal.hairline, 180)),
+                                        Stroke::new(1.0_f32, c32(pal.hairline, 180)),
                                         egui::StrokeKind::Inside,
                                     );
                                     let max_ms = 24.0f32;
@@ -2739,14 +2739,14 @@ pub fn draw_in_stream_osd(
                                             Pos2::new(rect.left() + 1.0, y_120),
                                             Pos2::new(rect.right() - 1.0, y_120),
                                         ],
-                                        Stroke::new(1.0, c32(pal.status_lan, 75)),
+                                        Stroke::new(1.0_f32, c32(pal.status_lan, 75)),
                                     );
                                     painter.line_segment(
                                         [
                                             Pos2::new(rect.left() + 1.0, y_60),
                                             Pos2::new(rect.right() - 1.0, y_60),
                                         ],
-                                        Stroke::new(1.0, c32(pal.status_derp, 75)),
+                                        Stroke::new(1.0_f32, c32(pal.status_derp, 75)),
                                     );
                                     if count >= 2 {
                                         let step_x = rect.width()
@@ -2788,7 +2788,7 @@ pub fn draw_in_stream_osd(
                                                     * rect.height();
                                             painter.line_segment(
                                                 [Pos2::new(x0, y0), Pos2::new(x1, y1)],
-                                                Stroke::new(1.75, c32(pal.accent, 250)),
+                                                Stroke::new(1.75_f32, c32(pal.accent, 250)),
                                             );
                                         }
                                     }
@@ -3143,7 +3143,7 @@ pub fn draw_voice_typing_window(
             egui::Frame::new()
                 .fill(c32(pal.surface_bg, 246))
                 .corner_radius(CornerRadius::same(14))
-                .stroke(Stroke::new(1.0, c32(pal.accent, 190)))
+                .stroke(Stroke::new(1.0_f32, c32(pal.accent, 190)))
                 .shadow(egui::epaint::Shadow {
                     offset: [0, 12],
                     blur: 24,
@@ -3282,7 +3282,7 @@ pub fn draw_file_browser_window(
             egui::Frame::new()
                 .fill(c32(pal.surface_bg, 248))
                 .corner_radius(CornerRadius::same(14))
-                .stroke(Stroke::new(1.0, c32(pal.accent, 190)))
+                .stroke(Stroke::new(1.0_f32, c32(pal.accent, 190)))
                 .shadow(egui::epaint::Shadow {
                     offset: [0, 14],
                     blur: 28,
@@ -3731,7 +3731,7 @@ pub fn draw_reconnect_banner(
             egui::Frame::new()
                 .fill(c32(pal.surface_bg, 248))
                 .corner_radius(CornerRadius::same(12))
-                .stroke(Stroke::new(1.2, c32(pal.status_derp, 230)))
+                .stroke(Stroke::new(1.2_f32, c32(pal.status_derp, 230)))
                 .shadow(egui::epaint::Shadow {
                     offset: [0, 10],
                     blur: 22,
@@ -3818,7 +3818,7 @@ pub fn draw_chat_window(
             egui::Frame::new()
                 .fill(c32(pal.surface_bg, 248))
                 .corner_radius(CornerRadius::same(12))
-                .stroke(Stroke::new(1.0, c32(pal.hairline, 255)))
+                .stroke(Stroke::new(1.0_f32, c32(pal.hairline, 255)))
                 .shadow(egui::epaint::Shadow {
                     offset: [0, 10],
                     blur: 22,
@@ -3853,13 +3853,13 @@ pub fn draw_chat_window(
                         let (bubble_fill, bubble_stroke, sender_col) = if msg.from_host {
                             (
                                 c32(pal.elevated_bg, 225),
-                                Stroke::new(1.0, c32(pal.hairline, 210)),
+                                Stroke::new(1.0_f32, c32(pal.hairline, 210)),
                                 c32(pal.status_lan, 255),
                             )
                         } else {
                             (
                                 c32(pal.accent, 42),
-                                Stroke::new(1.0, c32(pal.accent, 155)),
+                                Stroke::new(1.0_f32, c32(pal.accent, 155)),
                                 c32(pal.accent, 255),
                             )
                         };
@@ -4130,7 +4130,7 @@ pub fn draw_whiteboard_overlay(
             egui::Frame::new()
                 .fill(c32(pal.surface_bg, 245))
                 .corner_radius(CornerRadius::same(12))
-                .stroke(Stroke::new(1.0, c32(pal.accent, 210)))
+                .stroke(Stroke::new(1.0_f32, c32(pal.accent, 210)))
                 .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -4155,7 +4155,7 @@ pub fn draw_whiteboard_overlay(
                                 ui.painter().circle_stroke(
                                     rect.center(),
                                     8.0,
-                                    Stroke::new(1.5, c32(pal.text_primary, 255)),
+                                    Stroke::new(1.5_f32, c32(pal.text_primary, 255)),
                                 );
                             }
                             if resp.clicked() {
@@ -4222,7 +4222,7 @@ pub fn draw_notification_toast(
         .show(ctx, |ui| {
             egui::Frame::window(ui.style())
                 .fill(c32(pal.surface_bg, pal.glass_alpha))
-                .stroke(egui::Stroke::new(1.0, c32(pal.accent, 230)))
+                .stroke(egui::Stroke::new(1.0_f32, c32(pal.accent, 230)))
                 .corner_radius(egui::CornerRadius::same(12))
                 .inner_margin(egui::Margin::symmetric(14, 10))
                 .show(ui, |ui| {

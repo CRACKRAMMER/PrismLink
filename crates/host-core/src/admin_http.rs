@@ -3168,13 +3168,9 @@ fn verify_write_csrf(
     }
     // For Cookie-authenticated write requests, require at least one of Origin or Sec-Fetch-Site
     // (modern browsers always send Origin on POST/PATCH/DELETE).
-    if auth_kind == ApiAuthKind::Cookie
+    !(auth_kind == ApiAuthKind::Cookie
         && !headers.contains_key("origin")
-        && !headers.contains_key("sec-fetch-site")
-    {
-        return false;
-    }
-    true
+        && !headers.contains_key("sec-fetch-site"))
 }
 
 fn sanitize_next_section(next: &str) -> Option<&'static str> {
