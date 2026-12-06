@@ -543,7 +543,7 @@ impl D3d11MfEncoder {
                 Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0::default(),
             };
             out_view_desc.Anonymous.Texture2D.MipSlice = 0;
-            let mut make_view =
+            let make_view =
                 |tex: &ID3D11Texture2D| -> Result<ID3D11VideoProcessorOutputView, HostError> {
                     let mut out_view_opt = None;
                     self.video_device

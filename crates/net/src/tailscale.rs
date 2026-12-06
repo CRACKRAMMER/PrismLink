@@ -293,6 +293,7 @@ impl TailscaleLocalApi {
 /// Minimal HTTP/1.1 response parser supporting both Content-Length and chunked transfer encoding
 /// returned by `tailscaled` LocalAPI over Unix domain sockets.
 #[cfg(any(unix, test))]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn parse_http_response_body(raw: &[u8]) -> Result<String, NetError> {
     let split = raw
         .windows(4)
@@ -325,6 +326,7 @@ pub(crate) fn parse_http_response_body(raw: &[u8]) -> Result<String, NetError> {
 }
 
 #[cfg(any(unix, test))]
+#[cfg_attr(not(unix), allow(dead_code))]
 fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, NetError> {
     let mut out = Vec::new();
     loop {

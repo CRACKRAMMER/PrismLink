@@ -12,7 +12,7 @@ prismlink-host-core.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 core-foundation = "0.10"
-core-graphics = "0.24"
+core-graphics = { version = "0.24", features = ["highsierra"] }
 crossbeam-channel.workspace = true
 libc = "0.2"
 prismlink-media-common.workspace = true

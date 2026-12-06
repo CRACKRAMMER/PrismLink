@@ -162,7 +162,7 @@ pub fn spawn_detached_app_launch(
         c
     } else {
         #[cfg(target_os = "windows")]
-        let mut c = {
+        let c = {
             let mut inner = std::process::Command::new("cmd.exe");
             inner.args(["/C", trimmed]);
             inner

@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use prismlink_host_core::{GamepadInjector, HostError};
 use prismlink_media_common::{GamepadHapticsEvent, GamepadKind, GamepadState};
 use tracing::{info, warn};
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryW};
+use windows::Win32::Foundation::{FreeLibrary, HMODULE};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::core::{PCSTR, PCWSTR};
 
 use crate::keymap::gamepad_buttons_to_xusb;
