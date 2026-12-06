@@ -40,6 +40,9 @@ class HomebrewCaskTests(unittest.TestCase):
             self.assertIn('version "0.1.0"', content)
             self.assertIn(f'sha256 "{digest}"', content)
             self.assertIn('https://github.com/CRACKRAMMER/PrismLink/releases/download/v#{version}/prismlink-macos-arm64.dmg', content)
+            self.assertIn('depends_on macos: :monterey', content)
+            self.assertNotIn('>= :monterey', content)
+            self.assertNotIn('--no-quarantine', content)
             self.assertIn('PrismLinkVirtualMic.driver', content)
 
 

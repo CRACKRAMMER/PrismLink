@@ -48,7 +48,6 @@ def render_cask(
     if not SHA256_RE.fullmatch(digest):
         raise ValueError(f'Invalid SHA-256 for prismlink: {sha256!r}')
 
-    tap_slug = f'{repo.split("/", 1)[0]}/tap' if '/' in repo else 'CRACKRAMMER/tap'
     return f'''cask "prismlink" do
   version "{ver}"
   sha256 "{digest}"
@@ -64,7 +63,7 @@ def render_cask(
   end
 
   depends_on arch: :arm64
-  depends_on macos: ">= :monterey"
+  depends_on macos: :monterey
 
   app "PrismLink.app"
 
@@ -79,8 +78,6 @@ def render_cask(
   caveats <<~EOS
     If macOS Gatekeeper blocks unsigned/ad-hoc launches, run:
       xattr -dr com.apple.quarantine "/Applications/PrismLink.app"
-    Or install with:
-      brew install --cask --no-quarantine {tap_slug}/prismlink
 
     To enable the full-duplex CoreAudio virtual microphone on macOS Host, open the DMG
     and run install-hal-plugin.sh to install PrismLinkVirtualMic.driver.
