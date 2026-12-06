@@ -104,12 +104,23 @@ pub trait VideoPipelineFactory: Send + Sync {
     fn probe_displays(&self) -> Result<Vec<DisplayInfo>, HostError>;
     fn probe_encoder_capabilities(&self) -> Vec<EncoderCapability>;
 
-    /// Apply updated Sunshine-style encoder preference / SW tuning (takes effect on next pipeline start/reconfigure).
+    /// Apply updated encoder preference / SW tuning (takes effect on next pipeline start/reconfigure).
     fn update_encoder_tuning(&self, _tuning: SwEncoderTuning) {}
 
     /// Switch active capture display by `display_id` without dropping the streaming session.
     fn select_display(&self, _display_id: u32) -> Result<(), HostError> {
         Ok(())
+    }
+
+    /// Create an independent `VideoPipeline` capturing `display_id` (enables simultaneous
+    /// multi-monitor multi-window streaming over multiplexed `stream_id = 0..=3`).
+    fn create_pipeline_for_display(
+        &self,
+        display_id: u32,
+        mut initial: StreamVideoConfig,
+    ) -> Result<Box<dyn VideoPipeline>, HostError> {
+        initial.display_id = display_id;
+        self.create_pipeline(initial)
     }
 }
 
@@ -285,6 +296,58 @@ pub trait VirtualDisplayBackend: Send + Sync {
         spec: VirtualDisplaySpec,
     ) -> Result<CreatedVirtualDisplay, HostError>;
     fn destroy_virtual_display(&self, display_id: u32) -> Result<(), HostError>;
+}
+
+/// Cross-platform Host privacy mode backend (physical screen DPMS blanking + optional physical input lock).
+/// Implementations MUST be RAII-safe so DPMS & input devices are unconditionally restored on drop/disconnect.
+pub trait PrivacyModeBackend: Send + Sync {
+    fn is_supported(&self) -> bool;
+    fn set_privacy_mode(
+        &self,
+        black_screen: bool,
+        lock_physical_input: bool,
+    ) -> Result<String, HostError>;
+    fn restore(&self);
+}
+
+#[derive(Default)]
+pub struct NoopPrivacyModeBackend;
+
+impl PrivacyModeBackend for NoopPrivacyModeBackend {
+    fn is_supported(&self) -> bool {
+        false
+    }
+
+    fn set_privacy_mode(
+        &self,
+        _black_screen: bool,
+        _lock_physical_input: bool,
+    ) -> Result<String, HostError> {
+        Ok("privacy backend noop".to_owned())
+    }
+
+    fn restore(&self) {}
+}
+
+/// Platform-specific lock-screen auto-unlock backend (e.g. Linux `systemd-logind`
+/// `UnlockSession` via opt-in Polkit rule).
+///
+/// Security invariant: callers MUST only invoke `unlock_active_session()` after full
+/// authentication of an already-paired, non-view-only client when `auto_unlock_on_connect`
+/// is explicitly enabled on the Host.
+pub trait SessionUnlocker: Send + Sync {
+    /// Attempt to unlock the active graphical user session if currently locked.
+    /// Returns `Ok(true)` if an unlock was performed, `Ok(false)` if already unlocked / N/A.
+    fn unlock_active_session(&self) -> Result<bool, HostError>;
+}
+
+#[derive(Default)]
+pub struct NoopSessionUnlocker;
+
+impl SessionUnlocker for NoopSessionUnlocker {
+    fn unlock_active_session(&self) -> Result<bool, HostError> {
+        Ok(false)
+    }
 }
 
 /// Diagnostic check item reported by each platform during Host startup & Client environment health checks.

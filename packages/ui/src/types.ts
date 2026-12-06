@@ -8,14 +8,33 @@ export type HudPosition = "top_center" | "top_left" | "top_right" | "bottom_left
 export type ScenePresetId = "fps_competitive" | "sharp_office" | "mobile_saver";
 export type ClientPresetMode = ScenePresetId | "custom";
 
-export type LinkBadgeKind = "lan" | "tailscale_p2p" | "tailscale_derp" | "offline";
+export type LinkBadgeKind =
+  | "lan"
+  | "tailscale_p2p"
+  | "tailscale_derp"
+  | "relay_p2p"
+  | "relay_tunnel"
+  | "offline";
 
 export type HostOsKind = "linux" | "windows" | "macos" | "unknown";
 
+export interface HostAppSummaryDto {
+  id: string;
+  name: string;
+}
+
 export interface UnifiedHostCardDto {
   hostId: string;
+  hostIdSynthetic?: boolean;
   shortFingerprint: string;
   displayName: string;
+  customAlias?: string | null;
+  tags?: string[];
+  favorite?: boolean;
+  notes?: string;
+  lastConnectedUnix?: number;
+  connectCount?: number;
+  apps?: HostAppSummaryDto[];
   platformOs: HostOsKind;
   linkKind: LinkBadgeKind;
   rttMs?: number | null;
@@ -26,6 +45,7 @@ export interface UnifiedHostCardDto {
   wolMac?: string | null;
   online: boolean;
   paired: boolean;
+  isLocalHost?: boolean;
   presetOverride?: ScenePresetId | null;
 }
 
@@ -98,6 +118,33 @@ export interface AuditLogEntry {
   detail: string;
 }
 
+export interface SessionPermissionsDto {
+  allow_keyboard_mouse: boolean;
+  allow_gamepad: boolean;
+  allow_clipboard: boolean;
+  allow_file_transfer: boolean;
+  allow_remote_power: boolean;
+  view_only: boolean;
+}
+
+export interface PendingApprovalInfo {
+  request_id: string;
+  client_id: string;
+  client_name: string;
+  peer_addr: string;
+  via?: string;
+  requested_at_unix?: number;
+  remaining_secs: number;
+}
+
+export interface FileBrowserEntryDto {
+  name: string;
+  rel_path: string;
+  is_dir: boolean;
+  size_bytes: number;
+  modified_unix_secs: number;
+}
+
 export interface ActiveSessionInfo {
   session_id: string;
   client_name: string;
@@ -105,6 +152,7 @@ export interface ActiveSessionInfo {
   link_profile: string;
   transport: string;
   connected_since_unix: number;
+  permissions?: SessionPermissionsDto;
 }
 
 export interface PersistedHostSettings {
@@ -121,7 +169,14 @@ export interface PersistedHostSettings {
   admin_port: number;
   enable_mdns: boolean;
   enable_tailscale_discovery: boolean;
+  relay_server?: string | null;
+  relay_key?: string | null;
   require_pin_always: boolean;
+  unattended_password_configured?: boolean;
+  require_session_approval?: boolean;
+  skip_approval_for_paired?: boolean;
+  persist_tailscale_whois_trust?: boolean;
+  allow_remote_power?: boolean;
   enable_webrtc_gateway: boolean;
   web_tls_cert: string | null;
   web_tls_key: string | null;
@@ -147,7 +202,9 @@ export interface PersistedHostSettings {
   hw_low_latency: boolean;
   static_frame_downclock: boolean;
   lock_on_disconnect: boolean;
+  auto_unlock_on_connect?: boolean;
   privacy_black_screen: boolean;
+  privacy_lock_physical_input?: boolean;
 
   preferred_audio_device: string | null;
   mute_host_on_connect: boolean;
@@ -163,6 +220,15 @@ export interface PersistedHostSettings {
   file_save_dir: string;
   file_max_mb: number;
   file_rate_limit_mbps: number;
+  file_browser_enabled?: boolean;
+  file_browser_root?: string | null;
+  allow_file_browser_delete?: boolean;
+
+  notifications_enabled?: boolean;
+  notify_on_connect?: boolean;
+  notify_on_disconnect?: boolean;
+  notify_on_chat?: boolean;
+  notify_on_file_transfer?: boolean;
 
   global_prep_cmd: string | null;
   global_undo_cmd: string | null;
@@ -187,6 +253,9 @@ export interface AdminOverviewResponse {
   tailscale_state: string;
   tailscale_derp_region: string | null;
   require_pin_always: boolean;
+  unattended_password_configured?: boolean;
+  relay_key_configured?: boolean;
+  pending_approvals?: PendingApprovalInfo[];
   virtual_display_supported: boolean;
   active_virtual_display_id: number | null;
   virtual_camera_supported: boolean;
@@ -219,7 +288,23 @@ export interface AuthorizedClient {
   client_name: string;
   ed25519_pubkey_hex: string;
   trust_source: "PairingPin" | "TailscaleWhoIs" | "PreProvisioned";
+  allow_auto_unlock?: boolean;
+  skip_approval?: boolean;
 }
+
+export interface AuthorizedClientPolicyPatch {
+  allow_auto_unlock?: boolean;
+  skip_approval?: boolean;
+  client_name?: string;
+}
+
+export type UnifiedSettingsCategory =
+  | "general"
+  | "display"
+  | "audio"
+  | "input"
+  | "collab"
+  | "network";
 
 export interface AdminHealthItem {
   component: string;
@@ -245,7 +330,13 @@ export interface AdminSettingsPatch {
   admin_port?: number;
   enable_mdns?: boolean;
   enable_tailscale_discovery?: boolean;
+  relay_server?: string | null;
+  relay_key?: string | null;
   require_pin_always?: boolean;
+  require_session_approval?: boolean;
+  skip_approval_for_paired?: boolean;
+  persist_tailscale_whois_trust?: boolean;
+  allow_remote_power?: boolean;
   enable_webrtc_gateway?: boolean;
   web_tls_cert?: string | null;
   web_tls_key?: string | null;
@@ -272,7 +363,9 @@ export interface AdminSettingsPatch {
   hw_low_latency?: boolean;
   static_frame_downclock?: boolean;
   lock_on_disconnect?: boolean;
+  auto_unlock_on_connect?: boolean;
   privacy_black_screen?: boolean;
+  privacy_lock_physical_input?: boolean;
 
   preferred_audio_device?: string | null;
   mute_host_on_connect?: boolean;
@@ -288,10 +381,27 @@ export interface AdminSettingsPatch {
   file_save_dir?: string;
   file_max_mb?: number;
   file_rate_limit_mbps?: number;
+  file_browser_enabled?: boolean;
+  file_browser_root?: string | null;
+  allow_file_browser_delete?: boolean;
+
+  notifications_enabled?: boolean;
+  notify_on_connect?: boolean;
+  notify_on_disconnect?: boolean;
+  notify_on_chat?: boolean;
+  notify_on_file_transfer?: boolean;
 
   global_prep_cmd?: string | null;
   global_undo_cmd?: string | null;
   apps?: HostAppConfig[];
+}
+
+export interface ChatLogEntry {
+  message_id: number;
+  sender_name: string;
+  from_host: boolean;
+  text: string;
+  timestamp_unix: number;
 }
 
 export interface HostAdminAdapter {
@@ -299,6 +409,10 @@ export interface HostAdminAdapter {
   getPinStatus(): Promise<PinStatusSnapshot>;
   issuePin(): Promise<PinStatusSnapshot>;
   listDevices(): Promise<AuthorizedClient[]>;
+  updateDevicePolicy?(
+    clientId: string,
+    patch: AuthorizedClientPolicyPatch,
+  ): Promise<AuthorizedClient>;
   revokeDevice(clientId: string): Promise<boolean>;
   disconnectSession(sessionId: string): Promise<boolean>;
   getHealth(): Promise<AdminHealthItem[]>;
@@ -308,6 +422,18 @@ export interface HostAdminAdapter {
   importConfig?(rawJson: string): Promise<AdminOverviewResponse>;
   resetConfig?(): Promise<AdminOverviewResponse>;
   sendFileToSession?(path: string, sessionId?: string): Promise<{ transfer_started: boolean; session_id: string; sha256: string }>;
+  setUnattendedPassword?(password: string | null): Promise<{ unattended_password_configured: boolean }>;
+  listApprovals?(): Promise<PendingApprovalInfo[]>;
+  decideApproval?(
+    approvalId: string,
+    decision: { accepted: boolean; view_only?: boolean; reason?: string; permissions?: Partial<SessionPermissionsDto> },
+  ): Promise<{ decided: boolean }>;
+  updateSessionPermissions?(
+    sessionId: string,
+    permissions: Partial<SessionPermissionsDto>,
+  ): Promise<SessionPermissionsDto>;
+  listSessionChat?(sessionId: string): Promise<ChatLogEntry[]>;
+  sendSessionChat?(sessionId: string, text: string): Promise<ChatLogEntry>;
   shutdownHost?(): Promise<void>;
 }
 
@@ -328,6 +454,7 @@ export type MouseMode = "relative_game" | "absolute_desktop";
 export type MicInputMode = "muted" | "push_to_talk" | "vad" | "open";
 export type NoiseSuppressionLevel = "off" | "low" | "medium" | "high";
 export type ClipboardDirection = "bidirectional" | "client_to_host" | "host_to_client";
+export type FileReceiveMode = "prompt" | "auto_save";
 export type HotkeyProfile = "default" | "kde_safe" | "custom";
 
 export interface KeyChord {
@@ -394,6 +521,9 @@ export interface ClientSessionSettings {
   reconnect_interval_secs: number;
   optimize_game_settings: boolean;
   quit_app_on_disconnect: boolean;
+  auto_unlock_on_connect?: boolean;
+  relay_server?: string | null;
+  relay_key?: string | null;
 }
 
 export interface ClientAudioSettings {
@@ -430,6 +560,7 @@ export interface ClientClipboardSettings {
 
 export interface ClientFileTransferSettings {
   enabled: boolean;
+  receive_mode?: FileReceiveMode;
   default_save_dir: string;
   max_file_mb: number;
   rate_limit_mbps: number;
@@ -463,6 +594,16 @@ export interface ClientUiSettings {
   show_config_warnings: boolean;
   auto_discover_lan: boolean;
   auto_detect_blocked: boolean;
+  allow_remote_control?: boolean;
+  minimize_to_tray_on_close?: boolean;
+  show_self_in_host_list?: boolean;
+}
+
+export interface ClientNotificationSettings {
+  enabled: boolean;
+  notify_chat: boolean;
+  notify_file_transfer: boolean;
+  notify_disconnect: boolean;
 }
 
 export interface ClientProfile {
@@ -490,6 +631,7 @@ export interface HostOverrideSettings {
   hdr10?: boolean | null;
   mute_host_speakers?: boolean | null;
   view_only?: boolean | null;
+  auto_unlock_on_connect?: boolean | null;
   mouse_mode?: MouseMode | null;
   hotkey_profile?: HotkeyProfile | null;
 }
@@ -505,6 +647,7 @@ export interface ClientSettings {
   file_transfer: ClientFileTransferSettings;
   input: ClientInputSettings;
   hotkeys: ClientHotkeySettings;
+  notifications?: ClientNotificationSettings;
   ui: ClientUiSettings;
   host_overrides: Record<string, HostOverrideSettings>;
 }
@@ -635,6 +778,9 @@ export function defaultClientSettings(): ClientSettings {
       reconnect_interval_secs: 3,
       optimize_game_settings: true,
       quit_app_on_disconnect: false,
+      auto_unlock_on_connect: false,
+      relay_server: null,
+      relay_key: null,
     },
     audio: {
       output_device: null,
@@ -667,6 +813,7 @@ export function defaultClientSettings(): ClientSettings {
     },
     file_transfer: {
       enabled: true,
+      receive_mode: "prompt",
       default_save_dir: "~/Downloads/PrismLink-Received",
       max_file_mb: 2048,
       rate_limit_mbps: 25,
@@ -688,6 +835,12 @@ export function defaultClientSettings(): ClientSettings {
       gamepad_deadzone_percent: 8,
     },
     hotkeys: presetDefaultHotkeys(),
+    notifications: {
+      enabled: true,
+      notify_chat: true,
+      notify_file_transfer: true,
+      notify_disconnect: true,
+    },
     ui: {
       theme: "system",
       locale: "system",
@@ -699,6 +852,9 @@ export function defaultClientSettings(): ClientSettings {
       show_config_warnings: true,
       auto_discover_lan: true,
       auto_detect_blocked: true,
+      allow_remote_control: false,
+      minimize_to_tray_on_close: true,
+      show_self_in_host_list: false,
     },
     host_overrides: {},
   };

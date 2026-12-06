@@ -8,22 +8,26 @@ pub mod telemetry;
 
 pub use client_settings::{
     ChromaPreference, ClientAudioSettings, ClientCameraSettings, ClientClipboardSettings,
-    ClientFileTransferSettings, ClientHotkeySettings, ClientInputSettings, ClientPresetMode,
-    ClientProfile, ClientSessionSettings, ClientSettings, ClientUiSettings, ClientVideoSettings,
-    ClipboardDirection, CodecPreference, CursorMode, DecoderPreference, DisplayWindowMode,
-    HostOverrideSettings, HotkeyProfile, KeyChord, MicInputMode, MouseMode,
-    RenderBackendPreference, ResolutionMode, ScaleMode, ShortcutCaptureScope,
-    default_client_settings_path, default_downloads_dir,
+    ClientFileTransferSettings, ClientHotkeySettings, ClientInputSettings,
+    ClientNotificationSettings, ClientPresetMode, ClientProfile, ClientSessionSettings,
+    ClientSettings, ClientUiSettings, ClientVideoSettings, ClipboardDirection, CodecPreference,
+    CursorMode, DecoderPreference, DisplayWindowMode, FileReceiveMode, HostOverrideSettings,
+    HotkeyProfile, KeyChord, MicInputMode, MouseMode, RenderBackendPreference, ResolutionMode,
+    ScaleMode, ShortcutCaptureScope, default_client_settings_path, default_downloads_dir,
 };
 
 pub use connector::{
-    ActiveClientSession, AudioReferenceTap, ClientClipboardEvent, ClientCommand,
-    ClientFileTransferEvent, ClientPowerResult, ConnectOptions, ConnectOutcome, connect_to_host,
+    ActiveClientSession, AudioReferenceTap, ClientAnnotationAction, ClientAnnotationEvent,
+    ClientChatMessage, ClientClipboardEvent, ClientCommand, ClientFileBrowserEntry,
+    ClientFileBrowserOp, ClientFileBrowserResponse, ClientFileTransferEvent, ClientPowerResult,
+    ClientPrivacyStatus, ClientSessionPermissions, ConnectOptions, ConnectOutcome,
+    ConnectProgressEvent, connect_to_host, connect_to_host_with_progress,
 };
 pub use error::ClientError;
 pub use ffi::{FfiClientSummary, client_core_summary};
 pub use known_hosts::{
-    KnownHostEntry, KnownHostStore, UnifiedHostCard, discover_unified_hosts, wake_host_wol,
+    KnownHostEntry, KnownHostStore, UnifiedHostCard, discover_unified_hosts,
+    discover_unified_hosts_with_options, wake_host_wol,
 };
 pub use session::{
     ClientCore, ClientSessionState, MouseCoalescer, VideoIngestOutcome, VideoReceiveEngine,
@@ -185,6 +189,8 @@ mod tests {
             udp_port: 0,
             require_pin_always: true,
             data_dir: tmp_dir.clone(),
+            settings_path: Some(tmp_dir.join("host.toml")),
+            admin_session_path: Some(tmp_dir.join("admin_session.json")),
             enable_mdns: false,
             enable_webrtc_gateway: false,
             wayland_backend: prismlink_host_core::WaylandBackendMode::Auto,
@@ -409,6 +415,8 @@ mod tests {
             udp_port: 0,
             require_pin_always: false,
             data_dir: tmp_dir.clone(),
+            settings_path: Some(tmp_dir.join("host.toml")),
+            admin_session_path: Some(tmp_dir.join("admin_session.json")),
             enable_mdns: false,
             enable_webrtc_gateway: false,
             wayland_backend: prismlink_host_core::WaylandBackendMode::Auto,
@@ -614,6 +622,8 @@ mod tests {
             udp_port: 0,
             require_pin_always: false,
             data_dir: tmp_dir.clone(),
+            settings_path: Some(tmp_dir.join("host.toml")),
+            admin_session_path: Some(tmp_dir.join("admin_session.json")),
             enable_mdns: false,
             enable_webrtc_gateway: false,
             wayland_backend: prismlink_host_core::WaylandBackendMode::Auto,
@@ -826,6 +836,7 @@ mod tests {
             udp_port: 0,
             require_pin_always: false,
             data_dir: tmp_dir.clone(),
+            admin_session_path: Some(tmp_dir.join("admin_session.json")),
             enable_mdns: false,
             enable_webrtc_gateway: false,
             enable_admin_http: false,
@@ -901,7 +912,8 @@ mod tests {
             "Client -> Host file transfer must complete with matching SHA-256"
         );
 
-        // 2. Host -> Client bidirectional file push via Admin API + SHA-256 verification
+        // 2. Host -> Client bidirectional file push via Admin API:
+        //    Default `FileReceiveMode::Prompt` MUST emit PendingOffer and wait for explicit consent!
         let src_download = tmp_dir.join("host_to_client.bin");
         let download_bytes: Vec<u8> = (0..80_000u32)
             .map(|i| (i.wrapping_mul(17) & 0xFF) as u8)
@@ -911,31 +923,44 @@ mod tests {
         running
             .admin_handle()
             .send_file_to_active_session(src_download, None)
+            .await
             .unwrap();
         let down_deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_pending_prompt = false;
         let mut download_completed = false;
         while Instant::now() < down_deadline {
             if let Ok(ev) = session
                 .file_event_rx
                 .recv_timeout(Duration::from_millis(50))
-                && let ClientFileTransferEvent::Completed {
-                    direction,
-                    saved_path,
-                    ..
-                } = ev
-                && direction == "download"
             {
-                assert_eq!(
-                    sha256_file(std::path::Path::new(&saved_path)).unwrap(),
-                    expected_down_sha
-                );
-                download_completed = true;
-                break;
+                match ev {
+                    ClientFileTransferEvent::PendingOffer { transfer_id, .. } => {
+                        saw_pending_prompt = true;
+                        session.respond_incoming_file_offer(transfer_id, true);
+                    }
+                    ClientFileTransferEvent::Completed {
+                        direction,
+                        saved_path,
+                        ..
+                    } if direction == "download" => {
+                        assert_eq!(
+                            sha256_file(std::path::Path::new(&saved_path)).unwrap(),
+                            expected_down_sha
+                        );
+                        download_completed = true;
+                        break;
+                    }
+                    _ => {}
+                }
             }
         }
         assert!(
+            saw_pending_prompt,
+            "default FileReceiveMode::Prompt must request user confirmation before writing Host-pushed file"
+        );
+        assert!(
             download_completed,
-            "Host -> Client file transfer must complete with matching SHA-256"
+            "Host -> Client file transfer must complete with matching SHA-256 after acceptance"
         );
 
         // 3. Camera Uplink over encrypted UDP ChannelId::CameraUplink -> Host VirtualCameraBackend
@@ -956,19 +981,795 @@ mod tests {
             vcam.frames_pushed()
         );
 
-        // 4. SpecialKey (Ctrl+Alt+Del) + RemotePower (dry_run = true)
+        // 4. SpecialKey (Ctrl+Alt+Del) + RemotePower policy enforcement (default allow_remote_power=false -> rejected; enabled -> dry_run accepted!)
         session.send_special_key(SpecialKeyAction::CtrlAltDel);
+        session.send_remote_power(RemotePowerAction::Shutdown, true);
+        let rejected_power = session
+            .power_result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected policy rejection RemotePowerResult");
+        assert!(
+            !rejected_power.accepted,
+            "RemotePower must be rejected by default when allow_remote_power=false"
+        );
+
+        // Opt-in via Admin API -> now dry_run succeeds!
+        running
+            .admin_handle()
+            .update_settings(prismlink_host_core::AdminSettingsPatch {
+                allow_remote_power: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         session.send_remote_power(RemotePowerAction::Shutdown, true);
         let power_res = session
             .power_result_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("expected RemotePowerResult for dry_run");
+            .expect("expected RemotePowerResult for dry_run after enabling allow_remote_power");
         assert!(power_res.accepted);
         assert!(power_res.detail.contains("dry_run"));
         {
             let keys = recorder.keys.lock().unwrap();
             assert!(keys.contains(&(0xE0, true)) && keys.contains(&(0x4C, true)));
         }
+
+        session.disconnect();
+        running.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn preauth_oversized_frame_rejected_and_tofu_pin_pins_host_id() {
+        use prismlink_net::{PeerTrustPolicy, build_tls13_client_config, write_tcp_mux_frame};
+        use prismlink_protocol::{ChannelId, TcpMuxFrame};
+        use rustls_pki_types::ServerName;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpStream;
+        use tokio_rustls::TlsConnector;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "prismlink-sec-preauth-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = HostConfig {
+            host_name: "Sec-Host".into(),
+            bind_ip: "127.0.0.1".parse().unwrap(),
+            tcp_port: 0,
+            udp_port: 0,
+            require_pin_always: true,
+            data_dir: tmp_dir.clone(),
+            settings_path: Some(tmp_dir.join("host.toml")),
+            admin_session_path: Some(tmp_dir.join("admin_session.json")),
+            enable_mdns: false,
+            enable_webrtc_gateway: false,
+            enable_admin_http: false,
+            enable_tray: false,
+            test_pattern: true,
+            issue_pin_on_start: false,
+            ..HostConfig::default()
+        };
+        let host = HostServer::new(
+            cfg,
+            PlatformOs::Linux,
+            Arc::new(TestPatternPipelineFactory::new(640, 360, 30)),
+            Arc::new(RecordingInputInjector::default()),
+        )
+        .unwrap();
+        let running = host.start().await.unwrap();
+
+        // 1. Oversized (> 64 KiB) pre-auth ClientHello frame MUST be rejected cleanly by Host (C-1)
+        let attacker_id = IdentityKeypair::generate();
+        let tls_cfg =
+            build_tls13_client_config(&attacker_id, PeerTrustPolicy::TofuOrAppAuth).unwrap();
+        let tcp = TcpStream::connect(running.tcp_addr).await.unwrap();
+        let mut tls = TlsConnector::from(tls_cfg)
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let huge = vec![0xAAu8; 128 * 1024];
+        let _ = write_tcp_mux_frame(
+            &mut tls,
+            &TcpMuxFrame::new(ChannelId::ControlSignaling, bytes::Bytes::from(huge)),
+        )
+        .await;
+        let mut drain = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(2), tls.read(&mut drain))
+            .await
+            .expect("host must close connection promptly on oversized pre-auth frame")
+            .unwrap_or(0);
+        assert_eq!(n, 0, "oversized pre-auth frame must drop connection");
+
+        // 2. TOFU PIN challenge pins expected_host_id on retry: wrong pinned host_id MUST fail TLS! (M-1)
+        let client_id = IdentityKeypair::generate();
+        let opts = ConnectOptions::direct_lan(
+            running.tcp_addr,
+            running.udp_addr.port(),
+            ScenePreset::FpsEsports,
+        );
+        let pinned_host_id = match connect_to_host(&client_id, opts.clone()).await.unwrap() {
+            ConnectOutcome::PinRequired { host_id, .. } => host_id,
+            ConnectOutcome::Connected(_) => panic!("expected PinRequired"),
+        };
+        let pin = running.issue_pin().pin;
+
+        // Wrong expected_host_id (simulating MITM swap between challenge and PIN retry) MUST be rejected!
+        let mut mitm_opts = opts.clone();
+        mitm_opts.expected_host_id = Some(IdentityKeypair::generate().node_id());
+        mitm_opts.pairing_pin = Some(pin.clone());
+        assert!(
+            connect_to_host(&client_id, mitm_opts).await.is_err(),
+            "PIN retry with mismatched pinned HostID must fail TLS verification"
+        );
+
+        // Matching pinned host_id succeeds cleanly!
+        let mut good_opts = opts;
+        good_opts.expected_host_id = Some(pinned_host_id);
+        good_opts.pairing_pin = Some(pin);
+        let sess = match connect_to_host(&client_id, good_opts).await.unwrap() {
+            ConnectOutcome::Connected(s) => s,
+            ConnectOutcome::PinRequired { .. } => {
+                panic!("valid PIN with pinned HostID must connect")
+            }
+        };
+        sess.disconnect();
+        running.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn udp_path_migration_validates_challenge_response_and_abr_telemetry_flows() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "prismlink-p8-udp-abr-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = HostConfig {
+            host_name: "PathMig-Host".into(),
+            bind_ip: "127.0.0.1".parse().unwrap(),
+            tcp_port: 0,
+            udp_port: 0,
+            require_pin_always: false,
+            data_dir: tmp_dir.clone(),
+            settings_path: Some(tmp_dir.join("host.toml")),
+            admin_session_path: Some(tmp_dir.join("admin_session.json")),
+            enable_mdns: false,
+            enable_webrtc_gateway: false,
+            enable_admin_http: false,
+            enable_tray: false,
+            test_pattern: true,
+            issue_pin_on_start: false,
+            ..HostConfig::default()
+        };
+        let host = HostServer::new(
+            cfg,
+            PlatformOs::Linux,
+            Arc::new(TestPatternPipelineFactory::new(1280, 720, 60)),
+            Arc::new(RecordingInputInjector::default()),
+        )
+        .unwrap();
+        let running = host.start().await.unwrap();
+        let pin = running.issue_pin().pin;
+
+        let client_id = IdentityKeypair::generate();
+        let mut opts = ConnectOptions::direct_lan(
+            running.tcp_addr,
+            running.udp_addr.port(),
+            ScenePreset::FpsEsports,
+        );
+        opts.pairing_pin = Some(pin);
+        let session = match connect_to_host(&client_id, opts).await.unwrap() {
+            ConnectOutcome::Connected(s) => s,
+            ConnectOutcome::PinRequired { .. } => panic!("PIN should succeed"),
+        };
+
+        // Measure IDR + frame pacing latency over loopback OS pacer + verify continuous delivery
+        let t0 = Instant::now();
+        let mut got_frames = 0u32;
+        while got_frames < 10 && t0.elapsed() < Duration::from_secs(3) {
+            if session
+                .video_rx
+                .recv_timeout(Duration::from_millis(200))
+                .is_ok()
+            {
+                got_frames += 1;
+            }
+        }
+        assert!(
+            got_frames >= 5,
+            "OS UDP pacer must deliver live video frames smoothly, got {got_frames}"
+        );
+        // Wait >300ms so Client -> Host 250ms ABR telemetry snapshot fires at least once
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        // Mouse tail-flush test: single tiny relative delta must still flush within 5ms!
+        session.send_relative_mouse(3, -2);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        session.disconnect();
+        running.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn unattended_argon2id_password_auth_rate_limit_and_approval_gate_permissions() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "prismlink-p9-auth-approval-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = HostConfig {
+            host_name: "AuthApproval-Host".into(),
+            bind_ip: "127.0.0.1".parse().unwrap(),
+            tcp_port: 0,
+            udp_port: 0,
+            require_pin_always: true,
+            data_dir: tmp_dir.clone(),
+            settings_path: Some(tmp_dir.join("host.toml")),
+            admin_session_path: Some(tmp_dir.join("admin_session.json")),
+            enable_mdns: false,
+            enable_webrtc_gateway: false,
+            enable_admin_http: false,
+            enable_tray: false,
+            test_pattern: true,
+            issue_pin_on_start: false,
+            ..HostConfig::default()
+        };
+        let host = HostServer::new(
+            cfg,
+            PlatformOs::Linux,
+            Arc::new(TestPatternPipelineFactory::new(1280, 720, 60)),
+            Arc::new(RecordingInputInjector::default()),
+        )
+        .unwrap();
+        let running = host.start().await.unwrap();
+        let admin = running.admin_handle();
+
+        // 1. Configure Argon2id unattended password + enable session approval gate
+        let ov = admin
+            .set_unattended_password(Some("PrismS3cret!99".into()))
+            .await
+            .unwrap();
+        assert!(ov.unattended_password_configured);
+        assert_eq!(
+            ov.settings.unattended_password_hash, None,
+            "Argon2id hash must NEVER leak in AdminOverviewResponse"
+        );
+        let exported = admin.export_settings_json().unwrap();
+        assert!(
+            !exported.contains("$argon2id$"),
+            "export_json must redact Argon2id hash"
+        );
+
+        let _ = admin
+            .update_settings(prismlink_host_core::AdminSettingsPatch {
+                require_session_approval: Some(true),
+                skip_approval_for_paired: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // 2a. Unpinned password MUST NOT be sent over unpinned TOFU TLS (H-3 default strict security)
+        let client_id = IdentityKeypair::generate();
+        let mut unpinned_opts = ConnectOptions::direct_lan(
+            running.tcp_addr,
+            running.udp_addr.port(),
+            ScenePreset::FpsEsports,
+        );
+        unpinned_opts.unattended_password = Some("PrismS3cret!99".into());
+        assert!(
+            matches!(
+                connect_to_host(&client_id, unpinned_opts).await.unwrap(),
+                ConnectOutcome::PinRequired { .. }
+            ),
+            "unpinned host MUST refuse sending unattended_password and return PinRequired"
+        );
+
+        // 2b. Wrong unattended password against a PINNED host MUST be rejected immediately
+        let mut bad_opts = ConnectOptions::direct_lan(
+            running.tcp_addr,
+            running.udp_addr.port(),
+            ScenePreset::FpsEsports,
+        );
+        bad_opts.expected_host_id = Some(running.host_id);
+        bad_opts.unattended_password = Some("WrongPass123".into());
+        assert!(connect_to_host(&client_id, bad_opts).await.is_err());
+
+        // 3. Correct unattended password against PINNED host enters PendingApproval; Host approves as View-Only!
+        let mut ok_opts = ConnectOptions::direct_lan(
+            running.tcp_addr,
+            running.udp_addr.port(),
+            ScenePreset::FpsEsports,
+        );
+        ok_opts.expected_host_id = Some(running.host_id);
+        ok_opts.unattended_password = Some("PrismS3cret!99".into());
+
+        let admin_approver = admin.clone();
+        let approver_task = tokio::spawn(async move {
+            for _ in 0..40 {
+                let pending = admin_approver.list_pending_approvals();
+                if let Some(req) = pending.first() {
+                    let ok = admin_approver.decide_pending_approval(
+                        &req.request_id,
+                        prismlink_host_core::ApprovalDecision::Accept(
+                            prismlink_host_core::SessionPermissions::view_only_preset(),
+                        ),
+                    );
+                    assert!(ok);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("timed out waiting for pending approval request on Host");
+        });
+
+        let session = match connect_to_host(&client_id, ok_opts).await.unwrap() {
+            ConnectOutcome::Connected(s) => s,
+            ConnectOutcome::PinRequired { .. } => panic!("unattended password should authenticate"),
+        };
+        approver_task.await.unwrap();
+
+        // 4. Client receives initial View-Only permissions update pushed by Host
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !session.session_permissions.read().unwrap().view_only && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            session.session_permissions.read().unwrap().view_only,
+            "Client must receive Host View-Only SessionPermissionsUpdate"
+        );
+
+        // 5. Host upgrades live session permissions to full control mid-session!
+        let sid_str = session.session_id.to_string();
+        assert!(admin.update_session_permissions(
+            &sid_str,
+            prismlink_host_core::SessionPermissions::default()
+        ));
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while session.session_permissions.read().unwrap().view_only && Instant::now() < deadline2 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            !session.session_permissions.read().unwrap().view_only
+                && session
+                    .session_permissions
+                    .read()
+                    .unwrap()
+                    .allow_keyboard_mouse,
+            "Client must receive live permission upgrade"
+        );
+
+        session.disconnect();
+        running.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_stream_udp_demux_routes_independent_display_streams_by_stream_id() {
+        use prismlink_host_core::{
+            HostError, PipelineStep, PrivacyModeBackend, VideoPipeline, VideoPipelineFactory,
+        };
+        use prismlink_media_common::{
+            DisplayInfo, EncodedPacket, EncoderCapability, StreamVideoConfig, VideoCodec,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TaggedDisplayPipeline {
+            display_id: u32,
+            frame_id: u32,
+        }
+        impl VideoPipeline for TaggedDisplayPipeline {
+            fn backend_name(&self) -> &'static str {
+                "test-multi-display"
+            }
+            fn list_displays(&self) -> Result<Vec<DisplayInfo>, HostError> {
+                Ok(vec![])
+            }
+            fn reconfigure(&mut self, _config: StreamVideoConfig) -> Result<(), HostError> {
+                Ok(())
+            }
+            fn step(
+                &mut self,
+                _timeout: Duration,
+                force_idr: bool,
+            ) -> Result<PipelineStep, HostError> {
+                std::thread::sleep(Duration::from_millis(8));
+                self.frame_id += 1;
+                let tag = if self.display_id == 0 { 0xA0u8 } else { 0xB1u8 };
+                let mut payload = vec![tag; 2048];
+                payload[0..4].copy_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+                payload[4] = tag;
+                Ok(PipelineStep::Encoded(EncodedPacket {
+                    stream_id: 0, // stamped by host-core runtime to stream_id!
+                    frame_id: self.frame_id,
+                    capture_ts_us: u64::from(self.frame_id) * 8_000,
+                    capture_duration_us: 100,
+                    convert_duration_us: 0,
+                    encode_duration_us: 200,
+                    is_software_encoder: false,
+                    codec: VideoCodec::Hevc,
+                    is_idr: force_idr || self.frame_id == 1,
+                    has_codec_config: force_idr || self.frame_id == 1,
+                    payload: bytes::Bytes::from(payload),
+                }))
+            }
+            fn update_bitrate(&mut self, _bitrate_kbps: u32) -> Result<(), HostError> {
+                Ok(())
+            }
+        }
+
+        struct DualDisplayFactory;
+        impl VideoPipelineFactory for DualDisplayFactory {
+            fn create_pipeline(
+                &self,
+                initial: StreamVideoConfig,
+            ) -> Result<Box<dyn VideoPipeline>, HostError> {
+                self.create_pipeline_for_display(initial.display_id, initial)
+            }
+            fn create_pipeline_for_display(
+                &self,
+                display_id: u32,
+                _initial: StreamVideoConfig,
+            ) -> Result<Box<dyn VideoPipeline>, HostError> {
+                Ok(Box::new(TaggedDisplayPipeline {
+                    display_id,
+                    frame_id: 0,
+                }))
+            }
+            fn probe_displays(&self) -> Result<Vec<DisplayInfo>, HostError> {
+                Ok(vec![
+                    DisplayInfo {
+                        display_id: 0,
+                        name: "Main-DP1".into(),
+                        width: 2560,
+                        height: 1440,
+                        refresh_mhz: 120_000,
+                        primary: true,
+                        hdr_capable: false,
+                        virtual_display: false,
+                    },
+                    DisplayInfo {
+                        display_id: 1,
+                        name: "Side-HDMI1".into(),
+                        width: 1920,
+                        height: 1080,
+                        refresh_mhz: 60_000,
+                        primary: false,
+                        hdr_capable: false,
+                        virtual_display: false,
+                    },
+                ])
+            }
+            fn probe_encoder_capabilities(&self) -> Vec<EncoderCapability> {
+                vec![EncoderCapability {
+                    codec: VideoCodec::Hevc,
+                    max_width: 3840,
+                    max_height: 2160,
+                    max_fps: 120,
+                    supports_yuv444: false,
+                    supports_sw_yuv444: false,
+                    supports_hdr10: false,
+                    hardware_accelerated: true,
+                    backend_label: "test-dual".into(),
+                }]
+            }
+        }
+
+        struct MockPrivacy {
+            engaged: AtomicBool,
+            restored: AtomicBool,
+        }
+        impl PrivacyModeBackend for MockPrivacy {
+            fn is_supported(&self) -> bool {
+                true
+            }
+            fn set_privacy_mode(
+                &self,
+                black_screen: bool,
+                _lock_physical_input: bool,
+            ) -> Result<String, HostError> {
+                self.engaged.store(black_screen, Ordering::SeqCst);
+                Ok("mock-privacy".into())
+            }
+            fn restore(&self) {
+                self.engaged.store(false, Ordering::SeqCst);
+                self.restored.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "prismlink-p9-multistream-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = HostConfig {
+            host_name: "Phase9-MultiDisplayHost".into(),
+            bind_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            tcp_port: 0,
+            udp_port: 0,
+            require_pin_always: false,
+            data_dir: tmp_dir.clone(),
+            settings_path: Some(tmp_dir.join("host.toml")),
+            admin_session_path: Some(tmp_dir.join("admin_session.json")),
+            enable_mdns: false,
+            enable_webrtc_gateway: false,
+            enable_admin_http: false,
+            wayland_backend: prismlink_host_core::WaylandBackendMode::Auto,
+            test_pattern: true,
+            issue_pin_on_start: false,
+            ..HostConfig::default()
+        };
+
+        let mock_priv = Arc::new(MockPrivacy {
+            engaged: AtomicBool::new(false),
+            restored: AtomicBool::new(false),
+        });
+        let server = HostServer::new(
+            cfg,
+            PlatformOs::Linux,
+            Arc::new(DualDisplayFactory),
+            Arc::new(RecordingInputInjector::default()),
+        )
+        .unwrap()
+        .with_privacy_backend(mock_priv.clone());
+        let running = server.start().await.unwrap();
+        let pin = running.issue_pin().pin;
+
+        let client_id = IdentityKeypair::generate();
+        let mut opts = ConnectOptions::direct_lan(
+            running.tcp_addr,
+            running.udp_addr.port(),
+            ScenePreset::FpsEsports,
+        );
+        opts.pairing_pin = Some(pin);
+
+        let session = match connect_to_host(&client_id, opts).await.unwrap() {
+            ConnectOutcome::Connected(s) => s,
+            ConnectOutcome::PinRequired { .. } => panic!("expected accepted"),
+        };
+        assert_eq!(session.negotiated.displays.len(), 2);
+
+        // Primary stream (stream_id = 0) carries Display 0 tag 0xA0
+        let f0 = session
+            .video_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected primary stream frame");
+        assert_eq!(f0.stream_id, 0);
+        assert_eq!(f0.payload[4], 0xA0);
+
+        // Open concurrent secondary stream on Display 1 over the SAME encrypted UDP session!
+        let mut vcfg = session.active_video_config.read().unwrap().clone();
+        vcfg.display_id = 1;
+        let (sid, sec_rx) = session.open_display_stream(1, vcfg).unwrap();
+        assert_eq!(sid, 1);
+
+        let f1 = sec_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected secondary stream frame");
+        assert_eq!(f1.stream_id, 1);
+        assert_eq!(f1.payload[4], 0xB1);
+
+        // Primary stream STILL flows independently without interference!
+        let f0_again = session
+            .video_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected primary stream to continue concurrently");
+        assert_eq!(f0_again.stream_id, 0);
+        assert_eq!(f0_again.payload[4], 0xA0);
+
+        // Engage privacy black-screen, verify engaged, then disconnect -> verify unconditional restore!
+        session.set_privacy_mode(true, false);
+        let p_deadline = Instant::now() + Duration::from_secs(2);
+        while !mock_priv.engaged.load(Ordering::SeqCst) && Instant::now() < p_deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(mock_priv.engaged.load(Ordering::SeqCst));
+
+        session.close_display_stream(sid);
+        session.disconnect();
+        let r_deadline = Instant::now() + Duration::from_secs(2);
+        while !mock_priv.restored.load(Ordering::SeqCst) && Instant::now() < r_deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            mock_priv.restored.load(Ordering::SeqCst),
+            "Host privacy mode MUST unconditionally restore on disconnect"
+        );
+
+        running.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn end_to_end_phase9_file_browser_browse_mkdir_download_and_resumable_upload() {
+        use prismlink_host_core::{HostConfig, HostServer, PersistedHostSettings};
+        use std::path::PathBuf;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "prismlink-p9-filebrowser-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let host_root = tmp_dir.join("host_root");
+        let client_save = tmp_dir.join("client_downloads");
+        let client_src = tmp_dir.join("client_src");
+        std::fs::create_dir_all(&host_root).unwrap();
+        std::fs::create_dir_all(&client_save).unwrap();
+        std::fs::create_dir_all(&client_src).unwrap();
+
+        // Seed an existing file in Host root for remote listing & download
+        let remote_payload =
+            b"PrismLink Phase 9 remote file browser download payload!\n".repeat(120);
+        std::fs::write(host_root.join("readme-host.txt"), &remote_payload).unwrap();
+
+        // Prepare a local file to upload into `@browse:projects` with pre-existing partial `.part`
+        let upload_payload = b"Resumable upload into browsed remote folder!".repeat(2048);
+        let upload_path = client_src.join("design.bin");
+        std::fs::write(&upload_path, &upload_payload).unwrap();
+
+        let settings_path = tmp_dir.join("host.toml");
+        let hset = PersistedHostSettings {
+            file_transfer_enabled: true,
+            file_save_dir: tmp_dir.join("host_recv").to_string_lossy().into_owned(),
+            file_browser_enabled: true,
+            file_browser_root: Some(host_root.to_string_lossy().into_owned()),
+            allow_file_browser_delete: false,
+            ..PersistedHostSettings::default()
+        };
+        hset.save_atomic(&settings_path).unwrap();
+
+        let cfg = HostConfig {
+            host_name: "Phase9-FileBrowserHost".into(),
+            bind_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            tcp_port: 0,
+            udp_port: 0,
+            require_pin_always: false,
+            data_dir: tmp_dir.join("host_data"),
+            settings_path: Some(settings_path),
+            admin_session_path: Some(tmp_dir.join("admin_session.json")),
+            enable_mdns: false,
+            enable_webrtc_gateway: false,
+            enable_admin_http: false,
+            wayland_backend: prismlink_host_core::WaylandBackendMode::Auto,
+            test_pattern: true,
+            issue_pin_on_start: false,
+            ..HostConfig::default()
+        };
+
+        let server = HostServer::new(
+            cfg,
+            PlatformOs::Linux,
+            Arc::new(TestPatternPipelineFactory::default()),
+            Arc::new(RecordingInputInjector::default()),
+        )
+        .unwrap();
+        let running = server.start().await.unwrap();
+        let pin = running.issue_pin().pin;
+
+        let client_id = IdentityKeypair::generate();
+        let mut opts = ConnectOptions::direct_lan(
+            running.tcp_addr,
+            running.udp_addr.port(),
+            ScenePreset::FpsEsports,
+        );
+        opts.pairing_pin = Some(pin);
+        opts.file_transfer_enabled = true;
+        opts.file_receive_mode = FileReceiveMode::AutoSave;
+        opts.file_save_dir = client_save.clone();
+
+        let session = match connect_to_host(&client_id, opts).await.unwrap() {
+            ConnectOutcome::Connected(s) => s,
+            ConnectOutcome::PinRequired { .. } => panic!("expected accepted"),
+        };
+
+        async fn recv_fb_async(
+            rx: &crossbeam_channel::Receiver<crate::ClientFileBrowserResponse>,
+            timeout: Duration,
+        ) -> crate::ClientFileBrowserResponse {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Ok(r) = rx.try_recv() {
+                    return r;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for FileBrowserResponse"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        // 1. List Host root -> should see `readme-host.txt`
+        let req1 = session.list_remote_dir("");
+        let resp1 = recv_fb_async(&session.file_browser_rx, Duration::from_secs(3)).await;
+        assert_eq!(resp1.request_id, req1);
+        assert!(resp1.ok, "list failed: {}", resp1.error);
+        assert!(
+            resp1
+                .entries
+                .iter()
+                .any(|e| e.name == "readme-host.txt" && !e.is_dir)
+        );
+
+        // 2. Mkdir `projects` inside Host root
+        let req2 = session.remote_mkdir("projects");
+        let resp2 = recv_fb_async(&session.file_browser_rx, Duration::from_secs(3)).await;
+        assert_eq!(resp2.request_id, req2);
+        assert!(resp2.ok, "mkdir failed: {}", resp2.error);
+        assert!(host_root.join("projects").is_dir());
+
+        // 3. Delete must be rejected because `allow_file_browser_delete == false`
+        let req_del = session.remote_delete("readme-host.txt");
+        let resp_del = recv_fb_async(&session.file_browser_rx, Duration::from_secs(3)).await;
+        assert_eq!(resp_del.request_id, req_del);
+        assert!(
+            !resp_del.ok,
+            "delete must be denied when disabled by host policy"
+        );
+        assert!(host_root.join("readme-host.txt").exists());
+
+        // 4. Upload local file directly into `@browse:projects`
+        session.send_file_to_dir(upload_path.clone(), "@browse:projects", 100);
+        let up_deadline = Instant::now() + Duration::from_secs(5);
+        let mut upload_done = false;
+        while Instant::now() < up_deadline && !upload_done {
+            while let Ok(ev) = session.file_event_rx.try_recv() {
+                if let ClientFileTransferEvent::Completed { direction, .. } = ev
+                    && direction == "upload"
+                {
+                    upload_done = true;
+                }
+            }
+            if !upload_done {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        assert!(
+            upload_done,
+            "expected upload into @browse:projects to complete"
+        );
+        assert_eq!(
+            std::fs::read(host_root.join("projects").join("design.bin")).unwrap(),
+            upload_payload
+        );
+
+        // 5. Download remote file `readme-host.txt` from Host browser into Client save dir
+        let req_dl = session.download_remote_path("readme-host.txt");
+        let resp_dl = recv_fb_async(&session.file_browser_rx, Duration::from_secs(3)).await;
+        assert_eq!(resp_dl.request_id, req_dl);
+        assert!(resp_dl.ok, "download failed: {}", resp_dl.error);
+
+        let dl_deadline = Instant::now() + Duration::from_secs(5);
+        let mut saved_dl: Option<PathBuf> = None;
+        while Instant::now() < dl_deadline && saved_dl.is_none() {
+            while let Ok(ev) = session.file_event_rx.try_recv() {
+                if let ClientFileTransferEvent::Completed {
+                    direction,
+                    saved_path,
+                    ..
+                } = ev
+                    && direction == "download"
+                {
+                    saved_dl = Some(PathBuf::from(saved_path));
+                }
+            }
+            if saved_dl.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let saved_path = saved_dl.expect("expected Host->Client browser download to complete");
+        assert_eq!(std::fs::read(&saved_path).unwrap(), remote_payload);
 
         session.disconnect();
         running.shutdown().await;

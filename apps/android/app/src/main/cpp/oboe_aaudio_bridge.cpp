@@ -4,10 +4,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <new>
+#include <thread>
 
 namespace {
 
@@ -36,12 +39,15 @@ public:
         tail_.store(0, std::memory_order_relaxed);
     }
 
-    size_t write(const float* src, size_t count) noexcept {
+    size_t write(const float* src, size_t count, size_t align_channels = 1) noexcept {
         const size_t head = head_.load(std::memory_order_relaxed);
         const size_t tail = tail_.load(std::memory_order_acquire);
         const size_t used = head - tail;
         const size_t free_space = CapacityPow2 - used;
-        const size_t to_write = std::min(count, free_space);
+        size_t to_write = std::min(count, free_space);
+        if (align_channels > 1) {
+            to_write = (to_write / align_channels) * align_channels;
+        }
         if (to_write == 0) {
             return 0;
         }
@@ -86,15 +92,70 @@ private:
 };
 
 struct AAudioBridgeState {
+    std::mutex stream_mu;
     AAudioStream* out_stream{nullptr};
     AAudioStream* in_stream{nullptr};
     int32_t out_channels{2};
     std::atomic<bool> mic_enabled{false};
+    std::atomic<bool> mic_opened{false};
+    std::atomic<bool> shutting_down{false};
+    std::atomic<int> active_reopen_threads{0};
     std::atomic<uint64_t> playback_underruns{0};
     std::atomic<uint64_t> capture_overruns{0};
     SpscAudioRing<kPlaybackRingSamples> playback_ring;
     SpscAudioRing<kCaptureRingSamples> capture_ring;
 };
+
+void close_stream(AAudioStream*& stream) noexcept;
+bool open_output_stream_locked(AAudioBridgeState* state) noexcept;
+bool open_mic_stream_locked(AAudioBridgeState* state) noexcept;
+
+// Called by AAudio when audio route changes (Bluetooth headset connect/disconnect, USB DAC, etc.).
+// MUST NOT close/reopen on the callback thread -> dispatch asynchronously on a short-lived worker.
+void playback_error_callback(AAudioStream* /*stream*/, void* user_data, aaudio_result_t error) {
+    auto* state = static_cast<AAudioBridgeState*>(user_data);
+    if (state == nullptr || state->shutting_down.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (error == AAUDIO_ERROR_DISCONNECTED) {
+        __android_log_print(
+            ANDROID_LOG_WARN, kLogTag, "AAudio output disconnected; scheduling stream rebuild");
+        state->active_reopen_threads.fetch_add(1, std::memory_order_acq_rel);
+        std::thread([state]() {
+            if (!state->shutting_down.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lock(state->stream_mu);
+                if (!state->shutting_down.load(std::memory_order_acquire)) {
+                    close_stream(state->out_stream);
+                    open_output_stream_locked(state);
+                }
+            }
+            state->active_reopen_threads.fetch_sub(1, std::memory_order_acq_rel);
+        }).detach();
+    }
+}
+
+void capture_error_callback(AAudioStream* /*stream*/, void* user_data, aaudio_result_t error) {
+    auto* state = static_cast<AAudioBridgeState*>(user_data);
+    if (state == nullptr || state->shutting_down.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (error == AAUDIO_ERROR_DISCONNECTED) {
+        __android_log_print(
+            ANDROID_LOG_WARN, kLogTag, "AAudio mic disconnected; scheduling stream rebuild");
+        state->active_reopen_threads.fetch_add(1, std::memory_order_acq_rel);
+        std::thread([state]() {
+            if (!state->shutting_down.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lock(state->stream_mu);
+                if (!state->shutting_down.load(std::memory_order_acquire) &&
+                    state->mic_opened.load(std::memory_order_acquire)) {
+                    close_stream(state->in_stream);
+                    open_mic_stream_locked(state);
+                }
+            }
+            state->active_reopen_threads.fetch_sub(1, std::memory_order_acq_rel);
+        }).detach();
+    }
+}
 
 // REAL-TIME OUTPUT CALLBACK: NO locks, NO heap allocations, NO JNI!
 aaudio_data_callback_result_t playback_data_callback(
@@ -141,23 +202,13 @@ void close_stream(AAudioStream*& stream) noexcept {
     }
 }
 
-}  // namespace
-
-extern "C" JNIEXPORT jlong JNICALL
-Java_org_prismlink_android_LowLatencyAudioBridge_nativeStart(
-    JNIEnv* /*env*/,
-    jobject /*thiz*/,
-    jint out_channels,
-    jboolean open_mic) {
-    auto* state = new (std::nothrow) AAudioBridgeState();
+bool open_output_stream_locked(AAudioBridgeState* state) noexcept {
     if (state == nullptr) {
-        return 0;
+        return false;
     }
-    state->out_channels = (out_channels >= 1 && out_channels <= 8) ? out_channels : 2;
-    state->playback_ring.reset();
-    state->capture_ring.reset();
-
-    // 1. Open Exclusive Low-Latency Output Stream (48 kHz F32)
+    if (state->out_stream != nullptr) {
+        return true;
+    }
     AAudioStreamBuilder* out_builder = nullptr;
     if (AAudio_createStreamBuilder(&out_builder) == AAUDIO_OK && out_builder != nullptr) {
         AAudioStreamBuilder_setDirection(out_builder, AAUDIO_DIRECTION_OUTPUT);
@@ -168,6 +219,7 @@ Java_org_prismlink_android_LowLatencyAudioBridge_nativeStart(
         AAudioStreamBuilder_setChannelCount(out_builder, state->out_channels);
         AAudioStreamBuilder_setUsage(out_builder, AAUDIO_USAGE_GAME);
         AAudioStreamBuilder_setDataCallback(out_builder, playback_data_callback, state);
+        AAudioStreamBuilder_setErrorCallback(out_builder, playback_error_callback, state);
 
         aaudio_result_t res = AAudioStreamBuilder_openStream(out_builder, &state->out_stream);
         AAudioStreamBuilder_delete(out_builder);
@@ -180,46 +232,104 @@ Java_org_prismlink_android_LowLatencyAudioBridge_nativeStart(
             __android_log_print(
                 ANDROID_LOG_INFO,
                 kLogTag,
-                "AAudio low-latency output started (48kHz, %dch, burst=%d)",
+                "AAudio low-latency output started (sr=%dHz, %dch, burst=%d)",
+                AAudioStream_getSampleRate(state->out_stream),
                 state->out_channels,
                 burst);
-        } else {
-            __android_log_print(ANDROID_LOG_WARN, kLogTag, "AAudio output open failed: %d", res);
+            return true;
         }
+        __android_log_print(ANDROID_LOG_WARN, kLogTag, "AAudio output open failed: %d", res);
     }
+    return false;
+}
 
-    // 2. Optionally Open Low-Latency Mono Voice Capture Stream (48 kHz F32)
-    if (open_mic == JNI_TRUE) {
-        AAudioStreamBuilder* in_builder = nullptr;
-        if (AAudio_createStreamBuilder(&in_builder) == AAUDIO_OK && in_builder != nullptr) {
-            AAudioStreamBuilder_setDirection(in_builder, AAUDIO_DIRECTION_INPUT);
-            AAudioStreamBuilder_setPerformanceMode(in_builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-            AAudioStreamBuilder_setSharingMode(in_builder, AAUDIO_SHARING_MODE_EXCLUSIVE);
-            AAudioStreamBuilder_setFormat(in_builder, AAUDIO_FORMAT_PCM_FLOAT);
-            AAudioStreamBuilder_setSampleRate(in_builder, static_cast<int32_t>(kSampleRateHz));
-            AAudioStreamBuilder_setChannelCount(in_builder, 1);
-            AAudioStreamBuilder_setInputPreset(
-                in_builder, AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION);
-            AAudioStreamBuilder_setDataCallback(in_builder, capture_data_callback, state);
+bool open_mic_stream_locked(AAudioBridgeState* state) noexcept {
+    if (state == nullptr) {
+        return false;
+    }
+    if (state->in_stream != nullptr) {
+        return true;
+    }
+    AAudioStreamBuilder* in_builder = nullptr;
+    if (AAudio_createStreamBuilder(&in_builder) == AAUDIO_OK && in_builder != nullptr) {
+        AAudioStreamBuilder_setDirection(in_builder, AAUDIO_DIRECTION_INPUT);
+        AAudioStreamBuilder_setPerformanceMode(in_builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+        AAudioStreamBuilder_setSharingMode(in_builder, AAUDIO_SHARING_MODE_EXCLUSIVE);
+        AAudioStreamBuilder_setFormat(in_builder, AAUDIO_FORMAT_PCM_FLOAT);
+        AAudioStreamBuilder_setSampleRate(in_builder, static_cast<int32_t>(kSampleRateHz));
+        AAudioStreamBuilder_setChannelCount(in_builder, 1);
+        AAudioStreamBuilder_setInputPreset(
+            in_builder, AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION);
+        AAudioStreamBuilder_setDataCallback(in_builder, capture_data_callback, state);
+        AAudioStreamBuilder_setErrorCallback(in_builder, capture_error_callback, state);
 
-            aaudio_result_t res = AAudioStreamBuilder_openStream(in_builder, &state->in_stream);
-            AAudioStreamBuilder_delete(in_builder);
-            if (res == AAUDIO_OK && state->in_stream != nullptr) {
-                AAudioStream_requestStart(state->in_stream);
-                __android_log_print(
-                    ANDROID_LOG_INFO, kLogTag, "AAudio low-latency mono mic capture started");
-            } else {
-                __android_log_print(
-                    ANDROID_LOG_WARN, kLogTag, "AAudio mic capture open failed: %d", res);
-            }
+        aaudio_result_t res = AAudioStreamBuilder_openStream(in_builder, &state->in_stream);
+        AAudioStreamBuilder_delete(in_builder);
+        if (res == AAUDIO_OK && state->in_stream != nullptr) {
+            state->mic_opened.store(true, std::memory_order_release);
+            AAudioStream_requestStart(state->in_stream);
+            __android_log_print(
+                ANDROID_LOG_INFO,
+                kLogTag,
+                "AAudio low-latency mono mic capture started (sr=%dHz)",
+                AAudioStream_getSampleRate(state->in_stream));
+            return true;
+        }
+        __android_log_print(
+            ANDROID_LOG_WARN, kLogTag, "AAudio mic capture open failed: %d", res);
+    }
+    return false;
+}
+
+bool open_mic_stream_if_needed(AAudioBridgeState* state) noexcept {
+    if (state == nullptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(state->stream_mu);
+    if (state->shutting_down.load(std::memory_order_acquire)) {
+        return false;
+    }
+    return open_mic_stream_locked(state);
+}
+
+}  // namespace
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeStart(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jint out_channels,
+    jboolean open_mic) {
+    auto* state = new (std::nothrow) AAudioBridgeState();
+    if (state == nullptr) {
+        return 0;
+    }
+    state->out_channels = (out_channels >= 1 && out_channels <= 8) ? out_channels : 2;
+    state->playback_ring.reset();
+    state->capture_ring.reset();
+
+    {
+        std::lock_guard<std::mutex> lock(state->stream_mu);
+        open_output_stream_locked(state);
+        if (open_mic == JNI_TRUE) {
+            open_mic_stream_locked(state);
         }
     }
 
     return reinterpret_cast<jlong>(state);
 }
 
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeOpenMicIfNeeded(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle) {
+    auto* state = reinterpret_cast<AAudioBridgeState*>(handle);
+    return open_mic_stream_if_needed(state) ? JNI_TRUE : JNI_FALSE;
+}
+
 extern "C" JNIEXPORT void JNICALL
-Java_org_prismlink_android_LowLatencyAudioBridge_nativeSetMicEnabled(
+Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeSetMicEnabled(
     JNIEnv* /*env*/,
     jobject /*thiz*/,
     jlong handle,
@@ -231,7 +341,7 @@ Java_org_prismlink_android_LowLatencyAudioBridge_nativeSetMicEnabled(
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_org_prismlink_android_LowLatencyAudioBridge_nativeWritePlaybackPcm(
+Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeWritePlaybackPcm(
     JNIEnv* env,
     jobject /*thiz*/,
     jlong handle,
@@ -247,13 +357,59 @@ Java_org_prismlink_android_LowLatencyAudioBridge_nativeWritePlaybackPcm(
     if (elems == nullptr) {
         return 0;
     }
-    const size_t written = state->playback_ring.write(elems, count);
+    const size_t align = static_cast<size_t>(std::max<int32_t>(1, state->out_channels));
+    const size_t written = state->playback_ring.write(elems, count, align);
     env->ReleaseFloatArrayElements(pcm_array, elems, JNI_ABORT);
     return static_cast<jint>(written);
 }
 
 extern "C" JNIEXPORT jint JNICALL
-Java_org_prismlink_android_LowLatencyAudioBridge_nativeReadMicPcm(
+Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeWritePlaybackPcmBytes(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jlong handle,
+    jbyteArray pcm_bytes,
+    jint byte_count) {
+    auto* state = reinterpret_cast<AAudioBridgeState*>(handle);
+    if (state == nullptr || pcm_bytes == nullptr || byte_count < 4) {
+        return 0;
+    }
+    const jsize arr_len = env->GetArrayLength(pcm_bytes);
+    const size_t usable_bytes = static_cast<size_t>(std::min<jint>(byte_count, arr_len));
+    const size_t align = static_cast<size_t>(std::max<int32_t>(1, state->out_channels));
+    const size_t total_floats = ((usable_bytes / sizeof(float)) / align) * align;
+    if (total_floats == 0) {
+        return 0;
+    }
+    jbyte* elems = env->GetByteArrayElements(pcm_bytes, nullptr);
+    if (elems == nullptr) {
+        return 0;
+    }
+    constexpr size_t kChunkFloats = 480; /* Divisible by 1, 2, 4, 6, 8 */
+    float tmp[kChunkFloats];
+    size_t offset_floats = 0;
+    while (offset_floats < total_floats) {
+        const size_t rem = total_floats - offset_floats;
+        const size_t step = (std::min(rem, kChunkFloats) / align) * align;
+        if (step == 0) {
+            break;
+        }
+        std::memcpy(
+            tmp,
+            reinterpret_cast<const uint8_t*>(elems) + offset_floats * sizeof(float),
+            step * sizeof(float));
+        const size_t wrote = state->playback_ring.write(tmp, step, align);
+        offset_floats += wrote;
+        if (wrote < step) {
+            break;
+        }
+    }
+    env->ReleaseByteArrayElements(pcm_bytes, elems, JNI_ABORT);
+    return static_cast<jint>(offset_floats);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeReadMicPcm(
     JNIEnv* env,
     jobject /*thiz*/,
     jlong handle,
@@ -274,8 +430,49 @@ Java_org_prismlink_android_LowLatencyAudioBridge_nativeReadMicPcm(
     return static_cast<jint>(read);
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeReadMicPcmBytes(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jlong handle,
+    jbyteArray out_bytes,
+    jint max_bytes) {
+    auto* state = reinterpret_cast<AAudioBridgeState*>(handle);
+    if (state == nullptr || out_bytes == nullptr || max_bytes < 4) {
+        return 0;
+    }
+    const jsize arr_len = env->GetArrayLength(out_bytes);
+    const size_t want_floats = static_cast<size_t>(std::min<jint>(max_bytes, arr_len)) / sizeof(float);
+    if (want_floats == 0) {
+        return 0;
+    }
+    jbyte* elems = env->GetByteArrayElements(out_bytes, nullptr);
+    if (elems == nullptr) {
+        return 0;
+    }
+    constexpr size_t kChunkFloats = 480;
+    float tmp[kChunkFloats];
+    size_t read_floats = 0;
+    while (read_floats < want_floats) {
+        const size_t step = std::min(want_floats - read_floats, kChunkFloats);
+        const size_t got = state->capture_ring.read(tmp, step);
+        if (got > 0) {
+            std::memcpy(
+                reinterpret_cast<uint8_t*>(elems) + read_floats * sizeof(float),
+                tmp,
+                got * sizeof(float));
+            read_floats += got;
+        }
+        if (got < step) {
+            break;
+        }
+    }
+    env->ReleaseByteArrayElements(out_bytes, elems, 0);
+    return static_cast<jint>(read_floats * sizeof(float));
+}
+
 extern "C" JNIEXPORT jfloat JNICALL
-Java_org_prismlink_android_LowLatencyAudioBridge_nativePlaybackBufferedMs(
+Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativePlaybackBufferedMs(
     JNIEnv* /*env*/,
     jobject /*thiz*/,
     jlong handle) {
@@ -288,7 +485,7 @@ Java_org_prismlink_android_LowLatencyAudioBridge_nativePlaybackBufferedMs(
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_org_prismlink_android_LowLatencyAudioBridge_nativeStop(
+Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeStop(
     JNIEnv* /*env*/,
     jobject /*thiz*/,
     jlong handle) {
@@ -296,7 +493,15 @@ Java_org_prismlink_android_LowLatencyAudioBridge_nativeStop(
     if (state == nullptr) {
         return;
     }
-    close_stream(state->out_stream);
-    close_stream(state->in_stream);
+    state->shutting_down.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(state->stream_mu);
+        close_stream(state->out_stream);
+        close_stream(state->in_stream);
+    }
+    // Drain any in-flight route-rebuild threads before freeing state
+    for (int i = 0; i < 200 && state->active_reopen_threads.load(std::memory_order_acquire) > 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
     delete state;
 }

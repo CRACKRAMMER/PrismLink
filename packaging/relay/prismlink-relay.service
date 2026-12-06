@@ -1,0 +1,21 @@
+[Unit]
+Description=PrismLink Zero-Knowledge Rendezvous & Encrypted Relay Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+Environment=RUST_LOG=info
+# Optional: set PRISMLINK_RELAY_KEY in /etc/prismlink-relay.env to require HMAC auth
+EnvironmentFile=-/etc/prismlink-relay.env
+ExecStart=/usr/bin/prismlink-relay --bind 0.0.0.0:48995
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

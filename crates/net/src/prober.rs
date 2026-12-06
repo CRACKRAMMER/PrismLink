@@ -12,6 +12,7 @@ use crate::discovery::{CandidateEndpoint, EndpointSource};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkWarning {
     DerpRelayActive { region: Option<String> },
+    RelayTunnelActive,
     ReducedPathMtu { probed_payload: u16 },
 }
 
@@ -66,6 +67,11 @@ pub fn resolve_link_profile(
                 )
             }
         }
+        EndpointSource::RelayP2p => (LinkProfile::relay_p2p(), None),
+        EndpointSource::RelayTunnel => (
+            LinkProfile::relay_tunnel(endpoint.tailscale_derp_region.clone()),
+            Some(LinkWarning::RelayTunnelActive),
+        ),
         EndpointSource::StaticManual => {
             if is_tailscale_cgnat_ip(endpoint.udp_addr.ip()) {
                 if let Some(region) = &endpoint.tailscale_derp_region {
@@ -109,7 +115,9 @@ pub fn select_best_path(mut results: Vec<PathProbeResult>) -> Option<SelectedPat
         let tier: u8 = match r.resolved_profile.kind {
             prismlink_protocol::LinkProfileKind::LanDirect => 0,
             prismlink_protocol::LinkProfileKind::TailscaleP2p => 1,
-            prismlink_protocol::LinkProfileKind::TailscaleDerp => 2,
+            prismlink_protocol::LinkProfileKind::RelayP2p => 2,
+            prismlink_protocol::LinkProfileKind::TailscaleDerp
+            | prismlink_protocol::LinkProfileKind::RelayTunnel => 3,
         };
         (tier, r.rtt_avg, r.rtt_min)
     });
@@ -163,11 +171,22 @@ async fn probe_single_endpoint(
     nonce_base: u64,
     timeout: Duration,
 ) -> Result<PathProbeResult, NetError> {
-    let bind_addr: SocketAddr = match endpoint.udp_addr {
-        SocketAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
-        SocketAddr::V6(_) => "[::]:0".parse().unwrap(),
+    if crate::discovery::is_unscoped_ipv6_link_local(endpoint.udp_addr)
+        || crate::discovery::is_unscoped_ipv6_link_local(endpoint.tcp_addr)
+    {
+        return Err(NetError::NoReachableEndpoint);
+    }
+    let (domain, bind_addr, is_v4): (socket2::Domain, SocketAddr, bool) = match endpoint.udp_addr {
+        SocketAddr::V4(_) => (socket2::Domain::IPV4, "0.0.0.0:0".parse().unwrap(), true),
+        SocketAddr::V6(_) => (socket2::Domain::IPV6, "[::]:0".parse().unwrap(), false),
     };
-    let sock = UdpSocket::bind(bind_addr).await?;
+    let raw_sock =
+        socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    raw_sock.set_nonblocking(true)?;
+    crate::socket::set_udp_dont_fragment(&raw_sock, is_v4);
+    raw_sock.bind(&bind_addr.into())?;
+    let std_sock: std::net::UdpSocket = raw_sock.into();
+    let sock = UdpSocket::from_std(std_sock)?;
     sock.connect(endpoint.udp_addr).await?;
 
     // Stepped Path MTU probe targets matching the 3 locked LinkProfile ceilings.
@@ -274,7 +293,7 @@ pub async fn handle_probe_datagram(
 }
 
 pub fn is_tailscale_cgnat_ip(ip: IpAddr) -> bool {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => {
             let [a, b, _, _] = v4.octets();
             a == 100 && (64..=127).contains(&b)
@@ -287,7 +306,7 @@ pub fn is_tailscale_cgnat_ip(ip: IpAddr) -> bool {
 }
 
 pub fn is_rfc1918_lan_ip(ip: IpAddr) -> bool {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
         IpAddr::V6(v6) => v6.is_loopback() || ((v6.segments()[0] & 0xfe00) == 0xfc00),
     }

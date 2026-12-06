@@ -14,6 +14,8 @@ pub trait WebRtcGatewayHook: Send + Sync {
     fn take_idr_request(&self) -> bool {
         false
     }
+    fn broadcast_chat_json(&self, _json: &str) {}
+    fn broadcast_annotation_json(&self, _json: &str) {}
 }
 
 #[derive(Debug, Default)]

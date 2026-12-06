@@ -13,10 +13,10 @@ KWin 对受限 Wayland 协议与 EIS D-Bus 接口实施**二进制路径与系�
    cargo build --release --bin prismlink-host
    sudo install -Dm755 target/release/prismlink-host /usr/bin/prismlink-host
    ```
-2. 将随仓模板 [org.prismlink.Host.desktop](../packaging/linux/org.prismlink.Host.desktop) 安装到系统级目录 `/usr/share/applications/`（**注意：用户目录 `~/.local/share/applications/` 会被 KWin 安全策略忽略**）：
+2. 将随仓模板 [com.crackrammer.prismlink.desktop](../packaging/linux/com.crackrammer.prismlink.desktop) 安装到系统级目录 `/usr/share/applications/`（**注意：用户目录 `~/.local/share/applications/` 会被 KWin 安全策略忽略**）：
    ```bash
-   sudo install -Dm644 packaging/linux/org.prismlink.Host.desktop \
-     /usr/share/applications/org.prismlink.Host.desktop
+   sudo install -Dm644 packaging/linux/com.crackrammer.prismlink.desktop \
+     /usr/share/applications/com.crackrammer.prismlink.desktop
    ```
 3. **关键要求——`Exec=` 路径精确匹配**：
    - `.desktop` 中的 `Exec=` 必须指向当前实际运行的 `prismlink-host` 可执行文件真实路径（若开发期从 `target/release/prismlink-host` 直接启动，需同步修改 `Exec=` 为对应绝对路径）。

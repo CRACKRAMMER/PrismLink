@@ -1,15 +1,118 @@
+use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use prismlink_host_core::{
     CaptureEvent, CaptureSource, HostError, PipelineStep, VideoPipeline, VideoPipelineFactory,
 };
-use prismlink_media_common::{DisplayInfo, EncoderCapability, StreamVideoConfig, VideoCodec};
-use tracing::warn;
+use prismlink_media_common::{
+    DisplayInfo, EncodedPacket, EncoderCapability, StreamVideoConfig, VideoCodec,
+};
+use tracing::{info, warn};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorOutputView,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Media::MediaFoundation::{
+    ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator,
+    IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput, METransformNeedInput,
+    MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+    MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
+    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET,
+    MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Variant::VARIANT;
+use windows::core::{GUID, Interface};
 
-use crate::capture_dxgi::DxgiCaptureSource;
+use crate::capture_dxgi::{DxgiCaptureSource, enumerate_all_dxgi_displays};
+
+// Standard Windows CodecAPI GUIDs (ICodecAPI low-latency encoder controls)
+const CODECAPI_AV_LOW_LATENCY_MODE: GUID = GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
+const CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE: GUID =
+    GUID::from_u128(0xf7222374_2144_4815_b550_a37f8e12ee52);
+const CODECAPI_AV_ENC_MPV_GOP_SIZE: GUID = GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
+const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: GUID =
+    GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d260345);
+const MFSAMPLE_EXTENSION_CLEAN_POINT: GUID =
+    GUID::from_u128(0x9cdf01d8_a0f0_43ba_b077_eaa06cbd728a);
+
+static MF_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn ensure_mf_started() -> Result<(), HostError> {
+    if !MF_STARTED.load(Ordering::Acquire) {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
+                .map_err(|e| HostError::Encoder(format!("MFStartup failed: {e}")))?;
+        }
+        MF_STARTED.store(true, Ordering::Release);
+    }
+    Ok(())
+}
+
+fn codec_to_mf_guid(codec: VideoCodec) -> GUID {
+    match codec {
+        VideoCodec::H264 => MFVideoFormat_H264,
+        VideoCodec::Hevc => MFVideoFormat_HEVC,
+        VideoCodec::Av1 => MFVideoFormat_AV1,
+    }
+}
+
+fn probe_mf_encoder_installed(codec: VideoCodec, hardware_only: bool) -> bool {
+    if ensure_mf_started().is_err() {
+        return false;
+    }
+    let out_info = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: codec_to_mf_guid(codec),
+    };
+    let flags = if hardware_only {
+        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER
+    } else {
+        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER
+    };
+    unsafe {
+        let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        let ok = MFTEnumEx(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            flags,
+            None,
+            Some(&out_info),
+            &mut activates,
+            &mut count,
+        )
+        .is_ok();
+        if !activates.is_null() {
+            let slice = std::slice::from_raw_parts_mut(activates, count as usize);
+            for item in slice {
+                drop(item.take());
+            }
+            CoTaskMemFree(Some(activates.cast()));
+        }
+        ok && count > 0
+    }
+}
 
 /// Windows zero-copy video pipeline factory (DXGI Desktop Duplication -> D3D11 VideoProcessor
-/// BGRA->NV12 -> Hardware MFT / NVENC/AMF/QSV sharing the exact `ID3D11Device`).
+/// BGRA->NV12 -> Hardware Media Foundation MFT sharing the exact `ID3D11Device`).
 pub struct WindowsVideoPipelineFactory;
 
 impl VideoPipelineFactory for WindowsVideoPipelineFactory {
@@ -17,9 +120,25 @@ impl VideoPipelineFactory for WindowsVideoPipelineFactory {
         &self,
         initial: StreamVideoConfig,
     ) -> Result<Box<dyn VideoPipeline>, HostError> {
-        let capture = DxgiCaptureSource::new(initial.display_id)?;
+        self.create_pipeline_for_display(initial.display_id, initial)
+    }
+
+    fn create_pipeline_for_display(
+        &self,
+        display_id: u32,
+        mut initial: StreamVideoConfig,
+    ) -> Result<Box<dyn VideoPipeline>, HostError> {
+        ensure_mf_started()?;
+        initial.display_id = display_id;
+        let capture = DxgiCaptureSource::new(display_id)?;
+        let encoder = D3d11MfEncoder::new(
+            capture.d3d11_device().clone(),
+            capture.d3d11_context().clone(),
+            &initial,
+        )?;
         Ok(Box::new(WindowsZeroCopyPipeline {
             capture,
+            encoder,
             config: initial,
             frame_id: 0,
             epoch: Instant::now(),
@@ -27,51 +146,683 @@ impl VideoPipelineFactory for WindowsVideoPipelineFactory {
     }
 
     fn probe_displays(&self) -> Result<Vec<DisplayInfo>, HostError> {
-        let cap = DxgiCaptureSource::new(0)?;
-        cap.list_displays()
+        Ok(enumerate_all_dxgi_displays()?
+            .into_iter()
+            .map(|d| d.info)
+            .collect())
     }
 
     fn probe_encoder_capabilities(&self) -> Vec<EncoderCapability> {
-        vec![
-            EncoderCapability {
-                codec: VideoCodec::Hevc,
-                max_width: 3840,
-                max_height: 2160,
-                max_fps: 240,
-                supports_yuv444: false,
-                supports_sw_yuv444: true,
-                supports_hdr10: true,
-                hardware_accelerated: true,
-                backend_label: "windows-d3d11-hw-mft".into(),
-            },
-            EncoderCapability {
-                codec: VideoCodec::Av1,
-                max_width: 3840,
-                max_height: 2160,
-                max_fps: 120,
+        let mut caps = Vec::new();
+        for codec in [VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::H264] {
+            let hw = probe_mf_encoder_installed(codec, true);
+            let sw = !hw && probe_mf_encoder_installed(codec, false);
+            if hw || sw {
+                caps.push(EncoderCapability {
+                    codec,
+                    max_width: 3840,
+                    max_height: 2160,
+                    max_fps: if codec == VideoCodec::Av1 { 120 } else { 240 },
+                    supports_yuv444: false,
+                    supports_sw_yuv444: false,
+                    // D3D11 VideoProcessor outputs 8-bit NV12; report HDR10 honestly until P010 is wired.
+                    supports_hdr10: false,
+                    hardware_accelerated: hw,
+                    backend_label: if hw {
+                        "windows-d3d11-hw-mft".into()
+                    } else {
+                        "windows-mf-sw-mft".into()
+                    },
+                });
+            }
+        }
+        if caps.is_empty() {
+            caps.push(EncoderCapability {
+                codec: VideoCodec::H264,
+                max_width: 1920,
+                max_height: 1080,
+                max_fps: 60,
                 supports_yuv444: false,
                 supports_sw_yuv444: false,
-                supports_hdr10: true,
-                hardware_accelerated: true,
-                backend_label: "windows-d3d11-hw-mft".into(),
-            },
-            EncoderCapability {
-                codec: VideoCodec::H264,
-                max_width: 3840,
-                max_height: 2160,
-                max_fps: 240,
-                supports_yuv444: false,
-                supports_sw_yuv444: true,
                 supports_hdr10: false,
-                hardware_accelerated: true,
-                backend_label: "windows-d3d11-hw-mft".into(),
-            },
-        ]
+                hardware_accelerated: false,
+                backend_label: "windows-mf-h264".into(),
+            });
+        }
+        caps
+    }
+}
+
+struct VPStreamGuard(D3D11_VIDEO_PROCESSOR_STREAM);
+
+impl Drop for VPStreamGuard {
+    fn drop(&mut self) {
+        unsafe {
+            ManuallyDrop::drop(&mut self.0.pInputSurface);
+        }
+    }
+}
+
+struct MftOutBufGuard([MFT_OUTPUT_DATA_BUFFER; 1]);
+
+impl Drop for MftOutBufGuard {
+    fn drop(&mut self) {
+        unsafe {
+            ManuallyDrop::drop(&mut self.0[0].pSample);
+            ManuallyDrop::drop(&mut self.0[0].pEvents);
+        }
+    }
+}
+
+struct D3d11MfEncoder {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    video_device: ID3D11VideoDevice,
+    video_context: ID3D11VideoContext,
+    vp_enum: ID3D11VideoProcessorEnumerator,
+    vp: ID3D11VideoProcessor,
+    /// Double-buffered NV12 GPU surfaces prevent async MFT input races on back-to-back frames.
+    nv12_tex: [ID3D11Texture2D; 2],
+    nv12_out_view: [ID3D11VideoProcessorOutputView; 2],
+    nv12_slot: usize,
+    _dxgi_mgr: IMFDXGIDeviceManager,
+    mft: IMFTransform,
+    event_gen: Option<IMFMediaEventGenerator>,
+    async_need_input: u32,
+    async_have_output: u32,
+    codec_api: Option<ICodecAPI>,
+    codec: VideoCodec,
+    src_width: u32,
+    src_height: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    is_hardware: bool,
+    mft_provides_samples: bool,
+    output_buf_size: u32,
+}
+
+impl D3d11MfEncoder {
+    fn new(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        cfg: &StreamVideoConfig,
+    ) -> Result<Self, HostError> {
+        ensure_mf_started()?;
+        let width = cfg.width.clamp(128, 7680) & !1;
+        let height = cfg.height.clamp(128, 4320) & !1;
+        let fps = cfg.fps.clamp(15, 240);
+
+        unsafe {
+            // 1. D3D11 VideoProcessor for GPU-resident BGRA -> NV12 conversion
+            let video_device: ID3D11VideoDevice = device.cast().map_err(|e| {
+                HostError::Encoder(format!("ID3D11Device -> ID3D11VideoDevice cast: {e}"))
+            })?;
+            let video_context: ID3D11VideoContext = context.cast().map_err(|e| {
+                HostError::Encoder(format!("ID3D11DeviceContext -> ID3D11VideoContext: {e}"))
+            })?;
+            let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputWidth: width,
+                InputHeight: height,
+                OutputWidth: width,
+                OutputHeight: height,
+                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                ..Default::default()
+            };
+            let vp_enum = video_device
+                .CreateVideoProcessorEnumerator(&content_desc)
+                .map_err(|e| {
+                    HostError::Encoder(format!("CreateVideoProcessorEnumerator failed: {e}"))
+                })?;
+            let vp = video_device
+                .CreateVideoProcessor(&vp_enum, 0)
+                .map_err(|e| HostError::Encoder(format!("CreateVideoProcessor failed: {e}")))?;
+
+            let nv12_desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+            };
+            let mut create_nv12_pair =
+                || -> Result<(ID3D11Texture2D, ID3D11VideoProcessorOutputView), HostError> {
+                    let mut nv12_opt = None;
+                    device
+                        .CreateTexture2D(&nv12_desc, None, Some(&mut nv12_opt))
+                        .map_err(|e| {
+                            HostError::Encoder(format!("CreateTexture2D(NV12) failed: {e}"))
+                        })?;
+                    let tex = nv12_opt
+                        .ok_or_else(|| HostError::Encoder("null NV12 GPU texture".into()))?;
+                    let mut out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0::default(),
+                    };
+                    out_view_desc.Anonymous.Texture2D.MipSlice = 0;
+                    let mut out_view_opt = None;
+                    video_device
+                        .CreateVideoProcessorOutputView(
+                            &tex,
+                            &vp_enum,
+                            &out_view_desc,
+                            Some(&mut out_view_opt),
+                        )
+                        .map_err(|e| {
+                            HostError::Encoder(format!(
+                                "CreateVideoProcessorOutputView failed: {e}"
+                            ))
+                        })?;
+                    let view = out_view_opt.ok_or_else(|| {
+                        HostError::Encoder("null NV12 VideoProcessorOutputView".into())
+                    })?;
+                    Ok((tex, view))
+                };
+            let (nv12_tex0, nv12_view0) = create_nv12_pair()?;
+            let (nv12_tex1, nv12_view1) = create_nv12_pair()?;
+            let nv12_tex = [nv12_tex0, nv12_tex1];
+            let nv12_out_view = [nv12_view0, nv12_view1];
+
+            // 2. Bind DXGI Device Manager to the exact capture ID3D11Device
+            let mut reset_token: u32 = 0;
+            let mut mgr_opt: Option<IMFDXGIDeviceManager> = None;
+            MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr_opt).map_err(|e| {
+                HostError::Encoder(format!("MFCreateDXGIDeviceManager failed: {e}"))
+            })?;
+            let dxgi_mgr =
+                mgr_opt.ok_or_else(|| HostError::Encoder("null IMFDXGIDeviceManager".into()))?;
+            dxgi_mgr
+                .ResetDevice(&device, reset_token)
+                .map_err(|e| HostError::Encoder(format!("ResetDevice failed: {e}")))?;
+
+            // 3. Instantiate hardware MFT (NVENC/AMF/QSV) or fallback sync MFT and unlock async HW MFTs
+            let (mft, is_hardware) = Self::activate_encoder_mft(cfg.codec)?;
+            let mut event_gen: Option<IMFMediaEventGenerator> = None;
+            if let Ok(attrs) = mft.GetAttributes()
+                && attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0
+            {
+                let _ = attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
+                event_gen = mft.cast().ok();
+            }
+            let _ = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dxgi_mgr.as_raw() as usize);
+
+            // Configure low-latency ICodecAPI properties
+            let codec_api: Option<ICodecAPI> = mft.cast().ok();
+            if let Some(ref api) = codec_api {
+                let v_true = VARIANT::from(true);
+                let _ = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &v_true);
+                let v_br = VARIANT::from(cfg.target_bitrate_kbps.saturating_mul(1000));
+                let _ = api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, &v_br);
+                let v_gop = VARIANT::from(fps.saturating_mul(5));
+                let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &v_gop);
+            }
+
+            // Configure output media type (H.264 / HEVC / AV1)
+            let out_type: IMFMediaType = MFCreateMediaType()
+                .map_err(|e| HostError::Encoder(format!("MFCreateMediaType(out) failed: {e}")))?;
+            out_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(|e| HostError::Encoder(e.to_string()))?;
+            out_type
+                .SetGUID(&MF_MT_SUBTYPE, &codec_to_mf_guid(cfg.codec))
+                .map_err(|e| HostError::Encoder(e.to_string()))?;
+            out_type
+                .SetUINT32(
+                    &MF_MT_AVG_BITRATE,
+                    cfg.target_bitrate_kbps.saturating_mul(1000),
+                )
+                .map_err(|e| HostError::Encoder(e.to_string()))?;
+            out_type
+                .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                .map_err(|e| HostError::Encoder(e.to_string()))?;
+            out_type
+                .SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | (height as u64))
+                .map_err(|e| HostError::Encoder(e.to_string()))?;
+            out_type
+                .SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1u64)
+                .map_err(|e| HostError::Encoder(e.to_string()))?;
+            mft.SetOutputType(0, &out_type, 0)
+                .map_err(|e| HostError::Encoder(format!("MFT SetOutputType failed: {e}")))?;
+
+            // Configure input media type (NV12)
+            let in_type: IMFMediaType = MFCreateMediaType()
+                .map_err(|e| HostError::Encoder(format!("MFCreateMediaType(in) failed: {e}")))?;
+            in_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(|e| HostError::Encoder(e.to_string()))?;
+            in_type
+                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+                .map_err(|e| HostError::Encoder(e.to_string()))?;
+            in_type
+                .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                .map_err(|e| HostError::Encoder(e.to_string()))?;
+            in_type
+                .SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | (height as u64))
+                .map_err(|e| HostError::Encoder(e.to_string()))?;
+            in_type
+                .SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1u64)
+                .map_err(|e| HostError::Encoder(e.to_string()))?;
+            mft.SetInputType(0, &in_type, 0)
+                .map_err(|e| HostError::Encoder(format!("MFT SetInputType failed: {e}")))?;
+
+            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+
+            let out_info = mft.GetOutputStreamInfo(0).unwrap_or_default();
+            let provides_mask = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+                | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+            let mft_provides_samples = (out_info.dwFlags & provides_mask) != 0;
+            let output_buf_size = out_info.cbSize.max(512 * 1024);
+
+            info!(
+                codec = ?cfg.codec,
+                width,
+                height,
+                fps,
+                is_hardware,
+                async_mft = event_gen.is_some(),
+                mft_provides_samples,
+                "Windows D3D11 VideoProcessor -> Media Foundation encoder initialized"
+            );
+
+            Ok(Self {
+                device,
+                context,
+                video_device,
+                video_context,
+                vp_enum,
+                vp,
+                nv12_tex,
+                nv12_out_view,
+                nv12_slot: 0,
+                _dxgi_mgr: dxgi_mgr,
+                mft,
+                event_gen,
+                async_need_input: 0,
+                async_have_output: 0,
+                codec_api,
+                codec: cfg.codec,
+                src_width: width,
+                src_height: height,
+                width,
+                height,
+                fps,
+                is_hardware,
+                mft_provides_samples,
+                output_buf_size,
+            })
+        }
+    }
+
+    unsafe fn activate_encoder_mft(codec: VideoCodec) -> Result<(IMFTransform, bool), HostError> {
+        let out_info = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: codec_to_mf_guid(codec),
+        };
+        for (flags, is_hw) in [
+            (
+                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                true,
+            ),
+            (MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, false),
+        ] {
+            let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
+            let mut count: u32 = 0;
+            let enum_res = unsafe {
+                MFTEnumEx(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    flags,
+                    None,
+                    Some(&out_info),
+                    &mut activates,
+                    &mut count,
+                )
+            };
+            if enum_res.is_ok() && !activates.is_null() && count > 0 {
+                let slice = unsafe { std::slice::from_raw_parts_mut(activates, count as usize) };
+                let mut chosen: Option<IMFTransform> = None;
+                for act_opt in slice.iter_mut() {
+                    if chosen.is_none()
+                        && let Some(act) = act_opt.as_ref()
+                        && let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() }
+                    {
+                        chosen = Some(mft);
+                    }
+                    drop(act_opt.take());
+                }
+                unsafe { CoTaskMemFree(Some(activates.cast())) };
+                if let Some(mft) = chosen {
+                    return Ok((mft, is_hw));
+                }
+            } else if !activates.is_null() {
+                unsafe { CoTaskMemFree(Some(activates.cast())) };
+            }
+        }
+        Err(HostError::Encoder(format!(
+            "no Media Foundation encoder MFT available for {codec:?}"
+        )))
+    }
+
+    fn ensure_vp_input_size(&mut self, src_w: u32, src_h: u32) -> Result<(), HostError> {
+        let sw = src_w.max(2);
+        let sh = src_h.max(2);
+        if sw == self.src_width && sh == self.src_height {
+            return Ok(());
+        }
+        unsafe {
+            let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputWidth: sw,
+                InputHeight: sh,
+                OutputWidth: self.width,
+                OutputHeight: self.height,
+                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                ..Default::default()
+            };
+            let vp_enum = self
+                .video_device
+                .CreateVideoProcessorEnumerator(&content_desc)
+                .map_err(|e| {
+                    HostError::Encoder(format!("CreateVideoProcessorEnumerator resize: {e}"))
+                })?;
+            let vp = self
+                .video_device
+                .CreateVideoProcessor(&vp_enum, 0)
+                .map_err(|e| HostError::Encoder(format!("CreateVideoProcessor resize: {e}")))?;
+            let mut out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0::default(),
+            };
+            out_view_desc.Anonymous.Texture2D.MipSlice = 0;
+            let mut make_view =
+                |tex: &ID3D11Texture2D| -> Result<ID3D11VideoProcessorOutputView, HostError> {
+                    let mut out_view_opt = None;
+                    self.video_device
+                        .CreateVideoProcessorOutputView(
+                            tex,
+                            &vp_enum,
+                            &out_view_desc,
+                            Some(&mut out_view_opt),
+                        )
+                        .map_err(|e| {
+                            HostError::Encoder(format!(
+                                "CreateVideoProcessorOutputView resize: {e}"
+                            ))
+                        })?;
+                    out_view_opt.ok_or_else(|| {
+                        HostError::Encoder("null resized NV12 VideoProcessorOutputView".into())
+                    })
+                };
+            let v0 = make_view(&self.nv12_tex[0])?;
+            let v1 = make_view(&self.nv12_tex[1])?;
+            self.vp_enum = vp_enum;
+            self.vp = vp;
+            self.nv12_out_view = [v0, v1];
+            self.src_width = sw;
+            self.src_height = sh;
+        }
+        Ok(())
+    }
+
+    fn pump_async_events(&mut self) {
+        let Some(ref eg) = self.event_gen else {
+            return;
+        };
+        unsafe {
+            loop {
+                match eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                    Ok(ev) => match ev.GetType().unwrap_or(0) as i32 {
+                        t if t == METransformNeedInput.0 => {
+                            self.async_need_input = self.async_need_input.saturating_add(1);
+                        }
+                        t if t == METransformHaveOutput.0 => {
+                            self.async_have_output = self.async_have_output.saturating_add(1);
+                        }
+                        _ => {}
+                    },
+                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    fn renegotiate_output_type(&mut self) {
+        unsafe {
+            if let Ok(mt) = self.mft.GetOutputAvailableType(0, 0)
+                && self.mft.SetOutputType(0, &mt, 0).is_ok()
+                && let Ok(out_info) = self.mft.GetOutputStreamInfo(0)
+            {
+                let provides_mask = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+                    | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+                    as u32;
+                self.mft_provides_samples = (out_info.dwFlags & provides_mask) != 0;
+                self.output_buf_size = out_info.cbSize.max(512 * 1024);
+            }
+        }
+    }
+
+    fn update_bitrate(&mut self, bitrate_kbps: u32) {
+        if let Some(ref api) = self.codec_api {
+            let v_br = VARIANT::from(bitrate_kbps.clamp(500, 200_000).saturating_mul(1000));
+            unsafe {
+                let _ = api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, &v_br);
+            }
+        }
+    }
+
+    fn encode_texture(
+        &mut self,
+        bgra_tex: &ID3D11Texture2D,
+        frame_id: u32,
+        capture_ts_us: u64,
+        force_idr: bool,
+    ) -> Result<Option<EncodedPacket>, HostError> {
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { bgra_tex.GetDesc(&mut src_desc) };
+        self.ensure_vp_input_size(src_desc.Width, src_desc.Height)?;
+
+        unsafe {
+            let t_conv = Instant::now();
+            // 1. GPU-resident BGRA -> NV12 VideoProcessorBlt (zero CPU readback!)
+            let mut in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0::default(),
+            };
+            in_view_desc.Anonymous.Texture2D.MipSlice = 0;
+            in_view_desc.Anonymous.Texture2D.ArraySlice = 0;
+            let mut in_view_opt = None;
+            self.video_device
+                .CreateVideoProcessorInputView(
+                    bgra_tex,
+                    &self.vp_enum,
+                    &in_view_desc,
+                    Some(&mut in_view_opt),
+                )
+                .map_err(|e| {
+                    HostError::Encoder(format!("CreateVideoProcessorInputView failed: {e}"))
+                })?;
+            let in_view = in_view_opt
+                .ok_or_else(|| HostError::Encoder("null VideoProcessorInputView".into()))?;
+            let mut stream_guard = VPStreamGuard(D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                pInputSurface: ManuallyDrop::new(Some(in_view)),
+                ..Default::default()
+            });
+            let slot = self.nv12_slot;
+            self.nv12_slot = (slot + 1) & 1;
+            let blt_res = self.video_context.VideoProcessorBlt(
+                &self.vp,
+                &self.nv12_out_view[slot],
+                0,
+                std::slice::from_ref(&stream_guard.0),
+            );
+            drop(stream_guard);
+            let convert_us = t_conv.elapsed().as_micros() as u32;
+            blt_res.map_err(|e| HostError::Encoder(format!("VideoProcessorBlt failed: {e}")))?;
+
+            let t_enc = Instant::now();
+            if self.event_gen.is_some() {
+                self.pump_async_events();
+                if self.async_need_input == 0 && self.async_have_output == 0 {
+                    for _ in 0..8 {
+                        std::thread::sleep(Duration::from_micros(400));
+                        self.pump_async_events();
+                        if self.async_need_input > 0 || self.async_have_output > 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if self.event_gen.is_none() || self.async_need_input > 0 {
+                if force_idr && let Some(ref api) = self.codec_api {
+                    let v_one = VARIANT::from(1u32);
+                    let _ = api.SetValue(&CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME, &v_one);
+                }
+
+                let in_sample: IMFSample = MFCreateSample()
+                    .map_err(|e| HostError::Encoder(format!("MFCreateSample failed: {e}")))?;
+                let dxgi_buf: IMFMediaBuffer = MFCreateDXGISurfaceBuffer(
+                    &ID3D11Texture2D::IID,
+                    &self.nv12_tex[slot],
+                    0,
+                    false,
+                )
+                .map_err(|e| {
+                    HostError::Encoder(format!("MFCreateDXGISurfaceBuffer failed: {e}"))
+                })?;
+                in_sample
+                    .AddBuffer(&dxgi_buf)
+                    .map_err(|e| HostError::Encoder(format!("AddBuffer failed: {e}")))?;
+                let _ = in_sample.SetSampleTime((capture_ts_us * 10) as i64);
+                let _ = in_sample.SetSampleDuration((10_000_000 / self.fps.max(1)) as i64);
+
+                self.mft
+                    .ProcessInput(0, &in_sample, 0)
+                    .map_err(|e| HostError::Encoder(format!("MFT ProcessInput failed: {e}")))?;
+                if self.async_need_input > 0 {
+                    self.async_need_input -= 1;
+                }
+            }
+
+            if self.event_gen.is_some() {
+                self.pump_async_events();
+                if self.async_have_output == 0 {
+                    for _ in 0..8 {
+                        std::thread::sleep(Duration::from_micros(300));
+                        self.pump_async_events();
+                        if self.async_have_output > 0 {
+                            break;
+                        }
+                    }
+                }
+                if self.async_have_output == 0 {
+                    return Ok(None);
+                }
+                self.async_have_output -= 1;
+            }
+
+            let provided_sample: Option<IMFSample> = if self.mft_provides_samples {
+                None
+            } else {
+                let s: IMFSample = MFCreateSample()
+                    .map_err(|e| HostError::Encoder(format!("MFCreateSample(out) failed: {e}")))?;
+                let b: IMFMediaBuffer = MFCreateMemoryBuffer(self.output_buf_size)
+                    .map_err(|e| HostError::Encoder(format!("MFCreateMemoryBuffer failed: {e}")))?;
+                s.AddBuffer(&b)
+                    .map_err(|e| HostError::Encoder(format!("AddBuffer(out) failed: {e}")))?;
+                Some(s)
+            };
+
+            let mut out_guard = MftOutBufGuard([MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: ManuallyDrop::new(provided_sample),
+                dwStatus: 0,
+                pEvents: ManuallyDrop::new(None),
+            }]);
+            let mut status: u32 = 0;
+            match self.mft.ProcessOutput(0, &mut out_guard.0, &mut status) {
+                Ok(()) => {}
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                    return Ok(None);
+                }
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    warn!("Windows MFT signaled stream change; renegotiating output type");
+                    drop(out_guard);
+                    self.renegotiate_output_type();
+                    return Ok(None);
+                }
+                Err(e) => {
+                    return Err(HostError::Encoder(format!("MFT ProcessOutput failed: {e}")));
+                }
+            }
+
+            let encode_us = t_enc.elapsed().as_micros() as u32;
+            let Some(sample_ref) = out_guard.0[0].pSample.as_ref() else {
+                return Ok(None);
+            };
+            let is_idr = sample_ref
+                .GetUINT32(&MFSAMPLE_EXTENSION_CLEAN_POINT)
+                .unwrap_or(0)
+                != 0
+                || force_idr;
+            let merged_buf = sample_ref
+                .ConvertToContiguousBuffer()
+                .map_err(|e| HostError::Encoder(format!("ConvertToContiguousBuffer: {e}")))?;
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut cur_len: u32 = 0;
+            merged_buf
+                .Lock(&mut ptr, None, Some(&mut cur_len))
+                .map_err(|e| HostError::Encoder(format!("IMFMediaBuffer::Lock failed: {e}")))?;
+            let payload = if !ptr.is_null() && cur_len > 0 {
+                Bytes::copy_from_slice(std::slice::from_raw_parts(ptr, cur_len as usize))
+            } else {
+                Bytes::new()
+            };
+            let _ = merged_buf.Unlock();
+
+            if payload.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(EncodedPacket {
+                stream_id: 0,
+                frame_id,
+                capture_ts_us,
+                capture_duration_us: 0,
+                convert_duration_us: convert_us,
+                encode_duration_us: encode_us,
+                is_software_encoder: !self.is_hardware,
+                codec: self.codec,
+                is_idr,
+                has_codec_config: is_idr,
+                payload,
+            }))
+        }
+    }
+}
+
+impl Drop for D3d11MfEncoder {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        }
     }
 }
 
 struct WindowsZeroCopyPipeline {
     capture: DxgiCaptureSource,
+    encoder: D3d11MfEncoder,
     config: StreamVideoConfig,
     frame_id: u32,
     epoch: Instant,
@@ -79,7 +830,11 @@ struct WindowsZeroCopyPipeline {
 
 impl VideoPipeline for WindowsZeroCopyPipeline {
     fn backend_name(&self) -> &'static str {
-        "windows-dxgi-d3d11-mft"
+        if self.encoder.is_hardware {
+            "windows-dxgi-d3d11-hw-mft"
+        } else {
+            "windows-dxgi-mf-sw-mft"
+        }
     }
 
     fn list_displays(&self) -> Result<Vec<DisplayInfo>, HostError> {
@@ -87,23 +842,36 @@ impl VideoPipeline for WindowsZeroCopyPipeline {
     }
 
     fn reconfigure(&mut self, config: StreamVideoConfig) -> Result<(), HostError> {
+        if config.display_id != self.config.display_id {
+            self.capture = DxgiCaptureSource::new(config.display_id)?;
+        }
+        self.encoder = D3d11MfEncoder::new(
+            self.capture.d3d11_device().clone(),
+            self.capture.d3d11_context().clone(),
+            &config,
+        )?;
         self.config = config;
         Ok(())
     }
 
-    fn step(&mut self, timeout: Duration, _force_idr: bool) -> Result<PipelineStep, HostError> {
+    fn step(&mut self, timeout: Duration, force_idr: bool) -> Result<PipelineStep, HostError> {
+        let t_cap = Instant::now();
         match self.capture.acquire_frame(timeout)? {
-            CaptureEvent::Frame(_gpu_tex) => {
-                // D3D11VideoProcessor BGRA->NV12 + IMFDXGIDeviceManager HW MFT encode completes
-                // on Windows native verification machine (zero CPU readback of `_gpu_tex`).
+            CaptureEvent::Frame(gpu_tex) => {
+                let cap_us = t_cap.elapsed().as_micros() as u32;
                 self.frame_id = self.frame_id.wrapping_add(1).max(1);
-                let _ts = self.epoch.elapsed().as_micros();
-                let _dev = self.capture.d3d11_device();
-                let _ctx = self.capture.d3d11_context();
-                warn!("Windows HW MFT encode submission requires native Windows SDK verification");
-                Err(HostError::Unsupported(
-                    "Windows HW MFT bitstream submit pending native Windows test rig".into(),
-                ))
+                let ts_us = self.epoch.elapsed().as_micros() as u64;
+                let idr = force_idr || self.frame_id == 1;
+                match self
+                    .encoder
+                    .encode_texture(&gpu_tex, self.frame_id, ts_us, idr)?
+                {
+                    Some(mut pkt) => {
+                        pkt.capture_duration_us = cap_us;
+                        Ok(PipelineStep::Encoded(pkt))
+                    }
+                    None => Ok(PipelineStep::Idle),
+                }
             }
             CaptureEvent::Timeout => Ok(PipelineStep::Idle),
             CaptureEvent::ModeChanged(d) => Ok(PipelineStep::TopologyChanged(d)),
@@ -113,6 +881,7 @@ impl VideoPipeline for WindowsZeroCopyPipeline {
 
     fn update_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), HostError> {
         self.config.target_bitrate_kbps = bitrate_kbps;
+        self.encoder.update_bitrate(bitrate_kbps);
         Ok(())
     }
 }

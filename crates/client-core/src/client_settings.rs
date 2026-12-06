@@ -207,6 +207,13 @@ pub struct ClientSessionSettings {
     pub reconnect_interval_secs: u32,
     pub optimize_game_settings: bool,
     pub quit_app_on_disconnect: bool,
+    /// Client opt-in request to auto-unlock the Host lock screen upon connecting
+    /// (requires Host `auto_unlock_on_connect = true` + already-paired trust; safe default: false).
+    pub auto_unlock_on_connect: bool,
+    /// Optional self-hosted `prismlink-relay` server (`host:port`) for off-LAN NAT traversal & roaming.
+    pub relay_server: Option<String>,
+    /// Optional shared HMAC-SHA256 key for private `prismlink-relay` servers.
+    pub relay_key: Option<String>,
 }
 
 impl Default for ClientSessionSettings {
@@ -219,6 +226,9 @@ impl Default for ClientSessionSettings {
             reconnect_interval_secs: 3,
             optimize_game_settings: true,
             quit_app_on_disconnect: false,
+            auto_unlock_on_connect: false,
+            relay_server: None,
+            relay_key: None,
         }
     }
 }
@@ -321,10 +331,19 @@ impl Default for ClientClipboardSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileReceiveMode {
+    #[default]
+    Prompt,
+    AutoSave,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClientFileTransferSettings {
     pub enabled: bool,
+    pub receive_mode: FileReceiveMode,
     pub default_save_dir: String,
     pub max_file_mb: u32,
     /// Smooth pacing rate limit in MB/s (`5..=100`).
@@ -335,6 +354,7 @@ impl Default for ClientFileTransferSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            receive_mode: FileReceiveMode::Prompt,
             default_save_dir: default_downloads_dir().to_string_lossy().into_owned(),
             max_file_mb: 2048,
             rate_limit_mbps: 25,
@@ -560,6 +580,13 @@ pub struct ClientUiSettings {
     pub show_config_warnings: bool,
     pub auto_discover_lan: bool,
     pub auto_detect_blocked: bool,
+    /// Master toggle for allowing this machine to accept incoming remote control connections.
+    /// Defaults to `false` on first install so no host ports open silently; remembered once enabled.
+    pub allow_remote_control: bool,
+    /// When remote control is active, closing the main window hides to the system tray instead of exiting.
+    pub minimize_to_tray_on_close: bool,
+    /// Show this machine in the remote host discovery list (default: `false`; enable only for single-machine debugging).
+    pub show_self_in_host_list: bool,
 }
 
 impl Default for ClientUiSettings {
@@ -575,6 +602,30 @@ impl Default for ClientUiSettings {
             show_config_warnings: true,
             auto_discover_lan: true,
             auto_detect_blocked: true,
+            allow_remote_control: false,
+            minimize_to_tray_on_close: true,
+            show_self_in_host_list: false,
+        }
+    }
+}
+
+/// Client-side notification preferences for chat, file transfer, and unexpected disconnect alerts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientNotificationSettings {
+    pub enabled: bool,
+    pub notify_chat: bool,
+    pub notify_file_transfer: bool,
+    pub notify_disconnect: bool,
+}
+
+impl Default for ClientNotificationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            notify_chat: true,
+            notify_file_transfer: true,
+            notify_disconnect: true,
         }
     }
 }
@@ -626,6 +677,7 @@ pub struct HostOverrideSettings {
     pub hdr10: Option<bool>,
     pub mute_host_speakers: Option<bool>,
     pub view_only: Option<bool>,
+    pub auto_unlock_on_connect: Option<bool>,
     pub mouse_mode: Option<MouseMode>,
     pub hotkey_profile: Option<HotkeyProfile>,
 }
@@ -646,6 +698,7 @@ pub struct ClientSettings {
     pub file_transfer: ClientFileTransferSettings,
     pub input: ClientInputSettings,
     pub hotkeys: ClientHotkeySettings,
+    pub notifications: ClientNotificationSettings,
     pub ui: ClientUiSettings,
     pub host_overrides: BTreeMap<String, HostOverrideSettings>,
 }
@@ -812,6 +865,9 @@ impl ClientSettings {
         let mut out = self.clone();
         out.video.fps = out.video.fps.clamp(15, 360);
         out.ui.hud_opacity_percent = out.ui.hud_opacity_percent.clamp(30, 100);
+        // Auto-unlock is strictly per-device: never inherit a legacy global value when a host_id
+        // is known (and default false when absent unless explicitly overridden per host).
+        out.session.auto_unlock_on_connect = false;
         let Some(hid) = host_id else {
             return out;
         };
@@ -829,6 +885,10 @@ impl ClientSettings {
             } else {
                 out.video.preset = p;
             }
+        }
+        if ov.width.is_some() || ov.height.is_some() {
+            // Explicit per-host resolution override takes precedence over global MatchClient.
+            out.video.resolution_mode = ResolutionMode::Custom;
         }
         if let Some(w) = ov.width {
             out.video.width = w;
@@ -866,6 +926,9 @@ impl ClientSettings {
         if let Some(vo) = ov.view_only {
             out.session.view_only = vo;
         }
+        if let Some(au) = ov.auto_unlock_on_connect {
+            out.session.auto_unlock_on_connect = au;
+        }
         if let Some(mm) = ov.mouse_mode {
             out.input.mouse_mode = mm;
         }
@@ -895,19 +958,52 @@ impl ClientSettings {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| ClientError::Config(format!("create config dir: {e}")))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let serialized = toml::to_string_pretty(self)
             .map_err(|e| ClientError::Config(format!("serialize client settings: {e}")))?;
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, serialized)
-            .map_err(|e| ClientError::Config(format!("write tmp client settings: {e}")))?;
-        std::fs::rename(&tmp, path)
-            .map_err(|e| ClientError::Config(format!("rename client settings: {e}")))?;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("client.toml");
+        let tmp = path.with_file_name(format!(".{base_name}.{}.{nonce:x}.tmp", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let write_res: std::io::Result<()> = (|| {
+            use std::io::Write;
+            let mut file = opts.open(&tmp)?;
+            file.write_all(serialized.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(ClientError::Config(format!(
+                "write tmp client settings: {e}"
+            )));
+        }
         Ok(())
     }
 
     pub fn export_json(&self) -> Result<String, ClientError> {
-        serde_json::to_string_pretty(self)
+        let mut redacted = self.clone();
+        redacted.session.relay_key = None;
+        serde_json::to_string_pretty(&redacted)
             .map_err(|e| ClientError::Config(format!("export client json: {e}")))
     }
 
@@ -1041,6 +1137,34 @@ mod tests {
             RenderBackendPreference::Compatibility
         );
         assert!(eff.session.view_only);
+        assert!(!eff.session.auto_unlock_on_connect);
+
+        // Auto-unlock is strictly per-device: legacy global flag MUST NOT leak to other hosts.
+        cfg.session.auto_unlock_on_connect = true;
+        cfg.host_overrides.insert(
+            "pl-vm-unlock".into(),
+            HostOverrideSettings {
+                auto_unlock_on_connect: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(
+            cfg.resolved_for_host(Some("pl-vm-unlock"))
+                .session
+                .auto_unlock_on_connect
+        );
+        assert!(
+            !cfg.resolved_for_host(Some("pl-vm-01"))
+                .session
+                .auto_unlock_on_connect
+        );
+        assert!(
+            !cfg.resolved_for_host(Some("pl-vm-other"))
+                .session
+                .auto_unlock_on_connect
+        );
+        cfg.session.auto_unlock_on_connect = false;
+        cfg.host_overrides.remove("pl-vm-unlock");
 
         // Atomic TOML roundtrip + JSON export/import roundtrip
         let path = std::env::temp_dir()

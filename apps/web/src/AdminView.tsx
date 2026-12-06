@@ -9,12 +9,14 @@ import {
   type AuditLogEntry,
   type AuthorizedClient,
   type HostAdminAdapter,
+  type PendingApprovalInfo,
   type PinStatusSnapshot,
+  type SessionPermissionsDto,
   type ThemeMode,
   usePrismUi,
 } from "@prismlink/ui";
 
-async function adminFetch<T>(path: string, init?: RequestInit): Promise<T> {
+async function adminFetch<T>(path: string, init?: RequestInit, zh = false): Promise<T> {
   const res = await fetch(path, {
     ...init,
     credentials: "same-origin",
@@ -27,7 +29,9 @@ async function adminFetch<T>(path: string, init?: RequestInit): Promise<T> {
     const text = await res.text().catch(() => "");
     if (res.status === 401) {
       throw new Error(
-        "Admin session expired or unauthenticated (401). Open /admin from the PrismLink Host system tray.",
+        zh
+          ? "管理会话已过期或未认证 (401)，请从 PrismLink Host 系统托盘重新打开 /admin。"
+          : "Admin session expired or unauthenticated (401). Open /admin from the PrismLink Host system tray.",
       );
     }
     try {
@@ -45,17 +49,28 @@ async function adminFetch<T>(path: string, init?: RequestInit): Promise<T> {
 
 const AdminView: React.FC = () => {
   const { locale, setLocale, themeMode, setThemeMode, t } = usePrismUi();
+  const zh = locale === "zh-CN";
 
   const adapter = useMemo<HostAdminAdapter>(
     () => ({
-      getOverview: () => adminFetch<AdminOverviewResponse>("/admin/api/overview"),
-      getPinStatus: () => adminFetch<PinStatusSnapshot>("/admin/api/pin"),
-      issuePin: () => adminFetch<PinStatusSnapshot>("/admin/api/pin", { method: "POST" }),
-      listDevices: () => adminFetch<AuthorizedClient[]>("/admin/api/devices"),
+      getOverview: () => adminFetch<AdminOverviewResponse>("/admin/api/overview", undefined, zh),
+      getPinStatus: () => adminFetch<PinStatusSnapshot>("/admin/api/pin", undefined, zh),
+      issuePin: () => adminFetch<PinStatusSnapshot>("/admin/api/pin", { method: "POST" }, zh),
+      listDevices: () => adminFetch<AuthorizedClient[]>("/admin/api/devices", undefined, zh),
+      updateDevicePolicy: (id, patch) =>
+        adminFetch<AuthorizedClient>(
+          `/admin/api/devices/${encodeURIComponent(id)}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify(patch),
+          },
+          zh,
+        ),
       revokeDevice: async (id) => {
         const res = await adminFetch<{ removed: boolean }>(
           `/admin/api/devices/${encodeURIComponent(id)}`,
           { method: "DELETE" },
+          zh,
         );
         return res.removed;
       },
@@ -63,30 +78,43 @@ const AdminView: React.FC = () => {
         const res = await adminFetch<{ disconnected: boolean }>(
           `/admin/api/sessions/${encodeURIComponent(id)}/disconnect`,
           { method: "POST" },
+          zh,
         );
         return res.disconnected;
       },
-      getHealth: () => adminFetch<AdminHealthItem[]>("/admin/api/health"),
+      getHealth: () => adminFetch<AdminHealthItem[]>("/admin/api/health", undefined, zh),
       updateSettings: (patch: AdminSettingsPatch) =>
-        adminFetch<AdminOverviewResponse>("/admin/api/settings", {
-          method: "PATCH",
-          body: JSON.stringify(patch),
-        }),
-      getAuditLog: () => adminFetch<AuditLogEntry[]>("/admin/api/audit"),
+        adminFetch<AdminOverviewResponse>(
+          "/admin/api/settings",
+          {
+            method: "PATCH",
+            body: JSON.stringify(patch),
+          },
+          zh,
+        ),
+      getAuditLog: () => adminFetch<AuditLogEntry[]>("/admin/api/audit", undefined, zh),
       exportConfig: async () => {
-        const obj = await adminFetch<unknown>("/admin/api/config/export");
+        const obj = await adminFetch<unknown>("/admin/api/config/export", undefined, zh);
         return JSON.stringify(obj, null, 2);
       },
       importConfig: (rawJson: string) =>
-        adminFetch<AdminOverviewResponse>("/admin/api/config/import", {
-          method: "POST",
-          body: rawJson,
-        }),
+        adminFetch<AdminOverviewResponse>(
+          "/admin/api/config/import",
+          {
+            method: "POST",
+            body: rawJson,
+          },
+          zh,
+        ),
       resetConfig: () =>
-        adminFetch<AdminOverviewResponse>("/admin/api/config/reset", {
-          method: "POST",
-          body: "{}",
-        }),
+        adminFetch<AdminOverviewResponse>(
+          "/admin/api/config/reset",
+          {
+            method: "POST",
+            body: "{}",
+          },
+          zh,
+        ),
       sendFileToSession: (path: string, sessionId?: string) =>
         adminFetch<{ transfer_started: boolean; session_id: string; sha256: string }>(
           "/admin/api/files/send",
@@ -94,9 +122,55 @@ const AdminView: React.FC = () => {
             method: "POST",
             body: JSON.stringify({ path, session_id: sessionId ?? null }),
           },
+          zh,
+        ),
+      setUnattendedPassword: (password: string | null) =>
+        adminFetch<{ unattended_password_configured: boolean }>(
+          "/admin/api/password",
+          {
+            method: "POST",
+            body: JSON.stringify({ password: password ?? "" }),
+          },
+          zh,
+        ),
+      listApprovals: () => adminFetch<PendingApprovalInfo[]>("/admin/api/approvals", undefined, zh),
+      decideApproval: (approvalId, decision) =>
+        adminFetch<{ decided: boolean }>(
+          `/admin/api/approvals/${encodeURIComponent(approvalId)}/decide`,
+          {
+            method: "POST",
+            body: JSON.stringify(decision),
+          },
+          zh,
+        ),
+      updateSessionPermissions: async (sessionId, permissions) => {
+        const res = await adminFetch<{ updated: boolean; permissions: SessionPermissionsDto }>(
+          `/admin/api/sessions/${encodeURIComponent(sessionId)}/permissions`,
+          {
+            method: "PATCH",
+            body: JSON.stringify(permissions),
+          },
+          zh,
+        );
+        return res.permissions;
+      },
+      listSessionChat: (sessionId) =>
+        adminFetch<import("@prismlink/ui").ChatLogEntry[]>(
+          `/admin/api/sessions/${encodeURIComponent(sessionId)}/chat`,
+          undefined,
+          zh,
+        ),
+      sendSessionChat: (sessionId, text) =>
+        adminFetch<import("@prismlink/ui").ChatLogEntry>(
+          `/admin/api/sessions/${encodeURIComponent(sessionId)}/chat`,
+          {
+            method: "POST",
+            body: JSON.stringify({ text }),
+          },
+          zh,
         ),
     }),
-    [],
+    [zh],
   );
 
   const cycleTheme = () => {
@@ -108,7 +182,7 @@ const AdminView: React.FC = () => {
   return (
     <div style={{ minBlockSize: "100dvh", background: "var(--bg-canvas)" }}>
       <nav
-        aria-label="Admin top bar"
+        aria-label={zh ? "管理台顶部导航" : "Admin top bar"}
         style={{
           position: "sticky",
           insetBlockStart: 0,
@@ -178,11 +252,11 @@ const AdminView: React.FC = () => {
         </div>
       </nav>
 
-      <main style={{ padding: "24px" }}>
+      <main style={{ padding: "24px", maxInlineSize: "1200px", marginInline: "auto" }}>
         <HostAdminConsole
           adapter={adapter}
           onAdminPortRebound={(_port, bootstrapUrl) => {
-            if (bootstrapUrl) {
+            if (bootstrapUrl && /^http:\/\/127\.0\.0\.1:\d+\/admin(\?.*)?$/.test(bootstrapUrl)) {
               window.setTimeout(() => {
                 window.location.href = bootstrapUrl;
               }, 350);

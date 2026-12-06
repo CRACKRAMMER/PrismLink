@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[lib]
+name = "prismlink_client_desktop"
+path = "src/lib.rs"
+
 [[bin]]
 name = "prismlink-client"
 path = "src/main.rs"
@@ -13,6 +17,7 @@ path = "src/main.rs"
 bytemuck = { version = "1", features = ["derive"] }
 bytes.workspace = true
 clap.workspace = true
+crossbeam-channel.workspace = true
 egui = "0.33"
 egui-wgpu = "0.33"
 png = "0.18"
@@ -20,12 +25,14 @@ prismlink-client-core.workspace = true
 prismlink-media-common.workspace = true
 prismlink-net.workspace = true
 prismlink-protocol.workspace = true
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 wgpu = "27"
+zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = "0.38"

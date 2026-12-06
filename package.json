@@ -4,7 +4,11 @@
   "version": "0.1.0",
   "scripts": {
     "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
     "build:web": "pnpm --filter @prismlink/web build",
     "build:launcher": "pnpm --filter @prismlink/desktop-launcher build"
+  },
+  "devDependencies": {
+    "vitest": "^5.1.2"
   }
 }

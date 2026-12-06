@@ -12,6 +12,8 @@ pub struct TailscaleStatus {
     pub self_user_id: i64,
     pub self_dns_name: String,
     pub self_ips: Vec<IpAddr>,
+    /// True if the local Host node carries Tailscale ACL `Tags` (shared synthetic `tagged-devices` UID).
+    pub self_is_tagged: bool,
     pub peers: Vec<TailscalePeer>,
 }
 
@@ -20,6 +22,7 @@ pub struct TailscaleStatus {
 pub struct TailscalePeer {
     pub host_name: String,
     pub dns_name: String,
+    pub os: String,
     pub user_id: i64,
     pub tailscale_ips: Vec<IpAddr>,
     /// Non-empty when direct WireGuard P2P endpoint is active (e.g., `203.0.113.5:41641`).
@@ -31,6 +34,14 @@ pub struct TailscalePeer {
 }
 
 impl TailscalePeer {
+    /// Returns `false` for mobile/appliance OSes that never run `prismlink-host`.
+    pub fn supports_host_daemon(&self) -> bool {
+        !matches!(
+            self.os.trim().to_ascii_lowercase().as_str(),
+            "android" | "ios" | "tvos" | "ipados"
+        )
+    }
+
     /// Returns `Some(region)` if this peer currently has no direct P2P `CurAddr` and is relayed via DERP.
     pub fn active_derp_region(&self) -> Option<String> {
         if self.cur_addr.as_deref().is_some_and(|s| !s.is_empty()) {
@@ -53,6 +64,8 @@ pub struct TailscaleWhoIs {
     pub display_name: String,
     pub node_name: String,
     pub is_shared_in: bool,
+    /// True if peer carries Tailscale ACL `Tags` or `login_name == "tagged-devices"`.
+    pub is_tagged: bool,
 }
 
 #[derive(Deserialize)]
@@ -71,6 +84,8 @@ struct RawPeer {
     host_name: String,
     #[serde(rename = "DNSName", default)]
     dns_name: String,
+    #[serde(rename = "OS", default)]
+    os: String,
     #[serde(rename = "UserID", default)]
     user_id: i64,
     #[serde(rename = "TailscaleIPs", default)]
@@ -83,6 +98,8 @@ struct RawPeer {
     online: bool,
     #[serde(rename = "Active", default)]
     active: bool,
+    #[serde(rename = "Tags", default)]
+    tags: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +120,8 @@ struct RawWhoIsNode {
     cap_map: Option<HashMap<String, serde_json::Value>>,
     #[serde(rename = "ShareeNode", default)]
     sharee_node: bool,
+    #[serde(rename = "Tags", default)]
+    tags: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -119,7 +138,7 @@ pub fn parse_status_json(json_str: &str) -> Result<TailscaleStatus, NetError> {
     let raw: RawStatus = serde_json::from_str(json_str)
         .map_err(|e| NetError::TailscaleApi(format!("invalid status json: {e}")))?;
 
-    let (self_user_id, self_dns_name, self_ips) = if let Some(s) = raw.self_node {
+    let (self_user_id, self_dns_name, self_ips, self_is_tagged) = if let Some(s) = raw.self_node {
         (
             s.user_id,
             s.dns_name,
@@ -127,9 +146,10 @@ pub fn parse_status_json(json_str: &str) -> Result<TailscaleStatus, NetError> {
                 .into_iter()
                 .filter_map(|ip| ip.parse::<IpAddr>().ok())
                 .collect(),
+            !s.tags.is_empty(),
         )
     } else {
-        (0, String::new(), Vec::new())
+        (0, String::new(), Vec::new(), false)
     };
 
     let peers = raw
@@ -138,6 +158,7 @@ pub fn parse_status_json(json_str: &str) -> Result<TailscaleStatus, NetError> {
         .map(|p| TailscalePeer {
             host_name: p.host_name,
             dns_name: p.dns_name,
+            os: p.os,
             user_id: p.user_id,
             tailscale_ips: p
                 .tailscale_ips
@@ -156,6 +177,7 @@ pub fn parse_status_json(json_str: &str) -> Result<TailscaleStatus, NetError> {
         self_user_id,
         self_dns_name,
         self_ips,
+        self_is_tagged,
         peers,
     })
 }
@@ -167,19 +189,21 @@ pub fn parse_whois_json(json_str: &str) -> Result<TailscaleWhoIs, NetError> {
         .user_profile
         .ok_or_else(|| NetError::TailscaleApi("missing UserProfile in whois response".into()))?;
     let node = raw.node;
-    let (node_name, is_shared_in) = match node {
+    let (node_name, is_shared_in, node_has_tags) = match node {
         Some(n) => {
             let _ = (&n.hostinfo, &n.cap_map);
-            (n.name, n.sharee_node)
+            (n.name, n.sharee_node, !n.tags.is_empty())
         }
-        None => (String::new(), false),
+        None => (String::new(), false, false),
     };
+    let is_tagged = node_has_tags || user.login_name.eq_ignore_ascii_case("tagged-devices");
     Ok(TailscaleWhoIs {
         user_id: user.id,
         login_name: user.login_name,
         display_name: user.display_name,
         node_name,
         is_shared_in,
+        is_tagged,
     })
 }
 
@@ -217,23 +241,43 @@ impl TailscaleLocalApi {
 
     #[cfg(unix)]
     async fn get_localapi(&self, path: &str) -> Result<String, NetError> {
+        use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::UnixStream;
 
-        let mut stream = UnixStream::connect(&self.socket_path).await.map_err(|e| {
-            NetError::TailscaleApi(format!(
-                "cannot connect to tailscaled socket '{}': {e}",
-                self.socket_path
-            ))
-        })?;
+        const LOCALAPI_TIMEOUT: Duration = Duration::from_secs(3);
+        const LOCALAPI_MAX_BYTES: u64 = 256 * 1024;
+
+        let deadline = tokio::time::Instant::now() + LOCALAPI_TIMEOUT;
+        let mut stream = tokio::time::timeout_at(deadline, UnixStream::connect(&self.socket_path))
+            .await
+            .map_err(|_| NetError::TailscaleApi("tailscaled LocalAPI connect timed out".into()))?
+            .map_err(|e| {
+                NetError::TailscaleApi(format!(
+                    "cannot connect to tailscaled socket '{}': {e}",
+                    self.socket_path
+                ))
+            })?;
 
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n"
         );
-        stream.write_all(req.as_bytes()).await?;
+        tokio::time::timeout_at(deadline, stream.write_all(req.as_bytes()))
+            .await
+            .map_err(|_| NetError::TailscaleApi("tailscaled LocalAPI write timed out".into()))??;
 
         let mut resp = Vec::new();
-        stream.read_to_end(&mut resp).await?;
+        tokio::time::timeout_at(
+            deadline,
+            stream.take(LOCALAPI_MAX_BYTES + 1).read_to_end(&mut resp),
+        )
+        .await
+        .map_err(|_| NetError::TailscaleApi("tailscaled LocalAPI read timed out".into()))??;
+        if resp.len() as u64 > LOCALAPI_MAX_BYTES {
+            return Err(NetError::TailscaleApi(
+                "tailscaled LocalAPI response exceeded 256 KiB cap".into(),
+            ));
+        }
         parse_http_response_body(&resp)
     }
 
@@ -299,7 +343,10 @@ fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, NetError> {
         if chunk_len == 0 {
             break;
         }
-        if data.len() < chunk_len + 2 {
+        if chunk_len
+            .checked_add(2)
+            .is_none_or(|need| data.len() < need)
+        {
             return Err(NetError::TailscaleApi(
                 "truncated HTTP chunk payload".into(),
             ));

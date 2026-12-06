@@ -27,7 +27,7 @@ interface MenuItem {
 }
 
 /**
- * PrismRay-inspired searchable single-select dropdown for switching & managing user custom profiles.
+ * Searchable single-select dropdown for switching & managing user custom profiles.
  * - Renders via `createPortal` with viewport-clamped placement (never clipped by headers/overflow).
  * - Supports live search filtering by profile name or specs (`1440`, `4:4:4`, `120`, etc.).
  * - Keeps active profile selected with a "Modified" badge when parameters diverge, offering
@@ -286,7 +286,7 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
               overflow: "hidden",
             }}
           >
-            {/* Search input header (PrismRay style) */}
+            {/* Search input header */}
             <div
               style={{
                 padding: "10px",

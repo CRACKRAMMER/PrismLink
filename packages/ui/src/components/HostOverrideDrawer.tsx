@@ -24,6 +24,10 @@ import type {
 export interface HostConnectionUpdate {
   hostId: string;
   displayName: string;
+  customAlias?: string;
+  tags?: string[];
+  favorite?: boolean;
+  notes?: string;
   address: string;
   tcpPort: number;
   udpPort: number;
@@ -62,6 +66,8 @@ function splitHostPort(primaryTcpAddr?: string | null): { address: string; tcpPo
   return { address: s, tcpPort: 48989 };
 }
 
+type DrawerTab = "overrides" | "connection";
+
 export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
   host,
   value,
@@ -77,7 +83,12 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const backdropDownRef = useRef(false);
 
+  const [drawerTab, setDrawerTab] = useState<DrawerTab>("overrides");
   const [connName, setConnName] = useState("");
+  const [connAlias, setConnAlias] = useState("");
+  const [connTags, setConnTags] = useState("");
+  const [connFavorite, setConnFavorite] = useState(false);
+  const [connNotes, setConnNotes] = useState("");
   const [connAddress, setConnAddress] = useState("");
   const [connTcpPort, setConnTcpPort] = useState("48989");
   const [connUdpPort, setConnUdpPort] = useState("48990");
@@ -90,13 +101,27 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
     if (!host) return;
     const { address, tcpPort } = splitHostPort(host.primaryTcpAddr);
     setConnName(host.displayName);
+    setConnAlias(host.customAlias ?? "");
+    setConnTags((host.tags ?? []).join(", "));
+    setConnFavorite(Boolean(host.favorite));
+    setConnNotes(host.notes ?? "");
     setConnAddress(address);
     setConnTcpPort(String(tcpPort));
     setConnUdpPort(String(host.udpPort || 48990));
     setConnWolMac(host.wolMac ?? "");
     setConnFeedback(null);
     setConfirmRemove(false);
-  }, [host?.hostId, host?.primaryTcpAddr, host?.udpPort, host?.displayName, host?.wolMac]);
+    setDrawerTab("overrides");
+  }, [
+    host?.hostId,
+    host?.primaryTcpAddr,
+    host?.udpPort,
+    host?.displayName,
+    host?.customAlias,
+    host?.favorite,
+    host?.notes,
+    host?.wolMac,
+  ]);
 
   useEffect(() => {
     const dlg = dialogRef.current;
@@ -158,78 +183,116 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
         <>
           <header
             style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
+              display: "grid",
               gap: "12px",
-              padding: "18px 20px",
+              padding: "18px 22px 14px",
               borderBlockEnd: "1px solid var(--border-subtle)",
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: "10px", minInlineSize: 0 }}>
-              <SlidersHorizontal size={16} style={{ color: "var(--accent-primary)", flexShrink: 0 }} aria-hidden="true" />
-              <div style={{ minInlineSize: 0 }}>
-                <h2
-                  id="host-override-title"
-                  style={{
-                    margin: 0,
-                    fontSize: "15.5px",
-                    fontWeight: 650,
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    whiteSpace: "nowrap",
-                  }}
-                >
-                  {zh ? `${host.displayName} · 主机独立覆写` : `${host.displayName} · Per-Host Overrides`}
-                </h2>
-                <div className="font-mono" style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
-                  {host.shortFingerprint} · {host.primaryTcpAddr ?? "LAN"}
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: "10px", minInlineSize: 0 }}>
+                <span className="pl-section-icon">
+                  <SlidersHorizontal size={15} aria-hidden="true" />
+                </span>
+                <div style={{ minInlineSize: 0 }}>
+                  <h2
+                    id="host-override-title"
+                    style={{
+                      margin: 0,
+                      fontSize: "15.5px",
+                      fontWeight: 600,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {host.customAlias?.trim() || host.displayName}
+                  </h2>
+                  <div className="font-mono" style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
+                    {host.shortFingerprint} · {host.primaryTcpAddr ?? "LAN"}
+                  </div>
                 </div>
               </div>
+              <button
+                type="button"
+                className="pl-btn pl-btn-ghost"
+                aria-label={zh ? "关闭" : "Close"}
+                onClick={onClose}
+                style={{ padding: "4px", minInlineSize: "28px", minBlockSize: "28px" }}
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
             </div>
-            <button
-              type="button"
-              className="pl-btn pl-btn-ghost"
-              aria-label={zh ? "关闭" : "Close"}
-              onClick={onClose}
-              style={{ padding: "4px", minInlineSize: "28px", minBlockSize: "28px" }}
-            >
-              <X size={16} aria-hidden="true" />
-            </button>
+
+            {onSaveConnection && (
+              <div className="pl-segmented" role="tablist" aria-label={zh ? "主机配置分页" : "Host configuration tabs"} style={{ inlineSize: "100%" }}>
+                <button
+                  type="button"
+                  role="tab"
+                  className="pl-segmented-btn"
+                  aria-selected={drawerTab === "overrides"}
+                  onClick={() => setDrawerTab("overrides")}
+                  style={{ flex: 1 }}
+                >
+                  <SlidersHorizontal size={13} aria-hidden="true" />
+                  <span>{zh ? "串流参数覆写" : "Stream Overrides"}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  className="pl-segmented-btn"
+                  aria-selected={drawerTab === "connection"}
+                  onClick={() => setDrawerTab("connection")}
+                  style={{ flex: 1 }}
+                >
+                  <Network size={13} aria-hidden="true" />
+                  <span>{zh ? "连接与备注" : "Connection & Info"}</span>
+                </button>
+              </div>
+            )}
           </header>
 
-          <div style={{ flex: 1, overflowY: "auto", padding: "18px 20px", display: "grid", gap: "14px", alignContent: "start" }}>
-            {onSaveConnection && (
-              <section
-                style={{
-                  display: "grid",
-                  gap: "10px",
-                  padding: "14px",
-                  borderRadius: "10px",
-                  border: "1px solid var(--border-subtle)",
-                  background: "var(--bg-sidebar)",
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12.5px", fontWeight: 650 }}>
-                  <Network size={14} style={{ color: "var(--accent-primary)" }} aria-hidden="true" />
-                  <span>{zh ? "主机连接地址与端口" : "Host Address & Ports"}</span>
+          <div
+            style={{
+              flex: 1,
+              overflowY: "auto",
+              padding: "18px 22px",
+              display: "grid",
+              gap: "16px",
+              alignContent: "start",
+            }}
+          >
+            {drawerTab === "connection" && onSaveConnection && (
+              <section style={{ display: "grid", gap: "12px" }} className="pl-view-enter">
+                <div className="pl-grid-2">
+                  <label style={{ display: "grid", gap: "5px" }}>
+                    <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
+                      {zh ? "显示名称" : "Display Name"}
+                    </span>
+                    <input
+                      type="text"
+                      className="pl-input"
+                      value={connName}
+                      onChange={(ev) => setConnName(ev.target.value)}
+                      placeholder="PrismLink Host"
+                    />
+                  </label>
+                  <label style={{ display: "grid", gap: "5px" }}>
+                    <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
+                      {zh ? "自定义备注别名" : "Custom Alias"}
+                    </span>
+                    <input
+                      type="text"
+                      className="pl-input"
+                      value={connAlias}
+                      onChange={(ev) => setConnAlias(ev.target.value)}
+                      placeholder={host.displayName}
+                    />
+                  </label>
                 </div>
 
-                <label style={{ display: "grid", gap: "4px" }}>
-                  <span style={{ fontSize: "11.5px", color: "var(--text-secondary)" }}>
-                    {zh ? "显示名称" : "Display Name"}
-                  </span>
-                  <input
-                    type="text"
-                    className="pl-input"
-                    value={connName}
-                    onChange={(ev) => setConnName(ev.target.value)}
-                    placeholder="PrismLink Host"
-                  />
-                </label>
-
-                <label style={{ display: "grid", gap: "4px" }}>
-                  <span style={{ fontSize: "11.5px", color: "var(--text-secondary)" }}>
+                <label style={{ display: "grid", gap: "5px" }}>
+                  <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                     {zh ? "IP 地址或主机名" : "IP Address / Hostname"}
                   </span>
                   <input
@@ -242,8 +305,10 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                 </label>
 
                 <div className="pl-grid-2">
-                  <label style={{ display: "grid", gap: "4px" }}>
-                    <span style={{ fontSize: "11.5px", color: "var(--text-secondary)" }}>TCP 端口</span>
+                  <label style={{ display: "grid", gap: "5px" }}>
+                    <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
+                      {zh ? "TCP 端口" : "TCP Port"}
+                    </span>
                     <input
                       type="number"
                       className="pl-input font-mono"
@@ -253,8 +318,10 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                       onChange={(ev) => setConnTcpPort(ev.target.value)}
                     />
                   </label>
-                  <label style={{ display: "grid", gap: "4px" }}>
-                    <span style={{ fontSize: "11.5px", color: "var(--text-secondary)" }}>UDP 端口</span>
+                  <label style={{ display: "grid", gap: "5px" }}>
+                    <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
+                      {zh ? "UDP 端口" : "UDP Port"}
+                    </span>
                     <input
                       type="number"
                       className="pl-input font-mono"
@@ -266,20 +333,67 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                   </label>
                 </div>
 
-                <label style={{ display: "grid", gap: "4px" }}>
-                  <span style={{ fontSize: "11.5px", color: "var(--text-secondary)" }}>
-                    {zh ? "WoL MAC 地址（可选）" : "Wake-on-LAN MAC (Optional)"}
+                <div className="pl-grid-2">
+                  <label style={{ display: "grid", gap: "5px" }}>
+                    <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
+                      {zh ? "分组标签（逗号分隔）" : "Tags (comma-separated)"}
+                    </span>
+                    <input
+                      type="text"
+                      className="pl-input"
+                      value={connTags}
+                      onChange={(ev) => setConnTags(ev.target.value)}
+                      placeholder={zh ? "游戏, 办公, 工作室" : "Gaming, Work, Lab"}
+                    />
+                  </label>
+                  <label style={{ display: "grid", gap: "5px" }}>
+                    <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
+                      {zh ? "WoL MAC 地址（可选）" : "Wake-on-LAN MAC"}
+                    </span>
+                    <input
+                      type="text"
+                      className="pl-input font-mono"
+                      value={connWolMac}
+                      onChange={(ev) => setConnWolMac(ev.target.value)}
+                      placeholder="02:00:00:xx:xx:xx"
+                    />
+                  </label>
+                </div>
+
+                <label style={{ display: "grid", gap: "5px" }}>
+                  <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
+                    {zh ? "设备备注" : "Notes"}
                   </span>
                   <input
                     type="text"
-                    className="pl-input font-mono"
-                    value={connWolMac}
-                    onChange={(ev) => setConnWolMac(ev.target.value)}
-                    placeholder="02:00:00:xx:xx:xx"
+                    className="pl-input"
+                    value={connNotes}
+                    onChange={(ev) => setConnNotes(ev.target.value)}
+                    placeholder={zh ? "显卡型号、物理位置等…" : "GPU, location, wake notes…"}
                   />
                 </label>
 
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "6px 0" }}>
+                  <span style={{ fontSize: "13px", fontWeight: 500 }}>{zh ? "置顶收藏主机" : "Pin as Favorite"}</span>
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    className="pl-switch"
+                    checked={connFavorite}
+                    onChange={(ev) => setConnFavorite(ev.target.checked)}
+                  />
+                </label>
+
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "10px",
+                    paddingBlockStart: "10px",
+                    borderBlockStart: "1px solid var(--border-subtle)",
+                  }}
+                >
                   <span
                     style={{
                       fontSize: "11.5px",
@@ -292,7 +406,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                     }}
                   >
                     {connFeedback?.text ??
-                      (zh ? "修改后立即落盘 known_hosts.toml 并重测在线状态" : "Saves to known_hosts.toml and re-probes reachability")}
+                      (zh ? "保存后立即落盘 known_hosts.toml 并刷新探测" : "Saves to known_hosts.toml and re-probes")}
                   </span>
                   <button
                     type="button"
@@ -301,7 +415,14 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                     onClick={async () => {
                       const tcp = Number(connTcpPort);
                       const udp = Number(connUdpPort);
-                      if (!Number.isInteger(tcp) || tcp < 1 || tcp > 65535 || !Number.isInteger(udp) || udp < 1 || udp > 65535) {
+                      if (
+                        !Number.isInteger(tcp) ||
+                        tcp < 1 ||
+                        tcp > 65535 ||
+                        !Number.isInteger(udp) ||
+                        udp < 1 ||
+                        udp > 65535
+                      ) {
                         setConnFeedback({
                           kind: "err",
                           text: zh ? "端口必须在 1–65535 之间" : "Ports must be between 1 and 65535",
@@ -314,6 +435,13 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                         await onSaveConnection({
                           hostId: host.hostId,
                           displayName: connName.trim() || host.displayName,
+                          customAlias: connAlias.trim(),
+                          tags: connTags
+                            .split(/[,，]/)
+                            .map((s) => s.trim())
+                            .filter((s) => s.length > 0),
+                          favorite: connFavorite,
+                          notes: connNotes.trim(),
                           address: connAddress.trim(),
                           tcpPort: tcp,
                           udpPort: udp,
@@ -321,7 +449,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                         });
                         setConnFeedback({
                           kind: "ok",
-                          text: zh ? "地址与端口已保存并刷新探测" : "Saved and re-probed",
+                          text: zh ? "地址与备注已保存并重新探测" : "Saved and re-probed",
                         });
                       } catch (err) {
                         setConnFeedback({
@@ -335,297 +463,398 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                     style={{ flexShrink: 0 }}
                   >
                     <Check size={13} aria-hidden="true" />
-                    <span>{connBusy ? (zh ? "保存中…" : "Saving…") : zh ? "保存地址" : "Save Address"}</span>
+                    <span>{connBusy ? (zh ? "保存中…" : "Saving…") : zh ? "保存连接信息" : "Save Info"}</span>
                   </button>
                 </div>
               </section>
             )}
 
-            <p style={{ margin: 0, fontSize: "12px", color: "var(--text-secondary)" }}>
-              {zh
-                ? "仅设置需要针对此主机覆盖的参数，未设置项自动继承全局配置。"
-                : "Set only the options you want to override for this host. Unset options inherit Global Settings."}
-            </p>
+            {(drawerTab === "overrides" || !onSaveConnection) && (
+              <div style={{ display: "grid", gap: "15px" }} className="pl-view-enter">
+                <p style={{ margin: 0, fontSize: "12px", color: "var(--text-secondary)" }}>
+                  {zh
+                    ? "仅设置需要针对此主机覆盖的参数，未设置项自动继承全局设置。"
+                    : "Configure only parameters you wish to override for this host. Unset fields inherit Global Settings."}
+                </p>
 
-            {profiles.length > 0 && (
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 550 }}>{zh ? "绑定自定义配置方案" : "Custom Profile"}</span>
-                <select
-                  className="pl-select"
-                  value={value.profile_id ?? ""}
-                  onChange={(ev) => {
-                    onChange({
-                      ...value,
-                      profile_id: ev.target.value || null,
-                      preset: null,
-                    });
-                  }}
-                >
-                  <option value="">{zh ? "跟随全局设置" : "Follow Global"}</option>
-                  {profiles.map((prof) => (
-                    <option key={prof.id} value={prof.id}>
-                      {prof.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-
-            <div className="pl-grid-2">
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 550 }}>{zh ? "分辨率覆写" : "Resolution"}</span>
-                <select
-                  className="pl-select"
-                  value={currentResValue}
-                  onChange={(ev) => {
-                    const [w, h] = ev.target.value.split("x").map(Number);
-                    patchControlled({
-                      width: w > 0 ? w : null,
-                      height: h > 0 ? h : null,
-                    });
-                  }}
-                >
-                  <option value="0x0">{zh ? "跟随全局设置" : "Follow Global"}</option>
-                  {value.width && value.height && !isStandardResolution(value.width, value.height) && (
-                    <option value={`${value.width}x${value.height}`}>
-                      {`${value.width}×${value.height}`}
-                    </option>
-                  )}
-                  {RESOLUTION_GROUPS.map((grp) => (
-                    <optgroup key={grp.ratio} label={zh ? grp.labelZh : grp.labelEn}>
-                      {grp.options.map((opt) => (
-                        <option key={`${opt.w}x${opt.h}`} value={`${opt.w}x${opt.h}`}>
-                          {opt.label}
+                {profiles.length > 0 && (
+                  <label style={{ display: "grid", gap: "5px" }}>
+                    <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
+                      {zh ? "绑定自定义配置方案" : "Bound Custom Profile"}
+                    </span>
+                    <select
+                      className="pl-select"
+                      value={value.profile_id ?? ""}
+                      onChange={(ev) => {
+                        onChange({
+                          ...value,
+                          profile_id: ev.target.value || null,
+                          preset: null,
+                        });
+                      }}
+                    >
+                      <option value="">{zh ? "跟随全局设置" : "Follow Global"}</option>
+                      {profiles.map((prof) => (
+                        <option key={prof.id} value={prof.id}>
+                          {prof.name}
                         </option>
                       ))}
-                    </optgroup>
-                  ))}
-                </select>
-              </label>
+                    </select>
+                  </label>
+                )}
 
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 550 }}>
-                  {zh ? "目标帧率" : "Target FPS"}
-                </span>
-                <div style={{ display: "flex", gap: "6px" }}>
-                  <select
-                    className="pl-select"
-                    value={value.fps && FPS_PRESETS.includes(value.fps) ? String(value.fps) : value.fps ? "custom" : ""}
-                    onChange={(ev) => {
-                      if (!ev.target.value) {
-                        patchControlled({ fps: null });
-                      } else if (ev.target.value !== "custom") {
-                        patchControlled({ fps: Number(ev.target.value) });
-                      }
-                    }}
-                    style={{ flex: 1 }}
-                  >
-                    <option value="">{zh ? "跟随全局" : "Global"}</option>
-                    {FPS_PRESETS.map((f) => (
-                      <option key={f} value={f}>
-                        {f} FPS
-                      </option>
-                    ))}
-                    {value.fps && !FPS_PRESETS.includes(value.fps) && (
-                      <option value="custom">{value.fps} FPS</option>
-                    )}
-                  </select>
-                  <input
-                    type="number"
-                    className="pl-input font-mono"
-                    aria-label={zh ? "主机自定义帧率" : "Host Custom FPS"}
-                    placeholder="FPS"
-                    min={MIN_CUSTOM_FPS}
-                    max={MAX_CUSTOM_FPS}
-                    value={value.fps ?? ""}
-                    onChange={(ev) => {
-                      if (!ev.target.value.trim()) {
-                        patchControlled({ fps: null });
-                        return;
-                      }
-                      const raw = Number(ev.target.value);
-                      if (Number.isFinite(raw) && raw >= 1) {
-                        patchControlled({ fps: raw });
-                      }
-                    }}
-                    onBlur={() => {
-                      if (value.fps !== null && value.fps !== undefined) {
-                        patchControlled({ fps: clampFps(value.fps) });
-                      }
-                    }}
-                    style={{ inlineSize: "74px", textAlign: "end" }}
-                  />
+                <div className="pl-grid-2">
+                  <label style={{ display: "grid", gap: "5px" }}>
+                    <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
+                      {zh ? "分辨率覆写" : "Resolution"}
+                    </span>
+                    <select
+                      className="pl-select"
+                      value={currentResValue}
+                      onChange={(ev) => {
+                        const [w, h] = ev.target.value.split("x").map(Number);
+                        patchControlled({
+                          width: w > 0 ? w : null,
+                          height: h > 0 ? h : null,
+                        });
+                      }}
+                    >
+                      <option value="0x0">{zh ? "跟随全局设置" : "Follow Global"}</option>
+                      {value.width && value.height && !isStandardResolution(value.width, value.height) && (
+                        <option value={`${value.width}x${value.height}`}>
+                          {`${value.width}×${value.height}`}
+                        </option>
+                      )}
+                      {RESOLUTION_GROUPS.map((grp) => (
+                        <optgroup key={grp.ratio} label={zh ? grp.labelZh : grp.labelEn}>
+                          {grp.options.map((opt) => (
+                            <option key={`${opt.w}x${opt.h}`} value={`${opt.w}x${opt.h}`}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label style={{ display: "grid", gap: "5px" }}>
+                    <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
+                      {zh ? "目标帧率" : "Target FPS"}
+                    </span>
+                    <div style={{ display: "flex", gap: "6px" }}>
+                      <select
+                        className="pl-select"
+                        value={
+                          value.fps && FPS_PRESETS.includes(value.fps)
+                            ? String(value.fps)
+                            : value.fps
+                              ? "custom"
+                              : ""
+                        }
+                        onChange={(ev) => {
+                          if (!ev.target.value) {
+                            patchControlled({ fps: null });
+                          } else if (ev.target.value !== "custom") {
+                            patchControlled({ fps: Number(ev.target.value) });
+                          }
+                        }}
+                        style={{ flex: 1 }}
+                      >
+                        <option value="">{zh ? "跟随全局" : "Global"}</option>
+                        {FPS_PRESETS.map((f) => (
+                          <option key={f} value={f}>
+                            {f} FPS
+                          </option>
+                        ))}
+                        {value.fps && !FPS_PRESETS.includes(value.fps) && (
+                          <option value="custom">{value.fps} FPS</option>
+                        )}
+                      </select>
+                      <input
+                        type="number"
+                        className="pl-input font-mono"
+                        aria-label={zh ? "主机自定义帧率" : "Host Custom FPS"}
+                        placeholder="FPS"
+                        min={MIN_CUSTOM_FPS}
+                        max={MAX_CUSTOM_FPS}
+                        value={value.fps ?? ""}
+                        onChange={(ev) => {
+                          if (!ev.target.value.trim()) {
+                            patchControlled({ fps: null });
+                            return;
+                          }
+                          const raw = Number(ev.target.value);
+                          if (Number.isFinite(raw) && raw >= 1) {
+                            patchControlled({ fps: raw });
+                          }
+                        }}
+                        onBlur={() => {
+                          if (value.fps !== null && value.fps !== undefined) {
+                            patchControlled({ fps: clampFps(value.fps) });
+                          }
+                        }}
+                        style={{ inlineSize: "70px", textAlign: "end" }}
+                      />
+                    </div>
+                  </label>
                 </div>
-              </label>
-            </div>
 
-            <label style={{ display: "grid", gap: "6px" }}>
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12.5px", fontWeight: 550 }}>
-                <span>{zh ? "视频码率覆写" : "Video Bitrate Override"}</span>
-                <span className="font-mono" style={{ color: "var(--accent-primary)" }}>
-                  {bitrateMbps > 0 ? `${bitrateMbps} Mbps` : zh ? "跟随全局" : "Global"}
-                </span>
-              </div>
-              <input
-                type="range"
-                className="pl-range"
-                min={0}
-                max={150}
-                step={1}
-                value={bitrateMbps}
-                aria-valuetext={bitrateMbps > 0 ? `${bitrateMbps} Mbps` : "Follow Global"}
-                style={
-                  {
-                    "--range-val": bitrateMbps,
-                    "--range-min": 0,
-                    "--range-max": 150,
-                  } as React.CSSProperties
-                }
-                onChange={(ev) => {
-                  const v = Number(ev.target.value);
-                  patchControlled({ bitrate_kbps: v > 0 ? v * 1000 : null });
-                }}
-              />
-            </label>
+                <label style={{ display: "grid", gap: "6px" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12.5px", fontWeight: 500 }}>
+                    <span>{zh ? "视频码率覆写" : "Video Bitrate Override"}</span>
+                    <span className="font-mono" style={{ color: "var(--accent-primary)", fontWeight: 600 }}>
+                      {bitrateMbps > 0 ? `${bitrateMbps} Mbps` : zh ? "跟随全局" : "Global"}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    className="pl-range"
+                    min={0}
+                    max={150}
+                    step={1}
+                    value={bitrateMbps}
+                    aria-valuetext={bitrateMbps > 0 ? `${bitrateMbps} Mbps` : zh ? "跟随全局" : "Follow Global"}
+                    style={
+                      {
+                        "--range-val": bitrateMbps,
+                        "--range-min": 0,
+                        "--range-max": 150,
+                      } as React.CSSProperties
+                    }
+                    onChange={(ev) => {
+                      const v = Number(ev.target.value);
+                      patchControlled({ bitrate_kbps: v > 0 ? v * 1000 : null });
+                    }}
+                  />
+                </label>
 
-            <div className="pl-grid-2">
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 550 }}>{zh ? "视频编码器" : "Video Codec"}</span>
-                <select
-                  className="pl-select"
-                  value={value.codec ?? ""}
-                  onChange={(ev) =>
-                    patchControlled({ codec: (ev.target.value || null) as CodecPreference | null })
-                  }
-                >
-                  <option value="">{zh ? "跟随全局" : "Follow Global"}</option>
-                  <option value="auto">{zh ? "自动" : "Auto"}</option>
-                  <option value="h264">H.264</option>
-                  <option value="hevc">HEVC</option>
-                  <option value="av1">AV1</option>
-                </select>
-              </label>
+                <div className="pl-grid-2">
+                  <label style={{ display: "grid", gap: "5px" }}>
+                    <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
+                      {zh ? "视频编码器" : "Video Codec"}
+                    </span>
+                    <select
+                      className="pl-select"
+                      value={value.codec ?? ""}
+                      onChange={(ev) =>
+                        patchControlled({ codec: (ev.target.value || null) as CodecPreference | null })
+                      }
+                    >
+                      <option value="">{zh ? "跟随全局" : "Follow Global"}</option>
+                      <option value="auto">{zh ? "自动" : "Auto"}</option>
+                      <option value="h264">H.264</option>
+                      <option value="hevc">HEVC</option>
+                      <option value="av1">AV1</option>
+                    </select>
+                  </label>
 
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 550 }}>{zh ? "视频解码器" : "Video Decoder"}</span>
-                <select
-                  className="pl-select"
-                  value={value.decoder_mode ?? ""}
-                  onChange={(ev) =>
-                    onChange({ ...value, decoder_mode: (ev.target.value || null) as DecoderPreference | null })
-                  }
-                >
-                  <option value="">{zh ? "跟随全局" : "Follow Global"}</option>
-                  <option value="auto">{zh ? "自动" : "Auto"}</option>
-                  <option value="vaapi">VA-API</option>
-                  <option value="vulkan">Vulkan Video</option>
-                  <option value="software">{zh ? "软件解码" : "Software"}</option>
-                </select>
-              </label>
-            </div>
+                  <label style={{ display: "grid", gap: "5px" }}>
+                    <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
+                      {zh ? "视频解码器" : "Video Decoder"}
+                    </span>
+                    <select
+                      className="pl-select"
+                      value={value.decoder_mode ?? ""}
+                      onChange={(ev) =>
+                        onChange({ ...value, decoder_mode: (ev.target.value || null) as DecoderPreference | null })
+                      }
+                    >
+                      <option value="">{zh ? "跟随全局" : "Follow Global"}</option>
+                      <option value="auto">{zh ? "自动" : "Auto"}</option>
+                      <option value="vaapi">VA-API</option>
+                      <option value="vulkan">Vulkan Video</option>
+                      <option value="software">{zh ? "软件解码" : "Software"}</option>
+                    </select>
+                  </label>
+                </div>
 
-            <div className="pl-grid-2">
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 550 }}>{zh ? "渲染后端" : "Render Backend"}</span>
-                <select
-                  className="pl-select"
-                  value={value.render_backend ?? ""}
-                  onChange={(ev) =>
-                    onChange({ ...value, render_backend: (ev.target.value || null) as RenderBackendPreference | null })
-                  }
-                >
-                  <option value="">{zh ? "跟随全局" : "Follow Global"}</option>
-                  <option value="auto">{zh ? "自动" : "Auto"}</option>
-                  <option value="vulkan">Vulkan</option>
-                  <option value="compatibility">{zh ? "兼容模式" : "Compatibility"}</option>
-                </select>
-              </label>
+                <div className="pl-grid-2">
+                  <label style={{ display: "grid", gap: "5px" }}>
+                    <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
+                      {zh ? "渲染后端" : "Render Backend"}
+                    </span>
+                    <select
+                      className="pl-select"
+                      value={value.render_backend ?? ""}
+                      onChange={(ev) =>
+                        onChange({
+                          ...value,
+                          render_backend: (ev.target.value || null) as RenderBackendPreference | null,
+                        })
+                      }
+                    >
+                      <option value="">{zh ? "跟随全局" : "Follow Global"}</option>
+                      <option value="auto">{zh ? "自动" : "Auto"}</option>
+                      <option value="vulkan">Vulkan</option>
+                      <option value="compatibility">{zh ? "兼容模式" : "Compatibility"}</option>
+                    </select>
+                  </label>
 
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 550 }}>{zh ? "色度采样" : "Chroma"}</span>
-                <select
-                  className="pl-select"
-                  value={value.chroma ?? ""}
-                  onChange={(ev) =>
-                    patchControlled({ chroma: (ev.target.value || null) as ChromaPreference | null })
-                  }
-                >
-                  <option value="">{zh ? "跟随全局" : "Follow Global"}</option>
-                  <option value="yuv420">YUV 4:2:0</option>
-                  <option value="yuv444">YUV 4:4:4</option>
-                </select>
-              </label>
-            </div>
+                  <label style={{ display: "grid", gap: "5px" }}>
+                    <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
+                      {zh ? "色度采样" : "Chroma"}
+                    </span>
+                    <select
+                      className="pl-select"
+                      value={value.chroma ?? ""}
+                      onChange={(ev) =>
+                        patchControlled({ chroma: (ev.target.value || null) as ChromaPreference | null })
+                      }
+                    >
+                      <option value="">{zh ? "跟随全局" : "Follow Global"}</option>
+                      <option value="yuv420">YUV 4:2:0</option>
+                      <option value="yuv444">YUV 4:4:4</option>
+                    </select>
+                  </label>
+                </div>
 
-            <div className="pl-grid-2">
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 550 }}>{zh ? "鼠标模式" : "Mouse Mode"}</span>
-                <select
-                  className="pl-select"
-                  value={value.mouse_mode ?? ""}
-                  onChange={(ev) =>
-                    patchControlled({ mouse_mode: (ev.target.value || null) as MouseMode | null })
-                  }
-                >
-                  <option value="">{zh ? "跟随全局" : "Follow Global"}</option>
-                  <option value="relative_game">{zh ? "相对位移" : "Relative"}</option>
-                  <option value="absolute_desktop">{zh ? "绝对坐标" : "Absolute"}</option>
-                </select>
-              </label>
+                <div className="pl-grid-2">
+                  <label style={{ display: "grid", gap: "5px" }}>
+                    <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
+                      {zh ? "鼠标模式" : "Mouse Mode"}
+                    </span>
+                    <select
+                      className="pl-select"
+                      value={value.mouse_mode ?? ""}
+                      onChange={(ev) =>
+                        patchControlled({ mouse_mode: (ev.target.value || null) as MouseMode | null })
+                      }
+                    >
+                      <option value="">{zh ? "跟随全局" : "Follow Global"}</option>
+                      <option value="relative_game">{zh ? "相对位移" : "Relative"}</option>
+                      <option value="absolute_desktop">{zh ? "绝对坐标" : "Absolute"}</option>
+                    </select>
+                  </label>
 
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 550 }}>{zh ? "快捷键方案" : "Hotkey Layout"}</span>
-                <select
-                  className="pl-select"
-                  value={value.hotkey_profile ?? ""}
-                  onChange={(ev) =>
-                    onChange({ ...value, hotkey_profile: (ev.target.value || null) as HotkeyProfile | null })
-                  }
-                >
-                  <option value="">{zh ? "跟随全局" : "Follow Global"}</option>
-                  <option value="default">{zh ? "默认方案" : "Default"}</option>
-                  <option value="kde_safe">{zh ? "KDE 防冲突方案" : "KDE-Safe F-Key"}</option>
-                </select>
-              </label>
-            </div>
+                  <label style={{ display: "grid", gap: "5px" }}>
+                    <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
+                      {zh ? "快捷键方案" : "Hotkey Layout"}
+                    </span>
+                    <select
+                      className="pl-select"
+                      value={value.hotkey_profile ?? ""}
+                      onChange={(ev) =>
+                        onChange({
+                          ...value,
+                          hotkey_profile: (ev.target.value || null) as HotkeyProfile | null,
+                        })
+                      }
+                    >
+                      <option value="">{zh ? "跟随全局" : "Follow Global"}</option>
+                      <option value="default">{zh ? "默认方案" : "Default"}</option>
+                      <option value="kde_safe">{zh ? "KDE 防冲突方案" : "KDE-Safe F-Key"}</option>
+                    </select>
+                  </label>
+                </div>
 
-            <div style={{ display: "grid", gap: "10px", paddingTop: "4px" }}>
-              {(
-                [
-                  ["hdr10", zh ? "启用 HDR" : "Enable HDR"],
-                  ["mute_host_speakers", zh ? "串流时静音此被控端扬声器" : "Mute Host Speakers While Streaming"],
-                  ["view_only", zh ? "仅观看模式" : "View-Only Mode"],
-                ] as const
-              ).map(([field, label]) => (
-                <label
-                  key={field}
+                {/* Dedicated Per-Device Auto-Unlock Switch (strictly per-host, never global) */}
+                <div
                   style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: "10px",
-                    fontSize: "13px",
+                    display: "grid",
+                    gap: "6px",
+                    padding: "12px 14px",
+                    borderRadius: "var(--radius-md)",
+                    border: value.auto_unlock_on_connect
+                      ? "1px solid rgb(16 185 129 / 0.35)"
+                      : "1px solid var(--border-subtle)",
+                    background: value.auto_unlock_on_connect
+                      ? "var(--status-lan-soft)"
+                      : "var(--bg-input)",
                   }}
                 >
-                  <span>{label}</span>
-                  <select
-                    className="pl-select"
-                    style={{ inlineSize: "136px" }}
-                    value={value[field] === null || value[field] === undefined ? "" : value[field] ? "true" : "false"}
-                    onChange={(ev) =>
-                      onChange({
-                        ...value,
-                        [field]: ev.target.value === "" ? null : ev.target.value === "true",
-                      })
-                    }
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: "12px",
+                      cursor: "pointer",
+                    }}
                   >
-                    <option value="">{zh ? "跟随全局" : "Global"}</option>
-                    <option value="true">{zh ? "开启" : "On"}</option>
-                    <option value="false">{zh ? "关闭" : "Off"}</option>
-                  </select>
-                </label>
-              ))}
-            </div>
+                    <div>
+                      <div style={{ fontSize: "13px", fontWeight: 600, color: "var(--text-primary)" }}>
+                        {zh ? "连入此主机时自动解锁（SDDM / 锁屏）" : "Auto-Unlock This Host on Connect"}
+                      </div>
+                      <div style={{ fontSize: "11.5px", color: "var(--text-secondary)", marginTop: "2px" }}>
+                        {zh
+                          ? "按单台设备生效：需对端主机在「本机接入 → 已信任设备」中也为当前设备开启自动解锁授权。"
+                          : "Per-device opt-in: the remote Host must also grant Auto-Unlock to this device under Trusted Devices."}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      className="pl-switch"
+                      checked={Boolean(value.auto_unlock_on_connect)}
+                      onChange={(ev) =>
+                        onChange({
+                          ...value,
+                          auto_unlock_on_connect: ev.target.checked ? true : null,
+                        })
+                      }
+                    />
+                  </label>
+                </div>
+
+                {/* 3-way Segmented Pills for boolean overrides */}
+                <div
+                  style={{
+                    display: "grid",
+                    gap: "10px",
+                    paddingBlockStart: "12px",
+                    borderBlockStart: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  {(
+                    [
+                      ["hdr10", zh ? "启用 10-bit HDR" : "Enable 10-bit HDR"],
+                      ["mute_host_speakers", zh ? "串流时静音此被控端扬声器" : "Mute Host Speakers"],
+                      ["view_only", zh ? "仅观看模式" : "View-Only Mode"],
+                    ] as const
+                  ).map(([field, label]) => {
+                    const curVal =
+                      value[field] === null || value[field] === undefined
+                        ? "global"
+                        : value[field]
+                          ? "on"
+                          : "off";
+                    return (
+                      <div
+                        key={field}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: "12px",
+                        }}
+                      >
+                        <span style={{ fontSize: "13px", fontWeight: 500 }}>{label}</span>
+                        <div className="pl-segmented" role="group" aria-label={label}>
+                          {(
+                            [
+                              ["global", zh ? "跟随" : "Global", null],
+                              ["on", zh ? "开启" : "On", true],
+                              ["off", zh ? "关闭" : "Off", false],
+                            ] as const
+                          ).map(([optKey, optLabel, boolVal]) => (
+                            <button
+                              key={optKey}
+                              type="button"
+                              className="pl-segmented-btn"
+                              aria-pressed={curVal === optKey}
+                              onClick={() => onChange({ ...value, [field]: boolVal })}
+                              style={{ padding: "2px 9px", fontSize: "11.5px", minBlockSize: "24px" }}
+                            >
+                              {optLabel}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           <footer
@@ -635,8 +864,9 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
               justifyContent: "space-between",
               flexWrap: "wrap",
               gap: "8px",
-              padding: "14px 20px",
+              padding: "14px 22px",
               borderBlockStart: "1px solid var(--border-subtle)",
+              background: "var(--bg-sidebar)",
             }}
           >
             <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
@@ -647,10 +877,9 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
               {onRemoveHost && host.paired && (
                 <button
                   type="button"
-                  className="pl-btn"
+                  className={confirmRemove ? "pl-btn pl-btn-danger" : "pl-btn"}
                   style={{
                     color: "var(--status-danger)",
-                    borderColor: confirmRemove ? "var(--status-danger)" : "var(--border-subtle)",
                   }}
                   onClick={async () => {
                     if (!confirmRemove) {

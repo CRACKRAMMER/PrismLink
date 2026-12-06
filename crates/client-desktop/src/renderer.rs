@@ -33,6 +33,7 @@ enum UploadTextureKind {
     Nv12,
     P010,
     Yuv444p,
+    Yuv420p,
 }
 
 /// Zero-queue `wgpu` / Vulkan video & Precision Telemetry Dark UI renderer.
@@ -60,7 +61,8 @@ pub struct WgpuVideoRenderer {
     sampler: wgpu::Sampler,
     color_uniform_buf: wgpu::Buffer,
     last_color_uniform: ColorUniform,
-    dummy_tex_v: wgpu::Texture,
+    _dummy_tex_v: wgpu::Texture,
+    dummy_tex_v_view: wgpu::TextureView,
 
     // CPU-uploaded multi-plane video textures (allocated lazily on dimension/layout change)
     video_width: u32,
@@ -304,6 +306,7 @@ impl WgpuVideoRenderer {
             },
         );
 
+        let dummy_tex_v_view = dummy_tex_v.create_view(&wgpu::TextureViewDescriptor::default());
         let egui_renderer = egui_wgpu::Renderer::new(
             &device,
             format,
@@ -329,7 +332,8 @@ impl WgpuVideoRenderer {
             sampler,
             color_uniform_buf,
             last_color_uniform: initial_color,
-            dummy_tex_v,
+            _dummy_tex_v: dummy_tex_v,
+            dummy_tex_v_view,
             video_width: 0,
             video_height: 0,
             upload_kind: None,
@@ -455,6 +459,19 @@ impl WgpuVideoRenderer {
         self.render_path_label
     }
 
+    /// True if Linux Vulkan DMA-BUF import is still active/probing; false if GL/fallback is latched
+    /// (allowing the decoder thread to skip redundant `av_hwframe_map(DRM_PRIME)` work).
+    pub fn wants_drm_prime(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.dmabuf_importer.wants_drm_prime()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -490,8 +507,14 @@ impl WgpuVideoRenderer {
     pub fn upload_decoded_frame(&mut self, frame: DecodedVideoFrame) -> Result<(), String> {
         let w = frame.width();
         let h = frame.height();
+        let max_dim = self.device.limits().max_texture_dimension_2d;
         if w < 2 || h < 2 {
             return Ok(());
+        }
+        if w > max_dim || h > max_dim {
+            return Err(format!(
+                "decoded video frame {w}x{h} exceeds GPU max texture dimension {max_dim}"
+            ));
         }
 
         let matrix_kind = frame.color_matrix() as u32;
@@ -512,9 +535,6 @@ impl WgpuVideoRenderer {
                     .create_view(&wgpu::TextureViewDescriptor::default());
                 let view_uv = imported
                     .tex_uv
-                    .create_view(&wgpu::TextureViewDescriptor::default());
-                let view_v = self
-                    .dummy_tex_v
                     .create_view(&wgpu::TextureViewDescriptor::default());
 
                 let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -539,7 +559,7 @@ impl WgpuVideoRenderer {
                         },
                         wgpu::BindGroupEntry {
                             binding: 4,
-                            resource: wgpu::BindingResource::TextureView(&view_v),
+                            resource: wgpu::BindingResource::TextureView(&self.dummy_tex_v_view),
                         },
                     ],
                 });
@@ -574,6 +594,23 @@ impl WgpuVideoRenderer {
 
         // 2. Multi-Plane Upload path (latched fallback on incompatible modifier, SW 4:4:4, Win/macOS)
         let planes = frame.map_planes()?;
+        if planes.width < 2
+            || planes.height < 2
+            || planes.width > max_dim
+            || planes.height > max_dim
+        {
+            return Err(format!(
+                "mapped plane dimensions {}x{} out of bounds (max {max_dim})",
+                planes.width, planes.height
+            ));
+        }
+        let need_even = !matches!(planes.layout, PixelLayout::Yuv444p);
+        if need_even && ((planes.width & 1) != 0 || (planes.height & 1) != 0) {
+            return Err(format!(
+                "chroma-subsampled frame has odd dimensions {}x{}",
+                planes.width, planes.height
+            ));
+        }
         match planes.layout {
             PixelLayout::Nv12 => {
                 self.ensure_upload_textures(planes.width, planes.height, UploadTextureKind::Nv12);
@@ -642,8 +679,27 @@ impl WgpuVideoRenderer {
                     });
                     let w_u = planes.width as usize;
                     let h_u = planes.height as usize;
-                    self.p010_fallback_y.resize(w_u * h_u, 0);
                     let y_stride = planes.plane0_stride as usize;
+                    let uv_h = h_u / 2;
+                    let uv_stride = planes.plane1_stride as usize;
+                    let min_y_bytes = h_u
+                        .checked_sub(1)
+                        .and_then(|r| r.checked_mul(y_stride))
+                        .and_then(|o| o.checked_add(w_u.saturating_mul(2)))
+                        .unwrap_or(usize::MAX);
+                    let min_uv_bytes = uv_h
+                        .checked_sub(1)
+                        .and_then(|r| r.checked_mul(uv_stride))
+                        .and_then(|o| o.checked_add(w_u.saturating_mul(2)))
+                        .unwrap_or(usize::MAX);
+                    if y_stride < w_u * 2
+                        || uv_stride < w_u * 2
+                        || planes.plane0.len() < min_y_bytes
+                        || planes.plane1.len() < min_uv_bytes
+                    {
+                        return Err("P010 fallback plane buffer too small for stride/dims".into());
+                    }
+                    self.p010_fallback_y.resize(w_u * h_u, 0);
                     for row in 0..h_u {
                         let src = &planes.plane0[row * y_stride..row * y_stride + w_u * 2];
                         let dst = &mut self.p010_fallback_y[row * w_u..(row + 1) * w_u];
@@ -652,9 +708,7 @@ impl WgpuVideoRenderer {
                             dst[x] = src[x * 2 + 1];
                         }
                     }
-                    let uv_h = h_u / 2;
                     self.p010_fallback_uv.resize(w_u * uv_h, 128);
-                    let uv_stride = planes.plane1_stride as usize;
                     for row in 0..uv_h {
                         let src = &planes.plane1[row * uv_stride..row * uv_stride + w_u * 2];
                         let dst = &mut self.p010_fallback_uv[row * w_u..(row + 1) * w_u];
@@ -715,6 +769,43 @@ impl WgpuVideoRenderer {
                     );
                 }
                 self.render_path_label = "Multi-Plane Upload (YUV444P 4:4:4)";
+            }
+            PixelLayout::Yuv420p => {
+                self.ensure_upload_textures(
+                    planes.width,
+                    planes.height,
+                    UploadTextureKind::Yuv420p,
+                );
+                self.write_color_uniform_if_changed(ColorUniform {
+                    matrix_kind,
+                    full_range,
+                    transfer_fn,
+                    pixel_layout: PixelLayout::Yuv420p as u32,
+                });
+                self.upload_2d_plane(
+                    self.tex_y.as_ref().unwrap(),
+                    planes.plane0,
+                    planes.plane0_stride,
+                    planes.width,
+                    planes.height,
+                );
+                self.upload_2d_plane(
+                    self.tex_uv.as_ref().unwrap(),
+                    planes.plane1,
+                    planes.plane1_stride,
+                    planes.width / 2,
+                    planes.height / 2,
+                );
+                if let Some((plane2, stride2)) = planes.plane2 {
+                    self.upload_2d_plane(
+                        self.tex_v.as_ref().unwrap(),
+                        plane2,
+                        stride2,
+                        planes.width / 2,
+                        planes.height / 2,
+                    );
+                }
+                self.render_path_label = "Multi-Plane Upload (YUV420P)";
             }
         }
 
@@ -783,6 +874,13 @@ impl WgpuVideoRenderer {
                 height,
                 true,
             ),
+            UploadTextureKind::Yuv420p => (
+                wgpu::TextureFormat::R8Unorm,
+                wgpu::TextureFormat::R8Unorm,
+                width / 2,
+                height / 2,
+                true,
+            ),
         };
 
         let tex_y = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -819,8 +917,8 @@ impl WgpuVideoRenderer {
             Some(self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("video-v-plane"),
                 size: wgpu::Extent3d {
-                    width,
-                    height,
+                    width: uv_w,
+                    height: uv_h,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -836,10 +934,10 @@ impl WgpuVideoRenderer {
 
         let view_y = tex_y.create_view(&wgpu::TextureViewDescriptor::default());
         let view_uv = tex_uv.create_view(&wgpu::TextureViewDescriptor::default());
-        let view_v = tex_v
+        let owned_view_v = tex_v
             .as_ref()
-            .unwrap_or(&self.dummy_tex_v)
-            .create_view(&wgpu::TextureViewDescriptor::default());
+            .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
+        let view_v = owned_view_v.as_ref().unwrap_or(&self.dummy_tex_v_view);
 
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("video-upload-bind-group"),
@@ -863,7 +961,7 @@ impl WgpuVideoRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&view_v),
+                    resource: wgpu::BindingResource::TextureView(view_v),
                 },
             ],
         });

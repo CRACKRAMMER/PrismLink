@@ -1,6 +1,7 @@
 pub mod discovery;
 pub mod error;
 pub mod prober;
+pub mod relay_client;
 pub mod socket;
 pub mod tailscale;
 pub mod tls;
@@ -10,16 +11,28 @@ pub use discovery::{
     CandidateEndpoint, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, DiscoveredHost, DiscoveredRecord,
     DiscoveryAggregator, DiscoveryProvider, EndpointSource, MdnsDiscoveryProvider,
     PRISMLINK_MDNS_SERVICE_TYPE, StaticHostProvider, TailscaleDiscoveryProvider,
-    detect_primary_lan_mac, format_mac, parse_mac,
+    detect_primary_lan_mac, format_mac, is_unscoped_ipv6_link_local, is_usable_mdns_ip,
+    mdns_ip_sort_key, parse_mac,
 };
 pub use error::NetError;
 pub use prober::{
     LinkWarning, PathProbeResult, PathProber, SelectedPath, handle_probe_datagram,
     resolve_link_profile, select_best_path,
 };
+pub use relay_client::{
+    RelayDiscoveryProvider, RelayHostLookup, RelayUdpTicket, compute_relay_hmac_hex,
+    constant_time_eq, coordinate_udp_hole_punch, decode_hex, decode_relay_challenge,
+    decode_relay_response, encode_hex, encode_relay_challenge, encode_relay_response,
+    lookup_host_via_relay, open_client_relay_tunnel, prime_relay_udp_binding, read_line_unbuffered,
+    register_host_udp_keepalive, relay_accept_tunnel_signing_bytes,
+    relay_register_canonical_digest, relay_udp_register_signing_bytes, resolve_relay_addr,
+    send_host_udp_keepalive, stun_probe_public_udp, unwrap_relay_udp_packet, verify_relay_hmac,
+    wrap_relay_udp_packet, wrap_relay_udp_packet_into,
+};
 pub use socket::{
     MIN_UDP_BUF_BYTES, RECOMMENDED_UDP_BUF_BYTES, SocketBufReport, bind_tuned_udp_socket,
-    build_wol_magic_packet, send_wol_magic_packet,
+    build_wol_magic_packet, clone_std_udp_socket, send_udp_batch_std, send_wol_magic_packet,
+    set_udp_dont_fragment,
 };
 pub use tailscale::{
     TailscaleLocalApi, TailscalePeer, TailscaleStatus, TailscaleWhoIs, parse_status_json,
@@ -28,9 +41,11 @@ pub use tailscale::{
 pub use tls::{
     PeerTrustPolicy, build_tls13_client_config, build_tls13_server_config,
     export_udp_session_secrets, extract_peer_ed25519_identity, generate_ed25519_tls_identity,
+    generate_self_signed_web_tls_pem,
 };
 pub use transport::{
-    NativeTransport, Transport, TransportEvent, read_tcp_mux_frame, write_tcp_mux_frame,
+    NativeTransport, Transport, TransportEvent, read_tcp_mux_frame, read_tcp_mux_frame_limited,
+    write_tcp_mux_frame,
 };
 
 #[cfg(test)]
@@ -130,6 +145,7 @@ mod tests {
                 "nodekey:aaa": {
                     "HostName": "workstation-direct",
                     "DNSName": "workstation.tailnet.ts.net.",
+                    "OS": "linux",
                     "UserID": 1001,
                     "TailscaleIPs": ["100.64.0.2"],
                     "CurAddr": "198.51.100.2:41641",
@@ -140,12 +156,24 @@ mod tests {
                 "nodekey:bbb": {
                     "HostName": "macbook-relayed",
                     "DNSName": "macbook.tailnet.ts.net.",
+                    "OS": "macos",
                     "UserID": 1001,
                     "TailscaleIPs": ["100.64.0.3"],
                     "CurAddr": "",
                     "Relay": "tok",
                     "Online": true,
                     "Active": true
+                },
+                "nodekey:ccc": {
+                    "HostName": "pixel-phone",
+                    "DNSName": "pixel.tailnet.ts.net.",
+                    "OS": "android",
+                    "UserID": 1001,
+                    "TailscaleIPs": ["100.64.0.4"],
+                    "CurAddr": "",
+                    "Relay": "tok",
+                    "Online": true,
+                    "Active": false
                 }
             }
         }"#;
@@ -157,6 +185,7 @@ mod tests {
             .find(|p| p.host_name == "workstation-direct")
             .unwrap();
         assert!(direct.is_direct_p2p());
+        assert!(direct.supports_host_daemon());
         assert_eq!(direct.active_derp_region(), None);
 
         let relayed = status
@@ -165,7 +194,16 @@ mod tests {
             .find(|p| p.host_name == "macbook-relayed")
             .unwrap();
         assert!(!relayed.is_direct_p2p());
+        assert!(relayed.supports_host_daemon());
         assert_eq!(relayed.active_derp_region().as_deref(), Some("tok"));
+
+        let android_peer = status
+            .peers
+            .iter()
+            .find(|p| p.host_name == "pixel-phone")
+            .unwrap();
+        assert_eq!(android_peer.os, "android");
+        assert!(!android_peer.supports_host_daemon());
 
         let whois_json = r#"{
             "Node": { "Name": "my-laptop.tailnet.ts.net.", "ShareeNode": false },
@@ -274,12 +312,19 @@ mod tests {
             assert_eq!(data1.as_ref(), b"fps-mouse-before-roam");
             assert!(migrated1.is_none());
 
-            // Receive second UDP datagram from a brand-new migrated UDP socket (same SessionID!)
+            // Receive second UDP datagram from a brand-new migrated UDP socket:
+            // Must trigger PathChallenge and NOT migrate until PathResponse arrives (R2-M6)!
             let (_outer2, data2, migrated2) = transport.recv_udp_datagram().await.unwrap();
             assert_eq!(data2.as_ref(), b"fps-mouse-after-roam");
-            assert_eq!(migrated2, Some(client_udp_1_addr));
+            assert!(migrated2.is_none());
+            assert_eq!(transport.current_peer_udp_addr(), client_udp_1_addr);
 
-            // Reply back to the NEW migrated socket address automatically!
+            // Receive validated PathResponse from client_udp_2 -> NOW migration commits!
+            let (outer3, _data3, migrated3) = transport.recv_udp_datagram().await.unwrap();
+            assert_eq!(outer3.pkt_type, UdpPacketType::PathResponse);
+            assert_eq!(migrated3, Some(client_udp_1_addr));
+
+            // Reply back to the NEW validated migrated socket address automatically!
             transport
                 .send_datagram(UdpPacketType::EncryptedData, 0, b"video-shard-to-new-addr")
                 .await
@@ -334,8 +379,21 @@ mod tests {
             .unwrap();
         client_udp_2.send_to(&pkt2, host_udp_addr).await.unwrap();
 
-        // Verify Host seamlessly migrated its reply target to client_udp_2!
+        // Host must issue PathChallenge to client_udp_2; echo token in PathResponse (R2-M6)
         let mut buf = [0u8; 512];
+        let (cn, _) = client_udp_2.recv_from(&mut buf).await.unwrap();
+        let (ch_outer, ch_tok) = client_cipher.open_packet(&buf[..cn]).unwrap();
+        assert_eq!(ch_outer.pkt_type, UdpPacketType::PathChallenge);
+        assert_eq!(ch_tok.len(), 8);
+        let (_, resp_pkt) = client_cipher
+            .seal_packet(UdpPacketType::PathResponse, 0, &ch_tok)
+            .unwrap();
+        client_udp_2
+            .send_to(&resp_pkt, host_udp_addr)
+            .await
+            .unwrap();
+
+        // Verify Host seamlessly migrated its reply target to client_udp_2!
         let (n, _) = client_udp_2.recv_from(&mut buf).await.unwrap();
         let (_outer, reply) = client_cipher.open_packet(&buf[..n]).unwrap();
         assert_eq!(reply, b"video-shard-to-new-addr");
@@ -383,5 +441,15 @@ mod tests {
             LinkProfileKind::LanDirect
         );
         responder.abort();
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_addresses_classify_tailscale_and_lan_accurately() {
+        let mapped_ts: std::net::IpAddr = "::ffff:100.64.12.34".parse().unwrap();
+        let mapped_lan: std::net::IpAddr = "::ffff:192.168.1.50".parse().unwrap();
+        assert!(prober::is_tailscale_cgnat_ip(mapped_ts));
+        assert!(!prober::is_rfc1918_lan_ip(mapped_ts));
+        assert!(prober::is_rfc1918_lan_ip(mapped_lan));
+        assert!(!prober::is_tailscale_cgnat_ip(mapped_lan));
     }
 }

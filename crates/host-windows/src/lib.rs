@@ -1,6 +1,8 @@
 #[cfg(not(target_os = "windows"))]
 use prismlink_host_core::{HostConfig, HostError};
 
+pub mod keymap;
+
 #[cfg(target_os = "windows")]
 pub mod audio_wasapi;
 #[cfg(target_os = "windows")]
@@ -13,6 +15,10 @@ pub mod encoder_mf;
 pub mod gamepad_vigem;
 #[cfg(target_os = "windows")]
 pub mod input_win32;
+#[cfg(target_os = "windows")]
+pub mod privacy_win32;
+#[cfg(target_os = "windows")]
+pub mod service_scm;
 #[cfg(target_os = "windows")]
 pub mod tray;
 #[cfg(target_os = "windows")]
@@ -36,7 +42,7 @@ pub mod windows_impl {
     use crate::input_win32::WindowsInputInjector;
     use crate::virtual_display_idd::WindowsIddVirtualDisplayBackend;
 
-    /// Windows capture backend priority locked by AGENTS.md:
+    /// Windows capture backend priority:
     /// DXGI Desktop Duplication (primary) -> Windows.Graphics.Capture (fallback).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum WindowsCaptureRoute {
@@ -88,16 +94,18 @@ pub mod windows_impl {
             } else {
                 Arc::new(WindowsVideoPipelineFactory)
             };
-            let input = Arc::new(WindowsInputInjector);
+            let input = Arc::new(WindowsInputInjector::default());
             let audio = Arc::new(WindowsWasapiAudioBackend);
             let gamepad = Arc::new(WindowsVigemGamepadInjector::new());
             let clipboard = Arc::new(Win32DelayedClipboard::new());
             let virtual_display = Arc::new(WindowsIddVirtualDisplayBackend::new());
+            let privacy = Arc::new(crate::privacy_win32::WindowsPrivacyGuard::new());
             let server = HostServer::new(config, PlatformOs::Windows, video_factory, input)?
                 .with_audio(audio)
                 .with_gamepad(gamepad)
                 .with_clipboard(clipboard)
                 .with_virtual_display(virtual_display)
+                .with_privacy_backend(privacy)
                 .with_health_checks(collect_health_checks());
             server.start().await
         })?;
@@ -111,6 +119,76 @@ pub mod windows_impl {
         );
 
         let admin = running.admin_handle();
+        admin.set_event_notifier(Some(Arc::new(|ev, ui_lang| {
+            let is_zh = ui_lang.to_ascii_lowercase().starts_with("zh");
+            let (title, body): (String, String) = match ev {
+                prismlink_host_core::HostEventNotification::ClientConnected {
+                    client_name,
+                    peer_addr,
+                    link_profile,
+                } => if is_zh {
+                    (
+                        "PrismLink · 设备已连接".to_owned(),
+                        format!("{client_name} ({peer_addr} · {link_profile}) 已接入本机"),
+                    )
+                } else {
+                    (
+                        "PrismLink · Device Connected".to_owned(),
+                        format!("{client_name} ({peer_addr} · {link_profile}) connected"),
+                    )
+                },
+                prismlink_host_core::HostEventNotification::ClientDisconnected {
+                    client_name,
+                    reason,
+                } => if is_zh {
+                    (
+                        "PrismLink · 设备已断开".to_owned(),
+                        format!("{client_name} 已断开连接 ({reason})"),
+                    )
+                } else {
+                    (
+                        "PrismLink · Device Disconnected".to_owned(),
+                        format!("{client_name} disconnected ({reason})"),
+                    )
+                },
+                prismlink_host_core::HostEventNotification::ChatMessage {
+                    sender_name,
+                    text,
+                } => {
+                    let preview: String = text.chars().take(160).collect();
+                    if is_zh {
+                        (format!("PrismLink · 来自 {sender_name} 的消息"), preview)
+                    } else {
+                        (format!("PrismLink · Message from {sender_name}"), preview)
+                    }
+                }
+                prismlink_host_core::HostEventNotification::FileReceived {
+                    sender_name,
+                    file_name,
+                    size_bytes,
+                } => if is_zh {
+                    (
+                        "PrismLink · 已接收文件".to_owned(),
+                        format!("{sender_name} 发送了 {file_name} ({size_bytes} B)"),
+                    )
+                } else {
+                    (
+                        "PrismLink · File Received".to_owned(),
+                        format!("{sender_name} sent {file_name} ({size_bytes} B)"),
+                    )
+                },
+            };
+            // Pass title/body via environment variables to avoid any PowerShell quoting/injection.
+            let ps = r#"Add-Type -AssemblyName System.Windows.Forms; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(5000, $env:PL_N_TITLE, $env:PL_N_BODY, [System.Windows.Forms.ToolTipIcon]::Info); Start-Sleep -Milliseconds 5200; $n.Dispose()"#;
+            let _ = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps])
+                .env("PL_N_TITLE", title)
+                .env("PL_N_BODY", body)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        })));
         let rt_handle = rt.handle().clone();
         let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
@@ -126,21 +204,15 @@ pub mod windows_impl {
         if enable_tray
             && let Ok(mut tray) = crate::tray::WindowsTray::create(&host_name, web_enabled)
         {
-            // Keep tray event polling on the Windows OS main thread while Tokio runs networking.
+            // Keep tray event polling on the Windows OS main thread while bridging both Ctrl+C
+            // and tray Quit / `/admin/api/shutdown` into `stop_flag` (R2-M9).
             let stop_c = stop_flag.clone();
-            let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
             let admin_watch = running.admin_handle();
             rt.spawn(async move {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    if stop_c.load(std::sync::atomic::Ordering::Acquire) {
-                        let _ = tx.send(());
-                        break;
-                    }
-                    let _ = &admin_watch;
-                }
+                admin_watch.wait_for_shutdown_request().await;
+                stop_c.store(true, std::sync::atomic::Ordering::Release);
             });
-            while rx.try_recv().is_err() && !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+            while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
                 tray.poll_events(&admin, &rt_handle);
             }
         } else {

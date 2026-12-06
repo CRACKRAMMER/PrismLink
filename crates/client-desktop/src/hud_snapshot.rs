@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use egui_wgpu::{Renderer as EguiWgpuRenderer, RendererOptions, ScreenDescriptor};
-use prismlink_client_core::TelemetryHudModel;
+use prismlink_client_core::{ClientChatMessage, ClientFileBrowserEntry, TelemetryHudModel};
 use prismlink_media_common::{
     AudioChannelLayout, ChromaSubsampling, ColorSpace, GamepadKind, ScenePreset, StreamVideoConfig,
     VideoCodec,
@@ -17,8 +17,9 @@ use prismlink_protocol::{
 use crate::fonts::build_system_cjk_font_definitions;
 use crate::theme::{HudDrawerTab, HudLocale, HudPosition, HudTheme, OsdDisplayMode};
 use crate::ui::{
-    ConnectedGamepadInfo, FileTransferUiItem, InStreamUiContext, VoiceInputMode, VoiceTypingState,
-    apply_hud_theme_style, draw_in_stream_osd, draw_voice_typing_window,
+    ChatUiState, ConnectedGamepadInfo, FileBrowserUiState, FileTransferUiItem, InStreamUiContext,
+    LocalDirEntry, VoiceInputMode, VoiceTypingState, apply_hud_theme_style, draw_chat_window,
+    draw_file_browser_window, draw_in_stream_osd, draw_voice_typing_window,
 };
 
 const SNAP_W: u32 = 1280;
@@ -151,6 +152,8 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
         position: HudPosition,
         opacity_percent: u8,
         open_voice: bool,
+        open_file_browser: bool,
+        open_chat: bool,
         simulate_sw_encoder: bool,
     }
 
@@ -164,6 +167,8 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
             position: HudPosition::BottomRight,
             opacity_percent: 88,
             open_voice: false,
+            open_file_browser: false,
+            open_chat: false,
             simulate_sw_encoder: false,
         },
         HudSnapCase {
@@ -175,6 +180,8 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
             position: HudPosition::TopLeft,
             opacity_percent: 88,
             open_voice: false,
+            open_file_browser: false,
+            open_chat: false,
             simulate_sw_encoder: false,
         },
         HudSnapCase {
@@ -186,6 +193,8 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
             position: HudPosition::TopCenter,
             opacity_percent: 90,
             open_voice: false,
+            open_file_browser: false,
+            open_chat: false,
             simulate_sw_encoder: false,
         },
         HudSnapCase {
@@ -197,6 +206,8 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
             position: HudPosition::TopCenter,
             opacity_percent: 92,
             open_voice: false,
+            open_file_browser: false,
+            open_chat: false,
             simulate_sw_encoder: false,
         },
         HudSnapCase {
@@ -208,6 +219,8 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
             position: HudPosition::TopCenter,
             opacity_percent: 92,
             open_voice: false,
+            open_file_browser: false,
+            open_chat: false,
             simulate_sw_encoder: true,
         },
         HudSnapCase {
@@ -219,6 +232,8 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
             position: HudPosition::TopCenter,
             opacity_percent: 94,
             open_voice: false,
+            open_file_browser: false,
+            open_chat: false,
             simulate_sw_encoder: false,
         },
         HudSnapCase {
@@ -230,6 +245,34 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
             position: HudPosition::TopRight,
             opacity_percent: 88,
             open_voice: true,
+            open_file_browser: false,
+            open_chat: false,
+            simulate_sw_encoder: false,
+        },
+        HudSnapCase {
+            filename: "hud_file_browser_zh_dark.png",
+            theme: HudTheme::Dark,
+            locale: HudLocale::ZhCn,
+            osd_mode: OsdDisplayMode::MicroPill,
+            drawer_tab: HudDrawerTab::QuickControls,
+            position: HudPosition::TopLeft,
+            opacity_percent: 90,
+            open_voice: false,
+            open_file_browser: true,
+            open_chat: false,
+            simulate_sw_encoder: false,
+        },
+        HudSnapCase {
+            filename: "hud_chat_zh_dark.png",
+            theme: HudTheme::Dark,
+            locale: HudLocale::ZhCn,
+            osd_mode: OsdDisplayMode::MicroPill,
+            drawer_tab: HudDrawerTab::QuickControls,
+            position: HudPosition::TopLeft,
+            opacity_percent: 90,
+            open_voice: false,
+            open_file_browser: false,
+            open_chat: true,
             simulate_sw_encoder: false,
         },
     ];
@@ -259,24 +302,97 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
 
         let mut drawer_tab = case.drawer_tab;
         let mut show_health = false;
-        let mut file_path_input = String::new();
         let mut pending_power_confirm = None;
-        let sample_transfers = vec![FileTransferUiItem {
-            transfer_id: 1,
-            direction: "upload".into(),
-            filename: "design-spec-v2.pdf".into(),
-            transferred_bytes: 1_840_000,
-            total_bytes: 1_840_000,
-            status: "SHA-256 OK".into(),
-            completed: true,
-            failed: false,
-        }];
+        let sample_transfers = vec![
+            FileTransferUiItem {
+                transfer_id: 1,
+                direction: "upload".into(),
+                filename: "design-spec-v2.pdf".into(),
+                transferred_bytes: 1_840_000,
+                total_bytes: 1_840_000,
+                status: "SHA-256 OK".into(),
+                completed: true,
+                failed: false,
+            },
+            FileTransferUiItem {
+                transfer_id: 2,
+                direction: "download".into(),
+                filename: "capture-hdr10.mkv".into(),
+                transferred_bytes: 34_600_000,
+                total_bytes: 52_000_000,
+                status: "42.8 MB/s".into(),
+                completed: false,
+                failed: false,
+            },
+        ];
         let mut voice_typing = VoiceTypingState {
             open: case.open_voice,
             text_input: "你好 PrismLink，实时低延迟语音听写测试".to_owned(),
             recording: false,
             status: Some("已就绪 · 按 Enter 注入焦点".to_owned()),
             asr_available: true,
+        };
+        let mut file_browser = FileBrowserUiState {
+            open: case.open_file_browser,
+            local_dir: std::path::PathBuf::from("/home/dev/Projects"),
+            local_entries: vec![
+                LocalDirEntry {
+                    name: "PrismLink".into(),
+                    full_path: std::path::PathBuf::from("/home/dev/Projects/PrismLink"),
+                    is_dir: true,
+                    size_bytes: 0,
+                },
+                LocalDirEntry {
+                    name: "design-spec-v2.pdf".into(),
+                    full_path: std::path::PathBuf::from("/home/dev/Projects/design-spec-v2.pdf"),
+                    is_dir: false,
+                    size_bytes: 1_840_000,
+                },
+            ],
+            remote_path: "Downloads".into(),
+            remote_root_label: "linux-host".into(),
+            remote_entries: vec![
+                ClientFileBrowserEntry {
+                    name: "Screenshots".into(),
+                    rel_path: "Downloads/Screenshots".into(),
+                    is_dir: true,
+                    size_bytes: 0,
+                    modified_unix_secs: 0,
+                },
+                ClientFileBrowserEntry {
+                    name: "capture-hdr10.mkv".into(),
+                    rel_path: "Downloads/capture-hdr10.mkv".into(),
+                    is_dir: false,
+                    size_bytes: 52_000_000,
+                    modified_unix_secs: 0,
+                },
+            ],
+            new_folder_name: String::new(),
+            manual_upload_path: String::new(),
+            confirm_delete_path: None,
+            status: Some("已连接远端文件系统 · 支持断点续传".into()),
+            loading_remote: false,
+        };
+        let mut chat_state = ChatUiState {
+            open: case.open_chat,
+            input: String::new(),
+            messages: vec![
+                ClientChatMessage {
+                    message_id: 1,
+                    sender_name: "linux-host".into(),
+                    from_host: true,
+                    text: "你好！已允许本次远控连接，需要切换显示器请直接操作。".into(),
+                    timestamp_unix: 14 * 3600 + 22 * 60,
+                },
+                ClientChatMessage {
+                    message_id: 2,
+                    sender_name: "Me".into(),
+                    from_host: false,
+                    text: "收到，正在检查 1440p 120Hz 串流和文件传输速率。".into(),
+                    timestamp_unix: 14 * 3600 + 23 * 60,
+                },
+            ],
+            unread_count: 0,
         };
         let compact_hud_mode = match osd_mode {
             OsdDisplayMode::StatusDot | OsdDisplayMode::MicroPill | OsdDisplayMode::DetailedBar => {
@@ -319,18 +435,26 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
                     clipboard_sync_enabled: true,
                     clipboard_status: clipboard_lbl,
                     voice_typing_open: voice_typing.open,
+                    file_browser_open: file_browser.open,
                     active_virtual_display_id: Some(1),
                     mouse_captured: false,
                     view_only: false,
+                    host_session_permissions:
+                        prismlink_client_core::ClientSessionPermissions::default(),
                     camera_active: true,
                     camera_frames_sent: 184,
                     active_file_transfers: &sample_transfers,
-                    file_path_input: &mut file_path_input,
+                    pending_file_offers: &[],
                     pending_power_confirm: &mut pending_power_confirm,
                     power_status: None,
                     decoder_backend: "vaapi-drm-prime",
                     render_path_label: "Zero-Copy DMA-BUF (NV12)",
                     negotiated_codecs: &negotiated_codecs,
+                    host_displays: &[],
+                    open_secondary_displays: &[],
+                    privacy_black_screen: false,
+                    privacy_supported: true,
+                    privacy_status_detail: "",
                     host_health_checks: &health_checks,
                     gamepads: &gamepads,
                     show_health_drawer: &mut show_health,
@@ -340,10 +464,33 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
                     hud_opacity_percent: u32::from(case.opacity_percent),
                     compact_hud_mode,
                     drawer_tab: &mut drawer_tab,
+                    is_recording: false,
+                    recording_elapsed_secs: 0,
+                    capture_status: None,
+                    chat_open: chat_state.open,
+                    chat_unread: 0,
+                    whiteboard_active: false,
+                    hotkey_hint: if locale.is_zh() {
+                        "快捷键：Ctrl+Alt+Shift+P 展开面板 · Ctrl+Alt+Shift+V 语音听写 · Ctrl+Alt+Shift+Z 锁定鼠标 · Ctrl+Alt+Shift+Q 断开"
+                    } else {
+                        "Hotkeys: Ctrl+Alt+Shift+P HUD · Ctrl+Alt+Shift+V Voice Type · Ctrl+Alt+Shift+Z Mouse Lock · Ctrl+Alt+Shift+Q Disconnect"
+                    },
                 };
                 let _ = draw_in_stream_osd(ctx, osd_mode, &mut case_telemetry, ui_ctx, now);
                 if voice_typing.open {
-                    let _ = draw_voice_typing_window(ctx, &mut voice_typing, theme, locale);
+                    let _ = draw_voice_typing_window(ctx, &mut voice_typing, theme, locale, false);
+                }
+                if file_browser.open {
+                    let _ = draw_file_browser_window(
+                        ctx,
+                        &mut file_browser,
+                        &sample_transfers,
+                        theme,
+                        locale,
+                    );
+                }
+                if chat_state.open {
+                    let _ = draw_chat_window(ctx, &mut chat_state, theme, locale);
                 }
             });
             for (id, delta) in &out.textures_delta.set {

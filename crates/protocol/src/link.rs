@@ -2,7 +2,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::packet::VIDEO_TOTAL_OVERHEAD;
 
-/// Three-tier adaptive network link profile locked by PrismLink engineering rules.
+/// Five-tier adaptive network link profile obeying PrismLink's strict MTU ceilings:
+/// - `LanDirect`: 1420B (MTU 1500)
+/// - `TailscaleP2p` / `RelayP2p`: 1180B (strict WireGuard/WAN NAT-safe ceiling)
+/// - `TailscaleDerp` / `RelayTunnel`: 1150B (relay fallback emergency tier)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LinkProfileKind {
     /// Physical LAN direct path (MTU 1500, bypasses TUN copy).
@@ -11,6 +14,10 @@ pub enum LinkProfileKind {
     TailscaleP2p,
     /// Tailscale public DERP relay emergency fallback.
     TailscaleDerp,
+    /// Direct UDP hole-punched WAN path coordinated via `prismlink-relay` (MTU 1180B).
+    RelayP2p,
+    /// Zero-knowledge encrypted relay tunnel fallback via `prismlink-relay` (MTU 1150B).
+    RelayTunnel,
 }
 
 /// Complete link profile parameter set governing MTU ceiling, FEC shard alignment, bitrate & input coalescing.
@@ -35,7 +42,7 @@ pub struct LinkProfile {
 }
 
 impl LinkProfile {
-    // Hard-locked UDP payload ceilings from AGENTS.md
+    // UDP payload ceilings per link profile
     pub const LAN_MAX_UDP_PAYLOAD: usize = 1420;
     pub const TAILSCALE_P2P_MAX_UDP_PAYLOAD: usize = 1180;
     pub const TAILSCALE_DERP_MAX_UDP_PAYLOAD: usize = 1150;
@@ -96,6 +103,49 @@ impl LinkProfile {
         }
     }
 
+    pub fn relay_p2p() -> Self {
+        Self {
+            kind: LinkProfileKind::RelayP2p,
+            max_udp_payload_bytes: Self::TAILSCALE_P2P_MAX_UDP_PAYLOAD,
+            video_shard_bytes: Self::TAILSCALE_P2P_VIDEO_SHARD_BYTES,
+            max_bitrate_kbps: 60_000,
+            min_bitrate_kbps: 15_000,
+            default_bitrate_kbps: 30_000,
+            base_fec_ratio_permille: 120,
+            max_fec_ratio_permille: 200,
+            mouse_coalesce_us: 1_500,
+            wol_capable: false,
+            derp_region: None,
+        }
+    }
+
+    pub fn relay_tunnel(region: Option<String>) -> Self {
+        Self {
+            kind: LinkProfileKind::RelayTunnel,
+            max_udp_payload_bytes: Self::TAILSCALE_DERP_MAX_UDP_PAYLOAD,
+            video_shard_bytes: Self::TAILSCALE_DERP_VIDEO_SHARD_BYTES,
+            max_bitrate_kbps: 15_000,
+            min_bitrate_kbps: 5_000,
+            default_bitrate_kbps: 10_000,
+            base_fec_ratio_permille: 180,
+            max_fec_ratio_permille: 250,
+            mouse_coalesce_us: 4_000,
+            wol_capable: false,
+            derp_region: region,
+        }
+    }
+
+    /// Update `max_udp_payload_bytes` (clamped >= 512) and recompute 32B-aligned
+    /// `video_shard_bytes` so `video_shard_bytes + VIDEO_TOTAL_OVERHEAD <= max_udp_payload_bytes`
+    /// always remains valid (prevents silent FEC `InvalidPayload` black screens).
+    pub fn set_max_udp_payload_bytes(&mut self, max_bytes: usize) {
+        self.max_udp_payload_bytes = max_bytes.max(512);
+        let usable = self
+            .max_udp_payload_bytes
+            .saturating_sub(VIDEO_TOTAL_OVERHEAD);
+        self.video_shard_bytes = ((usable / 32) * 32).max(64);
+    }
+
     pub fn is_valid(&self) -> bool {
         self.video_shard_bytes > 0
             && self.video_shard_bytes.is_multiple_of(32)
@@ -103,6 +153,9 @@ impl LinkProfile {
     }
 
     pub fn is_derp_relay(&self) -> bool {
-        self.kind == LinkProfileKind::TailscaleDerp
+        matches!(
+            self.kind,
+            LinkProfileKind::TailscaleDerp | LinkProfileKind::RelayTunnel
+        )
     }
 }

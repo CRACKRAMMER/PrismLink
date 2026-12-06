@@ -1,7 +1,7 @@
 use prismlink_protocol::LinkProfileKind;
 
-/// Precision Telemetry Dark — PrismLink's unified visual design tokens
-/// shared across Desktop (`egui`), Android (`Jetpack Compose`), and Web (`Vite`).
+/// Prism Family v2 — PrismLink's unified visual design tokens
+/// shared across Desktop (`egui`), Desktop Launcher (`@prismlink/ui`), Android (`Jetpack Compose`), and Web (`Vite`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RgbColor(pub u8, pub u8, pub u8);
 
@@ -9,45 +9,6 @@ impl RgbColor {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn to_hex(self) -> String {
         format!("#{:02X}{:02X}{:02X}", self.0, self.1, self.2)
-    }
-}
-
-#[allow(dead_code)]
-pub struct PrecisionTelemetryPalette;
-
-#[allow(dead_code)]
-impl PrecisionTelemetryPalette {
-    /// Deep obsidian canvas background (`#0B0E14`).
-    pub const CANVAS_BG: RgbColor = RgbColor(0x0B, 0x0E, 0x14);
-    /// Elevated host card surface (`#121722`).
-    pub const CARD_SURFACE: RgbColor = RgbColor(0x12, 0x17, 0x22);
-    /// Translucent in-stream HUD surface (`#161D2B`).
-    pub const HUD_OVERLAY: RgbColor = RgbColor(0x16, 0x1D, 0x2B);
-    /// Subtle 1px hairline border (`#232D3F`).
-    pub const HAIRLINE_BORDER: RgbColor = RgbColor(0x23, 0x2D, 0x3F);
-    /// Primary Prism accent start (`#38BDF8`) & end (`#818CF8`).
-    pub const PRISM_ACCENT_CYAN: RgbColor = RgbColor(0x38, 0xBD, 0xF8);
-    pub const PRISM_ACCENT_INDIGO: RgbColor = RgbColor(0x81, 0x8C, 0xF8);
-
-    /// Semantic link path status badges.
-    pub const LINK_LAN_EMERALD: RgbColor = RgbColor(0x10, 0xB9, 0x81);
-    pub const LINK_TAILSCALE_CYAN: RgbColor = RgbColor(0x06, 0xB6, 0xD4);
-    pub const LINK_DERP_AMBER: RgbColor = RgbColor(0xF5, 0x9E, 0x0B);
-
-    pub const fn link_badge_color(kind: LinkProfileKind) -> RgbColor {
-        match kind {
-            LinkProfileKind::LanDirect => Self::LINK_LAN_EMERALD,
-            LinkProfileKind::TailscaleP2p => Self::LINK_TAILSCALE_CYAN,
-            LinkProfileKind::TailscaleDerp => Self::LINK_DERP_AMBER,
-        }
-    }
-
-    pub const fn link_badge_label(kind: LinkProfileKind) -> &'static str {
-        match kind {
-            LinkProfileKind::LanDirect => "LAN Direct",
-            LinkProfileKind::TailscaleP2p => "Tailscale P2P",
-            LinkProfileKind::TailscaleDerp => "Tailscale DERP",
-        }
     }
 }
 
@@ -164,6 +125,7 @@ impl HudPosition {
         }
     }
 
+    #[allow(dead_code)]
     pub fn egui_anchor(self) -> (egui::Align2, egui::Vec2) {
         match self {
             Self::TopCenter => (egui::Align2::CENTER_TOP, egui::Vec2::new(0.0, 12.0)),
@@ -175,7 +137,7 @@ impl HudPosition {
     }
 }
 
-/// Prism Family (PrismRay-aligned) palette supporting both Obsidian Indigo Dark and Crisp Light.
+/// Prism Family palette supporting both Obsidian Indigo Dark and Crisp Light.
 #[derive(Debug, Clone, Copy)]
 pub struct HudPalette {
     pub canvas_bg: RgbColor,
@@ -198,38 +160,38 @@ impl HudPalette {
     pub const fn for_theme(theme: HudTheme) -> Self {
         match theme {
             HudTheme::Dark => Self {
-                // PrismRay Dark Tokens (`#0d0e11` / `#141519` / `#1c1e24` / `#5e6ad2`)
-                canvas_bg: RgbColor(0x0D, 0x0E, 0x11),
-                surface_bg: RgbColor(0x14, 0x15, 0x19),
-                elevated_bg: RgbColor(0x1C, 0x1E, 0x24),
-                hairline: RgbColor(0x2B, 0x2E, 0x38),
-                text_primary: RgbColor(0xF3, 0xF4, 0xF6),
-                text_secondary: RgbColor(0x9C, 0xA3, 0xAF),
-                text_muted: RgbColor(0x6B, 0x72, 0x80),
-                accent: RgbColor(0x5E, 0x6A, 0xD2),
+                // Prism Family v2 Dark Tokens (`#090A0F` / `#141722` / `#1E2333` / `#6366F1`)
+                canvas_bg: RgbColor(0x09, 0x0A, 0x0F),
+                surface_bg: RgbColor(0x14, 0x17, 0x22),
+                elevated_bg: RgbColor(0x1E, 0x23, 0x33),
+                hairline: RgbColor(0x2D, 0x35, 0x4C),
+                text_primary: RgbColor(0xF5, 0xF7, 0xFB),
+                text_secondary: RgbColor(0xA6, 0xB0, 0xC3),
+                text_muted: RgbColor(0x74, 0x7F, 0x96),
+                accent: RgbColor(0x63, 0x66, 0xF1),
                 accent_fg: RgbColor(0xFF, 0xFF, 0xFF),
                 status_lan: RgbColor(0x10, 0xB9, 0x81),
                 status_p2p: RgbColor(0x38, 0xBD, 0xF8),
                 status_derp: RgbColor(0xF5, 0x9E, 0x0B),
-                status_danger: RgbColor(0xEF, 0x44, 0x44),
-                glass_alpha: 226,
+                status_danger: RgbColor(0xF4, 0x3F, 0x5E),
+                glass_alpha: 232,
             },
             HudTheme::Light => Self {
-                // PrismRay Light Tokens (`#f8f9fa` / `#ffffff` / `#eef0f4` / `#4f46e5`)
-                canvas_bg: RgbColor(0xF8, 0xF9, 0xFA),
+                // Prism Family v2 Light Tokens (`#F4F6FA` / `#FFFFFF` / `#ECEFF6` / `#4F46E5`)
+                canvas_bg: RgbColor(0xF4, 0xF6, 0xFA),
                 surface_bg: RgbColor(0xFF, 0xFF, 0xFF),
-                elevated_bg: RgbColor(0xEE, 0xF0, 0xF4),
-                hairline: RgbColor(0xDC, 0xDF, 0xE6),
-                text_primary: RgbColor(0x11, 0x18, 0x27),
-                text_secondary: RgbColor(0x4B, 0x55, 0x63),
-                text_muted: RgbColor(0x6B, 0x72, 0x80),
+                elevated_bg: RgbColor(0xEC, 0xEF, 0xF6),
+                hairline: RgbColor(0xD8, 0xDF, 0xEC),
+                text_primary: RgbColor(0x0F, 0x17, 0x2A),
+                text_secondary: RgbColor(0x47, 0x55, 0x69),
+                text_muted: RgbColor(0x64, 0x74, 0x8B),
                 accent: RgbColor(0x4F, 0x46, 0xE5),
                 accent_fg: RgbColor(0xFF, 0xFF, 0xFF),
                 status_lan: RgbColor(0x05, 0x96, 0x69),
                 status_p2p: RgbColor(0x02, 0x84, 0xC7),
                 status_derp: RgbColor(0xD9, 0x77, 0x06),
-                status_danger: RgbColor(0xDC, 0x26, 0x26),
-                glass_alpha: 238,
+                status_danger: RgbColor(0xE1, 0x1D, 0x48),
+                glass_alpha: 242,
             },
         }
     }
@@ -243,8 +205,18 @@ impl HudPalette {
     pub const fn link_color(self, kind: LinkProfileKind) -> RgbColor {
         match kind {
             LinkProfileKind::LanDirect => self.status_lan,
-            LinkProfileKind::TailscaleP2p => self.status_p2p,
-            LinkProfileKind::TailscaleDerp => self.status_derp,
+            LinkProfileKind::TailscaleP2p | LinkProfileKind::RelayP2p => self.status_p2p,
+            LinkProfileKind::TailscaleDerp | LinkProfileKind::RelayTunnel => self.status_derp,
+        }
+    }
+
+    pub const fn link_badge_label(kind: LinkProfileKind) -> &'static str {
+        match kind {
+            LinkProfileKind::LanDirect => "LAN Direct",
+            LinkProfileKind::TailscaleP2p => "Tailscale P2P",
+            LinkProfileKind::RelayP2p => "Relay P2P",
+            LinkProfileKind::TailscaleDerp => "Tailscale DERP",
+            LinkProfileKind::RelayTunnel => "Relay Tunnel",
         }
     }
 }
@@ -255,9 +227,9 @@ impl HudPalette {
 pub enum OsdDisplayMode {
     /// Zen FPS mode: completely hidden until hotkey pressed (ZERO egui CPU/GPU overhead).
     Hidden,
-    /// Ultra-minimal live status dot + numeric FPS (`● 60`).
+    /// Ultra-minimal live status dot + numeric FPS.
     StatusDot,
-    /// Default compact magnetic pill (`● LAN · 60 FPS · 0.3ms · 18.2 Mbps`).
+    /// Default compact magnetic pill (`LAN · 60 FPS · 0.3ms · 18.2 Mbps`).
     MicroPill,
     /// Single-row detailed 5-stage telemetry strip.
     DetailedBar,
@@ -282,29 +254,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn precision_telemetry_dark_tokens_match_spec() {
-        assert_eq!(PrecisionTelemetryPalette::CANVAS_BG.to_hex(), "#0B0E14");
-        assert_eq!(PrecisionTelemetryPalette::CARD_SURFACE.to_hex(), "#121722");
-        assert_eq!(PrecisionTelemetryPalette::HUD_OVERLAY.to_hex(), "#161D2B");
+    fn hud_palette_v2_tokens_match_prism_family_spec() {
+        let dark = HudPalette::for_theme(HudTheme::Dark);
+        assert_eq!(dark.canvas_bg.to_hex(), "#090A0F");
+        assert_eq!(dark.surface_bg.to_hex(), "#141722");
+        assert_eq!(dark.elevated_bg.to_hex(), "#1E2333");
+        assert_eq!(dark.accent.to_hex(), "#6366F1");
         assert_eq!(
-            PrecisionTelemetryPalette::HAIRLINE_BORDER.to_hex(),
-            "#232D3F"
-        );
-        assert_eq!(
-            PrecisionTelemetryPalette::PRISM_ACCENT_CYAN.to_hex(),
-            "#38BDF8"
-        );
-        assert_eq!(
-            PrecisionTelemetryPalette::PRISM_ACCENT_INDIGO.to_hex(),
-            "#818CF8"
-        );
-        assert_eq!(
-            PrecisionTelemetryPalette::link_badge_label(LinkProfileKind::LanDirect),
-            "LAN Direct"
-        );
-        assert_eq!(
-            PrecisionTelemetryPalette::link_badge_color(LinkProfileKind::TailscaleDerp).to_hex(),
+            dark.link_color(LinkProfileKind::TailscaleDerp).to_hex(),
             "#F59E0B"
+        );
+
+        let light = HudPalette::for_theme(HudTheme::Light);
+        assert_eq!(light.canvas_bg.to_hex(), "#F4F6FA");
+        assert_eq!(light.surface_bg.to_hex(), "#FFFFFF");
+        assert_eq!(light.accent.to_hex(), "#4F46E5");
+
+        assert_eq!(
+            HudPalette::link_badge_label(LinkProfileKind::LanDirect),
+            "LAN Direct"
         );
         assert_ne!(
             OsdDisplayMode::Hidden,

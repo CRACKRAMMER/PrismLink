@@ -1,7 +1,8 @@
+use std::cell::UnsafeCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::slice;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -26,6 +27,7 @@ unsafe extern "C" {
         sample_rate: u32,
         channels: u32,
         frame_duration_ms: u32,
+        target_object: *const c_char,
         cb: PlAudioPcmCallback,
         userdata: *mut c_void,
         err_buf: *mut c_char,
@@ -49,28 +51,87 @@ unsafe extern "C" {
     fn pl_pw_vmic_destroy(vm: *mut PlPwVirtualMicOpaque);
 }
 
+/// Pre-allocated lock-free SPSC float ring bridging PipeWire's RT audio callback to the non-RT
+/// pump thread with ZERO heap allocations and ZERO mutexes on the real-time thread.
+const AUDIO_RT_RING_CAP: usize = 65_536; // Power of 2 (~170 ms at 48kHz 8ch)
+
+struct SpscAudioRing {
+    buf: Box<[UnsafeCell<f32>]>,
+    write_pos: AtomicUsize,
+    read_pos: AtomicUsize,
+    channels: usize,
+}
+
+// SAFETY: Single producer (PipeWire RT callback) writes only within [write_pos, read_pos+cap)
+// and publishes via Release; single consumer (prismlink-pw-audio thread) reads via Acquire.
+unsafe impl Sync for SpscAudioRing {}
+
+impl SpscAudioRing {
+    fn new(channels: usize) -> Self {
+        let buf: Vec<UnsafeCell<f32>> = (0..AUDIO_RT_RING_CAP)
+            .map(|_| UnsafeCell::new(0.0))
+            .collect();
+        Self {
+            buf: buf.into_boxed_slice(),
+            write_pos: AtomicUsize::new(0),
+            read_pos: AtomicUsize::new(0),
+            channels: channels.max(1),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        let w = self.write_pos.load(Ordering::Acquire);
+        let r = self.read_pos.load(Ordering::Acquire);
+        w.wrapping_sub(r) < self.channels
+    }
+
+    #[inline]
+    fn push_rt(&self, samples: &[f32]) {
+        let mask = AUDIO_RT_RING_CAP - 1;
+        let mut w = self.write_pos.load(Ordering::Relaxed);
+        let r = self.read_pos.load(Ordering::Acquire);
+        let avail_space = AUDIO_RT_RING_CAP.saturating_sub(w.wrapping_sub(r) + 1);
+        let to_write = ((samples.len().min(avail_space)) / self.channels) * self.channels;
+        for &s in &samples[..to_write] {
+            unsafe {
+                *self.buf[w & mask].get() = s;
+            }
+            w = w.wrapping_add(1);
+        }
+        self.write_pos.store(w, Ordering::Release);
+    }
+
+    #[inline]
+    fn drain_into(&self, out: &mut Vec<f32>, max_samples: usize) {
+        let mask = AUDIO_RT_RING_CAP - 1;
+        let w = self.write_pos.load(Ordering::Acquire);
+        let mut r = self.read_pos.load(Ordering::Relaxed);
+        let avail = ((w.wrapping_sub(r).min(max_samples)) / self.channels) * self.channels;
+        if avail == 0 {
+            return;
+        }
+        out.reserve(avail);
+        for _ in 0..avail {
+            let s = unsafe { *self.buf[r & mask].get() };
+            out.push(s);
+            r = r.wrapping_add(1);
+        }
+        self.read_pos.store(r, Ordering::Release);
+    }
+}
+
 struct CallbackCtx {
-    tx: Sender<AudioPcmFrame>,
-    sample_rate: u32,
-    channels: u16,
-    timestamp_48k: u32,
+    ring: Arc<SpscAudioRing>,
 }
 
 unsafe extern "C" fn on_pw_audio_pcm(userdata: *mut c_void, samples: *const f32, count: u32) {
     if userdata.is_null() || samples.is_null() || count == 0 {
         return;
     }
-    let ctx = unsafe { &mut *(userdata as *mut CallbackCtx) };
+    let ctx = unsafe { &*(userdata as *const CallbackCtx) };
     let slice = unsafe { slice::from_raw_parts(samples, count as usize) };
-    let frames = count / u32::from(ctx.channels.max(1));
-    let pkt = AudioPcmFrame {
-        timestamp_48k: ctx.timestamp_48k,
-        sample_rate_hz: ctx.sample_rate,
-        channels: ctx.channels,
-        samples: slice.to_vec(),
-    };
-    ctx.timestamp_48k = ctx.timestamp_48k.wrapping_add(frames);
-    let _ = ctx.tx.try_send(pkt);
+    ctx.ring.push_rt(slice);
 }
 
 struct PwAudioGuard(*mut PlPwAudioCapOpaque);
@@ -88,12 +149,24 @@ struct PwAudioHandle {
     join: Option<JoinHandle<()>>,
 }
 
-impl AudioStreamHandle for PwAudioHandle {
-    fn stop(mut self: Box<Self>) {
+impl PwAudioHandle {
+    fn stop_inner(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
+    }
+}
+
+impl Drop for PwAudioHandle {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+impl AudioStreamHandle for PwAudioHandle {
+    fn stop(mut self: Box<Self>) {
+        self.stop_inner();
     }
 }
 
@@ -113,18 +186,22 @@ impl AudioBackend for PipeWireAudioBackend {
         let join = thread::Builder::new()
             .name("prismlink-pw-audio".into())
             .spawn(move || {
-                let mut cb_ctx = Box::new(CallbackCtx {
-                    tx: pcm_tx,
-                    sample_rate: config.sample_rate_hz,
-                    channels: config.layout.channels(),
-                    timestamp_48k: 0,
-                });
+                let channels = config.layout.channels().max(1);
+                let ring = Arc::new(SpscAudioRing::new(usize::from(channels)));
+                let mut cb_ctx = Box::new(CallbackCtx { ring: ring.clone() });
+                let mut timestamp_48k: u32 = 0;
                 let mut err_buf = [0 as c_char; 256];
+                let target_c = config
+                    .preferred_device
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("auto"))
+                    .and_then(|s| CString::new(s).ok());
                 let raw = unsafe {
                     pl_pw_audio_create(
                         config.sample_rate_hz,
-                        u32::from(config.layout.channels()),
+                        u32::from(channels),
                         u32::from(config.frame_duration_ms),
+                        target_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
                         on_pw_audio_pcm,
                         (&mut *cb_ctx as *mut CallbackCtx).cast::<c_void>(),
                         err_buf.as_mut_ptr(),
@@ -141,15 +218,41 @@ impl AudioBackend for PipeWireAudioBackend {
                 let _guard = PwAudioGuard(raw);
                 let _ = init_tx.send(Ok(()));
                 debug!(
-                    channels = config.layout.channels(),
+                    channels,
                     rate = config.sample_rate_hz,
-                    "PipeWire system audio Sink Monitor running"
+                    "PipeWire system audio Sink Monitor running (zero-alloc RT SPSC ring)"
                 );
+                let chunk_cap = ((config.sample_rate_hz as usize
+                    * config.frame_duration_ms.max(5) as usize)
+                    / 1000)
+                    .max(240)
+                    * usize::from(channels);
                 while !stop_clone.load(Ordering::Acquire) {
-                    let rc = unsafe { pl_pw_audio_iterate(raw, 20) };
+                    let rc = unsafe { pl_pw_audio_iterate(raw, 5) };
                     if rc < 0 {
                         warn!(rc, "PipeWire audio loop error");
                         break;
+                    }
+                    if ring.is_empty() {
+                        continue;
+                    }
+                    let mut samples = Vec::new();
+                    ring.drain_into(&mut samples, chunk_cap * 4);
+                    // Preserve channel alignment
+                    let rem = samples.len() % usize::from(channels);
+                    if rem != 0 {
+                        samples.truncate(samples.len() - rem);
+                    }
+                    if !samples.is_empty() {
+                        let frames = (samples.len() / usize::from(channels)) as u32;
+                        let pkt = AudioPcmFrame {
+                            timestamp_48k,
+                            sample_rate_hz: config.sample_rate_hz,
+                            channels,
+                            samples,
+                        };
+                        timestamp_48k = timestamp_48k.wrapping_add(frames);
+                        let _ = pcm_tx.try_send(pkt);
                     }
                 }
             })

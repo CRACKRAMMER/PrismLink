@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: MPL-2.0
+pkgname=prismlink-git
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc='Unified cross-platform competitive low-latency remote desktop & game streaming'
+arch=('x86_64' 'aarch64')
+url='https://github.com/CRACKRAMMER/PrismLink'
+license=('MPL-2.0')
+depends=(
+  'ffmpeg'
+  'gtk3'
+  'hicolor-icon-theme'
+  'libpipewire'
+  'libva'
+  'opus'
+  'sdl3'
+  'vulkan-icd-loader'
+  'webkit2gtk-4.1'
+  'webrtc-audio-processing-1'
+)
+makedepends=(
+  'cargo'
+  'clang'
+  'cmake'
+  'git'
+  'nodejs'
+  'pkgconf'
+  'pnpm'
+  'protobuf'
+  'rust'
+)
+optdepends=(
+  'libappindicator: system tray icon while the PrismLink desktop GUI window is running'
+  'prismlink-relay: optional standalone zero-knowledge rendezvous & relay server'
+  'tailscale: zero-touch Tailscale P2P discovery, WhoIs auto-trust, and HTTPS certs'
+  'mesa: AMD/Intel zero-copy VA-API & Vulkan DMA-BUF support'
+)
+provides=("prismlink=${pkgver}")
+conflicts=('prismlink' 'prismlink-bin')
+options=('!lto' '!debug')
+source=('prismlink::git+https://github.com/CRACKRAMMER/PrismLink.git')
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$srcdir/prismlink"
+  local version
+  version=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p}' Cargo.toml | head -n 1)
+  printf '%s.r%s.g%s' "${version:-0.1.0}" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cd "$srcdir/prismlink"
+  if [ -f pnpm-workspace.yaml ]; then
+    pnpm install --frozen-lockfile
+  fi
+  local target
+  target="$(rustc -vV | sed -n 's/^host: //p')"
+  cargo fetch --locked --target "$target" --manifest-path apps/desktop-launcher/src-tauri/Cargo.toml
+}
+
+build() {
+  cd "$srcdir/prismlink"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  if [ -f pnpm-workspace.yaml ]; then
+    pnpm --filter @prismlink/web build
+    pnpm --filter @prismlink/desktop-launcher build
+  fi
+  cargo build --release --locked --frozen --manifest-path apps/desktop-launcher/src-tauri/Cargo.toml --bin prismlink
+}
+
+package() {
+  cd "$srcdir/prismlink"
+  if [ -f "$srcdir/target/release/prismlink" ]; then
+    install -Dm755 "$srcdir/target/release/prismlink" "$pkgdir/usr/bin/prismlink"
+  else
+    install -Dm755 apps/desktop-launcher/src-tauri/target/release/prismlink "$pkgdir/usr/bin/prismlink"
+  fi
+  install -Dm644 packaging/linux/com.crackrammer.prismlink.desktop \
+    "$pkgdir/usr/share/applications/com.crackrammer.prismlink.desktop"
+  install -Dm644 packaging/linux/prismlink.service \
+    "$pkgdir/usr/lib/systemd/user/prismlink.service"
+  install -Dm644 packaging/linux/prismlink-greeter.service \
+    "$pkgdir/usr/lib/systemd/system/prismlink-greeter.service"
+  install -Dm644 packaging/linux/50-prismlink-unlock.rules \
+    "$pkgdir/usr/share/polkit-1/rules.d/50-prismlink-unlock.rules"
+  install -Dm755 packaging/linux/setup-sddm-unattended.sh \
+    "$pkgdir/usr/share/prismlink/setup-sddm-unattended.sh"
+  install -Dm644 packaging/linux/99-prismlink-uinput.rules \
+    "$pkgdir/usr/lib/udev/rules.d/99-prismlink-uinput.rules"
+  install -Dm644 packaging/linux/99-prismlink.conf \
+    "$pkgdir/usr/lib/sysctl.d/99-prismlink.conf"
+  if [ -f apps/desktop-launcher/src-tauri/icons/128x128.png ]; then
+    install -Dm644 apps/desktop-launcher/src-tauri/icons/128x128.png \
+      "$pkgdir/usr/share/icons/hicolor/128x128/apps/com.crackrammer.prismlink.png"
+  fi
+  if [ -f LICENSE ]; then
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  fi
+  if [ -f README.md ]; then
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  fi
+}

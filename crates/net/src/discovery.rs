@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
 use prismlink_protocol::NodeId;
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +12,7 @@ use crate::NetError;
 use crate::tailscale::TailscaleLocalApi;
 
 pub const PRISMLINK_MDNS_SERVICE_TYPE: &str = "_prismlink._tcp.local.";
-/// Default PrismLink ports intentionally separated from Sunshine/Moonlight (47989/47990) for zero-conflict coexistence.
+/// Default PrismLink control and media ports (48989/48990) chosen to avoid conflicts with other streaming tools.
 pub const DEFAULT_TCP_PORT: u16 = 48989;
 pub const DEFAULT_UDP_PORT: u16 = 48990;
 
@@ -20,6 +20,8 @@ pub const DEFAULT_UDP_PORT: u16 = 48990;
 pub enum EndpointSource {
     LanMdns,
     Tailscale,
+    RelayP2p,
+    RelayTunnel,
     StaticManual,
 }
 
@@ -187,7 +189,7 @@ impl DiscoveryProvider for TailscaleDiscoveryProvider {
         let status = self.api.status().await?;
         let mut out = Vec::new();
         for peer in status.peers {
-            if !peer.online {
+            if !peer.online || !peer.supports_host_daemon() {
                 continue;
             }
             // Only emit Tailscale peers we can map to a HostID (paired or pre-known).
@@ -199,6 +201,7 @@ impl DiscoveryProvider for TailscaleDiscoveryProvider {
                 continue;
             };
             let derp_region = peer.active_derp_region();
+            let platform_os = peer.os.clone();
             let endpoints = peer
                 .tailscale_ips
                 .into_iter()
@@ -212,7 +215,7 @@ impl DiscoveryProvider for TailscaleDiscoveryProvider {
             out.push(DiscoveredRecord {
                 host_id,
                 display_name: peer.host_name,
-                platform_os: String::new(),
+                platform_os,
                 wol_mac: None,
                 endpoints,
             });
@@ -224,6 +227,48 @@ impl DiscoveryProvider for TailscaleDiscoveryProvider {
 /// Pure-Rust LAN mDNS provider (`_prismlink._tcp.local.`) supporting both discovery and advertisement.
 pub struct MdnsDiscoveryProvider {
     browse_timeout: Duration,
+}
+
+/// Returns `true` when `addr` is an IPv6 link-local address (`fe80::/10`) missing a kernel
+/// interface scope ID (`scope_id == 0`), which fails `connect(2)` with `EINVAL` on Linux/Android.
+pub fn is_unscoped_ipv6_link_local(addr: SocketAddr) -> bool {
+    match addr {
+        SocketAddr::V6(v6) => (v6.ip().segments()[0] & 0xffc0) == 0xfe80 && v6.scope_id() == 0,
+        SocketAddr::V4(_) => false,
+    }
+}
+
+/// Filter mDNS host addresses to routable LAN candidates:
+/// excludes loopback, unspecified, multicast, IPv4 APIPA (`169.254/16`),
+/// Tailscale CGNAT (`100.64/10`), and un-scoped IPv6 link-local (`fe80::/10`).
+pub fn is_usable_mdns_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+            !v4.is_loopback()
+                && !v4.is_unspecified()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && !is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast() && !is_link_local
+        }
+    }
+}
+
+/// Deterministic preference order for mDNS candidates: RFC 1918 IPv4 LAN first, then other IPv4,
+/// then routable IPv6 (Global / ULA).
+pub fn mdns_ip_sort_key(ip: IpAddr) -> (u8, IpAddr) {
+    let tier = match ip {
+        IpAddr::V4(v4) if v4.is_private() => 0,
+        IpAddr::V4(_) => 1,
+        IpAddr::V6(_) => 2,
+    };
+    (tier, ip)
 }
 
 impl MdnsDiscoveryProvider {
@@ -241,6 +286,9 @@ impl MdnsDiscoveryProvider {
         wol_mac: Option<[u8; 6]>,
     ) -> Result<ServiceDaemon, NetError> {
         let mdns = ServiceDaemon::new().map_err(|e| NetError::Mdns(e.to_string()))?;
+        // Disable IPv6 mDNS interfaces so `enable_addr_auto()` never publishes un-scoped
+        // `fe80::/10` link-local AAAA records that fail `connect(2)` with `EINVAL` on clients.
+        let _ = mdns.disable_interface(IfKind::IPv6);
         let mut props = vec![
             ("host_id".to_owned(), host_id.to_string()),
             ("os".to_owned(), platform_os.to_owned()),
@@ -305,10 +353,19 @@ impl DiscoveryProvider for MdnsDiscoveryProvider {
                         let wol_mac = info.get_property_val_str("wol_mac").and_then(parse_mac);
 
                         let tcp_port = info.get_port();
-                        let endpoints: Vec<CandidateEndpoint> = info
+                        let mut usable_ips: Vec<IpAddr> = info
                             .get_addresses()
                             .iter()
                             .copied()
+                            .filter(|&ip| is_usable_mdns_ip(ip))
+                            .collect();
+                        usable_ips.sort_by_key(|&ip| mdns_ip_sort_key(ip));
+                        usable_ips.dedup();
+                        if usable_ips.is_empty() {
+                            continue;
+                        }
+                        let endpoints: Vec<CandidateEndpoint> = usable_ips
+                            .into_iter()
                             .map(|ip: IpAddr| CandidateEndpoint {
                                 source: EndpointSource::LanMdns,
                                 tcp_addr: SocketAddr::new(ip, tcp_port),
@@ -405,5 +462,39 @@ pub fn detect_primary_lan_mac() -> Option<[u8; 6]> {
     #[cfg(not(target_os = "linux"))]
     {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mdns_ip_filter_rejects_ipv6_link_local_and_prefers_private_ipv4() {
+        let link_local_v6: IpAddr = "fe80::891e:d700:620a:c088".parse().unwrap();
+        let loopback_v6: IpAddr = "::1".parse().unwrap();
+        let loopback_v4: IpAddr = "127.0.0.1".parse().unwrap();
+        let apipa_v4: IpAddr = "169.254.12.34".parse().unwrap();
+        let tailscale_v4: IpAddr = "100.64.10.20".parse().unwrap();
+        let lan_v4: IpAddr = "192.168.1.50".parse().unwrap();
+        let ula_v6: IpAddr = "fd00::1".parse().unwrap();
+
+        assert!(!is_usable_mdns_ip(link_local_v6));
+        assert!(!is_usable_mdns_ip(loopback_v6));
+        assert!(!is_usable_mdns_ip(loopback_v4));
+        assert!(!is_usable_mdns_ip(apipa_v4));
+        assert!(!is_usable_mdns_ip(tailscale_v4));
+        assert!(is_usable_mdns_ip(lan_v4));
+        assert!(is_usable_mdns_ip(ula_v6));
+
+        assert!(is_unscoped_ipv6_link_local(SocketAddr::new(
+            link_local_v6,
+            48989
+        )));
+        assert!(!is_unscoped_ipv6_link_local(SocketAddr::new(lan_v4, 48989)));
+
+        let mut ips = vec![ula_v6, lan_v4];
+        ips.sort_by_key(|&ip| mdns_ip_sort_key(ip));
+        assert_eq!(ips, vec![lan_v4, ula_v6]);
     }
 }

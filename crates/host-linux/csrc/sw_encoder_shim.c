@@ -4,11 +4,13 @@
  * hosts with no VA-API hardware render node). Zero C threads/state machines; Rust RAII Drop. */
 
 #include <drm_fourcc.h>
+#include <linux/dma-buf.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -33,6 +35,7 @@ typedef struct PlDmaBufDesc {
     uint32_t data_type; /* 0 = DmaBuf, 1 = MemFd, 2 = MemPtr */
     uint32_t _pad;
     const uint8_t *cpu_ptr;
+    const uint8_t *cpu_ptrs[4];
 } PlDmaBufDesc;
 
 typedef struct PlVaapiEncoderConfig {
@@ -71,6 +74,7 @@ typedef struct PlSwEncoder {
     uint32_t chroma_444;
     uint32_t rate_control;
     uint32_t vbv_ms;
+    int is_nvenc;
     int test_initialized;
     char backend_name[64];
 } PlSwEncoder;
@@ -164,7 +168,7 @@ PlSwEncoder *pl_sw_enc_create_tuned(
     char *err_buf,
     size_t err_cap
 ) {
-    if (!cfg || cfg->width < 2 || cfg->height < 2 || cfg->fps == 0) {
+    if (!cfg || cfg->width < 2 || cfg->height < 2 || cfg->width > 8192 || cfg->height > 8192 || cfg->fps == 0 || cfg->fps > 360) {
         pl_sw_set_err(err_buf, err_cap, "invalid software encoder dimensions or fps");
         return NULL;
     }
@@ -351,6 +355,151 @@ PlSwEncoder *pl_sw_enc_create_tuned(
         return NULL;
     }
 
+    return enc;
+}
+
+static enum AVPixelFormat pl_sw_dst_pixfmt(const PlSwEncoder *enc) {
+    if (enc->is_nvenc) {
+        return enc->chroma_444 ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_NV12;
+    }
+    return enc->chroma_444 ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_YUV420P;
+}
+
+/* Runtime FFmpeg NVENC probe gated strictly on `/dev/nvidia0` (zero overhead on AMD/Intel/VM). */
+int pl_nvenc_probe_codec(uint32_t codec_id) {
+    if (access("/dev/nvidia0", F_OK) != 0) {
+        return 0;
+    }
+    const char *name = (codec_id == 3)
+        ? "av1_nvenc"
+        : ((codec_id == 2) ? "hevc_nvenc" : (codec_id == 1 ? "h264_nvenc" : NULL));
+    if (!name) {
+        return 0;
+    }
+    const AVCodec *codec = avcodec_find_encoder_by_name(name);
+    if (!codec) {
+        return 0;
+    }
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    if (!ctx) {
+        return 0;
+    }
+    ctx->width = 320;
+    ctx->height = 180;
+    ctx->time_base = (AVRational){1, 60};
+    ctx->framerate = (AVRational){60, 1};
+    ctx->pix_fmt = AV_PIX_FMT_NV12;
+    ctx->max_b_frames = 0;
+    (void)av_opt_set(ctx->priv_data, "preset", "p1", 0);
+    (void)av_opt_set(ctx->priv_data, "tune", "ull", 0);
+    (void)av_opt_set_int(ctx->priv_data, "zerolatency", 1, 0);
+    int ok = (avcodec_open2(ctx, codec, NULL) == 0) ? 1 : 0;
+    avcodec_free_context(&ctx);
+    return ok;
+}
+
+PlSwEncoder *pl_nvenc_enc_create(
+    const PlVaapiEncoderConfig *cfg,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (access("/dev/nvidia0", F_OK) != 0) {
+        pl_sw_set_err(err_buf, err_cap, "NVENC unavailable: /dev/nvidia0 not present");
+        return NULL;
+    }
+    if (!cfg || cfg->width < 2 || cfg->height < 2 || cfg->width > 8192 || cfg->height > 8192 || cfg->fps == 0 || cfg->fps > 360) {
+        pl_sw_set_err(err_buf, err_cap, "invalid NVENC encoder dimensions or fps");
+        return NULL;
+    }
+    const char *codec_name = (cfg->codec_id == 3)
+        ? "av1_nvenc"
+        : ((cfg->codec_id == 2) ? "hevc_nvenc" : (cfg->codec_id == 1 ? "h264_nvenc" : NULL));
+    if (!codec_name) {
+        pl_sw_set_err(err_buf, err_cap, "NVENC shim supports H.264, HEVC, and AV1");
+        return NULL;
+    }
+    const AVCodec *codec = avcodec_find_encoder_by_name(codec_name);
+    if (!codec) {
+        pl_sw_set_err(err_buf, err_cap, "FFmpeg encoder '%s' not compiled in", codec_name);
+        return NULL;
+    }
+
+    PlSwEncoder *enc = (PlSwEncoder *)calloc(1, sizeof(PlSwEncoder));
+    if (!enc) {
+        pl_sw_set_err(err_buf, err_cap, "out of memory allocating NVENC PlSwEncoder");
+        return NULL;
+    }
+    enc->width = cfg->width & ~1U;
+    enc->height = cfg->height & ~1U;
+    enc->fps = cfg->fps;
+    enc->full_range = cfg->full_range;
+    enc->chroma_444 = cfg->chroma_444 ? 1U : 0U;
+    enc->rate_control = 0;
+    enc->vbv_ms = 50;
+    enc->is_nvenc = 1;
+    snprintf(enc->backend_name, sizeof(enc->backend_name), "nvenc(%s/ull)", codec_name);
+
+    enc->codec_ctx = avcodec_alloc_context3(codec);
+    if (!enc->codec_ctx) {
+        pl_sw_set_err(err_buf, err_cap, "avcodec_alloc_context3(nvenc) failed");
+        pl_sw_enc_destroy(enc);
+        return NULL;
+    }
+
+    int64_t bps = (int64_t)cfg->bitrate_kbps * 1000LL;
+    if (bps < 500000LL) bps = 500000LL;
+    int64_t hrd = (bps / (int64_t)cfg->fps) * 2LL;
+    if (hrd < 131072LL) hrd = 131072LL;
+
+    enc->codec_ctx->width = (int)enc->width;
+    enc->codec_ctx->height = (int)enc->height;
+    enc->codec_ctx->time_base = (AVRational){1, 1000000};
+    enc->codec_ctx->framerate = (AVRational){(int)cfg->fps, 1};
+    enc->codec_ctx->pix_fmt = pl_sw_dst_pixfmt(enc);
+    enc->codec_ctx->max_b_frames = 0;
+    enc->codec_ctx->gop_size = (int)(cfg->fps * 5);
+    enc->codec_ctx->bit_rate = bps;
+    enc->codec_ctx->rc_max_rate = bps;
+    enc->codec_ctx->rc_buffer_size = (int)hrd;
+    enc->codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    enc->codec_ctx->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
+    enc->codec_ctx->color_primaries = AVCOL_PRI_BT709;
+    enc->codec_ctx->color_trc = AVCOL_TRC_BT709;
+    enc->codec_ctx->colorspace = AVCOL_SPC_BT709;
+    enc->codec_ctx->color_range = cfg->full_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+    enc->sws_threads = 4;
+    enc->sws_src_fmt = AV_PIX_FMT_NONE;
+
+    (void)av_opt_set(enc->codec_ctx->priv_data, "preset", "p1", 0);
+    (void)av_opt_set(enc->codec_ctx->priv_data, "tune", "ull", 0);
+    (void)av_opt_set(enc->codec_ctx->priv_data, "rc", "cbr", 0);
+    (void)av_opt_set_int(enc->codec_ctx->priv_data, "zerolatency", 1, 0);
+    (void)av_opt_set_int(enc->codec_ctx->priv_data, "delay", 0, 0);
+    (void)av_opt_set_int(enc->codec_ctx->priv_data, "forced-idr", 1, 0);
+
+    int ret = avcodec_open2(enc->codec_ctx, codec, NULL);
+    if (ret < 0) {
+        pl_sw_set_av_err(err_buf, err_cap, "avcodec_open2(nvenc)", ret);
+        pl_sw_enc_destroy(enc);
+        return NULL;
+    }
+
+    enc->yuv_frame = av_frame_alloc();
+    enc->out_pkt = av_packet_alloc();
+    if (!enc->yuv_frame || !enc->out_pkt) {
+        pl_sw_set_err(err_buf, err_cap, "failed to allocate AVFrame/AVPacket for NVENC");
+        pl_sw_enc_destroy(enc);
+        return NULL;
+    }
+    enc->yuv_frame->format = pl_sw_dst_pixfmt(enc);
+    enc->yuv_frame->width = (int)enc->width;
+    enc->yuv_frame->height = (int)enc->height;
+    ret = av_frame_get_buffer(enc->yuv_frame, 32);
+    if (ret < 0) {
+        pl_sw_set_av_err(err_buf, err_cap, "av_frame_get_buffer(nvenc)", ret);
+        pl_sw_enc_destroy(enc);
+        return NULL;
+    }
     return enc;
 }
 
@@ -546,43 +695,47 @@ static int pl_sw_submit_and_receive(
 static int pl_sw_convert_with_swscale(
     PlSwEncoder *enc,
     const uint8_t *src_ptr,
+    const uint8_t *src_plane1_ptr,
     const PlDmaBufDesc *desc
 ) {
     enum AVPixelFormat src_fmt = pl_drm_fourcc_to_av_pixfmt(desc->drm_fourcc);
-    enum AVPixelFormat dst_fmt = enc->chroma_444 ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_YUV420P;
+    enum AVPixelFormat dst_fmt = pl_sw_dst_pixfmt(enc);
 
     if (!enc->sws_ctx ||
         enc->sws_src_w != desc->width ||
         enc->sws_src_h != desc->height ||
         enc->sws_src_fmt != src_fmt) {
+        if (enc->sws_ctx) {
+            sws_freeContext(enc->sws_ctx);
+            enc->sws_ctx = NULL;
+        }
         int flags = (desc->width == enc->width && desc->height == enc->height)
             ? SWS_POINT
             : SWS_FAST_BILINEAR;
-        struct SwsContext *ctx = sws_getCachedContext(
-            enc->sws_ctx,
-            (int)desc->width,
-            (int)desc->height,
-            src_fmt,
-            (int)enc->width,
-            (int)enc->height,
-            dst_fmt,
-            flags,
-            NULL,
-            NULL,
-            NULL
-        );
+        /* Allocate -> set options (including `threads` BEFORE sws_init_context!) -> init.
+         * Calling av_opt_set_int("threads") after sws_getCachedContext is silently ignored by FFmpeg. */
+        struct SwsContext *ctx = sws_alloc_context();
         if (!ctx) {
+            return -1;
+        }
+        (void)av_opt_set_int(ctx, "srcw", (int64_t)desc->width, 0);
+        (void)av_opt_set_int(ctx, "srch", (int64_t)desc->height, 0);
+        (void)av_opt_set_int(ctx, "src_format", (int64_t)src_fmt, 0);
+        (void)av_opt_set_int(ctx, "dstw", (int64_t)enc->width, 0);
+        (void)av_opt_set_int(ctx, "dsth", (int64_t)enc->height, 0);
+        (void)av_opt_set_int(ctx, "dst_format", (int64_t)dst_fmt, 0);
+        (void)av_opt_set_int(ctx, "sws_flags", (int64_t)flags, 0);
+        if (enc->sws_threads > 1) {
+            (void)av_opt_set_int(ctx, "threads", (int64_t)enc->sws_threads, 0);
+        }
+        if (sws_init_context(ctx, NULL, NULL) < 0) {
+            sws_freeContext(ctx);
             return -1;
         }
         enc->sws_ctx = ctx;
         enc->sws_src_w = desc->width;
         enc->sws_src_h = desc->height;
         enc->sws_src_fmt = src_fmt;
-
-        /* Enable multi-threaded SIMD slice conversion when supported by FFmpeg's libswscale. */
-        if (enc->sws_threads > 1) {
-            (void)av_opt_set_int(enc->sws_ctx, "threads", (int64_t)enc->sws_threads, 0);
-        }
 
         /* Lock exact BT.709 colorspace & Limited/Full range so WGSL matches 100%. */
         const int *coeffs = sws_getCoefficients(SWS_CS_ITU709);
@@ -603,7 +756,10 @@ static int pl_sw_convert_with_swscale(
     const uint8_t *src_slices[4] = { src_ptr, NULL, NULL, NULL };
     int src_strides[4] = { (int)desc->strides[0], 0, 0, 0 };
     if (src_fmt == AV_PIX_FMT_NV12 && desc->num_planes >= 2) {
-        src_slices[1] = src_ptr - desc->offsets[0] + desc->offsets[1];
+        if (!src_plane1_ptr) {
+            return -1;
+        }
+        src_slices[1] = src_plane1_ptr;
         src_strides[1] = (int)desc->strides[1];
     }
 
@@ -635,9 +791,42 @@ int pl_sw_enc_encode_frame(
     if (out_convert_us) *out_convert_us = 0;
     if (out_encode_us) *out_encode_us = 0;
 
-    if (!enc || !desc || desc->width == 0 || desc->height == 0) {
+    if (!enc || !desc || desc->width == 0 || desc->height == 0 ||
+        desc->width > 16384U || desc->height > 16384U || desc->strides[0] == 0) {
         pl_sw_set_err(err_buf, err_cap, "invalid PlDmaBufDesc for software encoder");
         return -1;
+    }
+
+    uint64_t min_stride0 = (desc->drm_fourcc == DRM_FORMAT_NV12)
+        ? (uint64_t)desc->width
+        : (uint64_t)desc->width * 4ULL;
+    if ((uint64_t)desc->strides[0] < min_stride0) {
+        pl_sw_set_err(err_buf, err_cap, "software encoder plane 0 stride smaller than row width");
+        return -1;
+    }
+    uint64_t plane0_end = (uint64_t)desc->offsets[0] + (uint64_t)desc->strides[0] * (uint64_t)desc->height;
+    if (desc->sizes[0] > 0 && plane0_end > (uint64_t)desc->sizes[0]) {
+        pl_sw_set_err(err_buf, err_cap, "software encoder plane 0 exceeds buffer size");
+        return -1;
+    }
+    uint64_t required_map_len = plane0_end;
+    uint64_t uv_plane1_end = 0;
+    if (desc->drm_fourcc == DRM_FORMAT_NV12 && desc->num_planes >= 2) {
+        if ((uint64_t)desc->strides[1] < (uint64_t)desc->width) {
+            pl_sw_set_err(err_buf, err_cap, "software encoder NV12 plane 1 stride too small");
+            return -1;
+        }
+        uint64_t uv_h = ((uint64_t)desc->height + 1ULL) / 2ULL;
+        uint64_t plane1_end = (uint64_t)desc->offsets[1] + (uint64_t)desc->strides[1] * uv_h;
+        uint64_t limit1 = desc->sizes[1] > 0 ? (uint64_t)desc->sizes[1] : (uint64_t)desc->sizes[0];
+        if (limit1 > 0 && plane1_end > limit1) {
+            pl_sw_set_err(err_buf, err_cap, "software encoder NV12 plane 1 exceeds buffer size");
+            return -1;
+        }
+        uv_plane1_end = plane1_end;
+        if ((desc->fds[1] < 0 || desc->fds[1] == desc->fds[0]) && plane1_end > required_map_len) {
+            required_map_len = plane1_end;
+        }
     }
 
     int ret = av_frame_make_writable(enc->yuv_frame);
@@ -648,17 +837,22 @@ int pl_sw_enc_encode_frame(
 
     uint64_t t_conv_start = pl_sw_now_us();
 
-    const uint8_t *src_ptr = desc->cpu_ptr;
+    const uint8_t *src_ptr = desc->cpu_ptrs[0] ? desc->cpu_ptrs[0] : desc->cpu_ptr;
+    const uint8_t *src_plane1_ptr = desc->cpu_ptrs[1];
     void *mapped_base = NULL;
     size_t mapped_len = 0;
+    int dmabuf_synced_fd = -1;
+    void *mapped_base1 = NULL;
+    size_t mapped_len1 = 0;
+    int dmabuf_synced_fd1 = -1;
 
     if (!src_ptr) {
         if (desc->fds[0] < 0) {
             pl_sw_set_err(err_buf, err_cap, "software encoder frame has neither cpu_ptr nor valid fd");
             return -1;
         }
-        mapped_len = (size_t)desc->offsets[0] + (size_t)desc->strides[0] * (size_t)desc->height;
-        if (desc->sizes[0] > mapped_len) {
+        mapped_len = (size_t)required_map_len;
+        if ((uint64_t)desc->sizes[0] > required_map_len) {
             mapped_len = (size_t)desc->sizes[0];
         }
         mapped_base = mmap(NULL, mapped_len, PROT_READ, MAP_SHARED, desc->fds[0], 0);
@@ -666,14 +860,61 @@ int pl_sw_enc_encode_frame(
             pl_sw_set_err(err_buf, err_cap, "mmap(fd=%d, len=%zu) failed", desc->fds[0], mapped_len);
             return -1;
         }
+#ifdef DMA_BUF_IOCTL_SYNC
+        if (desc->data_type == 0U) {
+            struct dma_buf_sync sync_start;
+            sync_start.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+            (void)ioctl(desc->fds[0], DMA_BUF_IOCTL_SYNC, &sync_start);
+            dmabuf_synced_fd = desc->fds[0];
+        }
+#endif
         src_ptr = (const uint8_t *)mapped_base + desc->offsets[0];
     } else {
         src_ptr += desc->offsets[0];
     }
 
-    /* Fast path: SIMD multi-threaded libswscale (AVX2/AVX-512/SSE2); fallback to exact scalar only if unavailable. */
-    if (pl_sw_convert_with_swscale(enc, src_ptr, desc) != 0) {
-        if (enc->chroma_444) {
+    if (desc->drm_fourcc == DRM_FORMAT_NV12 && desc->num_planes >= 2) {
+        if (src_plane1_ptr) {
+            src_plane1_ptr += desc->offsets[1];
+        } else if (desc->fds[1] >= 0 && desc->fds[1] != desc->fds[0]) {
+            mapped_len1 = (size_t)uv_plane1_end;
+            if ((uint64_t)desc->sizes[1] > uv_plane1_end) {
+                mapped_len1 = (size_t)desc->sizes[1];
+            }
+            mapped_base1 = mmap(NULL, mapped_len1, PROT_READ, MAP_SHARED, desc->fds[1], 0);
+            if (mapped_base1 == MAP_FAILED) {
+                mapped_base1 = NULL;
+                pl_sw_set_err(err_buf, err_cap, "mmap(plane1 fd=%d, len=%zu) failed", desc->fds[1], mapped_len1);
+#ifdef DMA_BUF_IOCTL_SYNC
+                if (dmabuf_synced_fd >= 0) {
+                    struct dma_buf_sync sync_end;
+                    sync_end.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+                    (void)ioctl(dmabuf_synced_fd, DMA_BUF_IOCTL_SYNC, &sync_end);
+                }
+#endif
+                if (mapped_base) munmap(mapped_base, mapped_len);
+                return -1;
+            }
+#ifdef DMA_BUF_IOCTL_SYNC
+            if (desc->data_type == 0U) {
+                struct dma_buf_sync sync_start1;
+                sync_start1.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+                (void)ioctl(desc->fds[1], DMA_BUF_IOCTL_SYNC, &sync_start1);
+                dmabuf_synced_fd1 = desc->fds[1];
+            }
+#endif
+            src_plane1_ptr = (const uint8_t *)mapped_base1 + desc->offsets[1];
+        } else if (mapped_base && uv_plane1_end <= mapped_len) {
+            src_plane1_ptr = (const uint8_t *)mapped_base + desc->offsets[1];
+        }
+    }
+
+    /* Fast path: SIMD multi-threaded libswscale (AVX2/AVX-512/SSE2); fallback strictly to 32-bit RGB -> planar YUV. */
+    int conv_ok = (pl_sw_convert_with_swscale(enc, src_ptr, src_plane1_ptr, desc) == 0);
+    if (!conv_ok) {
+        enum AVPixelFormat dst_fmt = pl_sw_dst_pixfmt(enc);
+        int src_is_rgb32 = (desc->drm_fourcc != DRM_FORMAT_NV12);
+        if (src_is_rgb32 && enc->chroma_444 && dst_fmt == AV_PIX_FMT_YUV444P) {
             pl_rgb32_to_bt709_yuv444p(
                 src_ptr,
                 desc->width,
@@ -682,7 +923,8 @@ int pl_sw_enc_encode_frame(
                 desc->drm_fourcc,
                 enc->yuv_frame
             );
-        } else {
+            conv_ok = 1;
+        } else if (src_is_rgb32 && !enc->chroma_444 && dst_fmt == AV_PIX_FMT_YUV420P) {
             pl_rgb32_to_bt709_yuv420p(
                 src_ptr,
                 desc->width,
@@ -691,11 +933,31 @@ int pl_sw_enc_encode_frame(
                 desc->drm_fourcc,
                 enc->yuv_frame
             );
+            conv_ok = 1;
         }
     }
 
+#ifdef DMA_BUF_IOCTL_SYNC
+    if (dmabuf_synced_fd1 >= 0) {
+        struct dma_buf_sync sync_end1;
+        sync_end1.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+        (void)ioctl(dmabuf_synced_fd1, DMA_BUF_IOCTL_SYNC, &sync_end1);
+    }
+    if (dmabuf_synced_fd >= 0) {
+        struct dma_buf_sync sync_end;
+        sync_end.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+        (void)ioctl(dmabuf_synced_fd, DMA_BUF_IOCTL_SYNC, &sync_end);
+    }
+#endif
+    if (mapped_base1) {
+        munmap(mapped_base1, mapped_len1);
+    }
     if (mapped_base) {
         munmap(mapped_base, mapped_len);
+    }
+    if (!conv_ok) {
+        pl_sw_set_err(err_buf, err_cap, "pixel format conversion failed");
+        return -1;
     }
 
     uint64_t t_enc_start = pl_sw_now_us();
@@ -746,11 +1008,18 @@ int pl_sw_enc_encode_test_frame(
         for (uint32_t y = 0; y < enc->height; y++) {
             memset(f->data[0] + (size_t)y * (size_t)f->linesize[0], 42, enc->width);
         }
-        uint32_t ch_h = enc->chroma_444 ? enc->height : (enc->height / 2);
-        uint32_t ch_w = enc->chroma_444 ? enc->width : (enc->width / 2);
-        for (uint32_t y = 0; y < ch_h; y++) {
-            memset(f->data[1] + (size_t)y * (size_t)f->linesize[1], 128, ch_w);
-            memset(f->data[2] + (size_t)y * (size_t)f->linesize[2], 128, ch_w);
+        if (f->format == AV_PIX_FMT_NV12) {
+            uint32_t ch_h = enc->height / 2;
+            for (uint32_t y = 0; y < ch_h; y++) {
+                memset(f->data[1] + (size_t)y * (size_t)f->linesize[1], 128, enc->width);
+            }
+        } else {
+            uint32_t ch_h = enc->chroma_444 ? enc->height : (enc->height / 2);
+            uint32_t ch_w = enc->chroma_444 ? enc->width : (enc->width / 2);
+            for (uint32_t y = 0; y < ch_h; y++) {
+                memset(f->data[1] + (size_t)y * (size_t)f->linesize[1], 128, ch_w);
+                memset(f->data[2] + (size_t)y * (size_t)f->linesize[2], 128, ch_w);
+            }
         }
         enc->test_initialized = 1;
     }

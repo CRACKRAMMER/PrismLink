@@ -1,20 +1,48 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  ArrowUp,
   Camera,
   CameraOff,
+  ChevronDown,
+  ChevronUp,
   Clipboard,
+  Download,
   Eye,
+  FileText,
   FileUp,
+  Folder,
+  FolderPlus,
+  Gamepad2,
   Globe,
+  Image as ImageIcon,
   Keyboard,
+  Lock,
   Maximize2,
+  MessageSquare,
   Mic,
   MicOff,
+  Monitor,
+  Moon,
+  MoreHorizontal,
   MousePointer,
+  MousePointerClick,
+  PenTool,
   Plug,
+  Power,
   PowerOff,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
+  Sun,
+  SunMoon,
+  Trash2,
   Type,
+  Undo2,
   Volume2,
   VolumeX,
   X,
@@ -28,10 +56,83 @@ import {
   type FileTransferItemDto,
   type HumanErrorGuide,
   type ScenePresetId,
+  type ThemeMode,
   translateErrorToGuide,
   usePrismUi,
 } from "@prismlink/ui";
-import { PrismLinkWebRtcSession, type HostStatusInfo } from "./webrtc";
+import {
+  PrismLinkWebRtcSession,
+  mapBrowserGamepadToWire,
+  type HostStatusInfo,
+  type WebAnnotationEvent,
+  type WebChatMessage,
+  type WebFileBrowserEntry,
+  type WebSessionPermissions,
+} from "./webrtc";
+
+interface RenderedStroke {
+  strokeId: number;
+  isLaser: boolean;
+  colorCss: string;
+  strokeWidth: number;
+  points: Array<[number, number]>;
+  createdMs: number;
+}
+
+function argbToCss(argb: number): string {
+  const r = (argb >>> 16) & 0xff;
+  const g = (argb >>> 8) & 0xff;
+  const b = argb & 0xff;
+  const a = ((argb >>> 24) & 0xff) / 255;
+  return `rgba(${r}, ${g}, ${b}, ${a > 0 ? a : 1})`;
+}
+
+const WHITEBOARD_COLORS: Array<{ label: string; argb: number; css: string }> = [
+  { label: "Red", argb: 0xffff3b30, css: "#ff3b30" },
+  { label: "Amber", argb: 0xfff59e0b, css: "#f59e0b" },
+  { label: "Emerald", argb: 0xff10b981, css: "#10b981" },
+  { label: "Sky", argb: 0xff38bdf8, css: "#38bdf8" },
+  { label: "White", argb: 0xffffffff, css: "#ffffff" },
+];
+
+function getVideoBoxMetrics(video: HTMLVideoElement, rect: DOMRect): { vx: number; vy: number; vw: number; vh: number } {
+  if (rect.width <= 0 || rect.height <= 0) {
+    return { vx: rect.left, vy: rect.top, vw: 1, vh: 1 };
+  }
+  let vx = rect.left;
+  let vy = rect.top;
+  let vw = rect.width;
+  let vh = rect.height;
+  if (video.videoWidth > 0 && video.videoHeight > 0) {
+    const vidAspect = video.videoWidth / video.videoHeight;
+    const boxAspect = rect.width / rect.height;
+    if (vidAspect > boxAspect) {
+      vh = rect.width / vidAspect;
+      vy = rect.top + (rect.height - vh) / 2;
+    } else {
+      vw = rect.height * vidAspect;
+      vx = rect.left + (rect.width - vw) / 2;
+    }
+  }
+  return { vx, vy, vw: Math.max(1, vw), vh: Math.max(1, vh) };
+}
+
+/** Map client viewport point to normalized [0,1] video coordinates respecting `object-fit: contain`. */
+function mapClientToVideoNorm(video: HTMLVideoElement, clientX: number, clientY: number): [number, number] {
+  const rect = video.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return [0.5, 0.5];
+  const { vx, vy, vw, vh } = getVideoBoxMetrics(video, rect);
+  const nx = Math.max(0, Math.min(1, (clientX - vx) / vw));
+  const ny = Math.max(0, Math.min(1, (clientY - vy) / vh));
+  return [nx, ny];
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
 
 function presetToWebParams(preset: ScenePresetId): { codec: "h264" | "av1"; bitrateKbps: number } {
   switch (preset) {
@@ -44,32 +145,335 @@ function presetToWebParams(preset: ScenePresetId): { codec: "h264" | "av1"; bitr
   }
 }
 
+interface WebTelemetrySample {
+  text: string;
+  rttMs?: number;
+  fps?: number;
+}
+
+interface WebTelemetryPillProps {
+  connState: string;
+  pointerLocked: boolean;
+  cameraEnabled: boolean;
+  viewOnly: boolean;
+  hostForcedViewOnly: boolean;
+  gamepadCount: number;
+  zoomScale: number;
+  zh: boolean;
+  onResetZoom: () => void;
+  subscribe: (listener: (sample: WebTelemetrySample) => void) => () => void;
+  initialSample: WebTelemetrySample;
+}
+
+/** Isolated telemetry micro-pill so 500ms stats updates never re-render `<video>` or toolbar. */
+const WebTelemetryPill: React.FC<WebTelemetryPillProps> = React.memo(
+  ({
+    connState,
+    pointerLocked,
+    cameraEnabled,
+    viewOnly,
+    hostForcedViewOnly,
+    gamepadCount,
+    zoomScale,
+    zh,
+    onResetZoom,
+    subscribe,
+    initialSample,
+  }) => {
+    const [sample, setSample] = useState<WebTelemetrySample>(initialSample);
+    useEffect(() => subscribe(setSample), [subscribe]);
+    const rttColor =
+      sample.rttMs === undefined
+        ? "var(--text-primary)"
+        : sample.rttMs <= 15
+          ? "var(--status-lan)"
+          : sample.rttMs <= 45
+            ? "var(--status-derp)"
+            : "var(--status-danger)";
+    const fpsColor =
+      sample.fps === undefined
+        ? "var(--text-primary)"
+        : sample.fps >= 55
+          ? "var(--text-primary)"
+          : sample.fps >= 30
+            ? "var(--status-derp)"
+            : "var(--status-danger)";
+
+    return (
+      <div
+        className="font-mono"
+        aria-live="off"
+        style={{
+          position: "fixed",
+          insetBlockStart: "12px",
+          insetInlineStart: "50%",
+          transform: "translateX(-50%)",
+          display: "inline-flex",
+          alignItems: "center",
+          gap: "8px",
+          padding: "5px 13px",
+          borderRadius: "999px",
+          border: "1px solid var(--border-subtle)",
+          background: "var(--bg-hud-glass)",
+          backdropFilter: "blur(16px)",
+          boxShadow: "var(--shadow-card), var(--surface-highlight)",
+          fontSize: "12px",
+          color: "var(--text-primary)",
+          opacity: pointerLocked ? 0.34 : 0.96,
+          transition: "opacity 220ms ease",
+          zIndex: 25,
+          pointerEvents: zoomScale > 1.05 ? "auto" : "none",
+        }}
+      >
+        <span
+          className={connState === "connected" ? "pl-status-radar" : undefined}
+          aria-hidden="true"
+          style={{
+            inlineSize: "7px",
+            blockSize: "7px",
+            borderRadius: "50%",
+            background:
+              connState === "connected"
+                ? "var(--status-lan)"
+                : connState === "connecting"
+                  ? "var(--status-derp)"
+                  : "var(--status-offline)",
+          }}
+        />
+        {sample.rttMs !== undefined && sample.fps !== undefined ? (
+          <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+            <span style={{ color: rttColor, fontWeight: 600 }}>{sample.rttMs.toFixed(1)}ms</span>
+            <span style={{ color: "var(--text-muted)" }}>·</span>
+            <span style={{ color: fpsColor, fontWeight: 600 }}>{sample.fps.toFixed(0)} FPS</span>
+            <span style={{ color: "var(--text-muted)" }}>·</span>
+            <span style={{ color: "var(--text-secondary)" }}>{sample.text}</span>
+          </span>
+        ) : (
+          <span>{sample.text}</span>
+        )}
+        {gamepadCount > 0 && (
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "3px",
+              padding: "1px 7px",
+              borderRadius: "999px",
+              background: "var(--accent-soft)",
+              color: "var(--accent-primary)",
+              fontWeight: 700,
+              fontSize: "11px",
+            }}
+          >
+            <Gamepad2 size={11} aria-hidden="true" />
+            {gamepadCount}
+          </span>
+        )}
+        {cameraEnabled && (
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "4px",
+              padding: "1px 7px",
+              borderRadius: "999px",
+              background: "var(--status-danger-soft)",
+              color: "var(--status-danger)",
+              fontWeight: 700,
+              fontSize: "11px",
+            }}
+          >
+            <Camera size={11} aria-hidden="true" />
+            <span>CAM</span>
+          </span>
+        )}
+        {(viewOnly || hostForcedViewOnly) && (
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "4px",
+              padding: "1px 7px",
+              borderRadius: "999px",
+              background: "var(--status-derp-soft)",
+              color: "var(--status-derp)",
+              fontWeight: 700,
+              fontSize: "11px",
+            }}
+          >
+            <Eye size={11} aria-hidden="true" />
+            <span>
+              {hostForcedViewOnly
+                ? zh
+                  ? "被控端强制仅观看"
+                  : "HOST VIEW-ONLY"
+                : zh
+                  ? "仅观看"
+                  : "VIEW"}
+            </span>
+          </span>
+        )}
+        {zoomScale > 1.05 && (
+          <button
+            type="button"
+            onClick={onResetZoom}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "4px",
+              border: "none",
+              background: "var(--accent-soft)",
+              color: "var(--accent-primary)",
+              borderRadius: "999px",
+              padding: "1px 8px",
+              fontSize: "11px",
+              fontWeight: 700,
+              cursor: "pointer",
+            }}
+          >
+            <span>{zoomScale.toFixed(1)}x</span>
+            <RotateCcw size={10} aria-hidden="true" />
+          </button>
+        )}
+      </div>
+    );
+  },
+);
+
+type WebToolTab = "controls" | "files" | "text" | "chat";
+
 const WebRemoteView: React.FC = () => {
-  const { locale, setLocale, t } = usePrismUi();
+  const { locale, setLocale, themeMode, setThemeMode, t } = usePrismUi();
   const zh = locale === "zh-CN";
+  const zhRef = useRef(zh);
+  zhRef.current = zh;
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const toolsPopoverRef = useRef<HTMLDialogElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const sessionRef = useRef<PrismLinkWebRtcSession | null>(null);
+  const telemetryListenersRef = useRef<Set<(sample: WebTelemetrySample) => void>>(new Set());
+  const telemetrySampleRef = useRef<WebTelemetrySample>({ text: zh ? "空闲 · WebRTC" : "Idle · WebRTC" });
+  const [dockCollapsed, setDockCollapsed] = useState(false);
+  const [dockHovered, setDockHovered] = useState(false);
+  const [toolTab, setToolTab] = useState<WebToolTab>("controls");
+  const [previewTools, setPreviewTools] = useState(false);
+  const [insecureDismissed, setInsecureDismissed] = useState(false);
+  const activeToolTabRef = useRef<WebToolTab>(toolTab);
+  activeToolTabRef.current = toolTab;
+  const cycleTheme = () => {
+    const order: ThemeMode[] = ["system", "dark", "light"];
+    const next = order[(order.indexOf(themeMode) + 1) % order.length];
+    setThemeMode(next);
+  };
+  const publishTelemetry = useCallback((sample: WebTelemetrySample | string) => {
+    const normalized: WebTelemetrySample = typeof sample === "string" ? { text: sample } : sample;
+    telemetrySampleRef.current = normalized;
+    telemetryListenersRef.current.forEach((fn) => fn(normalized));
+  }, []);
+  const subscribeTelemetry = useCallback((fn: (sample: WebTelemetrySample) => void) => {
+    telemetryListenersRef.current.add(fn);
+    fn(telemetrySampleRef.current);
+    return () => {
+      telemetryListenersRef.current.delete(fn);
+    };
+  }, []);
 
   const [hostInfo, setHostInfo] = useState<HostStatusInfo | null>(null);
   const [pin, setPin] = useState("");
+  const [authMode, setAuthMode] = useState<"pin" | "password">("pin");
+  const [unattendedPassword, setUnattendedPassword] = useState("");
   const [preset, setPreset] = useState<ScenePresetId>("fps_competitive");
   const [connecting, setConnecting] = useState(false);
   const [connState, setConnState] = useState<string>("idle");
-  const [telemetry, setTelemetry] = useState("IDLE · WebRTC");
   const [errorGuide, setErrorGuide] = useState<HumanErrorGuide | null>(null);
   const [pointerLocked, setPointerLocked] = useState(false);
+  const [inputMode, setInputMode] = useState<"direct" | "lock">("direct");
   const [fullscreen, setFullscreen] = useState(false);
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [micEnabled, setMicEnabled] = useState(false);
   const [cameraEnabled, setCameraEnabled] = useState(false);
   const [viewOnly, setViewOnly] = useState(false);
+  const [hostPerms, setHostPerms] = useState<WebSessionPermissions>({
+    view_only: false,
+    allow_keyboard_mouse: true,
+    allow_clipboard: true,
+    allow_file_transfer: true,
+    allow_gamepad: true,
+    allow_remote_power: false,
+  });
+  const [activeDisplayId, setActiveDisplayId] = useState<number>(0);
+  const [privacyEnabled, setPrivacyEnabled] = useState(false);
+  const [confirmPowerAction, setConfirmPowerAction] = useState<string | null>(null);
+  const [gamepadCount, setGamepadCount] = useState(0);
   const [liveBitrateMbps, setLiveBitrateMbps] = useState(20);
   const [liveRes, setLiveRes] = useState("1920x1080@60");
   const [fileItems, setFileItems] = useState<FileTransferItemDto[]>([]);
+  const [remotePath, setRemotePath] = useState("");
+  const [remoteRootLabel, setRemoteRootLabel] = useState("Host");
+  const [remoteEntries, setRemoteEntries] = useState<WebFileBrowserEntry[]>([]);
+  const [remoteBrowserOpened, setRemoteBrowserOpened] = useState(false);
+  const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
+  const [remoteBrowserError, setRemoteBrowserError] = useState<string | null>(null);
+  const [remoteBrowserLoading, setRemoteBrowserLoading] = useState(false);
+  const remotePathRef = useRef("");
+  const remoteBrowserOpenedRef = useRef(false);
+  useEffect(() => {
+    remotePathRef.current = remotePath;
+    remoteBrowserOpenedRef.current = remoteBrowserOpened;
+  }, [remotePath, remoteBrowserOpened]);
+  const [newRemoteFolder, setNewRemoteFolder] = useState("");
   const [manualText, setManualText] = useState("");
   const [remoteClip, setRemoteClip] = useState("");
+  const [remoteClipImgUrl, setRemoteClipImgUrl] = useState<string | null>(null);
+  const [dragHovering, setDragHovering] = useState(false);
+
+  // Session Chat state
+  const [chatMessages, setChatMessages] = useState<WebChatMessage[]>([]);
+  const [chatDraft, setChatDraft] = useState("");
+  const [chatUnread, setChatUnread] = useState(0);
+
+  // Whiteboard & Laser Pointer state
+  const [whiteboardActive, setWhiteboardActive] = useState(false);
+  const [wbTool, setWbTool] = useState<"pen" | "line" | "rect" | "laser">("pen");
+  const [wbColorIdx, setWbColorIdx] = useState(0);
+  const wbCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const wbStrokesRef = useRef<RenderedStroke[]>([]);
+  const wbActivePointsRef = useRef<Array<[number, number]>>([]);
+  const wbDrawingRef = useRef(false);
+  const wbNextStrokeIdRef = useRef(1);
+  const localWbStrokeIdsRef = useRef<Set<number>>(new Set());
+
+  // Mobile touch gesture + pinch-zoom state
+  const [zoomScale, setZoomScale] = useState(1);
+  const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const touchStateRef = useRef<{
+    startX: number;
+    startY: number;
+    startMs: number;
+    moved: boolean;
+    multi: boolean;
+    pinchDist: number;
+    pinchStartZoom: number;
+    lastMidX: number;
+    lastMidY: number;
+    longPressTimer: number | null;
+    longPressed: boolean;
+  }>({
+    startX: 0,
+    startY: 0,
+    startMs: 0,
+    moved: false,
+    multi: false,
+    pinchDist: 0,
+    pinchStartZoom: 1,
+    lastMidX: 0,
+    lastMidY: 0,
+    longPressTimer: null,
+    longPressed: false,
+  });
+  const lastDirectMoveMsRef = useRef(0);
+
+  const effectiveViewOnly = viewOnly || hostPerms.view_only || !hostPerms.allow_keyboard_mouse;
   const [liveStatus, setLiveStatus] = useState("");
   const lastAnnounceRef = useRef("");
   const statusTimerRef = useRef<number | null>(null);
@@ -95,11 +499,23 @@ const WebRemoteView: React.FC = () => {
     }
     void PrismLinkWebRtcSession.fetchStatus().then(setHostInfo);
     if (hash === "#preview=tools") {
+      setPreviewTools(true);
+      setToolTab("files");
       setCameraEnabled(true);
+      publishTelemetry({
+        text: "AV1 · 24.6 Mbps",
+        rttMs: 1.8,
+        fps: 60,
+      });
+      setRemoteBrowserOpened(true);
+      setRemoteEntries([
+        { name: "Documents", rel_path: "Documents", is_dir: true, size_bytes: 0, modified_unix_secs: 0 },
+        { name: "architecture-v2.pdf", rel_path: "architecture-v2.pdf", is_dir: false, size_bytes: 2_450_000, modified_unix_secs: 0 },
+      ]);
       setFileItems([
         {
           id: "preview-1",
-          filename: "phase7-report.pdf",
+          filename: "architecture-v2.pdf",
           direction: "upload",
           bytesTransferred: 2_450_000,
           totalBytes: 2_450_000,
@@ -108,13 +524,12 @@ const WebRemoteView: React.FC = () => {
         },
       ]);
       window.setTimeout(() => {
-        const el = document.getElementById("web-files-drawer") as (HTMLDialogElement & { showPopover?: () => void }) | null;
-        el?.showPopover?.();
+        toolsPopoverRef.current?.showPopover?.();
       }, 60);
-    } else if (dialogRef.current && !dialogRef.current.open) {
-      dialogRef.current.showModal();
     }
-  }, []);
+  }, [publishTelemetry]);
+
+  const scheduleWbRenderRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     const session = new PrismLinkWebRtcSession({
@@ -122,15 +537,19 @@ const WebRemoteView: React.FC = () => {
         const vid = videoRef.current;
         if (vid) {
           vid.srcObject = stream;
-          void vid.play().catch(() => announce("Click video or Audio button to start playback"));
+          void vid.play().catch(() =>
+            announce(
+              zhRef.current ? "请点击画面或声音按钮开启播放" : "Click video or Audio button to start playback",
+            ),
+          );
         }
       },
       onStateChange(state) {
         setConnState(state);
         if (state === "connected") {
-          announce("WebRTC stream connected");
+          announce(zhRef.current ? "WebRTC 串流已建立" : "WebRTC stream connected");
         } else if (state !== "connecting" && state !== "new") {
-          setTelemetry(`WebRTC · ${state.toUpperCase()}`);
+          publishTelemetry(`WebRTC · ${state.toUpperCase()}`);
         }
       },
       onRemoteClipboardText(text) {
@@ -138,18 +557,128 @@ const WebRemoteView: React.FC = () => {
         if (navigator.clipboard?.writeText) {
           void navigator.clipboard
             .writeText(text)
-            .then(() => announce("Host clipboard synced"))
-            .catch(() => announce("Received Host text (open Text/Paste drawer)"));
+            .then(() => announce(zhRef.current ? "已同步被控端文本剪贴板" : "Host clipboard synced"))
+            .catch(() =>
+              announce(
+                zhRef.current
+                  ? "收到被控端文本（请在文本/剪贴板面板查看）"
+                  : "Received Host text (open Text/Clipboard tab)",
+              ),
+            );
         }
       },
-      onTelemetry(stats) {
-        setTelemetry(
-          `${stats.codecLabel} · ${stats.rttMs.toFixed(1)}ms · ${stats.fps.toFixed(0)} FPS · ${stats.bitrateMbps.toFixed(1)} Mbps`,
+      onRemoteClipboardImage(pngBytes) {
+        const copy = new Uint8Array(pngBytes.byteLength);
+        copy.set(pngBytes);
+        const blob = new Blob([copy], { type: "image/png" });
+        setRemoteClipImgUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return URL.createObjectURL(blob);
+        });
+        if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+          void navigator.clipboard
+            .write([new ClipboardItem({ "image/png": blob })])
+            .then(() => announce(zhRef.current ? "已同步被控端图片剪贴板" : "Host PNG clipboard synced"))
+            .catch(() =>
+              announce(
+                zhRef.current
+                  ? "收到图片剪贴板（请在文本/剪贴板面板查看）"
+                  : "Received Host PNG (open Text/Clipboard tab)",
+              ),
+            );
+        } else {
+          announce(
+            zhRef.current
+              ? "收到图片剪贴板（请在文本/剪贴板面板查看）"
+              : "Received Host PNG (open Text/Clipboard tab)",
+          );
+        }
+      },
+      onPermissionsUpdate(perms) {
+        setHostPerms(perms);
+        if (perms.view_only) {
+          announce(zhRef.current ? "被控端已切换为仅观看权限" : "Host enforced View-Only permissions");
+        }
+      },
+      onDisplaySwitched(displayId) {
+        setActiveDisplayId(displayId);
+        announce(zhRef.current ? `已切换至显示器 #${displayId}` : `Switched to display #${displayId}`);
+      },
+      onPrivacyModeStatus(st) {
+        setPrivacyEnabled(st.blackScreen);
+        announce(
+          st.detail ||
+            (st.blackScreen
+              ? zhRef.current
+                ? "被控端隐私黑屏已开启"
+                : "Privacy black screen active"
+              : zhRef.current
+                ? "被控端画面已恢复"
+                : "Privacy restored"),
         );
+      },
+      onRemotePowerResult(res) {
+        announce(
+          res.message ||
+            (res.accepted
+              ? zhRef.current
+                ? "远端电源指令已执行"
+                : "Power action accepted"
+              : zhRef.current
+                ? "远端电源指令被拒绝"
+                : "Power action denied"),
+        );
+      },
+      onChatMessage(msg) {
+        setChatMessages((prev) => [...prev.slice(-199), msg]);
+        const pop = toolsPopoverRef.current;
+        const isOpen = pop ? pop.matches(":popover-open") && activeToolTabRef.current === "chat" : false;
+        if (!isOpen) {
+          setChatUnread((c) => c + 1);
+        }
+      },
+      onAnnotationEvent(ev) {
+        const now = performance.now();
+        if (ev.action === "clear") {
+          wbStrokesRef.current = [];
+          localWbStrokeIdsRef.current.clear();
+        } else if (ev.action === "undo") {
+          if (ev.stroke_id > 0) {
+            localWbStrokeIdsRef.current.delete(ev.stroke_id);
+            wbStrokesRef.current = wbStrokesRef.current.filter((s) => s.strokeId !== ev.stroke_id);
+          } else {
+            wbStrokesRef.current.pop();
+          }
+        } else if (ev.points.length > 0) {
+          // Deduplicate echoed local strokes so host fan-out does not double-render our own lines.
+          if (localWbStrokeIdsRef.current.has(ev.stroke_id)) {
+            localWbStrokeIdsRef.current.delete(ev.stroke_id);
+            return;
+          }
+          wbStrokesRef.current.push({
+            strokeId: ev.stroke_id,
+            isLaser: ev.action === "laser",
+            colorCss: argbToCss(ev.color_argb),
+            strokeWidth: ev.stroke_width,
+            points: ev.points,
+            createdMs: now,
+          });
+          if (wbStrokesRef.current.length > 200) {
+            wbStrokesRef.current.splice(0, wbStrokesRef.current.length - 200);
+          }
+        }
+        scheduleWbRenderRef.current();
+      },
+      onTelemetry(stats) {
+        publishTelemetry({
+          text: `${stats.codecLabel} · ${stats.bitrateMbps.toFixed(1)} Mbps`,
+          rttMs: stats.rttMs,
+          fps: stats.fps,
+        });
       },
       onCameraStatus(active, detail) {
         setCameraEnabled(active);
-        if (detail) announce(`Camera: ${detail}`);
+        if (detail) announce(zhRef.current ? `摄像头：${detail}` : `Camera: ${detail}`);
       },
       onFileTransferUpdate(u) {
         setFileItems((prev) => {
@@ -157,7 +686,7 @@ const WebRemoteView: React.FC = () => {
           const nextItem: FileTransferItemDto = {
             id,
             filename: u.filename,
-            direction: "upload",
+            direction: u.direction ?? "upload",
             bytesTransferred: u.bytesTransferred,
             totalBytes: u.totalBytes,
             status: u.status,
@@ -172,13 +701,28 @@ const WebRemoteView: React.FC = () => {
           }
           return [nextItem, ...prev];
         });
+        if (u.direction === "upload" && u.status === "completed" && remoteBrowserOpenedRef.current) {
+          void sessionRef.current?.listRemoteDir(remotePathRef.current).then((res) => {
+            if (res?.ok) {
+              setRemotePath(res.currentPath);
+              setRemoteRootLabel(res.rootLabel);
+              setRemoteEntries(res.entries);
+            }
+          });
+        }
+      },
+      onFileBrowserResponse(resp) {
+        if (!resp.ok && resp.error) {
+          setRemoteBrowserError(resp.error);
+          announce(resp.error);
+        }
       },
     });
     sessionRef.current = session;
     return () => {
       session.disconnect();
     };
-  }, [announce]);
+  }, [announce, publishTelemetry]);
 
   useEffect(() => {
     const bar = toolbarRef.current;
@@ -219,16 +763,42 @@ const WebRemoteView: React.FC = () => {
     const onPointerLock = () => {
       const locked = document.pointerLockElement === videoRef.current;
       setPointerLocked(locked);
-      announce(locked ? "Mouse locked (Esc to release)" : "Mouse released");
+      if (locked) {
+        setInputMode("lock");
+      }
+      announce(
+        locked
+          ? zhRef.current
+            ? "鼠标已锁定（按 Esc 退出锁定）"
+            : "Mouse locked (Esc to release)"
+          : zhRef.current
+            ? "鼠标已释放（办公直点模式）"
+            : "Mouse released (Direct Office Mode)",
+      );
     };
     const onFullscreen = () => setFullscreen(Boolean(document.fullscreenElement));
+    const isTypingInUi = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable) {
+        return true;
+      }
+      const openPopovers = document.querySelectorAll("dialog:popover-open");
+      return openPopovers.length > 0;
+    };
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (viewOnly || document.pointerLockElement !== videoRef.current) return;
+      if (effectiveViewOnly) return;
+      const locked = document.pointerLockElement === videoRef.current;
+      const directActive = !locked && inputMode === "direct" && connState === "connected" && !isTypingInUi(ev.target);
+      if (!locked && !directActive) return;
       ev.preventDefault();
       sessionRef.current?.sendControl({ type: "key", code: ev.code, pressed: true });
     };
     const onKeyUp = (ev: KeyboardEvent) => {
-      if (viewOnly || document.pointerLockElement !== videoRef.current) return;
+      if (effectiveViewOnly) return;
+      const locked = document.pointerLockElement === videoRef.current;
+      const directActive = !locked && inputMode === "direct" && connState === "connected" && !isTypingInUi(ev.target);
+      if (!locked && !directActive) return;
       ev.preventDefault();
       sessionRef.current?.sendControl({ type: "key", code: ev.code, pressed: false });
     };
@@ -242,24 +812,156 @@ const WebRemoteView: React.FC = () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [announce, viewOnly]);
+  }, [announce, connState, effectiveViewOnly, inputMode]);
+
+  // 60Hz browser Gamepad API polling -> `prismlink-input-fast`
+  useEffect(() => {
+    const syncCount = () => {
+      const pads = typeof navigator.getGamepads === "function" ? navigator.getGamepads() : [];
+      let count = 0;
+      for (const p of pads) {
+        if (p && p.connected) count++;
+      }
+      setGamepadCount(count);
+    };
+    window.addEventListener("gamepadconnected", syncCount);
+    window.addEventListener("gamepaddisconnected", syncCount);
+    syncCount();
+
+    const prevKeys = new Map<number, string>();
+    const timer = window.setInterval(() => {
+      if (connState !== "connected" || effectiveViewOnly || !hostPerms.allow_gamepad) return;
+      const pads = typeof navigator.getGamepads === "function" ? navigator.getGamepads() : [];
+      let active = 0;
+      for (let i = 0; i < pads.length && active < 4; i++) {
+        const p = pads[i];
+        if (!p || !p.connected) continue;
+        const wire = mapBrowserGamepadToWire(p, active);
+        const key = `${wire.buttons}:${wire.lx}:${wire.ly}:${wire.rx}:${wire.ry}:${wire.lt}:${wire.rt}`;
+        if (prevKeys.get(active) !== key) {
+          prevKeys.set(active, key);
+          sessionRef.current?.sendGamepadState(wire);
+        }
+        active++;
+      }
+      setGamepadCount(active);
+    }, 16);
+
+    return () => {
+      window.removeEventListener("gamepadconnected", syncCount);
+      window.removeEventListener("gamepaddisconnected", syncCount);
+      window.clearInterval(timer);
+    };
+  }, [connState, effectiveViewOnly, hostPerms.allow_gamepad]);
+
+  // Whiteboard & Laser Pointer continuous render loop (2.5s laser decay)
+  useEffect(() => {
+    let rafId = 0;
+    const render = () => {
+      rafId = 0;
+      const canvas = wbCanvasRef.current;
+      const vid = videoRef.current;
+      if (canvas && vid) {
+        const dpr = window.devicePixelRatio || 1;
+        const rect = canvas.getBoundingClientRect();
+        const w = Math.max(1, Math.round(rect.width * dpr));
+        const h = Math.max(1, Math.round(rect.height * dpr));
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+        const { vx, vy, vw, vh } = getVideoBoxMetrics(vid, rect);
+        const offX = (vx - rect.left) * dpr;
+        const offY = (vy - rect.top) * dpr;
+        const vidW = vw * dpr;
+        const vidH = vh * dpr;
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.clearRect(0, 0, w, h);
+          const now = performance.now();
+          wbStrokesRef.current = wbStrokesRef.current.filter(
+            (s) => !s.isLaser || now - s.createdMs < 2500,
+          );
+          const drawPts = (pts: Array<[number, number]>, color: string, widthPx: number, alpha: number, laser: boolean) => {
+            if (pts.length === 0) return;
+            ctx.save();
+            ctx.globalAlpha = alpha;
+            ctx.strokeStyle = color;
+            ctx.fillStyle = color;
+            ctx.lineWidth = widthPx * dpr;
+            ctx.lineCap = "round";
+            ctx.lineJoin = "round";
+            if (laser) {
+              ctx.shadowColor = color;
+              ctx.shadowBlur = 12 * dpr;
+            }
+            if (pts.length === 1) {
+              ctx.beginPath();
+              ctx.arc(offX + pts[0][0] * vidW, offY + pts[0][1] * vidH, widthPx * dpr * 1.4, 0, Math.PI * 2);
+              ctx.fill();
+            } else {
+              ctx.beginPath();
+              ctx.moveTo(offX + pts[0][0] * vidW, offY + pts[0][1] * vidH);
+              for (let i = 1; i < pts.length; i++) {
+                ctx.lineTo(offX + pts[i][0] * vidW, offY + pts[i][1] * vidH);
+              }
+              ctx.stroke();
+            }
+            ctx.restore();
+          };
+          for (const s of wbStrokesRef.current) {
+            const alpha = s.isLaser ? Math.max(0, 1 - (now - s.createdMs) / 2500) : 0.92;
+            drawPts(s.points, s.colorCss, s.strokeWidth, alpha, s.isLaser);
+          }
+          if (wbDrawingRef.current && wbActivePointsRef.current.length > 0) {
+            const c = WHITEBOARD_COLORS[wbColorIdx] ?? WHITEBOARD_COLORS[0];
+            drawPts(wbActivePointsRef.current, c.css, wbTool === "laser" ? 6 : 3.5, 0.95, wbTool === "laser");
+          }
+        }
+      }
+      if (wbDrawingRef.current || wbStrokesRef.current.some((s) => s.isLaser)) {
+        rafId = window.requestAnimationFrame(render);
+      }
+    };
+    const schedule = () => {
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(render);
+      }
+    };
+    scheduleWbRenderRef.current = schedule;
+    schedule();
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [wbColorIdx, wbTool]);
 
   const handleConnect = async (overridePin?: string) => {
+    const usePw = authMode === "password" && !overridePin;
     const code = (overridePin ?? pin).replace(/\D/g, "");
-    if (code.length !== 6 || !sessionRef.current) return;
+    if (!sessionRef.current) return;
+    if (!usePw && code.length !== 6) return;
+    if (usePw && unattendedPassword.length === 0) return;
     setConnecting(true);
     setErrorGuide(null);
     setConnState("connecting");
-    setTelemetry("Negotiating WebRTC SDP…");
+    publishTelemetry(
+      hostInfo?.require_session_approval
+        ? zhRef.current
+          ? "等待被控端审批…"
+          : "Awaiting Host approval…"
+        : zhRef.current
+          ? "正在协商 WebRTC SDP…"
+          : "Negotiating WebRTC SDP…",
+    );
     const params = presetToWebParams(preset);
     try {
       await sessionRef.current.connect({
-        pin: code,
+        pin: usePw ? "" : code,
+        unattendedPassword: usePw ? unattendedPassword : undefined,
         codec: params.codec,
         bitrateKbps: params.bitrateKbps,
       });
-      dialogRef.current?.close();
-      announce("Connected to PrismLink Host");
+      announce(zhRef.current ? "已连接到 PrismLink 被控端" : "Connected to PrismLink Host");
     } catch (err) {
       setConnState("idle");
       const msg = err instanceof Error ? err.message : String(err);
@@ -284,6 +986,29 @@ const WebRemoteView: React.FC = () => {
 
   return (
     <main
+      onDragOver={(ev) => {
+        if (connState !== "connected" || effectiveViewOnly || !hostPerms.allow_file_transfer) return;
+        if (ev.dataTransfer?.types?.includes("Files")) {
+          ev.preventDefault();
+          setDragHovering(true);
+        }
+      }}
+      onDragLeave={(ev) => {
+        if (ev.currentTarget === ev.target) setDragHovering(false);
+      }}
+      onDrop={(ev) => {
+        setDragHovering(false);
+        if (connState !== "connected" || effectiveViewOnly || !hostPerms.allow_file_transfer) return;
+        const files = ev.dataTransfer?.files;
+        if (!files || files.length === 0) return;
+        ev.preventDefault();
+        const targetDir = remoteBrowserOpenedRef.current ? `@browse:${remotePathRef.current}` : "";
+        for (let i = 0; i < files.length; i++) {
+          const f = files.item(i);
+          if (f) void sessionRef.current?.sendFile(f, targetDir);
+        }
+        announce(zh ? `正在上传 ${files.length} 个拖拽文件…` : `Uploading ${files.length} dropped file(s)…`);
+      }}
       style={{
         position: "relative",
         inlineSize: "100%",
@@ -291,36 +1016,56 @@ const WebRemoteView: React.FC = () => {
         overflow: "hidden",
         display: "grid",
         placeItems: "center",
-        background: "#050608",
+        background: connState === "connected" || previewTools ? "#050608" : "var(--bg-canvas)",
+        touchAction: "none",
       }}
     >
       <video
         ref={videoRef}
         id="remote-video"
+        tabIndex={0}
         autoPlay
         playsInline
         muted={!audioEnabled}
-        aria-label="Remote desktop video stream"
+        aria-label={zh ? "远端桌面视频流" : "Remote desktop video stream"}
+        onContextMenu={(ev) => {
+          if (connState === "connected") ev.preventDefault();
+        }}
         onMouseMove={(ev) => {
-          if (!viewOnly && document.pointerLockElement === videoRef.current) {
+          if (effectiveViewOnly || whiteboardActive) return;
+          const vid = videoRef.current;
+          if (!vid) return;
+          if (document.pointerLockElement === vid) {
             if (ev.movementX !== 0 || ev.movementY !== 0) {
+              sessionRef.current?.sendFastMouseRel(ev.movementX, ev.movementY);
+            }
+          } else if (inputMode === "direct" && connState === "connected") {
+            const now = performance.now();
+            if (now - lastDirectMoveMsRef.current >= 12) {
+              lastDirectMoveMsRef.current = now;
+              const [nx, ny] = mapClientToVideoNorm(vid, ev.clientX, ev.clientY);
               sessionRef.current?.sendControl({
-                type: "mouse_rel",
-                dx: ev.movementX,
-                dy: ev.movementY,
+                type: "mouse_abs",
+                x: nx,
+                y: ny,
+                display_id: activeDisplayId,
               });
             }
           }
         }}
         onMouseDown={(ev) => {
-          if (viewOnly) return;
+          if (effectiveViewOnly || whiteboardActive) return;
           const vid = videoRef.current;
           if (!vid) return;
+          vid.focus();
           if (document.pointerLockElement !== vid) {
-            const rect = vid.getBoundingClientRect();
-            const nx = rect.width > 0 ? (ev.clientX - rect.left) / rect.width : 0.5;
-            const ny = rect.height > 0 ? (ev.clientY - rect.top) / rect.height : 0.5;
-            sessionRef.current?.sendControl({ type: "mouse_abs", x: nx, y: ny });
+            const [nx, ny] = mapClientToVideoNorm(vid, ev.clientX, ev.clientY);
+            sessionRef.current?.sendControl({
+              type: "mouse_abs",
+              x: nx,
+              y: ny,
+              display_id: activeDisplayId,
+            });
           }
           sessionRef.current?.sendControl({
             type: "mouse_btn",
@@ -329,7 +1074,7 @@ const WebRemoteView: React.FC = () => {
           });
         }}
         onMouseUp={(ev) => {
-          if (viewOnly) return;
+          if (effectiveViewOnly || whiteboardActive) return;
           sessionRef.current?.sendControl({
             type: "mouse_btn",
             button: ev.button + 1,
@@ -337,7 +1082,11 @@ const WebRemoteView: React.FC = () => {
           });
         }}
         onWheel={(ev) => {
-          if (!viewOnly && document.pointerLockElement === videoRef.current) {
+          if (effectiveViewOnly || whiteboardActive) return;
+          const vid = videoRef.current;
+          if (!vid) return;
+          if (document.pointerLockElement === vid || (inputMode === "direct" && connState === "connected")) {
+            ev.preventDefault();
             sessionRef.current?.sendControl({
               type: "mouse_scroll",
               dx: Math.sign(ev.deltaX),
@@ -345,319 +1094,929 @@ const WebRemoteView: React.FC = () => {
             });
           }
         }}
+        onTouchStart={(ev) => {
+          if (effectiveViewOnly || whiteboardActive || connState !== "connected") return;
+          const vid = videoRef.current;
+          if (!vid) return;
+          const ts = touchStateRef.current;
+          if (ts.longPressTimer !== null) {
+            window.clearTimeout(ts.longPressTimer);
+            ts.longPressTimer = null;
+          }
+          if (ev.touches.length === 1) {
+            const t0 = ev.touches[0];
+            ts.startX = t0.clientX;
+            ts.startY = t0.clientY;
+            ts.startMs = performance.now();
+            ts.moved = false;
+            ts.multi = false;
+            ts.longPressed = false;
+            const [nx, ny] = mapClientToVideoNorm(vid, t0.clientX, t0.clientY);
+            sessionRef.current?.sendControl({ type: "mouse_abs", x: nx, y: ny, display_id: activeDisplayId });
+            ts.longPressTimer = window.setTimeout(() => {
+              if (!ts.moved && !ts.multi) {
+                ts.longPressed = true;
+                sessionRef.current?.sendControl({ type: "mouse_btn", button: 3, pressed: true });
+                sessionRef.current?.sendControl({ type: "mouse_btn", button: 3, pressed: false });
+              }
+            }, 460);
+          } else if (ev.touches.length >= 2) {
+            ts.multi = true;
+            const a = ev.touches[0];
+            const b = ev.touches[1];
+            ts.pinchDist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+            ts.pinchStartZoom = zoomScale;
+            ts.lastMidX = (a.clientX + b.clientX) / 2;
+            ts.lastMidY = (a.clientY + b.clientY) / 2;
+          }
+        }}
+        onTouchMove={(ev) => {
+          if (effectiveViewOnly || whiteboardActive || connState !== "connected") return;
+          const vid = videoRef.current;
+          if (!vid) return;
+          const ts = touchStateRef.current;
+          if (ev.touches.length === 1 && !ts.multi) {
+            const t0 = ev.touches[0];
+            if (Math.hypot(t0.clientX - ts.startX, t0.clientY - ts.startY) > 10) {
+              ts.moved = true;
+              if (ts.longPressTimer !== null) {
+                window.clearTimeout(ts.longPressTimer);
+                ts.longPressTimer = null;
+              }
+            }
+            const [nx, ny] = mapClientToVideoNorm(vid, t0.clientX, t0.clientY);
+            sessionRef.current?.sendControl({ type: "mouse_abs", x: nx, y: ny, display_id: activeDisplayId });
+          } else if (ev.touches.length >= 2) {
+            ts.multi = true;
+            const a = ev.touches[0];
+            const b = ev.touches[1];
+            const dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+            const midX = (a.clientX + b.clientX) / 2;
+            const midY = (a.clientY + b.clientY) / 2;
+            if (ts.pinchDist > 10 && Math.abs(dist - ts.pinchDist) > 16) {
+              const nextZoom = Math.max(1, Math.min(3, ts.pinchStartZoom * (dist / ts.pinchDist)));
+              setZoomScale(nextZoom);
+              if (nextZoom <= 1.03) {
+                setZoomScale(1);
+                setPanOffset({ x: 0, y: 0 });
+              }
+            } else if (zoomScale > 1.03) {
+              // 2-finger pan viewport when zoomed in
+              const dx = midX - ts.lastMidX;
+              const dy = midY - ts.lastMidY;
+              ts.lastMidX = midX;
+              ts.lastMidY = midY;
+              const maxPanX = (vid.clientWidth * (zoomScale - 1)) / 2;
+              const maxPanY = (vid.clientHeight * (zoomScale - 1)) / 2;
+              setPanOffset((prev) => ({
+                x: Math.max(-maxPanX, Math.min(maxPanX, prev.x + dx)),
+                y: Math.max(-maxPanY, Math.min(maxPanY, prev.y + dy)),
+              }));
+            } else {
+              const dy = midY - ts.lastMidY;
+              if (Math.abs(dy) >= 18) {
+                ts.lastMidY = midY;
+                sessionRef.current?.sendControl({
+                  type: "mouse_scroll",
+                  dx: 0,
+                  dy: dy > 0 ? 1 : -1,
+                });
+              }
+            }
+          }
+        }}
+        onTouchEnd={(ev) => {
+          const ts = touchStateRef.current;
+          if (ts.longPressTimer !== null) {
+            window.clearTimeout(ts.longPressTimer);
+            ts.longPressTimer = null;
+          }
+          if (
+            ev.touches.length === 0 &&
+            !ts.multi &&
+            !ts.moved &&
+            !ts.longPressed &&
+            !effectiveViewOnly &&
+            !whiteboardActive &&
+            connState === "connected"
+          ) {
+            sessionRef.current?.sendControl({ type: "mouse_btn", button: 1, pressed: true });
+            sessionRef.current?.sendControl({ type: "mouse_btn", button: 1, pressed: false });
+          }
+        }}
         style={{
           inlineSize: "100%",
           blockSize: "100%",
           objectFit: "contain",
           background: "#000",
+          outline: "none",
+          cursor: whiteboardActive ? "crosshair" : inputMode === "direct" ? "default" : "auto",
+          transform: zoomScale > 1.02 ? `translate(${panOffset.x}px, ${panOffset.y}px) scale(${zoomScale})` : undefined,
+          transformOrigin: "center center",
         }}
       />
 
-      {insecure && (
+      {/* Transparent Screen Whiteboard & Laser Pointer Overlay */}
+      <canvas
+        ref={wbCanvasRef}
+        aria-label={zh ? "屏幕标注白板层" : "Screen whiteboard overlay"}
+        onPointerDown={(ev) => {
+          if (!whiteboardActive || effectiveViewOnly) return;
+          const canvas = wbCanvasRef.current;
+          const vid = videoRef.current;
+          if (!canvas || !vid) return;
+          canvas.setPointerCapture(ev.pointerId);
+          const [nx, ny] = mapClientToVideoNorm(vid, ev.clientX, ev.clientY);
+          wbDrawingRef.current = true;
+          wbActivePointsRef.current = [[nx, ny]];
+          scheduleWbRenderRef.current();
+        }}
+        onPointerMove={(ev) => {
+          if (!whiteboardActive || !wbDrawingRef.current) return;
+          const vid = videoRef.current;
+          if (!vid) return;
+          const [nx, ny] = mapClientToVideoNorm(vid, ev.clientX, ev.clientY);
+          const pts = wbActivePointsRef.current;
+          if (wbTool === "line" && pts.length >= 1) {
+            wbActivePointsRef.current = [pts[0], [nx, ny]];
+          } else if (wbTool === "rect" && pts.length >= 1) {
+            const [x0, y0] = pts[0];
+            wbActivePointsRef.current = [
+              [x0, y0],
+              [nx, y0],
+              [nx, ny],
+              [x0, ny],
+              [x0, y0],
+            ];
+          } else if (pts.length < 400) {
+            pts.push([nx, ny]);
+          }
+          scheduleWbRenderRef.current();
+        }}
+        onPointerUp={() => {
+          if (!whiteboardActive || !wbDrawingRef.current) return;
+          wbDrawingRef.current = false;
+          const pts = wbActivePointsRef.current;
+          wbActivePointsRef.current = [];
+          if (pts.length === 0) return;
+          const color = WHITEBOARD_COLORS[wbColorIdx] ?? WHITEBOARD_COLORS[0];
+          const strokeId = wbNextStrokeIdRef.current++;
+          const isLaser = wbTool === "laser";
+          const width = isLaser ? 6 : 3.5;
+          localWbStrokeIdsRef.current.add(strokeId);
+          wbStrokesRef.current.push({
+            strokeId,
+            isLaser,
+            colorCss: color.css,
+            strokeWidth: width,
+            points: pts,
+            createdMs: performance.now(),
+          });
+          sessionRef.current?.sendAnnotation({
+            stroke_id: strokeId,
+            action: isLaser ? "laser" : "stroke",
+            display_id: activeDisplayId,
+            color_argb: color.argb,
+            stroke_width: width,
+            points: pts,
+          });
+          scheduleWbRenderRef.current();
+        }}
+        style={{
+          position: "absolute",
+          inset: 0,
+          inlineSize: "100%",
+          blockSize: "100%",
+          pointerEvents: whiteboardActive ? "auto" : "none",
+          zIndex: 18,
+        }}
+      />
+
+      {whiteboardActive && (
+        <div
+          style={{
+            position: "fixed",
+            insetBlockStart: insecure && !insecureDismissed ? "108px" : "56px",
+            insetInlineStart: "50%",
+            transform: "translateX(-50%)",
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: "6px",
+            padding: "6px 10px",
+            borderRadius: "10px",
+            border: "1px solid var(--accent-primary)",
+            background: "var(--bg-hud-glass)",
+            backdropFilter: "blur(16px)",
+            boxShadow: "var(--shadow-card), var(--surface-highlight)",
+            zIndex: 27,
+          }}
+        >
+          {(
+            [
+              ["pen", zh ? "画笔" : "Pen"],
+              ["line", zh ? "直线" : "Line"],
+              ["rect", zh ? "矩形" : "Rect"],
+              ["laser", zh ? "激光笔" : "Laser"],
+            ] as const
+          ).map(([toolId, label]) => (
+            <button
+              key={toolId}
+              type="button"
+              className={wbTool === toolId ? "pl-btn pl-btn-primary" : "pl-btn"}
+              style={{ padding: "3px 8px", fontSize: "11.5px" }}
+              onClick={() => setWbTool(toolId)}
+            >
+              {toolId === "laser" && <Sparkles size={12} aria-hidden="true" />}
+              <span>{label}</span>
+            </button>
+          ))}
+          <div style={{ display: "inline-flex", gap: "4px", alignItems: "center", marginInline: "4px" }}>
+            {WHITEBOARD_COLORS.map((c, idx) => (
+              <button
+                key={c.label}
+                type="button"
+                aria-label={c.label}
+                onClick={() => setWbColorIdx(idx)}
+                style={{
+                  inlineSize: "18px",
+                  blockSize: "18px",
+                  borderRadius: "50%",
+                  background: c.css,
+                  border: wbColorIdx === idx ? "2px solid #fff" : "1px solid rgba(255,255,255,0.25)",
+                  cursor: "pointer",
+                  padding: 0,
+                }}
+              />
+            ))}
+          </div>
+          <button
+            type="button"
+            className="pl-btn"
+            style={{ padding: "3px 8px", fontSize: "11.5px" }}
+            onClick={() => {
+              const popped = wbStrokesRef.current.pop();
+              if (popped) localWbStrokeIdsRef.current.delete(popped.strokeId);
+              scheduleWbRenderRef.current();
+              sessionRef.current?.sendAnnotation({
+                stroke_id: popped?.strokeId ?? 0,
+                action: "undo",
+                display_id: activeDisplayId,
+                color_argb: 0,
+                stroke_width: 0,
+                points: [],
+              });
+            }}
+          >
+            <Undo2 size={12} aria-hidden="true" />
+            <span>{zh ? "撤销" : "Undo"}</span>
+          </button>
+          <button
+            type="button"
+            className="pl-btn pl-btn-danger"
+            style={{ padding: "3px 8px", fontSize: "11.5px" }}
+            onClick={() => {
+              wbStrokesRef.current = [];
+              localWbStrokeIdsRef.current.clear();
+              scheduleWbRenderRef.current();
+              sessionRef.current?.sendAnnotation({
+                stroke_id: 0,
+                action: "clear",
+                display_id: activeDisplayId,
+                color_argb: 0,
+                stroke_width: 0,
+                points: [],
+              });
+            }}
+          >
+            <Trash2 size={12} aria-hidden="true" />
+            <span>{zh ? "清屏" : "Clear"}</span>
+          </button>
+          <button
+            type="button"
+            className="pl-btn pl-btn-ghost"
+            style={{ padding: "3px 7px", fontSize: "11.5px" }}
+            onClick={() => setWhiteboardActive(false)}
+          >
+            <X size={13} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {dragHovering && (
+        <div
+          style={{
+            position: "fixed",
+            inset: "18px",
+            borderRadius: "16px",
+            border: "2px dashed var(--accent-primary)",
+            background: "rgba(56, 189, 248, 0.14)",
+            display: "grid",
+            placeItems: "center",
+            pointerEvents: "none",
+            zIndex: 35,
+          }}
+        >
+          <div
+            style={{
+              padding: "14px 24px",
+              borderRadius: "12px",
+              background: "var(--bg-hud-glass)",
+              backdropFilter: "blur(14px)",
+              border: "1px solid var(--border-strong)",
+              color: "var(--accent-primary)",
+              fontSize: "15px",
+              fontWeight: 600,
+            }}
+          >
+            {zh ? "松开鼠标即可上传文件至被控端" : "Drop files to upload to Host"}
+          </div>
+        </div>
+      )}
+
+      {/* Idle Disconnected Inline-Pairing Prism-Glow Hero Card (no blocking modal over landing) */}
+      {connState !== "connected" && !previewTools && (
+        <section
+          aria-label={zh ? "Web 远控准备就绪" : "PrismLink Web landing"}
+          className="pl-view-enter"
+          style={{
+            position: "fixed",
+            inset: 0,
+            display: "grid",
+            placeItems: "center",
+            padding: "24px",
+            background: "var(--hero-glow), var(--bg-canvas)",
+            overflowY: "auto",
+            zIndex: 19,
+          }}
+        >
+          <div
+            className="pl-section"
+            style={{
+              maxInlineSize: "540px",
+              inlineSize: "100%",
+              gap: "20px",
+              padding: "28px 30px",
+              boxShadow: "var(--shadow-card), var(--surface-highlight)",
+              borderColor: "var(--border-strong)",
+            }}
+          >
+            {/* Header row: Brand + Theme & Locale */}
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" }}>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: "12px" }}>
+                <PrismLinkLogo size={38} />
+                <div>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                    <h1 style={{ margin: 0, fontSize: "18px", fontWeight: 700, letterSpacing: "-0.02em" }}>
+                      PrismLink Web
+                    </h1>
+                    <span
+                      style={{
+                        padding: "2px 7px",
+                        borderRadius: "999px",
+                        background: "var(--accent-soft)",
+                        color: "var(--accent-text)",
+                        fontWeight: 600,
+                        fontSize: "10.5px",
+                        letterSpacing: "0.06em",
+                      }}
+                    >
+                      WEBRTC
+                    </span>
+                  </div>
+                  <div className="font-mono" style={{ fontSize: "11.5px", color: "var(--text-secondary)", marginBlockStart: "2px" }}>
+                    {hostInfo ? `${hostInfo.host_name} · ${hostInfo.platform_os}` : zh ? "内置零中继 WebRTC 远控网关" : "Built-in Zero-Relay WebRTC Gateway"}
+                  </div>
+                </div>
+              </div>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                <button
+                  type="button"
+                  className="pl-btn pl-btn-ghost"
+                  onClick={cycleTheme}
+                  aria-label={t("theme.label")}
+                  style={{ padding: "5px 9px", fontSize: "12px" }}
+                >
+                  {themeMode === "system" ? (
+                    <SunMoon size={14} aria-hidden="true" />
+                  ) : themeMode === "dark" ? (
+                    <Moon size={14} aria-hidden="true" />
+                  ) : (
+                    <Sun size={14} aria-hidden="true" />
+                  )}
+                  <span>
+                    {themeMode === "system"
+                      ? t("theme.system")
+                      : themeMode === "dark"
+                        ? t("theme.dark")
+                        : t("theme.light")}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="pl-btn pl-btn-ghost"
+                  onClick={() => setLocale(zh ? "en" : "zh-CN")}
+                  aria-label={t("lang.label")}
+                  style={{ padding: "5px 9px", fontSize: "12px" }}
+                >
+                  <Globe size={14} aria-hidden="true" />
+                  <span>{zh ? "EN" : "中文"}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Host Capabilities & Transport Security Strip */}
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", alignItems: "center" }}>
+              {hostInfo?.codecs?.map((codec) => (
+                <span
+                  key={codec}
+                  className="font-mono"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    padding: "2px 8px",
+                    borderRadius: "6px",
+                    background: "var(--bg-elevated)",
+                    border: "1px solid var(--border-subtle)",
+                    fontSize: "11px",
+                    fontWeight: 600,
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  {codec.toUpperCase()}
+                </span>
+              ))}
+              {hostInfo?.displays && hostInfo.displays.length > 0 && (
+                <span
+                  className="font-mono"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "4px",
+                    padding: "2px 8px",
+                    borderRadius: "6px",
+                    background: "var(--bg-elevated)",
+                    border: "1px solid var(--border-subtle)",
+                    fontSize: "11px",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  <Monitor size={11} aria-hidden="true" />
+                  <span>{hostInfo.displays.length} {zh ? "显示器" : hostInfo.displays.length > 1 ? "Displays" : "Display"}</span>
+                </span>
+              )}
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "4px",
+                  padding: "2px 8px",
+                  borderRadius: "6px",
+                  background: insecure ? "var(--status-derp-soft)" : "var(--status-lan-soft)",
+                  color: insecure ? "var(--status-derp)" : "var(--status-lan)",
+                  fontSize: "11px",
+                  fontWeight: 600,
+                }}
+              >
+                {insecure ? <ShieldAlert size={11} aria-hidden="true" /> : <ShieldCheck size={11} aria-hidden="true" />}
+                <span>{insecure ? (zh ? "非 HTTPS（麦克风/剪贴板受限）" : "HTTP (Mic/Clipboard limited)") : "HTTPS / DTLS-SRTP"}</span>
+              </span>
+            </div>
+
+            {/* Inline Authentication Panel */}
+            <div
+              style={{
+                display: "grid",
+                gap: "12px",
+                padding: "16px",
+                borderRadius: "var(--radius-lg)",
+                background: "var(--bg-elevated)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              {hostInfo?.unattended_password_accepted && (
+                <div className="pl-segmented" role="tablist" aria-label={zh ? "认证方式" : "Authentication mode"} style={{ display: "grid", gridTemplateColumns: "1fr 1fr" }}>
+                  <button
+                    type="button"
+                    role="tab"
+                    className="pl-segmented-btn"
+                    aria-selected={authMode === "pin"}
+                    onClick={() => setAuthMode("pin")}
+                  >
+                    {zh ? "6 位一次性配对码" : "6-Digit PIN"}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    className="pl-segmented-btn"
+                    aria-selected={authMode === "password"}
+                    onClick={() => setAuthMode("password")}
+                  >
+                    {zh ? "无人值守密码" : "Unattended Password"}
+                  </button>
+                </div>
+              )}
+
+              <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12.5px", color: "var(--text-secondary)" }}>
+                <Lock size={13} aria-hidden="true" style={{ color: "var(--accent-primary)", flexShrink: 0 }} />
+                <span>
+                  {authMode === "password"
+                    ? zh
+                      ? "输入被控端配置的固定无人值守访问密码"
+                      : "Enter the host's unattended access password"
+                    : t("pin.subtitle")}
+                </span>
+              </div>
+
+              {authMode === "pin" ? (
+                <div style={{ display: "flex", justifyContent: "center", paddingBlock: "4px" }}>
+                  <PinSixBox
+                    value={pin}
+                    onChange={setPin}
+                    onComplete={(six) => void handleConnect(six)}
+                    disabled={connecting}
+                    error={Boolean(errorGuide)}
+                  />
+                </div>
+              ) : (
+                <input
+                  type="password"
+                  className="pl-input"
+                  value={unattendedPassword}
+                  disabled={connecting}
+                  placeholder={zh ? "输入无人值守访问密码…" : "Enter unattended password…"}
+                  onChange={(ev) => setUnattendedPassword(ev.target.value)}
+                  onKeyDown={(ev) => {
+                    if (ev.key === "Enter" && unattendedPassword.length > 0 && !connecting) {
+                      void handleConnect();
+                    }
+                  }}
+                />
+              )}
+
+              {connecting && hostInfo?.require_session_approval && (
+                <div
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: "8px",
+                    border: "1px solid var(--status-derp)",
+                    background: "var(--status-derp-soft)",
+                    fontSize: "12px",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {zh
+                    ? "正在等待被控端操作者点击「允许」或「仅观看」（最多 30 秒）…"
+                    : "Waiting for host operator approval (up to 30s)…"}
+                </div>
+              )}
+            </div>
+
+            {errorGuide && (
+              <ErrorGuideCard
+                guide={errorGuide}
+                onDismiss={() => setErrorGuide(null)}
+                onPrimaryAction={(kind) => {
+                  if (kind === "switch_saver") setPreset("mobile_saver");
+                  setErrorGuide(null);
+                }}
+              />
+            )}
+
+            {/* Stream Profile & Primary Connect CTA */}
+            <div style={{ display: "grid", gap: "12px" }}>
+              <div style={{ display: "flex", justifyContent: "center" }}>
+                <PresetSelector value={preset} onChange={setPreset} compact />
+              </div>
+              <button
+                type="button"
+                className="pl-btn pl-btn-primary"
+                disabled={
+                  connecting ||
+                  (authMode === "pin" ? pin.length !== 6 : unattendedPassword.length === 0)
+                }
+                onClick={() => void handleConnect()}
+                style={{ inlineSize: "100%", padding: "10px 18px", fontSize: "13.5px", fontWeight: 600 }}
+              >
+                <Plug size={15} aria-hidden="true" />
+                <span>{connecting ? t("pin.verifying") : t("hosts.connect")}</span>
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {(connState === "connected" || previewTools) && insecure && !insecureDismissed && (
         <aside
           style={{
             position: "fixed",
-            insetBlockStart: "12px",
-            insetInlineStart: "12px",
-            maxInlineSize: "min(36rem, calc(100vw - 16rem))",
-            padding: "8px 12px",
+            insetBlockStart: "54px",
+            insetInlineStart: "50%",
+            transform: "translateX(-50%)",
+            display: "flex",
+            alignItems: "center",
+            gap: "10px",
+            inlineSize: "max-content",
+            maxInlineSize: "min(38rem, calc(100vw - 24px))",
+            padding: "7px 12px",
             borderRadius: "10px",
             border: "1px solid var(--status-derp)",
             background: "var(--bg-hud-glass)",
-            backdropFilter: "blur(10px)",
+            backdropFilter: "blur(16px)",
+            boxShadow: "var(--shadow-card)",
             color: "var(--status-derp)",
             fontSize: "12px",
-            zIndex: 20,
+            zIndex: 22,
           }}
         >
-          {t("web.insecure_warn")}
+          <ShieldAlert size={14} aria-hidden="true" style={{ flexShrink: 0 }} />
+          <span style={{ flex: 1 }}>{t("web.insecure_warn")}</span>
+          <button
+            type="button"
+            className="pl-btn pl-btn-ghost"
+            aria-label={t("common.close")}
+            onClick={() => setInsecureDismissed(true)}
+            style={{ padding: "3px", minInlineSize: "24px", minBlockSize: "24px", flexShrink: 0 }}
+          >
+            <X size={13} aria-hidden="true" />
+          </button>
         </aside>
       )}
 
-      {/* Top-center minimalist magnetic micro-pill with Red ● CAM privacy indicator & VIEW badge */}
-      <div
-        className="font-mono"
-        aria-live="off"
-        style={{
-          position: "fixed",
-          insetBlockStart: "12px",
-          insetInlineStart: "50%",
-          transform: "translateX(-50%)",
-          display: "inline-flex",
-          alignItems: "center",
-          gap: "8px",
-          padding: "5px 12px",
-          borderRadius: "999px",
-          border: "1px solid var(--border-subtle)",
-          background: "var(--bg-hud-glass)",
-          backdropFilter: "blur(12px)",
-          fontSize: "12px",
-          color: "var(--text-primary)",
-          opacity: pointerLocked ? 0.35 : 0.95,
-          zIndex: 25,
-          pointerEvents: "none",
-        }}
-      >
-        <span
-          aria-hidden="true"
-          style={{
-            inlineSize: "7px",
-            blockSize: "7px",
-            borderRadius: "50%",
-            background:
-              connState === "connected"
-                ? "var(--status-lan)"
-                : connState === "connecting"
-                  ? "var(--status-derp)"
-                  : "var(--status-offline)",
+      {/* Top-center minimalist magnetic micro-pill (memo-isolated from 500ms stats ticks) */}
+      {(connState === "connected" || previewTools) && (
+        <WebTelemetryPill
+          connState={connState}
+          pointerLocked={pointerLocked}
+          cameraEnabled={cameraEnabled}
+          viewOnly={viewOnly}
+          hostForcedViewOnly={hostPerms.view_only}
+          gamepadCount={gamepadCount}
+          zoomScale={zoomScale}
+          zh={zh}
+          onResetZoom={() => {
+            setZoomScale(1);
+            setPanOffset({ x: 0, y: 0 });
           }}
+          subscribe={subscribeTelemetry}
+          initialSample={telemetrySampleRef.current}
         />
-        <span>{telemetry}</span>
-        {cameraEnabled && (
-          <span
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "4px",
-              padding: "1px 7px",
-              borderRadius: "999px",
-              background: "var(--status-danger-soft)",
-              color: "var(--status-danger)",
-              fontWeight: 700,
-              fontSize: "11px",
-            }}
-          >
-            ● CAM
-          </span>
-        )}
-        {viewOnly && (
-          <span
-            style={{
-              padding: "1px 7px",
-              borderRadius: "999px",
-              background: "var(--status-derp-soft)",
-              color: "var(--status-derp)",
-              fontWeight: 700,
-              fontSize: "11px",
-            }}
-          >
-            VIEW
-          </span>
-        )}
-      </div>
+      )}
 
-      {/* Bottom WAI-ARIA Toolbar Dock */}
-      <div
-        ref={toolbarRef}
-        role="toolbar"
-        {...({ focusgroup: "toolbar wrap" } as Record<string, string>)}
-        aria-label="PrismLink Web stream controls"
-        aria-controls="remote-video"
-        style={{
-          position: "fixed",
-          insetBlockEnd: "16px",
-          insetInlineStart: "50%",
-          transform: "translateX(-50%)",
-          display: "flex",
-          flexWrap: "wrap",
-          alignItems: "center",
-          gap: "6px",
-          padding: "6px 10px",
-          borderRadius: "12px",
-          border: "1px solid var(--border-subtle)",
-          background: "var(--bg-hud-glass)",
-          backdropFilter: "blur(14px)",
-          inlineSize: "max-content",
-          maxInlineSize: "calc(100vw - 24px)",
-          justifyContent: "center",
-          zIndex: 25,
-        }}
-      >
-        <div role="group" aria-label="Session" style={{ display: "inline-flex", gap: "4px" }}>
-          <button
-            type="button"
-            className="pl-btn"
-            onClick={() => {
-              setErrorGuide(null);
-              if (dialogRef.current && !dialogRef.current.open) dialogRef.current.showModal();
-            }}
-          >
-            <Plug size={14} aria-hidden="true" />
-            <span>{t("hosts.connect")}</span>
-          </button>
-          <button
-            type="button"
-            className="pl-btn"
-            aria-pressed={pointerLocked}
-            disabled={viewOnly}
-            onClick={() => {
-              if (document.pointerLockElement === videoRef.current) {
-                document.exitPointerLock();
-              } else if (videoRef.current?.requestPointerLock) {
-                void videoRef.current.requestPointerLock();
-              }
-            }}
-          >
-            <MousePointer size={14} aria-hidden="true" />
-            <span>{t("web.lock_mouse")}</span>
-          </button>
-          <button
-            type="button"
-            className="pl-btn"
-            aria-pressed={viewOnly}
-            onClick={() => {
-              const next = !viewOnly;
-              setViewOnly(next);
-              sessionRef.current?.sendControl({ type: "view_only", enabled: next });
-              announce(next ? (zh ? "已开启仅观看模式" : "View-Only enabled") : zh ? "已恢复远端控制" : "Input control restored");
-            }}
-          >
-            <Eye size={14} aria-hidden="true" />
-            <span>{zh ? "仅观看" : "View-Only"}</span>
-          </button>
-          <button
-            type="button"
-            className="pl-btn"
-            aria-pressed={fullscreen}
-            onClick={async () => {
-              if (document.fullscreenElement) await document.exitFullscreen();
-              else await document.documentElement.requestFullscreen();
-            }}
-          >
-            <Maximize2 size={14} aria-hidden="true" />
-            <span>{t("web.fullscreen")}</span>
-          </button>
-        </div>
-
-        <span
-          role="separator"
-          aria-orientation="vertical"
-          style={{ inlineSize: "1px", blockSize: "20px", borderInlineStart: "1px solid var(--border-subtle)" }}
-        />
-
-        <div role="group" aria-label="Media and Collaboration" style={{ display: "inline-flex", gap: "4px" }}>
-          <button
-            type="button"
-            className="pl-btn"
-            aria-pressed={audioEnabled}
-            onClick={() => {
-              const next = !audioEnabled;
-              setAudioEnabled(next);
-              if (videoRef.current) videoRef.current.muted = !next;
-              announce(next ? "Audio enabled" : "Audio muted");
-            }}
-          >
-            {audioEnabled ? <Volume2 size={14} aria-hidden="true" /> : <VolumeX size={14} aria-hidden="true" />}
-            <span>{t("web.audio")}</span>
-          </button>
-          <button
-            type="button"
-            className="pl-btn"
-            aria-pressed={micEnabled}
-            onClick={async () => {
-              try {
-                const enabled = await sessionRef.current?.setMicrophoneEnabled(!micEnabled);
-                setMicEnabled(Boolean(enabled));
-                announce(enabled ? "Microphone active (AEC)" : "Microphone muted");
-              } catch (err) {
-                setMicEnabled(false);
-                announce(err instanceof Error ? err.message : "Microphone unavailable");
-              }
-            }}
-          >
-            {micEnabled ? <Mic size={14} aria-hidden="true" /> : <MicOff size={14} aria-hidden="true" />}
-            <span>{t("web.mic")}</span>
-          </button>
-          <button
-            type="button"
-            className="pl-btn"
-            aria-pressed={cameraEnabled}
-            onClick={async () => {
-              const res = await sessionRef.current?.setCameraEnabled(!cameraEnabled);
-              setCameraEnabled(Boolean(res?.active));
-              announce(
-                res?.active
-                  ? zh
-                    ? `摄像头上行已开启 (${res.source === "webcam" ? "实体摄像头" : "彩条测试源"})`
-                    : `Camera uplink active (${res.source})`
-                  : zh
-                    ? "摄像头上行已关闭"
-                    : "Camera uplink stopped",
-              );
-            }}
-          >
-            {cameraEnabled ? <Camera size={14} aria-hidden="true" /> : <CameraOff size={14} aria-hidden="true" />}
-            <span>{zh ? "摄像头" : "Camera"}</span>
-          </button>
-          <button
-            type="button"
-            className="pl-btn"
-            {...({ popovertarget: "web-files-drawer" } as Record<string, string>)}
-          >
-            <FileUp size={14} aria-hidden="true" />
-            <span>{zh ? "文件传输" : "Files"}</span>
-          </button>
-          <button
-            type="button"
-            className="pl-btn"
-            {...({ popovertarget: "web-keys-drawer" } as Record<string, string>)}
-          >
-            <SlidersHorizontal size={14} aria-hidden="true" />
-            <span>{zh ? "组合键/画质" : "Keys / Quality"}</span>
-          </button>
-          <button
-            type="button"
-            className="pl-btn"
-            onClick={async () => {
-              try {
-                const txt = await navigator.clipboard.readText();
-                if (!txt) {
-                  announce("Clipboard empty");
-                  return;
-                }
-                sessionRef.current?.sendControl({ type: "clipboard", text: txt });
-                announce("Clipboard pushed to Host");
-              } catch {
-                announce("Use Text / Paste drawer in non-HTTPS");
-              }
-            }}
-          >
-            <Clipboard size={14} aria-hidden="true" />
-            <span>{t("web.push_clip")}</span>
-          </button>
-          <button
-            type="button"
-            className="pl-btn"
-            {...({ popovertarget: "web-text-drawer" } as Record<string, string>)}
-          >
-            <Type size={14} aria-hidden="true" />
-            <span>{t("web.text_drawer")}</span>
-          </button>
-        </div>
-
-        <span
-          role="separator"
-          aria-orientation="vertical"
-          style={{ inlineSize: "1px", blockSize: "20px", borderInlineStart: "1px solid var(--border-subtle)" }}
-        />
-
-        <button
-          type="button"
-          className="pl-btn pl-btn-danger"
-          onClick={() => {
-            sessionRef.current?.disconnect();
-            if (videoRef.current) videoRef.current.srcObject = null;
-            setMicEnabled(false);
-            setCameraEnabled(false);
-            setConnState("idle");
-            setTelemetry("IDLE · WebRTC");
-            announce("Disconnected");
+      {/* Collapsible Grouped Frosted Pill Dock + Unified Tabbed Tools Popover */}
+      {(connState === "connected" || previewTools) && (
+        <div
+          ref={toolbarRef}
+          role="toolbar"
+          {...({ focusgroup: "toolbar wrap" } as Record<string, string>)}
+          aria-label={zh ? "PrismLink Web 远控工具栏" : "PrismLink Web stream controls"}
+          aria-controls="remote-video"
+          onPointerEnter={() => setDockHovered(true)}
+          onPointerLeave={() => setDockHovered(false)}
+          style={{
+            position: "fixed",
+            insetBlockEnd: "16px",
+            insetInlineStart: "50%",
+            transform:
+              pointerLocked && !dockHovered
+                ? "translateX(-50%) translateY(6px) scale(0.97)"
+                : "translateX(-50%) translateY(0) scale(1)",
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: "6px",
+            padding: "6px 10px",
+            borderRadius: "14px",
+            border: "1px solid var(--border-subtle)",
+            background: "var(--bg-hud-glass)",
+            backdropFilter: "blur(16px)",
+            boxShadow: "var(--shadow-card), var(--surface-highlight)",
+            inlineSize: "max-content",
+            maxInlineSize: "calc(100vw - 24px)",
+            justifyContent: "center",
+            opacity: pointerLocked && !dockHovered ? 0.3 : 0.96,
+            transition: "opacity 220ms ease, transform 240ms var(--ease-spring)",
+            zIndex: 25,
           }}
         >
-          <PowerOff size={14} aria-hidden="true" />
-          <span>{t("web.disconnect")}</span>
-        </button>
-      </div>
+          {dockCollapsed ? (
+            <>
+              <button
+                type="button"
+                className="pl-btn"
+                onClick={() => setDockCollapsed(false)}
+                aria-label={zh ? "展开工具栏" : "Expand controls"}
+              >
+                <ChevronUp size={14} aria-hidden="true" />
+                <span>{zh ? "控制栏" : "Controls"}</span>
+              </button>
+              <button
+                type="button"
+                className="pl-btn pl-btn-danger"
+                aria-label={t("web.disconnect")}
+                onClick={() => {
+                  sessionRef.current?.disconnect();
+                  if (videoRef.current) videoRef.current.srcObject = null;
+                  setMicEnabled(false);
+                  setCameraEnabled(false);
+                  setPreviewTools(false);
+                  setConnState("idle");
+                  publishTelemetry(zh ? "空闲 · WebRTC" : "Idle · WebRTC");
+                  announce(zh ? "已断开远控连接" : "Disconnected");
+                }}
+              >
+                <PowerOff size={14} aria-hidden="true" />
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="pl-btn"
+                aria-pressed={pointerLocked}
+                disabled={effectiveViewOnly}
+                onClick={() => {
+                  if (document.pointerLockElement === videoRef.current) {
+                    document.exitPointerLock();
+                    setInputMode("direct");
+                    announce(zh ? "已切换办公直点模式（无需锁鼠）" : "Direct Office Mode active");
+                  } else if (inputMode === "direct" && videoRef.current?.requestPointerLock) {
+                    setInputMode("lock");
+                    void videoRef.current.requestPointerLock();
+                  } else {
+                    setInputMode("direct");
+                  }
+                }}
+              >
+                {pointerLocked ? (
+                  <MousePointer size={14} aria-hidden="true" />
+                ) : (
+                  <MousePointerClick size={14} aria-hidden="true" />
+                )}
+                <span>{pointerLocked ? t("web.lock_mouse") : zh ? "办公直点" : "Office"}</span>
+              </button>
+
+              <span aria-hidden="true" style={{ inlineSize: "1px", blockSize: "20px", background: "var(--border-subtle)", marginInline: "2px" }} />
+
+              <button
+                type="button"
+                className="pl-btn"
+                aria-pressed={audioEnabled}
+                onClick={() => {
+                  const next = !audioEnabled;
+                  setAudioEnabled(next);
+                  if (videoRef.current) videoRef.current.muted = !next;
+                  announce(
+                    next
+                      ? zh
+                        ? "下行声音已开启"
+                        : "Audio enabled"
+                      : zh
+                        ? "下行声音已静音"
+                        : "Audio muted",
+                  );
+                }}
+              >
+                {audioEnabled ? <Volume2 size={14} aria-hidden="true" /> : <VolumeX size={14} aria-hidden="true" />}
+                <span>{t("web.audio")}</span>
+              </button>
+
+              <button
+                type="button"
+                className="pl-btn"
+                aria-pressed={micEnabled}
+                onClick={async () => {
+                  try {
+                    const enabled = await sessionRef.current?.setMicrophoneEnabled(!micEnabled);
+                    setMicEnabled(Boolean(enabled));
+                    announce(
+                      enabled
+                        ? zh
+                          ? "全双工麦克风已开启 (AEC)"
+                          : "Microphone active (AEC)"
+                        : zh
+                          ? "麦克风已静音"
+                          : "Microphone muted",
+                    );
+                  } catch (err) {
+                    setMicEnabled(false);
+                    announce(
+                      err instanceof Error ? err.message : zh ? "麦克风不可用" : "Microphone unavailable",
+                    );
+                  }
+                }}
+              >
+                {micEnabled ? <Mic size={14} aria-hidden="true" /> : <MicOff size={14} aria-hidden="true" />}
+                <span>{t("web.mic")}</span>
+              </button>
+
+              <span aria-hidden="true" style={{ inlineSize: "1px", blockSize: "20px", background: "var(--border-subtle)", marginInline: "2px" }} />
+
+              <button
+                type="button"
+                className="pl-btn"
+                disabled={!hostPerms.allow_clipboard}
+                onClick={async () => {
+                  try {
+                    if (navigator.clipboard?.read) {
+                      const items = await navigator.clipboard.read();
+                      for (const item of items) {
+                        if (item.types.includes("image/png")) {
+                          const blob = await item.getType("image/png");
+                          const buf = new Uint8Array(await blob.arrayBuffer());
+                          sessionRef.current?.sendClipboardImage(buf);
+                          announce(
+                            zh
+                              ? `已推送 PNG 图片剪贴板 (${formatByteSize(buf.length)})`
+                              : "PNG image pushed to Host clipboard",
+                          );
+                          return;
+                        }
+                      }
+                    }
+                    const txt = await navigator.clipboard.readText();
+                    if (!txt) {
+                      announce(zh ? "系统剪贴板为空" : "Clipboard empty");
+                      return;
+                    }
+                    sessionRef.current?.sendControl({ type: "clipboard", text: txt });
+                    announce(zh ? "已同步剪贴板至被控端" : "Clipboard pushed to Host");
+                  } catch {
+                    announce(
+                      zh
+                        ? "非 HTTPS 下请打开工具面板中的「文本/剪贴板」标签页"
+                        : "Use Text/Clipboard tab in non-HTTPS contexts",
+                    );
+                  }
+                }}
+              >
+                <Clipboard size={14} aria-hidden="true" />
+                <span>{t("web.push_clip")}</span>
+              </button>
+
+              <button
+                type="button"
+                className="pl-btn"
+                onClick={() => {
+                  setToolTab("files");
+                  toolsPopoverRef.current?.showPopover?.();
+                }}
+              >
+                <FileUp size={14} aria-hidden="true" />
+                <span>{zh ? "文件" : "Files"}</span>
+              </button>
+
+              <button
+                type="button"
+                className="pl-btn"
+                {...({ popovertarget: "web-tools-popover" } as Record<string, string>)}
+                onClick={() => {
+                  if (toolTab === "chat") setChatUnread(0);
+                }}
+              >
+                <MoreHorizontal size={14} aria-hidden="true" />
+                <span>
+                  {chatUnread > 0
+                    ? `${zh ? "更多" : "More"} (${chatUnread})`
+                    : zh
+                      ? "更多"
+                      : "More"}
+                </span>
+              </button>
+
+              <span aria-hidden="true" style={{ inlineSize: "1px", blockSize: "20px", background: "var(--border-subtle)", marginInline: "2px" }} />
+
+              <button
+                type="button"
+                className="pl-btn pl-btn-danger"
+                onClick={() => {
+                  sessionRef.current?.disconnect();
+                  if (videoRef.current) videoRef.current.srcObject = null;
+                  setMicEnabled(false);
+                  setCameraEnabled(false);
+                  setPreviewTools(false);
+                  setConnState("idle");
+                  publishTelemetry(zh ? "空闲 · WebRTC" : "Idle · WebRTC");
+                  announce(zh ? "已断开远控连接" : "Disconnected");
+                }}
+              >
+                <PowerOff size={14} aria-hidden="true" />
+                <span>{t("web.disconnect")}</span>
+              </button>
+
+              <button
+                type="button"
+                className="pl-btn pl-btn-ghost"
+                aria-label={zh ? "折叠工具栏" : "Collapse toolbar"}
+                onClick={() => setDockCollapsed(true)}
+                style={{ padding: "4px", minInlineSize: "26px" }}
+              >
+                <ChevronDown size={14} aria-hidden="true" />
+              </button>
+            </>
+          )}
+        </div>
+      )}
 
       {/* Outside-toolbar live region */}
       <p
@@ -682,323 +2041,761 @@ const WebRemoteView: React.FC = () => {
         {liveStatus}
       </p>
 
-      {/* Native Modal <dialog>: 6-Box PIN Connect */}
-      <dialog ref={dialogRef} className="pl-dialog" aria-labelledby="web-pair-title">
-        <div style={{ display: "grid", gap: "18px", padding: "22px 24px" }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            <div style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
-              <PrismLinkLogo size={24} />
-              <span
-                style={{
-                  padding: "3px 8px",
-                  borderRadius: "var(--radius-md)",
-                  background: "var(--accent-soft)",
-                  color: "var(--accent-text)",
-                  fontWeight: 700,
-                  fontSize: "11px",
-                  letterSpacing: "0.08em",
-                }}
-              >
-                PRISMLINK WEB
-              </span>
-            </div>
-            <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
-              <button
-                type="button"
-                className="pl-btn pl-btn-ghost"
-                onClick={() => setLocale(locale === "zh-CN" ? "en" : "zh-CN")}
-                style={{ padding: "4px 8px", fontSize: "12px" }}
-              >
-                <Globe size={13} aria-hidden="true" />
-                <span>{locale === "zh-CN" ? "EN" : "中文"}</span>
-              </button>
-              <button
-                type="button"
-                className="pl-btn pl-btn-ghost"
-                aria-label={t("common.close")}
-                onClick={() => dialogRef.current?.close()}
-                style={{ padding: "4px", minInlineSize: "28px", minBlockSize: "28px" }}
-              >
-                <X size={15} aria-hidden="true" />
-              </button>
-            </div>
-          </div>
-
-          <div>
-            <h2 id="web-pair-title" style={{ margin: 0, fontSize: "18px", fontWeight: 650 }}>
-              {t("web.connect_title")}
-            </h2>
-            <p style={{ margin: "4px 0 0", fontSize: "12.5px", color: "var(--text-secondary)" }}>
-              {hostInfo
-                ? `${hostInfo.host_name} (${hostInfo.platform_os}) · ${hostInfo.codecs.join(", ")}`
-                : t("web.connect_sub")}
-            </p>
-          </div>
-
-          <div style={{ display: "grid", gap: "10px" }}>
-            <div style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{t("pin.subtitle")}</div>
-            <PinSixBox
-              value={pin}
-              onChange={setPin}
-              onComplete={(six) => void handleConnect(six)}
-              disabled={connecting}
-              error={Boolean(errorGuide)}
-            />
-          </div>
-
-          <div style={{ display: "flex", justifyContent: "center" }}>
-            <PresetSelector value={preset} onChange={setPreset} compact />
-          </div>
-
-          {errorGuide && (
-            <ErrorGuideCard
-              guide={errorGuide}
-              onDismiss={() => setErrorGuide(null)}
-              onPrimaryAction={(kind) => {
-                if (kind === "switch_saver") setPreset("mobile_saver");
-                setErrorGuide(null);
-              }}
-            />
-          )}
-
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}>
-            <button type="button" className="pl-btn" onClick={() => dialogRef.current?.close()}>
-              {t("pin.cancel")}
+      {/* Unified Side-Docked Auto-Dismiss Tools Popover (never stacks across Files / Controls / Clipboard / Chat) */}
+      <dialog
+        ref={toolsPopoverRef}
+        id="web-tools-popover"
+        className="pl-dialog pl-popover"
+        {...({ popover: "auto" } as Record<string, string>)}
+        aria-labelledby="web-tools-title"
+        style={{
+          padding: "16px 18px",
+          maxInlineSize: "min(520px, calc(100vw - 2rem))",
+          inlineSize: "100%",
+          maxBlockSize: "min(80dvh, 660px)",
+          overflowY: "auto",
+          inset: "auto 1rem 4.75rem auto",
+          boxShadow: "var(--shadow-card), var(--surface-highlight)",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
+          <h3 id="web-tools-title" style={{ margin: 0, fontSize: "14px", fontWeight: 600, display: "inline-flex", alignItems: "center", gap: "7px" }}>
+            <SlidersHorizontal size={14} style={{ color: "var(--accent-primary)" }} aria-hidden="true" />
+            <span>{zh ? "远控工具箱" : "Stream Toolbox"}</span>
+          </h3>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
+            <button
+              type="button"
+              className="pl-btn pl-btn-ghost"
+              onClick={cycleTheme}
+              aria-label={t("theme.label")}
+              style={{ padding: "4px 7px", fontSize: "11.5px" }}
+            >
+              {themeMode === "system" ? (
+                <SunMoon size={13} aria-hidden="true" />
+              ) : themeMode === "dark" ? (
+                <Moon size={13} aria-hidden="true" />
+              ) : (
+                <Sun size={13} aria-hidden="true" />
+              )}
+              <span>{themeMode === "system" ? t("theme.system") : themeMode === "dark" ? t("theme.dark") : t("theme.light")}</span>
             </button>
             <button
               type="button"
-              className="pl-btn pl-btn-primary"
-              disabled={connecting || pin.length !== 6}
-              onClick={() => void handleConnect()}
+              className="pl-btn pl-btn-ghost"
+              onClick={() => setLocale(zh ? "en" : "zh-CN")}
+              style={{ padding: "4px 7px", fontSize: "11.5px" }}
             >
-              {connecting ? t("pin.verifying") : t("pin.submit")}
+              <Globe size={13} aria-hidden="true" />
+              <span>{zh ? "EN" : "中文"}</span>
+            </button>
+            <button
+              type="button"
+              className="pl-btn pl-btn-ghost"
+              {...({ popovertarget: "web-tools-popover", popovertargetaction: "hide" } as Record<string, string>)}
+              aria-label={t("common.close")}
+              style={{ padding: "4px", minInlineSize: "28px", minBlockSize: "28px" }}
+            >
+              <X size={15} aria-hidden="true" />
             </button>
           </div>
         </div>
-      </dialog>
 
-      {/* Popover 1: File Transfer Panel */}
-      <dialog
-        id="web-files-drawer"
-        className="pl-dialog pl-popover"
-        {...({ popover: "manual" } as Record<string, string>)}
-        aria-labelledby="web-files-title"
-        style={{ padding: "18px 20px" }}
-      >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <h3 id="web-files-title" style={{ margin: 0, fontSize: "14.5px", fontWeight: 600 }}>
-            {zh ? "文件传输（24 KB 限速 + SHA-256 校验）" : "File Transfer (24 KB Paced + SHA-256)"}
-          </h3>
+        <div className="pl-tablist" role="tablist" aria-label={zh ? "远控工具标签" : "Stream tool tabs"}>
           <button
             type="button"
-            className="pl-btn pl-btn-ghost"
-            {...({ popovertarget: "web-files-drawer", popovertargetaction: "hide" } as Record<string, string>)}
-            aria-label={t("common.close")}
-            style={{ padding: "4px", minInlineSize: "28px", minBlockSize: "28px" }}
+            role="tab"
+            className="pl-tab"
+            aria-selected={toolTab === "controls"}
+            onClick={() => setToolTab("controls")}
           >
-            <X size={15} aria-hidden="true" />
+            <SlidersHorizontal size={12} aria-hidden="true" />
+            <span>{zh ? "控制与画质" : "Controls"}</span>
           </button>
-        </div>
-        <FileTransferPanel
-          items={fileItems}
-          compact
-          onSelectFiles={(files) => {
-            for (const f of files) {
-              void sessionRef.current?.sendFile(f);
-            }
-          }}
-          onCancelTransfer={(id) => sessionRef.current?.cancelFileTransfer(Number(id))}
-        />
-      </dialog>
-
-      {/* Popover 2: Special Keys & Live Quality Reconfigure */}
-      <dialog
-        id="web-keys-drawer"
-        className="pl-dialog pl-popover"
-        {...({ popover: "manual" } as Record<string, string>)}
-        aria-labelledby="web-keys-title"
-        style={{ padding: "18px 20px" }}
-      >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <h3 id="web-keys-title" style={{ margin: 0, fontSize: "14.5px", fontWeight: 600 }}>
-            {zh ? "特殊系统组合键与实时画质热调" : "Special Keys & Live Stream Quality"}
-          </h3>
           <button
             type="button"
-            className="pl-btn pl-btn-ghost"
-            {...({ popovertarget: "web-keys-drawer", popovertargetaction: "hide" } as Record<string, string>)}
-            aria-label={t("common.close")}
-            style={{ padding: "4px", minInlineSize: "28px", minBlockSize: "28px" }}
+            role="tab"
+            className="pl-tab"
+            aria-selected={toolTab === "files"}
+            onClick={() => setToolTab("files")}
           >
-            <X size={15} aria-hidden="true" />
+            <FileUp size={12} aria-hidden="true" />
+            <span>{zh ? "文件" : "Files"}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="pl-tab"
+            aria-selected={toolTab === "text"}
+            onClick={() => setToolTab("text")}
+          >
+            <Type size={12} aria-hidden="true" />
+            <span>{zh ? "剪贴板" : "Clipboard"}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="pl-tab"
+            aria-selected={toolTab === "chat"}
+            onClick={() => {
+              setToolTab("chat");
+              setChatUnread(0);
+            }}
+          >
+            <MessageSquare size={12} aria-hidden="true" />
+            <span>{chatUnread > 0 ? `${zh ? "聊天" : "Chat"} (${chatUnread})` : zh ? "聊天" : "Chat"}</span>
           </button>
         </div>
 
-        <div style={{ display: "grid", gap: "8px" }}>
-          <div style={{ fontSize: "12px", color: "var(--text-secondary)", display: "flex", alignItems: "center", gap: "6px" }}>
-            <Keyboard size={13} aria-hidden="true" />
-            <span>{zh ? "一键向被控端发送系统组合键" : "Send Special Key Combinations"}</span>
-          </div>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-            {(
-              [
-                ["ctrl_alt_del", "Ctrl+Alt+Del"],
-                ["alt_f4", "Alt+F4"],
-                ["win_key", "Win / Super"],
-                ["esc", "Esc"],
-              ] as const
-            ).map(([action, label]) => (
+        {toolTab === "controls" && (
+          <div style={{ display: "grid", gap: "12px" }}>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
               <button
-                key={action}
                 type="button"
                 className="pl-btn"
-                disabled={viewOnly}
+                aria-pressed={effectiveViewOnly}
+                disabled={hostPerms.view_only}
                 onClick={() => {
-                  sessionRef.current?.sendControl({ type: "special_key", action });
-                  announce(`Sent ${label}`);
+                  const next = !viewOnly;
+                  setViewOnly(next);
+                  sessionRef.current?.sendControl({ type: "view_only", enabled: next });
+                  announce(
+                    next
+                      ? zh
+                        ? "已开启仅观看模式"
+                        : "View-Only enabled"
+                      : zh
+                        ? "已恢复远端控制"
+                        : "Input control restored",
+                  );
                 }}
               >
-                {label}
+                <Eye size={13} aria-hidden="true" />
+                <span>{zh ? "仅观看" : "View-Only"}</span>
               </button>
-            ))}
+              <button
+                type="button"
+                className="pl-btn"
+                aria-pressed={cameraEnabled}
+                onClick={async () => {
+                  const res = await sessionRef.current?.setCameraEnabled(!cameraEnabled);
+                  setCameraEnabled(Boolean(res?.active));
+                  announce(
+                    res?.active
+                      ? zh
+                        ? `摄像头上行已开启 (${res.source === "webcam" ? "实体摄像头" : "彩条测试源"})`
+                        : `Camera uplink active (${res.source})`
+                      : zh
+                        ? "摄像头上行已关闭"
+                        : "Camera uplink stopped",
+                  );
+                }}
+              >
+                {cameraEnabled ? <Camera size={13} aria-hidden="true" /> : <CameraOff size={13} aria-hidden="true" />}
+                <span>{zh ? "摄像头" : "Camera"}</span>
+              </button>
+              <button
+                type="button"
+                className="pl-btn"
+                aria-pressed={whiteboardActive}
+                disabled={effectiveViewOnly}
+                onClick={() => {
+                  if (document.pointerLockElement === videoRef.current) {
+                    document.exitPointerLock();
+                  }
+                  setWhiteboardActive((v) => !v);
+                  toolsPopoverRef.current?.hidePopover?.();
+                }}
+              >
+                <PenTool size={13} aria-hidden="true" />
+                <span>{zh ? "白板标注" : "Whiteboard"}</span>
+              </button>
+              {hostInfo?.privacy_supported && (
+                <button
+                  type="button"
+                  className="pl-btn"
+                  aria-pressed={privacyEnabled}
+                  disabled={effectiveViewOnly}
+                  onClick={() => sessionRef.current?.setPrivacyMode(!privacyEnabled, false)}
+                >
+                  <Shield size={13} aria-hidden="true" />
+                  <span>{zh ? "隐私黑屏" : "Privacy"}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="pl-btn"
+                aria-pressed={fullscreen}
+                onClick={async () => {
+                  if (document.fullscreenElement) await document.exitFullscreen();
+                  else await document.documentElement.requestFullscreen();
+                }}
+              >
+                <Maximize2 size={13} aria-hidden="true" />
+                <span>{t("web.fullscreen")}</span>
+              </button>
+            </div>
+
+            <div style={{ display: "grid", gap: "8px" }}>
+              <div style={{ fontSize: "12px", color: "var(--text-secondary)", display: "flex", alignItems: "center", gap: "6px" }}>
+                <Keyboard size={13} aria-hidden="true" />
+                <span>{zh ? "一键向被控端发送系统组合键" : "Send Special Key Combinations"}</span>
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                {(
+                  [
+                    ["ctrl_alt_del", "Ctrl+Alt+Del"],
+                    ["alt_f4", "Alt+F4"],
+                    ["win_key", "Win / Super"],
+                    ["esc", "Esc"],
+                  ] as const
+                ).map(([action, label]) => (
+                  <button
+                    key={action}
+                    type="button"
+                    className="pl-btn"
+                    disabled={effectiveViewOnly}
+                    onClick={() => {
+                      sessionRef.current?.sendControl({ type: "special_key", action });
+                      announce(zh ? `已发送 ${label}` : `Sent ${label}`);
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {hostInfo?.displays && hostInfo.displays.length > 0 && (
+              <div style={{ display: "grid", gap: "6px" }}>
+                <div style={{ fontSize: "12px", color: "var(--text-secondary)", display: "flex", alignItems: "center", gap: "6px" }}>
+                  <Monitor size={13} aria-hidden="true" />
+                  <span>{zh ? "切换远端显示器" : "Switch Remote Display"}</span>
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                  {hostInfo.displays.map((d) => (
+                    <button
+                      key={d.display_id}
+                      type="button"
+                      className={activeDisplayId === d.display_id ? "pl-btn pl-btn-primary" : "pl-btn"}
+                      style={{ fontSize: "11.5px", padding: "4px 9px" }}
+                      disabled={effectiveViewOnly}
+                      onClick={() => sessionRef.current?.switchDisplay(d.display_id)}
+                    >
+                      {d.name || `${zh ? "显示器" : "Display"} ${d.display_id}`} · {d.width}×{d.height}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div style={{ display: "grid", gap: "6px" }}>
+              <div style={{ fontSize: "12px", color: "var(--text-secondary)", display: "flex", alignItems: "center", gap: "6px" }}>
+                <Power size={13} aria-hidden="true" />
+                <span>{zh ? "远端电源操作（需被控端开启授权，二次点击确认）" : "Remote Power (requires Host permission, click twice to confirm)"}</span>
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                {(
+                  [
+                    ["lock", zh ? "锁屏" : "Lock"],
+                    ["sleep", zh ? "休眠" : "Sleep"],
+                    ["restart", zh ? "重启" : "Restart"],
+                    ["shutdown", zh ? "关机" : "Shutdown"],
+                  ] as const
+                ).map(([action, label]) => {
+                  const armed = confirmPowerAction === action;
+                  return (
+                    <button
+                      key={action}
+                      type="button"
+                      className={armed ? "pl-btn pl-btn-danger" : "pl-btn"}
+                      style={{ fontSize: "11.5px", padding: "4px 9px" }}
+                      disabled={effectiveViewOnly || !hostPerms.allow_remote_power}
+                      onClick={() => {
+                        if (!armed) {
+                          setConfirmPowerAction(action);
+                          return;
+                        }
+                        setConfirmPowerAction(null);
+                        sessionRef.current?.sendRemotePower(action, false);
+                      }}
+                    >
+                      {armed ? (zh ? `确认${label}?` : `Confirm ${label}?`) : label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <label style={{ display: "grid", gap: "6px" }}>
+              <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                {zh ? "动态分辨率与帧率" : "Live Resolution & FPS"}
+              </span>
+              <select
+                className="pl-select"
+                value={liveRes}
+                onChange={(ev) => {
+                  setLiveRes(ev.target.value);
+                  applyLiveStreamConfig(ev.target.value, liveBitrateMbps);
+                }}
+              >
+                <option value="1280x720@30">720p (16:9) @ 30 FPS</option>
+                <option value="1280x720@60">720p (16:9) @ 60 FPS</option>
+                <option value="1280x800@60">1280×800 (16:10) @ 60 FPS</option>
+                <option value="1920x1080@30">1080p (16:9) @ 30 FPS</option>
+                <option value="1920x1080@60">1080p (16:9) @ 60 FPS</option>
+                <option value="1920x1200@60">1920×1200 (16:10) @ 60 FPS</option>
+                <option value="2560x1080@60">2560×1080 (21:9) @ 60 FPS</option>
+                <option value="2560x1440@60">1440p (16:9) @ 60 FPS</option>
+              </select>
+            </label>
+
+            <label style={{ display: "grid", gap: "6px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12px" }}>
+                <span style={{ color: "var(--text-secondary)" }}>{zh ? "实时目标码率" : "Live Target Bitrate"}</span>
+                <span className="font-mono" style={{ color: "var(--accent-primary)" }}>{liveBitrateMbps} Mbps</span>
+              </div>
+              <input
+                type="range"
+                className="pl-range"
+                min={2}
+                max={60}
+                value={liveBitrateMbps}
+                aria-valuetext={`${liveBitrateMbps} Mbps`}
+                style={
+                  {
+                    "--range-val": liveBitrateMbps,
+                    "--range-min": 2,
+                    "--range-max": 60,
+                  } as React.CSSProperties
+                }
+                onChange={(ev) => setLiveBitrateMbps(Number(ev.target.value))}
+                onPointerUp={() => applyLiveStreamConfig(liveRes, liveBitrateMbps)}
+                onKeyUp={() => applyLiveStreamConfig(liveRes, liveBitrateMbps)}
+                onBlur={() => applyLiveStreamConfig(liveRes, liveBitrateMbps)}
+              />
+            </label>
           </div>
-        </div>
+        )}
 
-        <label style={{ display: "grid", gap: "6px" }}>
-          <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
-            {zh ? "动态分辨率与帧率" : "Live Resolution & FPS"}
-          </span>
-          <select
-            className="pl-select"
-            value={liveRes}
-            onChange={(ev) => {
-              setLiveRes(ev.target.value);
-              applyLiveStreamConfig(ev.target.value, liveBitrateMbps);
-            }}
-          >
-            <option value="1280x720@30">720p (16:9) @ 30 FPS</option>
-            <option value="1280x720@60">720p (16:9) @ 60 FPS</option>
-            <option value="1280x800@60">1280×800 (16:10) @ 60 FPS</option>
-            <option value="1920x1080@30">1080p (16:9) @ 30 FPS</option>
-            <option value="1920x1080@60">1080p (16:9) @ 60 FPS</option>
-            <option value="1920x1200@60">1920×1200 (16:10) @ 60 FPS</option>
-            <option value="2560x1080@60">2560×1080 (21:9) @ 60 FPS</option>
-            <option value="2560x1440@60">1440p (16:9) @ 60 FPS</option>
-          </select>
-        </label>
+        {toolTab === "files" && (
+          <div style={{ display: "grid", gap: "10px" }}>
+            <div
+              style={{
+                display: "grid",
+                gap: "8px",
+                padding: "10px 12px",
+                borderRadius: "10px",
+                border: "1px solid var(--border-subtle)",
+                background: "var(--bg-input)",
+              }}
+            >
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px", justifyContent: "space-between" }}>
+                <div className="font-mono" style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                  {remotePath ? `/${remotePath}` : `/ (${remoteRootLabel})`}
+                </div>
+                <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                  {remotePath && (
+                    <button
+                      type="button"
+                      className="pl-btn"
+                      style={{ padding: "3px 8px", fontSize: "11.5px" }}
+                      onClick={async () => {
+                        const parent = remotePath.includes("/") ? remotePath.slice(0, remotePath.lastIndexOf("/")) : "";
+                        setRemoteBrowserLoading(true);
+                        const res = await sessionRef.current?.listRemoteDir(parent);
+                        setRemoteBrowserLoading(false);
+                        if (res?.ok) {
+                          setRemotePath(res.currentPath);
+                          setRemoteRootLabel(res.rootLabel);
+                          setRemoteEntries(res.entries);
+                          setRemoteBrowserError(null);
+                        } else if (res) {
+                          setRemoteBrowserError(res.error ?? (zh ? "列出目录失败" : "Failed to list directory"));
+                        }
+                      }}
+                    >
+                      <ArrowUp size={12} aria-hidden="true" />
+                      <span>..</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="pl-btn"
+                    style={{ padding: "3px 8px", fontSize: "11.5px" }}
+                    onClick={async () => {
+                      setRemoteBrowserLoading(true);
+                      const res = await sessionRef.current?.listRemoteDir(remotePath);
+                      setRemoteBrowserLoading(false);
+                      if (res?.ok) {
+                        setRemoteBrowserOpened(true);
+                        setRemotePath(res.currentPath);
+                        setRemoteRootLabel(res.rootLabel);
+                        setRemoteEntries(res.entries);
+                        setConfirmDeletePath(null);
+                        setRemoteBrowserError(null);
+                      } else if (res) {
+                        setRemoteBrowserError(res.error ?? (zh ? "列出目录失败" : "Failed to list directory"));
+                      }
+                    }}
+                  >
+                    <RefreshCw size={12} aria-hidden="true" />
+                    <span>{remoteBrowserLoading ? (zh ? "加载中…" : "Loading…") : zh ? "刷新" : "Refresh"}</span>
+                  </button>
+                </div>
+              </div>
 
-        <label style={{ display: "grid", gap: "6px" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12px" }}>
-            <span style={{ color: "var(--text-secondary)" }}>{zh ? "实时目标码率" : "Live Target Bitrate"}</span>
-            <span className="font-mono" style={{ color: "var(--accent-primary)" }}>{liveBitrateMbps} Mbps</span>
+              <div style={{ display: "flex", gap: "6px" }}>
+                <input
+                  type="text"
+                  className="pl-input"
+                  value={newRemoteFolder}
+                  onChange={(ev) => setNewRemoteFolder(ev.target.value)}
+                  placeholder={zh ? "在当前远端目录新建文件夹…" : "New remote folder name…"}
+                  style={{ flex: 1, padding: "4px 8px", fontSize: "12px" }}
+                />
+                <button
+                  type="button"
+                  className="pl-btn"
+                  style={{ padding: "4px 10px", fontSize: "12px" }}
+                  disabled={!newRemoteFolder.trim()}
+                  onClick={async () => {
+                    const name = newRemoteFolder.trim().replace(/^\/+|\/+$/g, "");
+                    if (!name) return;
+                    const target = remotePath ? `${remotePath}/${name}` : name;
+                    const res = await sessionRef.current?.remoteMkdir(target);
+                    if (res?.ok) {
+                      setNewRemoteFolder("");
+                      setRemoteBrowserError(null);
+                      const listed = await sessionRef.current?.listRemoteDir(remotePath);
+                      if (listed?.ok) setRemoteEntries(listed.entries);
+                    } else if (res) {
+                      setRemoteBrowserError(res.error ?? (zh ? "新建文件夹失败" : "Mkdir failed"));
+                    }
+                  }}
+                >
+                  <FolderPlus size={12} aria-hidden="true" />
+                  <span>{zh ? "新建" : "Mkdir"}</span>
+                </button>
+              </div>
+
+              {remoteBrowserError && (
+                <div style={{ fontSize: "11.5px", color: "var(--status-danger)" }}>{remoteBrowserError}</div>
+              )}
+
+              {remoteEntries.length > 0 && (
+                <div style={{ maxBlockSize: "190px", overflowY: "auto", display: "grid", gap: "4px" }}>
+                  {remoteEntries.map((ent) => (
+                    <div
+                      key={ent.rel_path}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: "8px",
+                        padding: "5px 8px",
+                        borderRadius: "7px",
+                        background: "var(--bg-surface-hover)",
+                        fontSize: "12px",
+                      }}
+                    >
+                      {ent.is_dir ? (
+                        <button
+                          type="button"
+                          className="pl-btn pl-btn-ghost"
+                          style={{ padding: "2px 4px", fontSize: "12px", fontWeight: 600 }}
+                          onClick={async () => {
+                            setRemoteBrowserLoading(true);
+                            const res = await sessionRef.current?.listRemoteDir(ent.rel_path);
+                            setRemoteBrowserLoading(false);
+                            if (res?.ok) {
+                              setRemotePath(res.currentPath);
+                              setRemoteRootLabel(res.rootLabel);
+                              setRemoteEntries(res.entries);
+                              setRemoteBrowserError(null);
+                            } else if (res) {
+                              setRemoteBrowserError(res.error ?? (zh ? "打开目录失败" : "Open folder failed"));
+                            }
+                          }}
+                        >
+                          <Folder size={13} style={{ color: "var(--accent-primary)" }} aria-hidden="true" />
+                          <span>{ent.name}</span>
+                        </button>
+                      ) : (
+                        <span
+                          className="font-mono"
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: "6px",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          <FileText size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} aria-hidden="true" />
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{ent.name}</span>
+                          <span style={{ color: "var(--text-secondary)", fontSize: "11px", flexShrink: 0 }}>
+                            {formatByteSize(ent.size_bytes)}
+                          </span>
+                        </span>
+                      )}
+                      <div style={{ display: "flex", gap: "4px", flexShrink: 0 }}>
+                        {!ent.is_dir && (
+                          <button
+                            type="button"
+                            className="pl-btn"
+                            disabled={!hostPerms.allow_file_transfer}
+                            style={{ padding: "2px 7px", fontSize: "11px" }}
+                            onClick={() => {
+                              sessionRef.current?.downloadRemoteFile(ent.rel_path);
+                              announce(zh ? `正在下载 ${ent.name}` : `Downloading ${ent.name}`);
+                            }}
+                          >
+                            <Download size={11} aria-hidden="true" />
+                            <span>{zh ? "下载" : "Pull"}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className={confirmDeletePath === ent.rel_path ? "pl-btn pl-btn-danger" : "pl-btn pl-btn-ghost"}
+                          style={{
+                            padding: "2px 7px",
+                            fontSize: "11px",
+                            color: confirmDeletePath === ent.rel_path ? undefined : "var(--status-danger)",
+                          }}
+                          onClick={async () => {
+                            if (confirmDeletePath !== ent.rel_path) {
+                              setConfirmDeletePath(ent.rel_path);
+                              return;
+                            }
+                            setConfirmDeletePath(null);
+                            const res = await sessionRef.current?.remoteDelete(ent.rel_path);
+                            if (res?.ok) {
+                              setRemoteBrowserError(null);
+                              const listed = await sessionRef.current?.listRemoteDir(remotePath);
+                              if (listed?.ok) setRemoteEntries(listed.entries);
+                            } else if (res) {
+                              setRemoteBrowserError(res.error ?? (zh ? "删除被拒绝" : "Delete denied"));
+                            }
+                          }}
+                        >
+                          <Trash2 size={11} aria-hidden="true" />
+                          <span>
+                            {confirmDeletePath === ent.rel_path
+                              ? zh
+                                ? "确认?"
+                                : "Confirm?"
+                              : zh
+                                ? "删"
+                                : "Del"}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <FileTransferPanel
+              items={fileItems}
+              compact
+              onSelectFiles={(files) => {
+                const targetDir = remoteBrowserOpened ? `@browse:${remotePath}` : "";
+                for (const f of files) {
+                  void sessionRef.current?.sendFile(f, targetDir);
+                }
+              }}
+              onCancelTransfer={(id) => sessionRef.current?.cancelFileTransfer(Number(id))}
+            />
           </div>
-          <input
-            type="range"
-            className="pl-range"
-            min={2}
-            max={60}
-            value={liveBitrateMbps}
-            aria-valuetext={`${liveBitrateMbps} Mbps`}
-            style={
-              {
-                "--range-val": liveBitrateMbps,
-                "--range-min": 2,
-                "--range-max": 60,
-              } as React.CSSProperties
-            }
-            onChange={(ev) => {
-              const v = Number(ev.target.value);
-              setLiveBitrateMbps(v);
-              applyLiveStreamConfig(liveRes, v);
-            }}
-          />
-        </label>
-      </dialog>
+        )}
 
-      {/* Popover 3: Manual Clipboard / UTF-8 Text Injection */}
-      <dialog
-        id="web-text-drawer"
-        className="pl-dialog pl-popover"
-        {...({ popover: "manual" } as Record<string, string>)}
-        aria-labelledby="web-drawer-title"
-        style={{ padding: "18px 20px" }}
-      >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <h3 id="web-drawer-title" style={{ margin: 0, fontSize: "14.5px", fontWeight: 600 }}>
-            {t("web.text_drawer")}
-          </h3>
-          <button
-            type="button"
-            className="pl-btn pl-btn-ghost"
-            {...({
-              popovertarget: "web-text-drawer",
-              popovertargetaction: "hide",
-            } as Record<string, string>)}
-            aria-label={t("common.close")}
-            style={{ padding: "4px", minInlineSize: "28px", minBlockSize: "28px" }}
-          >
-            <X size={15} aria-hidden="true" />
-          </button>
-        </div>
-        <textarea
-          rows={4}
-          value={manualText}
-          onChange={(ev) => setManualText(ev.target.value)}
-          placeholder="UTF-8…"
-          style={{
-            width: "100%",
-            padding: "8px 10px",
-            borderRadius: "8px",
-            border: "1px solid var(--border-strong)",
-            background: "var(--bg-input)",
-            color: "var(--text-primary)",
-            fontFamily: "var(--font-mono)",
-            fontSize: "12.5px",
-          }}
-        />
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}>
-          <button
-            type="button"
-            className="pl-btn"
-            onClick={() => {
-              if (!manualText) return;
-              sessionRef.current?.sendControl({ type: "clipboard", text: manualText });
-              announce("Synced to Host clipboard");
-            }}
-          >
-            {t("web.sync_clip_btn")}
-          </button>
-          <button
-            type="button"
-            className="pl-btn pl-btn-primary"
-            disabled={viewOnly}
-            onClick={() => {
-              if (!manualText) return;
-              sessionRef.current?.sendControl({ type: "asr_text", text: manualText });
-              setManualText("");
-              announce("Injected UTF-8 into Host focus");
-            }}
-          >
-            {t("web.inject_btn")}
-          </button>
-        </div>
-        {remoteClip && (
-          <pre
-            className="font-mono"
-            style={{
-              margin: 0,
-              padding: "8px",
-              borderRadius: "8px",
-              background: "var(--bg-input)",
-              border: "1px solid var(--border-subtle)",
-              fontSize: "12px",
-              maxBlockSize: "90px",
-              overflow: "auto",
-              whiteSpace: "pre-wrap",
-            }}
-          >
-            {remoteClip}
-          </pre>
+        {toolTab === "text" && (
+          <div style={{ display: "grid", gap: "10px" }}>
+            <textarea
+              rows={4}
+              value={manualText}
+              onChange={(ev) => setManualText(ev.target.value)}
+              placeholder={zh ? "输入 UTF-8 文本…" : "Enter UTF-8 text…"}
+              style={{
+                width: "100%",
+                padding: "8px 10px",
+                borderRadius: "8px",
+                border: "1px solid var(--border-strong)",
+                background: "var(--bg-input)",
+                color: "var(--text-primary)",
+                fontFamily: "var(--font-mono)",
+                fontSize: "12.5px",
+              }}
+            />
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px" }}>
+              <label className="pl-btn" style={{ cursor: hostPerms.allow_clipboard ? "pointer" : "not-allowed", opacity: hostPerms.allow_clipboard ? 1 : 0.5 }}>
+                <ImageIcon size={13} aria-hidden="true" />
+                <span>{zh ? "推送 PNG 图片" : "Push PNG"}</span>
+                <input
+                  type="file"
+                  accept="image/png"
+                  disabled={!hostPerms.allow_clipboard}
+                  style={{ display: "none" }}
+                  onChange={async (ev) => {
+                    const f = ev.target.files?.[0];
+                    ev.target.value = "";
+                    if (!f) return;
+                    const buf = new Uint8Array(await f.arrayBuffer());
+                    sessionRef.current?.sendClipboardImage(buf);
+                    announce(
+                      zh
+                        ? `已推送图片至被控端剪贴板 (${formatByteSize(buf.length)})`
+                        : "PNG pushed to Host clipboard",
+                    );
+                  }}
+                />
+              </label>
+              <div style={{ display: "flex", gap: "8px" }}>
+                <button
+                  type="button"
+                  className="pl-btn"
+                  disabled={!hostPerms.allow_clipboard}
+                  onClick={() => {
+                    if (!manualText) return;
+                    sessionRef.current?.sendControl({ type: "clipboard", text: manualText });
+                    announce(zh ? "已同步到被控端剪贴板" : "Synced to Host clipboard");
+                  }}
+                >
+                  {t("web.sync_clip_btn")}
+                </button>
+                <button
+                  type="button"
+                  className="pl-btn pl-btn-primary"
+                  disabled={effectiveViewOnly}
+                  onClick={() => {
+                    if (!manualText) return;
+                    sessionRef.current?.sendControl({ type: "asr_text", text: manualText });
+                    setManualText("");
+                    announce(zh ? "已注入 UTF-8 文本到被控端焦点" : "Injected UTF-8 into Host focus");
+                  }}
+                >
+                  {t("web.inject_btn")}
+                </button>
+              </div>
+            </div>
+            {remoteClipImgUrl && (
+              <div style={{ display: "grid", gap: "6px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "11.5px", color: "var(--text-secondary)" }}>
+                  <span>{zh ? "收到被控端图片剪贴板" : "Received Host PNG Clipboard"}</span>
+                  <a href={remoteClipImgUrl} download="prismlink-clipboard.png" className="pl-btn" style={{ padding: "2px 8px", fontSize: "11px" }}>
+                    {zh ? "下载 PNG" : "Save PNG"}
+                  </a>
+                </div>
+                <img
+                  src={remoteClipImgUrl}
+                  alt={zh ? "远端图片剪贴板预览" : "Remote clipboard preview"}
+                  style={{ maxInlineSize: "100%", maxBlockSize: "140px", objectFit: "contain", borderRadius: "8px", border: "1px solid var(--border-subtle)" }}
+                />
+              </div>
+            )}
+            {remoteClip && (
+              <pre
+                className="font-mono"
+                style={{
+                  margin: 0,
+                  padding: "8px",
+                  borderRadius: "8px",
+                  background: "var(--bg-input)",
+                  border: "1px solid var(--border-subtle)",
+                  fontSize: "12px",
+                  maxBlockSize: "90px",
+                  overflow: "auto",
+                  whiteSpace: "pre-wrap",
+                }}
+              >
+                {remoteClip}
+              </pre>
+            )}
+          </div>
+        )}
+
+        {toolTab === "chat" && (
+          <div style={{ display: "grid", gap: "10px" }}>
+            <div
+              style={{
+                display: "grid",
+                gap: "6px",
+                maxBlockSize: "260px",
+                minBlockSize: "120px",
+                overflowY: "auto",
+                padding: "8px",
+                borderRadius: "8px",
+                background: "var(--bg-input)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              {chatMessages.length === 0 ? (
+                <div style={{ fontSize: "12px", color: "var(--text-secondary)", textAlign: "center", padding: "24px 0" }}>
+                  {zh ? "暂无聊天消息，可与被控端操作者实时沟通" : "No messages yet. Chat directly with the host operator."}
+                </div>
+              ) : (
+                chatMessages.map((m) => (
+                  <div
+                    key={m.id}
+                    style={{
+                      display: "grid",
+                      gap: "3px",
+                      padding: "8px 10px",
+                      borderRadius: "10px",
+                      maxInlineSize: "88%",
+                      justifySelf: m.fromHost ? "start" : "end",
+                      border: m.fromHost ? "1px solid var(--border-subtle)" : "1px solid var(--accent-primary)",
+                      background: m.fromHost ? "var(--bg-elevated)" : "var(--accent-soft)",
+                      fontSize: "12.5px",
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontSize: "11px",
+                        color: m.fromHost ? "var(--status-lan)" : "var(--accent-text)",
+                        fontWeight: 600,
+                      }}
+                    >
+                      {m.fromHost ? (zh ? `被控端 · ${m.sender}` : `Host · ${m.sender}`) : m.sender}
+                    </div>
+                    <div style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", lineHeight: 1.45 }}>{m.text}</div>
+                  </div>
+                ))
+              )}
+            </div>
+            <div style={{ display: "flex", gap: "6px" }}>
+              <input
+                type="text"
+                className="pl-input"
+                value={chatDraft}
+                onChange={(ev) => setChatDraft(ev.target.value)}
+                placeholder={zh ? "输入消息并回车发送…" : "Type a message and press Enter…"}
+                style={{ flex: 1, fontSize: "12.5px" }}
+                onKeyDown={(ev) => {
+                  if (ev.key === "Enter" && chatDraft.trim()) {
+                    sessionRef.current?.sendChat(chatDraft);
+                    setChatDraft("");
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="pl-btn pl-btn-primary"
+                disabled={!chatDraft.trim() || connState !== "connected"}
+                onClick={() => {
+                  if (!chatDraft.trim()) return;
+                  sessionRef.current?.sendChat(chatDraft);
+                  setChatDraft("");
+                }}
+              >
+                <Send size={13} aria-hidden="true" />
+                <span>{zh ? "发送" : "Send"}</span>
+              </button>
+            </div>
+          </div>
         )}
       </dialog>
     </main>

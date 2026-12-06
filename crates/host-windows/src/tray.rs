@@ -6,6 +6,9 @@ use tokio::runtime::Handle as TokioHandle;
 use tracing::warn;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+};
 
 /// Builds a native Win32 `tray-icon` on the Windows main thread and returns it along with menu IDs.
 pub struct WindowsTray {
@@ -63,8 +66,15 @@ impl WindowsTray {
         })
     }
 
-    /// Poll menu events from the OS main thread loop until shutdown is requested.
+    /// Pump native Win32 messages and poll menu events from the OS main thread loop until shutdown.
     pub fn poll_events(&mut self, admin: &HostAdminHandle, rt: &TokioHandle) {
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             if ev.id == self.id_pin {
                 let admin_c = admin.clone();
@@ -117,7 +127,15 @@ impl WindowsTray {
 }
 
 fn open_browser_windows(url: &str) {
-    let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    // Only allow local loopback admin URLs; invoke url.dll directly without `cmd.exe`
+    // so `&next=pair` query parameters are never interpreted as command separators (L-1).
+    if !url.starts_with("http://127.0.0.1:") && !url.starts_with("http://localhost:") {
+        warn!(url = %url, "Refusing to launch non-loopback tray URL");
+        return;
+    }
+    let _ = Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
 }
 
 fn build_rgba_prism_icon() -> Result<Icon, String> {

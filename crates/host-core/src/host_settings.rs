@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{DEFAULT_ADMIN_PORT, DEFAULT_WEB_PORT, HostConfig, HostError, atomic_write_secret};
 
-/// Sunshine-aligned custom application entry with optional Prep / Undo lifecycle commands.
+/// Custom managed application entry with optional Prep / Undo lifecycle commands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostAppConfig {
@@ -53,7 +53,26 @@ pub struct PersistedHostSettings {
     pub admin_port: u16,
     pub enable_mdns: bool,
     pub enable_tailscale_discovery: bool,
+    /// Optional self-hosted `prismlink-relay` server address (`host:port`) for off-LAN NAT traversal & relay.
+    #[serde(default)]
+    pub relay_server: Option<String>,
+    /// Optional pre-shared HMAC key for `prismlink-relay` anti-abuse auth (always redacted from API JSON).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_key: Option<String>,
     pub require_pin_always: bool,
+    /// Optional fixed unattended access password stored strictly as an Argon2id PHC hash
+    /// (NEVER plaintext). Always redacted from exported JSON and `/admin/api/overview`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unattended_password_hash: Option<String>,
+    /// Require explicit Host-side approval before admitting remote sessions (default: false).
+    pub require_session_approval: bool,
+    /// When `require_session_approval` is true, skip the prompt for already-paired trusted devices.
+    pub skip_approval_for_paired: bool,
+    /// When false (safe default), Tailscale `WhoIs` auto-trust is evaluated dynamically per session
+    /// without persisting to `authorized_clients.toml`, so Tailscale revocation takes immediate effect.
+    pub persist_tailscale_whois_trust: bool,
+    /// Explicit Host opt-in for remote Lock/Sleep/Restart/Shutdown commands (safe default: false).
+    pub allow_remote_power: bool,
     pub enable_webrtc_gateway: bool,
     pub web_tls_cert: Option<String>,
     pub web_tls_key: Option<String>,
@@ -87,7 +106,13 @@ pub struct PersistedHostSettings {
     pub hw_low_latency: bool,
     pub static_frame_downclock: bool,
     pub lock_on_disconnect: bool,
+    /// Opt-in automatic lock-screen unlock when an already-paired, non-view-only trusted device connects
+    /// (requires Linux Polkit rule `50-prismlink-unlock.rules`; safe default: false).
+    pub auto_unlock_on_connect: bool,
     pub privacy_black_screen: bool,
+    /// Optional second layer of Linux privacy mode: grab physical `/dev/input/event*` via `EVIOCGRAB`
+    /// while a remote session is active (default: false; gracefully degrades without `input` access).
+    pub privacy_lock_physical_input: bool,
 
     // --- Audio, Peripherals & Collaboration ---
     pub preferred_audio_device: Option<String>,
@@ -106,8 +131,21 @@ pub struct PersistedHostSettings {
     pub file_save_dir: String,
     pub file_max_mb: u32,
     pub file_rate_limit_mbps: u32,
+    /// Enable RustDesk-grade remote file browser over `ChannelId::FileTransfer` (default: true).
+    pub file_browser_enabled: bool,
+    /// Root directory confining all remote file browser operations (default: `$HOME` when `None`).
+    pub file_browser_root: Option<String>,
+    /// Explicit Host opt-in for remote file deletion via the file browser (safe default: false).
+    pub allow_file_browser_delete: bool,
 
-    // --- Sunshine-style Apps & Lifecycle Hooks (local-only `/admin` editable!) ---
+    // --- Desktop Event Notifications ---
+    pub notifications_enabled: bool,
+    pub notify_on_connect: bool,
+    pub notify_on_disconnect: bool,
+    pub notify_on_chat: bool,
+    pub notify_on_file_transfer: bool,
+
+    // --- Managed Apps & Lifecycle Hooks (local-only `/admin` editable!) ---
     pub global_prep_cmd: Option<String>,
     pub global_undo_cmd: Option<String>,
     pub apps: Vec<HostAppConfig>,
@@ -128,7 +166,14 @@ impl Default for PersistedHostSettings {
             admin_port: DEFAULT_ADMIN_PORT,
             enable_mdns: true,
             enable_tailscale_discovery: true,
+            relay_server: None,
+            relay_key: None,
             require_pin_always: false,
+            unattended_password_hash: None,
+            require_session_approval: false,
+            skip_approval_for_paired: true,
+            persist_tailscale_whois_trust: false,
+            allow_remote_power: false,
             enable_webrtc_gateway: false,
             web_tls_cert: None,
             web_tls_key: None,
@@ -153,7 +198,9 @@ impl Default for PersistedHostSettings {
             hw_low_latency: true,
             static_frame_downclock: true,
             lock_on_disconnect: false,
+            auto_unlock_on_connect: false,
             privacy_black_screen: false,
+            privacy_lock_physical_input: false,
             preferred_audio_device: None,
             mute_host_on_connect: false,
             virtual_mic_enabled: true,
@@ -168,6 +215,14 @@ impl Default for PersistedHostSettings {
             file_save_dir: default_host_files_dir().to_string_lossy().into_owned(),
             file_max_mb: 2048,
             file_rate_limit_mbps: 25,
+            file_browser_enabled: true,
+            file_browser_root: None,
+            allow_file_browser_delete: false,
+            notifications_enabled: true,
+            notify_on_connect: true,
+            notify_on_disconnect: true,
+            notify_on_chat: true,
+            notify_on_file_transfer: true,
             global_prep_cmd: None,
             global_undo_cmd: None,
             apps: vec![HostAppConfig::default()],
@@ -226,19 +281,21 @@ impl PersistedHostSettings {
     }
 
     pub fn save_atomic(&self, path: &Path) -> Result<(), HostError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let serialized = toml::to_string_pretty(self)
             .map_err(|e| HostError::Config(format!("serialize host settings: {e}")))?;
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, serialized)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        atomic_write_secret(path, serialized.as_bytes())
+    }
+
+    /// Return a redacted clone safe for JSON export & `/admin/api/overview` (never leaks secrets).
+    pub fn redacted(&self) -> Self {
+        let mut c = self.clone();
+        c.unattended_password_hash = None;
+        c.relay_key = None;
+        c
     }
 
     pub fn export_json(&self) -> Result<String, HostError> {
-        serde_json::to_string_pretty(self)
+        serde_json::to_string_pretty(&self.redacted())
             .map_err(|e| HostError::Config(format!("export host json: {e}")))
     }
 
@@ -273,6 +330,38 @@ impl AdminSessionStateFile {
         serde_json::from_str(&raw)
             .map_err(|e| HostError::Config(format!("parse admin_session.json: {e}")))
     }
+}
+
+pub fn default_host_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local).join("PrismLink").join("host");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("PrismLink")
+                .join("host");
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("prismlink").join("host");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("prismlink")
+            .join("host");
+    }
+    PathBuf::from(".prismlink-host")
 }
 
 pub fn default_host_settings_path() -> PathBuf {

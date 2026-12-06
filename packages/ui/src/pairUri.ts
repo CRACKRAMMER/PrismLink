@@ -68,6 +68,38 @@ export function translateErrorToGuide(
     };
   }
 
+  if (lower.includes("approval_denied") || lower.includes("approval") || lower.includes("rejected_by_host")) {
+    return {
+      code: "APPROVAL_DENIED",
+      severity: "warn",
+      title: zh ? "被控端已拒绝接入或审批超时" : "Host operator declined or timed out",
+      summary: zh
+        ? "被控端开启了有人值守手动审批，对方拒绝了本次连接请求或 30 秒内未确认。"
+        : "The host requires manual session approval and either declined this request or did not respond within 30 seconds.",
+      fixSteps: zh
+        ? ["请确认被控端操作者点击「允许完全控制」或「仅观看」", "若为无人值守主机，可在被控端管理台关闭手动审批或对已配对设备放行"]
+        : ["Ask the host operator to click Accept or View-Only", "For unattended machines, disable approval or allow paired devices in Host Console"],
+      primaryActionLabel: zh ? "重新请求连接" : "Retry Connection",
+      primaryActionKind: "retry",
+    };
+  }
+
+  if (lower.includes("unattended password") || lower.includes("invalid unattended")) {
+    return {
+      code: "PASSWORD_INVALID",
+      severity: "warn",
+      title: zh ? "无人值守密码错误或未启用" : "Invalid or unconfigured unattended password",
+      summary: zh
+        ? "输入的无人值守密码与被控端 Argon2id 校验不匹配，或该主机尚未设置固定访问密码。"
+        : "The unattended access password did not match the host's Argon2id hash, or unattended password login is not enabled on this host.",
+      fixSteps: zh
+        ? ["核对密码大小写，或切换为 6 位一次性配对码进行配对", "在被控端管理台「配对与设备 → 无人值守密码」确认已保存密码"]
+        : ["Check password spelling or switch to a 6-digit pairing PIN", "Verify unattended password is configured in Host Console → Pairing & Devices"],
+      primaryActionLabel: zh ? "重新验证" : "Retry Auth",
+      primaryActionKind: "open_pin",
+    };
+  }
+
   if (lower.includes("invalid_pin") || lower.includes("pininvalid") || lower.includes("401")) {
     return {
       code: "PIN_INVALID",
@@ -93,10 +125,10 @@ export function translateErrorToGuide(
         ? "两端未能建立 UDP 直连，已自动切换至 DERP 应急档（≤1150B / 5–15 Mbps）优先保障操控响应。"
         : "Direct UDP hole-punching failed. PrismLink switched to DERP emergency mode (≤1150B, 5–15 Mbps) to keep input responsive.",
       fixSteps: zh
-        ? ["检查路由器是否开启 UPnP / NAT-PMP 或允许 UDP 41641 端口", "如处于双层对称 NAT 环境，建议切至「移动省流」预设"]
-        : ["Check router UPnP / NAT-PMP or UDP port 41641 reachability", "Switch to the Mobile Saver preset if behind symmetric NAT"],
+        ? ["检查路由器是否开启 UPnP / NAT-PMP 或允许 UDP 41641 端口", "如处于双层对称 NAT 环境，建议切至「720p · 60Hz」低带宽档位"]
+        : ["Check router UPnP / NAT-PMP or UDP port 41641 reachability", "Switch to 720p · 60Hz (Low Bitrate) if behind symmetric NAT"],
       fixCommand: "tailscale netcheck",
-      primaryActionLabel: zh ? "切换至移动省流档" : "Switch to Mobile Saver",
+      primaryActionLabel: zh ? "切换至低带宽档 (720p · 60Hz)" : "Switch to 720p · 60Hz (Low Bitrate)",
       primaryActionKind: "switch_saver",
     };
   }
@@ -107,13 +139,13 @@ export function translateErrorToGuide(
       severity: "warn",
       title: zh ? "缺少 KDE Plasma 6 免弹窗授权声明" : "KDE Plasma 6 system desktop entry missing",
       summary: zh
-        ? "未检测到系统级 `/usr/share/applications/org.prismlink.Host.desktop`，被控端已回退至 Portal 弹窗模式。"
+        ? "未检测到系统级 `/usr/share/applications/com.crackrammer.prismlink.desktop`，被控端已回退至 Portal 弹窗模式。"
         : "System .desktop entry is missing; host fell back to XDG Portal prompts.",
       fixSteps: zh
-        ? ["在被控端执行下方命令安装受限接口声明后重启 prismlink-host"]
-        : ["Run the command below on the Linux host and restart prismlink-host"],
+        ? ["在被控端执行下方命令安装受限接口声明后重启 prismlink"]
+        : ["Run the command below on the Linux host and restart prismlink"],
       fixCommand:
-        "sudo install -Dm644 packaging/linux/org.prismlink.Host.desktop /usr/share/applications/org.prismlink.Host.desktop",
+        "sudo install -Dm644 packaging/linux/com.crackrammer.prismlink.desktop /usr/share/applications/com.crackrammer.prismlink.desktop",
       primaryActionLabel: zh ? "打开本机环境体检" : "Open Health Check",
       primaryActionKind: "open_health",
     };
@@ -149,14 +181,14 @@ export function translateErrorToGuide(
         ? "该 IP:端口 上运行的 PrismLink Host 使用了新的 Ed25519 身份密钥（常见于被控端重装或更换 --data-dir 数据目录），出于端到端安全已阻止自动直连。"
         : "The host at this address presented a different Ed25519 identity key (common after reinstalling or changing --data-dir). Connection was blocked for end-to-end security.",
       fixSteps: zh
-        ? [
-            "点击此主机卡片右上角设置图标 → 底部「忘记主机」移除旧记录",
-            "点击右上角「添加 / 配对主机」，输入该主机 IP:端口 或粘贴配对链接，并使用新 6 位 PIN 重新配对",
-          ]
-        : [
-            "Open the host card settings drawer and click 'Forget Host' to remove the stale entry",
-            "Use 'Add / Pair Host' with the host IP:port or pair URI and pair again with a fresh 6-digit PIN",
-          ],
+          ? [
+              "点击此主机卡片右上角设置图标 → 底部「忘记主机」移除旧记录",
+              "点击右上角「快速配对」，输入该主机 IP:端口 或粘贴配对链接，并使用新 6 位 PIN 重新配对",
+            ]
+          : [
+              "Open the host card settings drawer and click 'Forget Host' to remove the stale entry",
+              "Use 'Quick Pair' with the host IP:port or pair URI and pair again with a fresh 6-digit PIN",
+            ],
       primaryActionLabel: zh ? "重试连接" : "Retry",
       primaryActionKind: "retry",
     };

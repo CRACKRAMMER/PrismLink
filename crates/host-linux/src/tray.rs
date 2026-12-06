@@ -1,11 +1,53 @@
-use std::process::Command;
-use std::time::Duration;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu};
 use ksni::{Icon, ToolTip, Tray, TrayMethods};
 use prismlink_host_core::{ActiveSessionInfo, AdminSettingsPatch, HostAdminHandle};
 use tokio::runtime::Handle as TokioHandle;
 use tracing::{debug, info, warn};
+
+/// Shared lock file path held by the PrismLink desktop GUI (`prismlink`) while its own
+/// Tauri tray icon is registered, ensuring Linux desktops always show exactly one tray icon.
+pub(crate) fn gui_tray_lock_path() -> PathBuf {
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir).join("prismlink-gui-tray.lock");
+    }
+    std::env::temp_dir().join("prismlink-gui-tray.lock")
+}
+
+/// Probe whether the PrismLink desktop GUI currently holds the exclusive tray lock.
+pub(crate) fn is_gui_tray_active_at(path: &Path) -> bool {
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+    else {
+        return false;
+    };
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is a valid open file descriptor owned by `file` for the duration of the call.
+    let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        // SAFETY: `fd` is still open and we just acquired the exclusive lock on it.
+        unsafe {
+            libc::flock(fd, libc::LOCK_UN);
+        }
+        false
+    } else {
+        std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+    }
+}
+
+fn is_gui_tray_active() -> bool {
+    is_gui_tray_active_at(&gui_tray_lock_path())
+}
 
 /// Cached snapshot rendered inside the KDE/GNOME StatusNotifierItem tray without blocking D-Bus.
 #[derive(Debug, Clone)]
@@ -32,15 +74,40 @@ impl PrismLinkLinuxTray {
             warn!(error = %e, %url, "Failed to launch default browser via xdg-open");
         }
     }
+
+    /// Open the unified `prismlink` desktop workbench when running from the unified binary;
+    /// falls back to opening the local web admin console if running standalone `prismlink-host`.
+    fn open_desktop_app_or_admin(&self, admin_anchor: Option<&str>) {
+        let unified_exe = std::env::current_exe().ok().filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name == "prismlink")
+        });
+        if let Some(exe) = unified_exe {
+            match Command::new(&exe)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(_) => return,
+                Err(e) => {
+                    warn!(error = %e, exe = %exe.display(), "Failed to launch PrismLink GUI; falling back to /admin");
+                }
+            }
+        }
+        let url = self.admin.build_tray_admin_url(admin_anchor);
+        Self::open_url(&url);
+    }
 }
 
 impl Tray for PrismLinkLinuxTray {
     fn id(&self) -> String {
-        "org.prismlink.Host".to_owned()
+        "com.crackrammer.prismlink".to_owned()
     }
 
     fn title(&self) -> String {
-        format!("PrismLink Host ({})", self.snap.host_name)
+        format!("PrismLink ({})", self.snap.host_name)
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
@@ -57,15 +124,14 @@ impl Tray for PrismLinkLinuxTray {
             format!("{} · Ready (Idle)", self.snap.host_name)
         };
         ToolTip {
-            title: "PrismLink Host".to_owned(),
+            title: "PrismLink".to_owned(),
             description: desc,
             ..Default::default()
         }
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        let url = self.admin.build_tray_admin_url(None);
-        Self::open_url(&url);
+        self.open_desktop_app_or_admin(None);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -124,6 +190,13 @@ impl Tray for PrismLinkLinuxTray {
                 enabled: false,
                 ..Default::default()
             }),
+            MenuItem::Standard(StandardItem {
+                label: "Open PrismLink".to_owned(),
+                activate: Box::new(|tray: &mut Self| {
+                    tray.open_desktop_app_or_admin(None);
+                }),
+                ..Default::default()
+            }),
             MenuItem::Separator,
             MenuItem::Standard(StandardItem {
                 label: pin_label,
@@ -131,6 +204,21 @@ impl Tray for PrismLinkLinuxTray {
                     let admin = tray.admin.clone();
                     tray.rt.spawn(async move {
                         let _ = admin.issue_pin().await;
+                        let unified_exe = std::env::current_exe().ok().filter(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|name| name == "prismlink")
+                        });
+                        if let Some(exe) = unified_exe
+                            && Command::new(&exe)
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .spawn()
+                                .is_ok()
+                        {
+                            return;
+                        }
                         let url = admin.build_tray_admin_url(Some("pair"));
                         PrismLinkLinuxTray::open_url(&url);
                     });
@@ -219,7 +307,26 @@ impl Drop for LinuxTrayGuard {
     }
 }
 
+async fn collect_tray_snapshot(admin: &HostAdminHandle) -> TraySnapshot {
+    let ov = admin.overview().await;
+    let pin = admin.pin_status().await.pin;
+    TraySnapshot {
+        host_name: ov.host_name,
+        active_sessions: ov.active_sessions,
+        web_peers: ov.web_active_peers,
+        web_enabled: ov.web_enabled,
+        web_port: ov.web_port,
+        virtual_display_supported: ov.virtual_display_supported,
+        virtual_display_active: ov.active_virtual_display_id.is_some(),
+        active_pin: pin,
+    }
+}
+
 /// Spawn the native Linux StatusNotifierItem tray if a desktop graphical session is present.
+///
+/// Automatically yields to the PrismLink desktop GUI tray while the GUI holds
+/// `$XDG_RUNTIME_DIR/prismlink-gui-tray.lock`, and seamlessly re-registers the lightweight
+/// pure-D-Bus `ksni` tray as soon as the GUI exits (or when `prismlink.service` runs standalone).
 pub async fn spawn_linux_tray_if_graphical(admin: HostAdminHandle) -> Option<LinuxTrayGuard> {
     let has_gui =
         std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
@@ -228,56 +335,88 @@ pub async fn spawn_linux_tray_if_graphical(admin: HostAdminHandle) -> Option<Lin
         return None;
     }
 
-    let initial_overview = admin.overview().await;
-    let initial_pin = admin.pin_status().await.pin;
-    let tray = PrismLinkLinuxTray {
-        admin: admin.clone(),
-        rt: TokioHandle::current(),
-        snap: TraySnapshot {
-            host_name: initial_overview.host_name,
-            active_sessions: initial_overview.active_sessions,
-            web_peers: initial_overview.web_active_peers,
-            web_enabled: initial_overview.web_enabled,
-            web_port: initial_overview.web_port,
-            virtual_display_supported: initial_overview.virtual_display_supported,
-            virtual_display_active: initial_overview.active_virtual_display_id.is_some(),
-            active_pin: initial_pin,
-        },
+    let rt = TokioHandle::current();
+    let initial_handle = if is_gui_tray_active() {
+        debug!("PrismLink desktop GUI tray already active; deferring host ksni tray");
+        None
+    } else {
+        let snap = collect_tray_snapshot(&admin).await;
+        let tray = PrismLinkLinuxTray {
+            admin: admin.clone(),
+            rt: rt.clone(),
+            snap,
+        };
+        match tray.assume_sni_available(true).spawn().await {
+            Ok(handle) => {
+                info!("Linux StatusNotifierItem system tray registered (KDE/GNOME)");
+                Some(handle)
+            }
+            Err(e) => {
+                warn!(error = %e, "Could not register Linux system tray immediately; will retry");
+                None
+            }
+        }
     };
 
-    match tray.assume_sni_available(true).spawn().await {
-        Ok(handle) => {
-            info!("Linux StatusNotifierItem system tray registered (KDE/GNOME)");
-            let refresh_task = tokio::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(2));
-                loop {
-                    interval.tick().await;
-                    let ov = admin.overview().await;
-                    let pin = admin.pin_status().await.pin;
-                    let new_snap = TraySnapshot {
-                        host_name: ov.host_name,
-                        active_sessions: ov.active_sessions,
-                        web_peers: ov.web_active_peers,
-                        web_enabled: ov.web_enabled,
-                        web_port: ov.web_port,
-                        virtual_display_supported: ov.virtual_display_supported,
-                        virtual_display_active: ov.active_virtual_display_id.is_some(),
-                        active_pin: pin,
-                    };
-                    let _ = handle
-                        .update(move |t| {
-                            t.snap = new_snap;
-                        })
-                        .await;
-                }
-            });
-            Some(LinuxTrayGuard { refresh_task })
-        }
-        Err(e) => {
-            warn!(error = %e, "Could not register Linux system tray; continuing headless");
+    let refresh_task = tokio::spawn(async move {
+        let mut handle = initial_handle;
+        let mut last_spawn_error: Option<Instant> = if handle.is_none() && !is_gui_tray_active() {
+            Some(Instant::now())
+        } else {
             None
+        };
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate first tick since we already handled initial registration above.
+        interval.tick().await;
+
+        loop {
+            interval.tick().await;
+            if is_gui_tray_active() {
+                if let Some(h) = handle.take() {
+                    h.shutdown().await;
+                    info!("Yielded Linux host tray to active PrismLink desktop GUI tray");
+                }
+                last_spawn_error = None;
+                continue;
+            }
+
+            if handle.is_none() {
+                if last_spawn_error.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+                    continue;
+                }
+                let snap = collect_tray_snapshot(&admin).await;
+                let tray = PrismLinkLinuxTray {
+                    admin: admin.clone(),
+                    rt: rt.clone(),
+                    snap,
+                };
+                match tray.assume_sni_available(true).spawn().await {
+                    Ok(h) => {
+                        info!("Linux StatusNotifierItem system tray registered (KDE/GNOME)");
+                        handle = Some(h);
+                        last_spawn_error = None;
+                    }
+                    Err(e) => {
+                        last_spawn_error = Some(Instant::now());
+                        debug!(error = %e, "Linux system tray retry deferred");
+                    }
+                }
+                continue;
+            }
+
+            if let Some(h) = &handle {
+                let new_snap = collect_tray_snapshot(&admin).await;
+                let _ = h
+                    .update(move |t| {
+                        t.snap = new_snap;
+                    })
+                    .await;
+            }
         }
-    }
+    });
+
+    Some(LinuxTrayGuard { refresh_task })
 }
 
 /// Procedural 32×32 ARGB32 geometric Prism diamond icon (big-endian ARGB per SNI spec).
@@ -316,5 +455,46 @@ fn render_prism_tray_icon(active: bool) -> Icon {
         width: SIZE,
         height: SIZE,
         data,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gui_tray_lock_coordinates_single_tray_ownership() {
+        let path = std::env::temp_dir().join(format!(
+            "prismlink-gui-tray-test-{}.lock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        assert!(!is_gui_tray_active_at(&path));
+
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        // SAFETY: `holder` owns a valid open fd for the lifetime of this test scope.
+        assert_eq!(
+            unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        assert!(
+            is_gui_tray_active_at(&path),
+            "host tray must yield while GUI holds exclusive flock"
+        );
+
+        drop(holder);
+        assert!(
+            !is_gui_tray_active_at(&path),
+            "host tray must reclaim ownership once GUI releases flock"
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 }

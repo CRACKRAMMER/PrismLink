@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -14,13 +14,15 @@ use prismlink_media_common::{
     EncodedAudioPacket, FILE_TRANSFER_CHUNK_BYTES, FileRatePacer, GamepadHapticsEvent, GamepadKind,
     HighFreqInputRecord, IncomingFileReceiver, LocalClipboardDecision, OpusAudioEncoder,
     ScenePreset, StreamVideoConfig, VideoCodec, decode_audio_datagram, decode_haptics_datagram,
-    encode_audio_datagram, encode_camera_uplink_chunks, encode_high_freq_batch, sha256_file,
+    encode_audio_datagram, encode_camera_uplink_chunks, encode_high_freq_batch_into, sha256_file,
 };
 use prismlink_net::{
     CandidateEndpoint, EndpointSource, LinkWarning, PathProber, PeerTrustPolicy,
-    RECOMMENDED_UDP_BUF_BYTES, bind_tuned_udp_socket, build_tls13_client_config,
-    export_udp_session_secrets, extract_peer_ed25519_identity, read_tcp_mux_frame,
-    write_tcp_mux_frame,
+    RECOMMENDED_UDP_BUF_BYTES, RelayUdpTicket, bind_tuned_udp_socket, build_tls13_client_config,
+    decode_relay_challenge, encode_relay_response, export_udp_session_secrets,
+    extract_peer_ed25519_identity, open_client_relay_tunnel, prime_relay_udp_binding,
+    read_tcp_mux_frame, read_tcp_mux_frame_limited, resolve_relay_addr, unwrap_relay_udp_packet,
+    wrap_relay_udp_packet, write_tcp_mux_frame,
 };
 use prismlink_protocol::proto::{
     self, AuthStatus, Capabilities, ClientAuthClaim, ClientHello, ControlEnvelope, HostHello,
@@ -35,14 +37,176 @@ use prost::Message;
 use rustls_pki_types::ServerName;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
-use crate::client_settings::{ClipboardDirection, default_downloads_dir};
+use crate::client_settings::{ClipboardDirection, FileReceiveMode, default_downloads_dir};
 use crate::error::ClientError;
 use crate::session::{MouseCoalescer, VideoReceiveEngine};
 use crate::telemetry::TelemetryHudModel;
+
+const MAX_CONCURRENT_INCOMING_FILES: usize = 4;
+const MAX_PENDING_INCOMING_FILE_OFFERS: usize = 8;
+const CLIENT_PLI_COOLDOWN: Duration = Duration::from_millis(200);
+const PREAUTH_MAX_HOST_HELLO_BYTES: usize = 256 * 1024;
+const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+enum P0UdpInput {
+    RelativeMouse {
+        dx: i16,
+        dy: i16,
+    },
+    AbsoluteMouse {
+        norm_x_u16: u16,
+        norm_y_u16: u16,
+        display_id: u8,
+    },
+    MouseScroll {
+        dx: i16,
+        dy: i16,
+    },
+    Discrete(DiscreteEventKind),
+    GamepadAnalog {
+        slot: u8,
+        lx: i16,
+        ly: i16,
+        rx: i16,
+        ry: i16,
+        lt: u16,
+        rt: u16,
+    },
+    GamepadImu {
+        slot: u8,
+        gyro: [i16; 3],
+        accel: [i16; 3],
+    },
+    VoiceOpusDatagram(Bytes),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RxTelemetryReport {
+    packet_loss_ppm: u32,
+    jitter_us: u32,
+    fec_recovered_packets: u32,
+    unrecovered_frames: u32,
+}
+
+#[derive(Debug, Clone)]
+struct PendingIncomingFileOffer {
+    filename: String,
+    total_bytes: u64,
+    expected_sha256: [u8; 32],
+    relative_dir: String,
+}
+
+/// Entry returned by Host `FileBrowserResponse`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientFileBrowserEntry {
+    pub name: String,
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub modified_unix_secs: u64,
+}
+
+/// Operation kind echoed by Host `FileBrowserResponse`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientFileBrowserOp {
+    Unspecified,
+    List,
+    Mkdir,
+    Delete,
+    Download,
+}
+
+/// Async response emitted to UI when Host answers `FileBrowserRequest`.
+#[derive(Debug, Clone)]
+pub struct ClientFileBrowserResponse {
+    pub request_id: u64,
+    pub op: ClientFileBrowserOp,
+    pub ok: bool,
+    pub current_path: String,
+    pub root_label: String,
+    pub error: String,
+    pub entries: Vec<ClientFileBrowserEntry>,
+}
+
+/// Authoritative Host privacy mode state synchronized via `PrivacyModeResponse`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClientPrivacyStatus {
+    pub black_screen: bool,
+    pub lock_physical_input: bool,
+    pub supported: bool,
+    pub detail: String,
+}
+
+/// Real-time text chat message exchanged over `ChannelId::ControlSignaling`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientChatMessage {
+    pub message_id: u64,
+    pub sender_name: String,
+    pub from_host: bool,
+    pub text: String,
+    pub timestamp_unix: u64,
+}
+
+/// Screen whiteboard / laser pointer annotation action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientAnnotationAction {
+    Unspecified,
+    Stroke,
+    Laser,
+    Undo,
+    Clear,
+}
+
+/// Screen annotation event synchronized between Client and Host (normalized `[0.0, 1.0]` coordinates).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClientAnnotationEvent {
+    pub stroke_id: u64,
+    pub action: ClientAnnotationAction,
+    pub display_id: u32,
+    pub color_argb: u32,
+    pub stroke_width: f32,
+    pub points: Vec<(f32, f32)>,
+    pub from_host: bool,
+}
+
+/// Progress notification emitted during `connect_to_host_with_progress`.
+#[derive(Debug, Clone)]
+pub enum ConnectProgressEvent {
+    PendingApproval {
+        host_name: String,
+        detail: String,
+        timeout_secs: u32,
+    },
+}
+
+/// Live per-session permissions enforced & pushed by the Host (RustDesk-style live toggles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientSessionPermissions {
+    pub allow_keyboard_mouse: bool,
+    pub allow_gamepad: bool,
+    pub allow_clipboard: bool,
+    pub allow_file_transfer: bool,
+    pub allow_remote_power: bool,
+    pub view_only: bool,
+}
+
+impl Default for ClientSessionPermissions {
+    fn default() -> Self {
+        Self {
+            allow_keyboard_mouse: true,
+            allow_gamepad: true,
+            allow_clipboard: true,
+            allow_file_transfer: true,
+            allow_remote_power: true,
+            view_only: false,
+        }
+    }
+}
 
 /// Connection options passed to `connect_to_host`.
 #[derive(Debug, Clone)]
@@ -50,7 +214,9 @@ pub struct ConnectOptions {
     pub client_name: String,
     pub candidates: Vec<CandidateEndpoint>,
     pub expected_host_id: Option<NodeId>,
+    pub require_pinned_host_for_password: bool,
     pub pairing_pin: Option<String>,
+    pub unattended_password: Option<String>,
     pub preset: ScenePreset,
     pub preferred_codec: VideoCodec,
     pub prefer_auto_codec: bool,
@@ -62,15 +228,23 @@ pub struct ConnectOptions {
     pub prefer_hdr10: bool,
     pub prefer_yuv444: bool,
     pub mute_host_speakers: bool,
+    pub request_auto_unlock: bool,
     pub abr_enabled: bool,
     pub enable_camera_uplink: bool,
     pub app_id: String,
     pub quit_app_on_disconnect: bool,
     pub clipboard_enabled: bool,
     pub clipboard_direction: ClipboardDirection,
+    pub clipboard_max_mb: u32,
+    pub file_transfer_enabled: bool,
+    pub file_receive_mode: FileReceiveMode,
     pub file_save_dir: PathBuf,
     pub file_max_mb: u32,
     pub file_rate_limit_mbps: u32,
+    pub relay_server: Option<String>,
+    pub relay_key: Option<String>,
+    pub resume_session_id: u64,
+    pub resume_token: Vec<u8>,
 }
 
 impl ConnectOptions {
@@ -85,7 +259,10 @@ impl ConnectOptions {
                 tailscale_derp_region: None,
             }],
             expected_host_id: None,
+            // Strict default (H-3): never transmit unattended_password over unpinned TOFU TLS.
+            require_pinned_host_for_password: true,
             pairing_pin: None,
+            unattended_password: None,
             preset,
             preferred_codec: VideoCodec::Hevc,
             prefer_auto_codec: true,
@@ -97,15 +274,23 @@ impl ConnectOptions {
             prefer_hdr10: false,
             prefer_yuv444: preset == ScenePreset::Studio444,
             mute_host_speakers: false,
+            request_auto_unlock: false,
             abr_enabled: true,
             enable_camera_uplink: false,
             app_id: "desktop".into(),
             quit_app_on_disconnect: false,
             clipboard_enabled: true,
             clipboard_direction: ClipboardDirection::Bidirectional,
+            clipboard_max_mb: 32,
+            file_transfer_enabled: true,
+            file_receive_mode: FileReceiveMode::Prompt,
             file_save_dir: default_downloads_dir(),
             file_max_mb: 1024,
             file_rate_limit_mbps: 20,
+            relay_server: None,
+            relay_key: None,
+            resume_session_id: 0,
+            resume_token: Vec::new(),
         }
     }
 }
@@ -113,6 +298,13 @@ impl ConnectOptions {
 /// Real-time progress & completion events for bidirectional `ChannelId::FileTransfer`.
 #[derive(Debug, Clone)]
 pub enum ClientFileTransferEvent {
+    /// Emitted when Host pushes a file and `file_receive_mode == FileReceiveMode::Prompt`.
+    /// UI must call `ActiveClientSession::respond_incoming_file_offer(transfer_id, accept)`.
+    PendingOffer {
+        transfer_id: u64,
+        filename: String,
+        total_bytes: u64,
+    },
     Started {
         transfer_id: u64,
         direction: String,
@@ -238,6 +430,18 @@ pub enum ClientCommand {
     SwitchDisplay {
         display_id: u32,
     },
+    OpenDisplayStream {
+        stream_id: u8,
+        display_id: u32,
+        video: StreamVideoConfig,
+    },
+    CloseDisplayStream {
+        stream_id: u8,
+    },
+    SetPrivacyMode {
+        black_screen: bool,
+        lock_physical_input: bool,
+    },
     SetHostAudioMute {
         muted: bool,
     },
@@ -258,12 +462,23 @@ pub enum ClientCommand {
     SendFile {
         transfer_id: u64,
         path: PathBuf,
+        relative_dir: String,
         rate_limit_mbps: u32,
     },
     CancelFileTransfer {
         transfer_id: u64,
     },
+    RespondIncomingFileOffer {
+        transfer_id: u64,
+        accept: bool,
+    },
+    FileBrowser {
+        request_id: u64,
+        op: proto::FileBrowserOp,
+        path: String,
+    },
     RequestIdr {
+        stream_id: u8,
         reason: String,
     },
     Reconfigure {
@@ -273,8 +488,45 @@ pub enum ClientCommand {
         mute_host_speakers: Option<bool>,
         abr_enabled: Option<bool>,
     },
+    MigrateUdpPath {
+        new_udp_addr: SocketAddr,
+        new_profile: LinkProfile,
+        relay_ticket: Option<RelayUdpTicket>,
+    },
+    SendChat {
+        message_id: u64,
+        sender_name: String,
+        text: String,
+        timestamp_unix: u64,
+    },
+    SendAnnotation(ClientAnnotationEvent),
     Disconnect,
 }
+
+#[derive(Clone)]
+struct ClientUdpTarget {
+    sock: Arc<tokio::net::UdpSocket>,
+    dest: SocketAddr,
+    relay_ticket: Option<RelayUdpTicket>,
+}
+
+async fn send_client_udp_datagram(target: &Arc<RwLock<ClientUdpTarget>>, wire: &[u8]) {
+    let cur = target.read().unwrap().clone();
+    if let Some(tid) = cur.relay_ticket {
+        let wrapped = wrap_relay_udp_packet(tid, false, wire);
+        let _ = cur.sock.send_to(&wrapped, cur.dest).await;
+    } else {
+        let _ = cur.sock.send_to(wire, cur.dest).await;
+    }
+}
+
+type VideoStreamSlot = (
+    VideoReceiveEngine,
+    Sender<ReassembledVideoFrame>,
+    Receiver<ReassembledVideoFrame>,
+);
+type VideoStreamRegistry = Arc<Mutex<HashMap<u8, VideoStreamSlot>>>;
+type AudioRecorderTapSlot = Arc<Mutex<Option<Sender<(Bytes, u64)>>>>;
 
 /// Live client connection handle owned by `client-desktop` (or Android UniFFI).
 ///
@@ -288,6 +540,7 @@ pub struct ActiveClientSession {
     pub host_tcp_addr: SocketAddr,
     pub session_id: u64,
     pub link_profile: LinkProfile,
+    pub active_link_profile: Arc<RwLock<LinkProfile>>,
     pub link_warning: Option<LinkWarning>,
     pub negotiated: NegotiatedSession,
     pub negotiated_codec: VideoCodec,
@@ -298,31 +551,115 @@ pub struct ActiveClientSession {
     pub haptics_rx: Receiver<GamepadHapticsEvent>,
     pub clipboard_rx: Receiver<ClientClipboardEvent>,
     pub file_event_rx: Receiver<ClientFileTransferEvent>,
+    pub file_browser_rx: Receiver<ClientFileBrowserResponse>,
     pub power_result_rx: Receiver<ClientPowerResult>,
+    pub chat_rx: Receiver<ClientChatMessage>,
+    pub annotation_rx: Receiver<ClientAnnotationEvent>,
+    pub session_permissions: Arc<RwLock<ClientSessionPermissions>>,
+    pub privacy_status: Arc<RwLock<ClientPrivacyStatus>>,
+    pub active_virtual_display_id: Arc<RwLock<Option<u32>>>,
     pub telemetry: Arc<RwLock<TelemetryHudModel>>,
+    client_name: String,
+    resume_token: Vec<u8>,
+    file_save_dir: Arc<RwLock<PathBuf>>,
+    video_streams: VideoStreamRegistry,
     audio_ref_tap: Arc<RwLock<Option<AudioReferenceTap>>>,
+    audio_recorder_tap: AudioRecorderTapSlot,
     voice_aec: Arc<Mutex<AdaptiveVoiceAec>>,
+    voice_tx_active: Arc<AtomicBool>,
+    last_voice_tx_ms: Arc<AtomicU64>,
+    session_epoch: Instant,
     voice_encoder: Mutex<Option<OpusAudioEncoder>>,
     voice_seq: std::sync::atomic::AtomicU16,
     voice_ts_48k: std::sync::atomic::AtomicU32,
     asr_seq: std::sync::atomic::AtomicU64,
     next_transfer_id: AtomicU64,
     camera_frame_seq: std::sync::atomic::AtomicU32,
+    camera_latest: Arc<Mutex<Option<Vec<Bytes>>>>,
+    camera_notify: Arc<Notify>,
     clipboard_engine: Arc<Mutex<ClipboardSyncEngine>>,
+    clipboard_enabled: bool,
+    clipboard_direction: ClipboardDirection,
+    clipboard_max_bytes: usize,
     audio_reconfig_tx: mpsc::UnboundedSender<(AudioChannelLayout, u16)>,
+    p0_udp_tx: mpsc::Sender<P0UdpInput>,
     cmd_tx: mpsc::UnboundedSender<ClientCommand>,
     shutdown_tx: watch::Sender<bool>,
+    disconnected: Arc<AtomicBool>,
 }
 
 impl ActiveClientSession {
+    /// Returns `true` once the underlying TCP control channel has closed or failed.
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire)
+    }
+
+    /// Update the local target directory used for incoming `Host -> Client` file downloads.
+    pub fn set_file_save_dir(&self, dir: PathBuf) {
+        *self.file_save_dir.write().unwrap() = dir;
+    }
+
+    /// Attach or detach a zero-reencode raw Opus audio packet tap for local MKV recording.
+    pub fn set_audio_recorder_tap(&self, tap: Option<Sender<(Bytes, u64)>>) {
+        *self.audio_recorder_tap.lock().unwrap() = tap;
+    }
+
+    /// Return `(session_id, resume_token)` for seamless 30s session resume across network changes.
+    pub fn resume_credentials(&self) -> (u64, Vec<u8>) {
+        (self.session_id, self.resume_token.clone())
+    }
+
+    /// Migrate the active UDP data plane mid-session (e.g. Wi-Fi -> 5G or Relay -> LAN) without
+    /// tearing down video/audio pipelines: rebinds UDP socket, triggers Host `PathChallenge`/`PathResponse`,
+    /// sends `PathMigrationOffer`, and updates `MouseCoalescer` & `TelemetryHudModel` live.
+    pub fn migrate_udp_path(&self, new_udp_addr: SocketAddr, new_profile: LinkProfile) {
+        let _ = self.cmd_tx.send(ClientCommand::MigrateUdpPath {
+            new_udp_addr,
+            new_profile,
+            relay_ticket: None,
+        });
+    }
+
+    /// Send a real-time session text chat message to the Host operator and connected peers.
+    pub fn send_chat_message(&self, text: impl Into<String>) -> ClientChatMessage {
+        let trimmed: String = text.into().trim().chars().take(2048).collect();
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let msg_id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let msg = ClientChatMessage {
+            message_id: msg_id,
+            sender_name: self.client_name.clone(),
+            from_host: false,
+            text: trimmed.clone(),
+            timestamp_unix: now_unix,
+        };
+        if !trimmed.is_empty() {
+            let _ = self.cmd_tx.send(ClientCommand::SendChat {
+                message_id: msg.message_id,
+                sender_name: msg.sender_name.clone(),
+                text: trimmed,
+                timestamp_unix: now_unix,
+            });
+        }
+        msg
+    }
+
+    /// Send a whiteboard stroke, laser pointer dot, undo, or clear event to the Host.
+    pub fn send_annotation(&self, event: ClientAnnotationEvent) {
+        let _ = self.cmd_tx.send(ClientCommand::SendAnnotation(event));
+    }
     pub fn send_relative_mouse(&self, dx: i16, dy: i16) {
-        let _ = self.cmd_tx.send(ClientCommand::RelativeMouse { dx, dy });
+        let _ = self
+            .p0_udp_tx
+            .try_send(P0UdpInput::RelativeMouse { dx, dy });
     }
 
     pub fn send_absolute_mouse(&self, norm_x: f32, norm_y: f32, display_id: u8) {
         let nx = (norm_x.clamp(0.0, 1.0) * 65535.0).round() as u16;
         let ny = (norm_y.clamp(0.0, 1.0) * 65535.0).round() as u16;
-        let _ = self.cmd_tx.send(ClientCommand::AbsoluteMouse {
+        let _ = self.p0_udp_tx.try_send(P0UdpInput::AbsoluteMouse {
             norm_x_u16: nx,
             norm_y_u16: ny,
             display_id,
@@ -330,11 +667,11 @@ impl ActiveClientSession {
     }
 
     pub fn send_scroll(&self, dx: i16, dy: i16) {
-        let _ = self.cmd_tx.send(ClientCommand::MouseScroll { dx, dy });
+        let _ = self.p0_udp_tx.try_send(P0UdpInput::MouseScroll { dx, dy });
     }
 
     pub fn send_discrete(&self, event: DiscreteEventKind) {
-        let _ = self.cmd_tx.send(ClientCommand::Discrete(event));
+        let _ = self.p0_udp_tx.try_send(P0UdpInput::Discrete(event));
     }
 
     pub fn attach_gamepad(&self, slot: u8, kind: GamepadKind) {
@@ -364,7 +701,7 @@ impl ActiveClientSession {
         lt: u16,
         rt: u16,
     ) {
-        let _ = self.cmd_tx.send(ClientCommand::GamepadAnalog {
+        let _ = self.p0_udp_tx.try_send(P0UdpInput::GamepadAnalog {
             slot,
             lx,
             ly,
@@ -377,8 +714,8 @@ impl ActiveClientSession {
 
     pub fn send_gamepad_imu(&self, slot: u8, gyro: [i16; 3], accel: [i16; 3]) {
         let _ = self
-            .cmd_tx
-            .send(ClientCommand::GamepadImu { slot, gyro, accel });
+            .p0_udp_tx
+            .try_send(P0UdpInput::GamepadImu { slot, gyro, accel });
     }
 
     pub fn send_gamepad_buttons(&self, slot: u8, button_mask: u32) {
@@ -388,6 +725,11 @@ impl ActiveClientSession {
     /// Install an extra downlink reference tap receiving decoded speaker PCM.
     pub fn set_audio_reference_tap(&self, tap: Option<AudioReferenceTap>) {
         *self.audio_ref_tap.write().unwrap() = tap;
+    }
+
+    /// Explicitly gate AEC3 far-end reference feeding based on whether mic transmission is active.
+    pub fn set_voice_tx_active(&self, active: bool) {
+        self.voice_tx_active.store(active, Ordering::Release);
     }
 
     pub fn aec_backend_name(&self) -> &'static str {
@@ -416,6 +758,52 @@ impl ActiveClientSession {
             .send(ClientCommand::SwitchDisplay { display_id });
     }
 
+    /// Open a concurrent secondary display video stream (`stream_id` in `1..=3`) multiplexed over
+    /// the same encrypted UDP session, returning `(stream_id, frame_rx)` for a secondary window.
+    pub fn open_display_stream(
+        &self,
+        display_id: u32,
+        mut video: StreamVideoConfig,
+    ) -> Result<(u8, Receiver<ReassembledVideoFrame>), ClientError> {
+        clamp_video_cfg_to_negotiated(&self.negotiated, &mut video);
+        video.display_id = display_id;
+        let mut streams = self.video_streams.lock().unwrap();
+        let stream_id = (1u8..=3u8)
+            .find(|sid| !streams.contains_key(sid))
+            .ok_or_else(|| {
+                ClientError::AuthRejected(
+                    "maximum concurrent secondary display streams (3) already open".into(),
+                )
+            })?;
+        let (tx, rx) = crossbeam_channel::bounded::<ReassembledVideoFrame>(4);
+        streams.insert(stream_id, (VideoReceiveEngine::new(), tx, rx.clone()));
+        drop(streams);
+        let _ = self.cmd_tx.send(ClientCommand::OpenDisplayStream {
+            stream_id,
+            display_id,
+            video,
+        });
+        Ok((stream_id, rx))
+    }
+
+    /// Close a previously opened concurrent secondary display stream (`stream_id` in `1..=3`).
+    pub fn close_display_stream(&self, stream_id: u8) {
+        if stream_id >= 1 {
+            self.video_streams.lock().unwrap().remove(&stream_id);
+            let _ = self
+                .cmd_tx
+                .send(ClientCommand::CloseDisplayStream { stream_id });
+        }
+    }
+
+    /// Toggle Host privacy black-screen mode (+ optional physical input lock if Host policy allows).
+    pub fn set_privacy_mode(&self, black_screen: bool, lock_physical_input: bool) {
+        let _ = self.cmd_tx.send(ClientCommand::SetPrivacyMode {
+            black_screen,
+            lock_physical_input,
+        });
+    }
+
     pub fn set_host_audio_mute(&self, muted: bool) {
         let _ = self.cmd_tx.send(ClientCommand::SetHostAudioMute { muted });
     }
@@ -429,21 +817,24 @@ impl ActiveClientSession {
         });
     }
 
-    /// Fragment and enqueue a compressed H.264 camera uplink frame onto encrypted UDP `ChannelId::CameraUplink`.
+    /// Fragment and enqueue a compressed H.264 camera uplink frame onto encrypted UDP `ChannelId::CameraUplink`
+    /// via a latest-frame-wins 1-slot mailbox (never starves P0 input or queues stale frames).
     pub fn send_camera_h264_frame(&self, width: u32, height: u32, pts_us: u64, annexb_h264: &[u8]) {
         if annexb_h264.is_empty() {
             return;
         }
         let frame_id = self.camera_frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        for chunk in encode_camera_uplink_chunks(
+        let chunks = encode_camera_uplink_chunks(
             CAMERA_WIRE_CODEC_H264,
             frame_id,
             width as u16,
             height as u16,
             pts_us,
             annexb_h264,
-        ) {
-            let _ = self.cmd_tx.send(ClientCommand::CameraUplinkDatagram(chunk));
+        );
+        if !chunks.is_empty() {
+            *self.camera_latest.lock().unwrap() = Some(chunks);
+            self.camera_notify.notify_one();
         }
     }
 
@@ -455,15 +846,17 @@ impl ActiveClientSession {
         raw.extend_from_slice(&frame.y_plane);
         raw.extend_from_slice(&frame.u_plane);
         raw.extend_from_slice(&frame.v_plane);
-        for chunk in encode_camera_uplink_chunks(
+        let chunks = encode_camera_uplink_chunks(
             CAMERA_WIRE_CODEC_RAW_I420,
             frame_id,
             frame.width as u16,
             frame.height as u16,
             frame.pts_us,
             &raw,
-        ) {
-            let _ = self.cmd_tx.send(ClientCommand::CameraUplinkDatagram(chunk));
+        );
+        if !chunks.is_empty() {
+            *self.camera_latest.lock().unwrap() = Some(chunks);
+            self.camera_notify.notify_one();
         }
     }
 
@@ -480,13 +873,126 @@ impl ActiveClientSession {
     /// Queue a rate-limited `Client -> Host` file transfer on `ChannelId::FileTransfer` (24 KB chunks + SHA-256).
     /// Returns the allocated `transfer_id`.
     pub fn send_file(&self, path: PathBuf, rate_limit_mbps: u32) -> u64 {
+        self.send_file_to_dir(path, String::new(), rate_limit_mbps)
+    }
+
+    /// Queue a rate-limited `Client -> Host` file transfer targeting an optional `relative_dir`
+    /// (prefix `"@browse:<rel>"` targets the remote File Browser directory; plain `<rel>` targets `file_save_dir`).
+    pub fn send_file_to_dir(
+        &self,
+        path: PathBuf,
+        relative_dir: impl Into<String>,
+        rate_limit_mbps: u32,
+    ) -> u64 {
         let transfer_id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = self.cmd_tx.send(ClientCommand::SendFile {
             transfer_id,
             path,
+            relative_dir: relative_dir.into(),
             rate_limit_mbps: rate_limit_mbps.clamp(5, 100),
         });
         transfer_id
+    }
+
+    /// Recursively enqueue all regular files inside `dir_path` (skipping symlinks, capped at 512 files)
+    /// preserving subdirectory hierarchy relative to `remote_base_dir`.
+    pub fn send_folder_recursive(
+        &self,
+        dir_path: PathBuf,
+        remote_base_dir: impl Into<String>,
+        rate_limit_mbps: u32,
+    ) -> Result<Vec<u64>, ClientError> {
+        let meta = std::fs::symlink_metadata(&dir_path).map_err(|e| {
+            ClientError::AuthRejected(format!("folder unavailable {}: {e}", dir_path.display()))
+        })?;
+        if !meta.is_dir() {
+            return Err(ClientError::AuthRejected(
+                "selected path is not a directory".into(),
+            ));
+        }
+        let base_prefix = remote_base_dir.into();
+        let folder_name = dir_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| prismlink_media_common::sanitize_transfer_filename(s).ok())
+            .unwrap_or_else(|| "folder".to_owned());
+        let initial_rel = if base_prefix.is_empty() {
+            folder_name
+        } else if base_prefix == "@browse:" {
+            format!("@browse:{folder_name}")
+        } else {
+            format!("{}/{folder_name}", base_prefix.trim_end_matches('/'))
+        };
+
+        let mut tids = Vec::new();
+        let mut stack: Vec<(PathBuf, String)> = vec![(dir_path, initial_rel)];
+        while let Some((cur_dir, cur_rel)) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&cur_dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let Ok(sm) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if sm.file_type().is_symlink() {
+                    continue;
+                }
+                if sm.is_dir() {
+                    if let Some(sub) = ent.file_name().to_str()
+                        && let Ok(clean) = prismlink_media_common::sanitize_transfer_filename(sub)
+                    {
+                        stack.push((p, format!("{cur_rel}/{clean}")));
+                    }
+                } else if sm.is_file() {
+                    tids.push(self.send_file_to_dir(p, cur_rel.clone(), rate_limit_mbps));
+                    if tids.len() >= 512 {
+                        return Ok(tids);
+                    }
+                }
+            }
+        }
+        Ok(tids)
+    }
+
+    pub fn list_remote_dir(&self, path: impl Into<String>) -> u64 {
+        let request_id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.cmd_tx.send(ClientCommand::FileBrowser {
+            request_id,
+            op: proto::FileBrowserOp::List,
+            path: path.into(),
+        });
+        request_id
+    }
+
+    pub fn remote_mkdir(&self, path: impl Into<String>) -> u64 {
+        let request_id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.cmd_tx.send(ClientCommand::FileBrowser {
+            request_id,
+            op: proto::FileBrowserOp::Mkdir,
+            path: path.into(),
+        });
+        request_id
+    }
+
+    pub fn remote_delete(&self, path: impl Into<String>) -> u64 {
+        let request_id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.cmd_tx.send(ClientCommand::FileBrowser {
+            request_id,
+            op: proto::FileBrowserOp::Delete,
+            path: path.into(),
+        });
+        request_id
+    }
+
+    pub fn download_remote_path(&self, path: impl Into<String>) -> u64 {
+        let request_id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.cmd_tx.send(ClientCommand::FileBrowser {
+            request_id,
+            op: proto::FileBrowserOp::Download,
+            path: path.into(),
+        });
+        request_id
     }
 
     pub fn cancel_file_transfer(&self, transfer_id: u64) {
@@ -495,12 +1001,24 @@ impl ActiveClientSession {
             .send(ClientCommand::CancelFileTransfer { transfer_id });
     }
 
+    /// Accept or decline a Host-pushed `ClientFileTransferEvent::PendingOffer` in `FileReceiveMode::Prompt`.
+    pub fn respond_incoming_file_offer(&self, transfer_id: u64, accept: bool) {
+        let _ = self.cmd_tx.send(ClientCommand::RespondIncomingFileOffer {
+            transfer_id,
+            accept,
+        });
+    }
+
     /// Push locally captured 48 kHz mono microphone samples through WebRTC AEC3 (aligned with
     /// downlink system audio) + 10ms mono Opus encoding -> encrypted UDP `ChannelId::VoiceUp`.
     pub fn push_mic_pcm_48k_mono(&self, near_mono_48k: &[f32]) {
         if near_mono_48k.is_empty() {
             return;
         }
+        self.last_voice_tx_ms.store(
+            self.session_epoch.elapsed().as_millis() as u64 + 1,
+            Ordering::Release,
+        );
         let clean_frames = self
             .voice_aec
             .lock()
@@ -544,8 +1062,8 @@ impl ActiveClientSession {
             };
             let datagram = encode_audio_datagram(ChannelId::VoiceUp, &pkt);
             let _ = self
-                .cmd_tx
-                .send(ClientCommand::VoiceOpusDatagram(Bytes::from(datagram)));
+                .p0_udp_tx
+                .try_send(P0UdpInput::VoiceOpusDatagram(Bytes::from(datagram)));
         }
     }
 
@@ -562,13 +1080,17 @@ impl ActiveClientSession {
         });
     }
 
-    /// Notify the Host of a local clipboard change (strictly gated by SHA-256 + 500ms anti-loop lock).
-    /// Returns `true` if a new lightweight offer was broadcast, `false` if suppressed to prevent loops.
+    /// Notify the Host of a local clipboard change (strictly gated by SHA-256 + 500ms anti-loop lock
+    /// and local clipboard direction policy; R2-M5).
+    /// Returns `true` if a new lightweight offer was broadcast, `false` if suppressed.
     pub fn offer_local_clipboard(
         &self,
         sha256_hash: [u8; 32],
         formats: Vec<ClipboardFormatMeta>,
     ) -> bool {
+        if !self.clipboard_enabled || self.clipboard_direction == ClipboardDirection::HostToClient {
+            return false;
+        }
         let decision = self.clipboard_engine.lock().unwrap().on_local_change(
             Instant::now(),
             sha256_hash,
@@ -585,10 +1107,17 @@ impl ActiveClientSession {
 
     /// Lazily fetch the payload bytes for a previously offered remote Host clipboard item.
     pub fn request_remote_clipboard_mime(&self, offer_id: u64, mime_type: impl Into<String>) {
+        if !self.clipboard_enabled || self.clipboard_direction == ClipboardDirection::ClientToHost {
+            return;
+        }
+        self.clipboard_engine
+            .lock()
+            .unwrap()
+            .register_fetch_request(offer_id);
         let _ = self.cmd_tx.send(ClientCommand::ClipboardFetchRequest {
             offer_id,
             mime_type: mime_type.into(),
-            max_bytes: 32 * 1024 * 1024,
+            max_bytes: self.clipboard_max_bytes as u64,
         });
     }
 
@@ -599,6 +1128,12 @@ impl ActiveClientSession {
         mime_type: impl Into<String>,
         data: Bytes,
     ) {
+        if !self.clipboard_enabled
+            || self.clipboard_direction == ClipboardDirection::HostToClient
+            || data.len() > self.clipboard_max_bytes
+        {
+            return;
+        }
         let _ = self.cmd_tx.send(ClientCommand::ClipboardSendLazyData {
             offer_id,
             mime_type: mime_type.into(),
@@ -625,8 +1160,25 @@ impl ActiveClientSession {
 
     pub fn request_idr(&self, reason: impl Into<String>) {
         let _ = self.cmd_tx.send(ClientCommand::RequestIdr {
+            stream_id: 0,
             reason: reason.into(),
         });
+    }
+
+    /// Lightweight `Send` closure for a dedicated OS decode thread to trigger PLI/RequestIdr.
+    pub fn clone_pli_handle(&self) -> Box<dyn Fn(&str) + Send> {
+        self.clone_pli_handle_for_stream(0)
+    }
+
+    /// Stream-scoped PLI/RequestIdr callback for primary (`0`) or secondary (`1..=3`) decode workers.
+    pub fn clone_pli_handle_for_stream(&self, stream_id: u8) -> Box<dyn Fn(&str) + Send> {
+        let tx = self.cmd_tx.clone();
+        Box::new(move |reason: &str| {
+            let _ = tx.send(ClientCommand::RequestIdr {
+                stream_id,
+                reason: reason.to_owned(),
+            });
+        })
     }
 
     /// Check whether the negotiated Host supports HW 4:4:4 vs SW 4:4:4 for a codec.
@@ -698,13 +1250,15 @@ impl ActiveClientSession {
             sample_rate_hz: 48_000,
             frame_duration_ms: frame_ms,
             bitrate_kbps,
+            preferred_device: None,
         };
         self.reconfigure_stream(ScenePreset::FpsEsports, cur_video, Some(audio));
     }
 
     pub fn disconnect(&self) {
-        let _ = self.cmd_tx.send(ClientCommand::Disconnect);
-        let _ = self.shutdown_tx.send(true);
+        if self.cmd_tx.send(ClientCommand::Disconnect).is_err() {
+            let _ = self.shutdown_tx.send(true);
+        }
     }
 }
 
@@ -715,6 +1269,7 @@ pub enum ConnectOutcome {
         host_id: NodeId,
         host_name: String,
         host_fingerprint: String,
+        unattended_password_accepted: bool,
     },
 }
 
@@ -727,31 +1282,76 @@ pub async fn connect_to_host(
     client_identity: &IdentityKeypair,
     options: ConnectOptions,
 ) -> Result<ConnectOutcome, ClientError> {
-    if options.candidates.is_empty() {
+    connect_to_host_with_progress(client_identity, options, None).await
+}
+
+/// Variant of `connect_to_host` that streams live handshake progress (such as `PendingApproval`)
+/// to callers so UI surfaces never block blindly during 30s Host operator approval waits.
+pub async fn connect_to_host_with_progress(
+    client_identity: &IdentityKeypair,
+    options: ConnectOptions,
+    progress_tx: Option<mpsc::UnboundedSender<ConnectProgressEvent>>,
+) -> Result<ConnectOutcome, ClientError> {
+    let has_relay_fallback = options
+        .relay_server
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        && options.expected_host_id.is_some();
+
+    let mut usable_candidates: Vec<CandidateEndpoint> = options
+        .candidates
+        .iter()
+        .filter(|ep| !prismlink_net::is_unscoped_ipv6_link_local(ep.tcp_addr))
+        .cloned()
+        .collect();
+    usable_candidates.sort_by_key(|ep| prismlink_net::mdns_ip_sort_key(ep.tcp_addr.ip()));
+
+    if usable_candidates.is_empty() && !has_relay_fallback {
+        if !options.candidates.is_empty() {
+            return Err(ClientError::Net(prismlink_net::NetError::InvalidConfig(
+                "IPv6 link-local (fe80::) address lacks an interface scope ID; connect via IPv4 LAN IP instead"
+                    .into(),
+            )));
+        }
         return Err(ClientError::Net(
             prismlink_net::NetError::NoReachableEndpoint,
         ));
     }
 
-    // Step 1: Happy Eyeballs probe (falls back gracefully to first candidate if UDP probe timed out)
+    // Step 1: 4-tier Happy Eyeballs probe (LAN > Tailscale P2P > Relay P2P > DERP/Relay Tunnel)
     let prober = PathProber::new(Duration::from_millis(350));
-    let (target_ep, link_profile, link_warning, probed_rtt_ms) =
-        match prober.probe_and_select(&options.candidates).await {
-            Ok(sel) => (
-                sel.winner.endpoint,
-                sel.winner.resolved_profile,
-                sel.winner.warning,
-                sel.winner.rtt_avg.as_secs_f32() * 1000.0,
-            ),
-            Err(_) => (
-                options.candidates[0].clone(),
-                LinkProfile::lan_direct(),
-                None,
-                1.0,
-            ),
+    let (mut target_ep, mut link_profile, mut link_warning, probed_rtt_ms) =
+        if usable_candidates.is_empty() {
+            let relay_addr = resolve_relay_addr(options.relay_server.as_deref().unwrap()).await?;
+            (
+                CandidateEndpoint {
+                    source: EndpointSource::RelayTunnel,
+                    tcp_addr: relay_addr,
+                    udp_addr: relay_addr,
+                    tailscale_derp_region: Some("relay".to_owned()),
+                },
+                LinkProfile::relay_tunnel(None),
+                Some(LinkWarning::RelayTunnelActive),
+                20.0,
+            )
+        } else {
+            match prober.probe_and_select(&usable_candidates).await {
+                Ok(sel) => (
+                    sel.winner.endpoint,
+                    sel.winner.resolved_profile,
+                    sel.winner.warning,
+                    sel.winner.rtt_avg.as_secs_f32() * 1000.0,
+                ),
+                Err(_) => (
+                    usable_candidates[0].clone(),
+                    LinkProfile::lan_direct(),
+                    None,
+                    1.0,
+                ),
+            }
         };
 
-    // Step 2: TLS 1.3 TCP mutual Ed25519 connection
+    // Step 2: TLS 1.3 TCP mutual Ed25519 connection (with automatic zero-knowledge Relay fallback)
     let policy = match options.expected_host_id {
         Some(id) => PeerTrustPolicy::Pinned(id),
         None => PeerTrustPolicy::TofuOrAppAuth,
@@ -759,16 +1359,87 @@ pub async fn connect_to_host(
     let tls_cfg = build_tls13_client_config(client_identity, policy)?;
     let connector = TlsConnector::from(tls_cfg);
 
-    let tcp = TcpStream::connect(target_ep.tcp_addr)
-        .await
-        .map_err(prismlink_net::NetError::from)?;
+    let connect_timeout = if options
+        .relay_server
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        && options.expected_host_id.is_some()
+    {
+        Duration::from_millis(3500)
+    } else {
+        CLIENT_HANDSHAKE_TIMEOUT
+    };
+    let mut relay_ticket_opt: Option<RelayUdpTicket> = None;
+    let tcp = if target_ep.source == EndpointSource::RelayTunnel {
+        let host_id = options.expected_host_id.ok_or_else(|| {
+            ClientError::AuthRejected("relay tunnel requires expected_host_id".into())
+        })?;
+        let (stream, ticket) = open_client_relay_tunnel(
+            target_ep.tcp_addr,
+            options.relay_key.as_deref(),
+            &host_id.to_string(),
+        )
+        .await?;
+        relay_ticket_opt = Some(ticket);
+        stream
+    } else {
+        match tokio::time::timeout(connect_timeout, TcpStream::connect(target_ep.tcp_addr)).await {
+            Ok(Ok(stream)) => stream,
+            direct_err => {
+                // Automatic fallback to configured self-hosted `prismlink-relay` if direct TCP fails!
+                if let (Some(relay_spec), Some(host_id)) = (
+                    options
+                        .relay_server
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty()),
+                    options.expected_host_id,
+                ) {
+                    let relay_addr = resolve_relay_addr(relay_spec).await?;
+                    info!(
+                        %relay_addr,
+                        %host_id,
+                        "Direct TCP unreachable; falling back to zero-knowledge prismlink-relay tunnel"
+                    );
+                    let (stream, ticket) = open_client_relay_tunnel(
+                        relay_addr,
+                        options.relay_key.as_deref(),
+                        &host_id.to_string(),
+                    )
+                    .await?;
+                    target_ep = CandidateEndpoint {
+                        source: EndpointSource::RelayTunnel,
+                        tcp_addr: relay_addr,
+                        udp_addr: relay_addr,
+                        tailscale_derp_region: Some("relay".to_owned()),
+                    };
+                    link_profile = LinkProfile::relay_tunnel(None);
+                    link_warning = Some(LinkWarning::RelayTunnelActive);
+                    relay_ticket_opt = Some(ticket);
+                    stream
+                } else {
+                    return match direct_err {
+                        Ok(Err(e)) => Err(ClientError::Net(prismlink_net::NetError::from(e))),
+                        Err(_) => Err(ClientError::Net(prismlink_net::NetError::Tls(
+                            "TCP connect to host timed out".into(),
+                        ))),
+                        Ok(Ok(_)) => unreachable!(),
+                    };
+                }
+            }
+        }
+    };
     let _ = tcp.set_nodelay(true);
 
+    let tls_deadline = tokio::time::Instant::now() + CLIENT_HANDSHAKE_TIMEOUT;
     let server_name = ServerName::try_from("localhost")
         .map_err(|e| ClientError::Net(prismlink_net::NetError::Tls(e.to_string())))?;
-    let tls = connector
-        .connect(server_name, tcp)
+    let tls = tokio::time::timeout_at(tls_deadline, connector.connect(server_name, tcp))
         .await
+        .map_err(|_| {
+            ClientError::Net(prismlink_net::NetError::Tls(
+                "TLS 1.3 handshake with host timed out (10s)".into(),
+            ))
+        })?
         .map_err(|e| ClientError::Net(prismlink_net::NetError::Tls(e.to_string())))?;
 
     let (host_node_id, secrets) = {
@@ -788,6 +1459,10 @@ pub async fn connect_to_host(
     // Step 3: Send Protobuf ClientHello
     let auth_method = if let Some(pin) = &options.pairing_pin {
         client_auth_claim::Method::PairingPin(pin.clone())
+    } else if let Some(pw) = &options.unattended_password
+        && (!options.require_pinned_host_for_password || options.expected_host_id.is_some())
+    {
+        client_auth_claim::Method::UnattendedPassword(pw.clone())
     } else if target_ep.source == EndpointSource::Tailscale {
         client_auth_claim::Method::TailscaleWhois(true)
     } else {
@@ -807,21 +1482,71 @@ pub async fn connect_to_host(
         detected_link_profile: proto_from_link_kind(link_profile.kind) as i32,
         probed_mtu_payload: link_profile.max_udp_payload_bytes as u32,
         tailscale_derp_region: link_profile.derp_region.clone().unwrap_or_default(),
+        resume_session_id: options.resume_session_id,
+        resume_token: Bytes::copy_from_slice(&options.resume_token),
     };
 
-    write_tcp_mux_frame(
-        &mut tcp_tx,
-        &TcpMuxFrame::new(
-            ChannelId::ControlSignaling,
-            Bytes::from(client_hello.encode_to_vec()),
+    tokio::time::timeout_at(
+        tls_deadline,
+        write_tcp_mux_frame(
+            &mut tcp_tx,
+            &TcpMuxFrame::new(
+                ChannelId::ControlSignaling,
+                Bytes::from(client_hello.encode_to_vec()),
+            ),
         ),
     )
-    .await?;
+    .await
+    .map_err(|_| {
+        ClientError::Net(prismlink_net::NetError::Tls(
+            "ClientHello send timed out (10s)".into(),
+        ))
+    })??;
 
-    // Step 4: Read HostHello
-    let resp_frame = read_tcp_mux_frame(&mut tcp_rx).await?;
-    let host_hello = HostHello::decode(resp_frame.payload.as_ref())
-        .map_err(prismlink_protocol::ProtocolError::from)?;
+    // Step 4: Read HostHello (strictly size-bounded & hard 45s cap; max 1 PendingApproval wait L-1)
+    let mut read_deadline = tls_deadline;
+    let max_handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let mut approval_extensions: u8 = 0;
+    let host_hello = loop {
+        let resp_frame = tokio::time::timeout_at(
+            read_deadline,
+            read_tcp_mux_frame_limited(&mut tcp_rx, PREAUTH_MAX_HOST_HELLO_BYTES),
+        )
+        .await
+        .map_err(|_| {
+            ClientError::Net(prismlink_net::NetError::Tls(
+                "HostHello read timed out".into(),
+            ))
+        })??;
+        let hello = HostHello::decode(resp_frame.payload.as_ref())
+            .map_err(prismlink_protocol::ProtocolError::from)?;
+        let status = AuthStatus::try_from(hello.auth_status).unwrap_or(AuthStatus::Rejected);
+        if status == AuthStatus::PendingApproval {
+            if approval_extensions >= 1 {
+                return Err(ClientError::AuthRejected(
+                    "host sent repeated PendingApproval states".into(),
+                ));
+            }
+            approval_extensions += 1;
+            info!(
+                host = %hello.host_name,
+                detail = %hello.auth_message,
+                "Waiting for Host operator session approval..."
+            );
+            if let Some(ref ptx) = progress_tx {
+                let _ = ptx.send(ConnectProgressEvent::PendingApproval {
+                    host_name: hello.host_name.clone(),
+                    detail: hello.auth_message.clone(),
+                    timeout_secs: 30,
+                });
+            }
+            // Host approval window is up to 30s; allow 35s client-side wait bounded by hard 45s cap.
+            read_deadline =
+                (tokio::time::Instant::now() + Duration::from_secs(35)).min(max_handshake_deadline);
+            continue;
+        }
+        break hello;
+    };
 
     let auth_status = AuthStatus::try_from(host_hello.auth_status).unwrap_or(AuthStatus::Rejected);
     match auth_status {
@@ -831,6 +1556,7 @@ pub async fn connect_to_host(
                 host_id: host_node_id,
                 host_name: host_hello.host_name,
                 host_fingerprint: host_node_id.short_fingerprint(),
+                unattended_password_accepted: host_hello.unattended_password_accepted,
             });
         }
         AuthStatus::PinInvalid => {
@@ -838,14 +1564,59 @@ pub async fn connect_to_host(
                 "invalid or expired pairing PIN".into(),
             ));
         }
+        AuthStatus::ApprovalDenied => {
+            return Err(ClientError::ApprovalDenied(
+                if host_hello.auth_message.is_empty() {
+                    "connection denied by host operator".into()
+                } else {
+                    host_hello.auth_message
+                },
+            ));
+        }
         _ => {
             return Err(ClientError::AuthRejected(host_hello.auth_message));
         }
     }
 
+    let session_resume_token = host_hello.resume_token.to_vec();
     let negotiated = host_hello.session.ok_or_else(|| {
         ClientError::AuthRejected("missing NegotiatedSession in HostHello".into())
     })?;
+
+    // Sync client LinkProfile & MTU shard alignment from Host's negotiated decision BEFORE initializing
+    // UdpCipherSession, MouseCoalescer, VideoConfig, and TelemetryHudModel (H18).
+    {
+        let neg_kind = proto::LinkProfileKind::try_from(negotiated.active_link_profile)
+            .unwrap_or(proto::LinkProfileKind::LanDirect);
+        let mut neg_prof = match neg_kind {
+            proto::LinkProfileKind::LanDirect => LinkProfile::lan_direct(),
+            proto::LinkProfileKind::TailscaleP2p => LinkProfile::tailscale_p2p(),
+            proto::LinkProfileKind::RelayP2p => LinkProfile::relay_p2p(),
+            proto::LinkProfileKind::TailscaleDerp => {
+                LinkProfile::tailscale_derp(link_profile.derp_region.clone())
+            }
+            proto::LinkProfileKind::RelayTunnel => {
+                LinkProfile::relay_tunnel(link_profile.derp_region.clone())
+            }
+            proto::LinkProfileKind::Unspecified => link_profile.clone(),
+        };
+        if negotiated.max_udp_payload_bytes >= 512 {
+            let clamped =
+                (negotiated.max_udp_payload_bytes as usize).min(neg_prof.max_udp_payload_bytes);
+            neg_prof.set_max_udp_payload_bytes(clamped);
+        }
+        if neg_prof.kind != link_profile.kind {
+            link_warning = match neg_prof.kind {
+                LinkProfileKind::TailscaleDerp => Some(LinkWarning::DerpRelayActive {
+                    region: neg_prof.derp_region.clone(),
+                }),
+                LinkProfileKind::RelayTunnel => Some(LinkWarning::RelayTunnelActive),
+                LinkProfileKind::LanDirect => None,
+                LinkProfileKind::TailscaleP2p | LinkProfileKind::RelayP2p => link_warning,
+            };
+        }
+        link_profile = neg_prof;
+    }
 
     // Resolve negotiated codec: when `prefer_auto_codec`:
     // - If Host advertises ANY hardware-accelerated codec, pick the highest-priority HW codec.
@@ -875,7 +1646,11 @@ pub async fn connect_to_host(
     } else {
         choose_negotiated_codec(&negotiated, options.preferred_codec)
     };
-    let host_udp_addr = SocketAddr::new(target_ep.tcp_addr.ip(), negotiated.host_udp_port as u16);
+    let host_udp_addr = if relay_ticket_opt.is_some() {
+        target_ep.udp_addr
+    } else {
+        SocketAddr::new(target_ep.tcp_addr.ip(), negotiated.host_udp_port as u16)
+    };
 
     // Step 5: Bind tuned 4–8MB UDP socket and punch NAT with EncryptedKeepalive
     let bind_addr: SocketAddr = match host_udp_addr {
@@ -884,24 +1659,32 @@ pub async fn connect_to_host(
     };
     let (udp_sock, _buf_report) = bind_tuned_udp_socket(bind_addr, RECOMMENDED_UDP_BUF_BYTES)?;
     let udp_sock = Arc::new(udp_sock);
+    let udp_target = Arc::new(RwLock::new(ClientUdpTarget {
+        sock: udp_sock.clone(),
+        dest: host_udp_addr,
+        relay_ticket: relay_ticket_opt,
+    }));
+    let (udp_swap_tx, udp_swap_rx) = watch::channel(0u64);
+    let (link_profile_tx, link_profile_rx) = watch::channel(link_profile.clone());
+    let active_link_profile = Arc::new(RwLock::new(link_profile.clone()));
 
-    let cipher = Arc::new(Mutex::new(UdpCipherSession::new(
-        SessionRole::Client,
-        &secrets,
-        &link_profile,
-    )));
+    let (tx_cipher_inner, mut rx_cipher) =
+        UdpCipherSession::new(SessionRole::Client, &secrets, &link_profile).split();
+    let tx_cipher = Arc::new(Mutex::new(tx_cipher_inner));
 
-    // Register client UDP port on Host via authenticated EncryptedKeepalive
+    // Complete 1-RTT Relay UDP address validation (PLRY -> PLCH -> PLCR) before media begins
+    if let Some(ticket) = relay_ticket_opt {
+        let _ = prime_relay_udp_binding(&udp_sock, host_udp_addr, ticket, false).await;
+    }
+
+    // Register client UDP port on Host via authenticated EncryptedKeepalive (wrapped with PLRY if relayed)
     {
-        let (_, ping_wire) = cipher.lock().unwrap().seal_packet(
+        let (_, ping_wire) = tx_cipher.lock().unwrap().seal_packet(
             UdpPacketType::EncryptedKeepalive,
             outer_flags::PATH_MIGRATION,
             &[],
         )?;
-        udp_sock
-            .send_to(&ping_wire, host_udp_addr)
-            .await
-            .map_err(prismlink_net::NetError::from)?;
+        send_client_udp_datagram(&udp_target, &ping_wire).await;
     }
 
     // Step 6: Build StartStreamRequest aligned with negotiated capabilities (strict hw_444 / sw_444 honesty)
@@ -937,6 +1720,7 @@ pub async fn connect_to_host(
         sample_rate_hz: 48_000,
         frame_duration_ms: audio_frame_ms,
         bitrate_kbps: audio_bitrate_kbps,
+        preferred_device: None,
     };
 
     let clip_dir_proto: u32 = match options.clipboard_direction {
@@ -959,6 +1743,7 @@ pub async fn connect_to_host(
                 app_id: options.app_id.clone(),
                 quit_app_on_disconnect: options.quit_app_on_disconnect,
                 clipboard_direction: clip_dir_proto,
+                request_auto_unlock: options.request_auto_unlock,
             },
         )),
     };
@@ -987,24 +1772,60 @@ pub async fn connect_to_host(
     );
 
     let (video_tx, video_rx) = crossbeam_channel::bounded::<ReassembledVideoFrame>(4);
+    let video_streams: VideoStreamRegistry = Arc::new(Mutex::new(HashMap::new()));
     let (audio_tx, audio_rx) = crossbeam_channel::bounded::<AudioPcmFrame>(24);
     let (haptics_tx, haptics_rx) = crossbeam_channel::bounded::<GamepadHapticsEvent>(32);
     let (clipboard_tx, clipboard_rx) = crossbeam_channel::bounded::<ClientClipboardEvent>(64);
     let (file_event_tx, file_event_rx) = crossbeam_channel::bounded::<ClientFileTransferEvent>(128);
+    let (file_browser_tx, file_browser_rx) =
+        crossbeam_channel::bounded::<ClientFileBrowserResponse>(32);
     let (power_result_tx, power_result_rx) = crossbeam_channel::bounded::<ClientPowerResult>(16);
+    let (chat_tx, chat_rx) = crossbeam_channel::bounded::<ClientChatMessage>(64);
+    let (annotation_tx, annotation_rx) = crossbeam_channel::bounded::<ClientAnnotationEvent>(128);
+    let (p0_udp_tx, mut p0_udp_rx) = mpsc::channel::<P0UdpInput>(1024);
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ClientCommand>();
-    let client_file_save_dir = options.file_save_dir.clone();
+    let client_clipboard_enabled = options.clipboard_enabled;
+    let client_clipboard_direction = options.clipboard_direction;
+    let client_clipboard_max_bytes =
+        (options.clipboard_max_mb.clamp(1, 256) as usize) * 1024 * 1024;
+    let client_file_transfer_enabled = options.file_transfer_enabled;
+    let client_file_receive_mode = options.file_receive_mode;
+    let client_file_save_dir_shared = Arc::new(RwLock::new(options.file_save_dir.clone()));
+    let client_file_save_dir_task = client_file_save_dir_shared.clone();
     let client_file_max_bytes = u64::from(options.file_max_mb.max(1)) * 1024 * 1024;
     let client_file_rate_limit = options.file_rate_limit_mbps.clamp(5, 100);
     let (audio_reconfig_tx, mut audio_reconfig_rx) =
         mpsc::unbounded_channel::<(AudioChannelLayout, u16)>();
-    let (pli_tx, mut pli_rx) = mpsc::channel::<String>(16);
+    let (audio_pkt_tx, mut audio_pkt_rx) = mpsc::channel::<EncodedAudioPacket>(32);
+    let (rx_tel_tx, mut rx_tel_rx) = mpsc::channel::<RxTelemetryReport>(8);
+    let (pli_tx, mut pli_rx) = mpsc::channel::<(u8, String)>(16);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let audio_ref_tap: Arc<RwLock<Option<AudioReferenceTap>>> = Arc::new(RwLock::new(None));
+    let audio_recorder_tap: AudioRecorderTapSlot = Arc::new(Mutex::new(None));
+    let active_virtual_display_id: Arc<RwLock<Option<u32>>> = Arc::new(RwLock::new(None));
     let voice_aec = Arc::new(Mutex::new(AdaptiveVoiceAec::new(48_000)));
-    let clipboard_engine = Arc::new(Mutex::new(ClipboardSyncEngine::new()));
+    let voice_tx_active = Arc::new(AtomicBool::new(false));
+    let last_voice_tx_ms = Arc::new(AtomicU64::new(0));
+    let session_epoch = Instant::now();
+    let camera_latest: Arc<Mutex<Option<Vec<Bytes>>>> = Arc::new(Mutex::new(None));
+    let camera_notify = Arc::new(Notify::new());
+    let mut clip_engine_init = ClipboardSyncEngine::new();
+    clip_engine_init.set_max_item_bytes(client_clipboard_max_bytes);
+    let clipboard_engine = Arc::new(Mutex::new(clip_engine_init));
     let active_video_config = Arc::new(RwLock::new(video_cfg.clone()));
     let active_audio_layout = Arc::new(RwLock::new(audio_layout));
+    let session_permissions = Arc::new(RwLock::new(ClientSessionPermissions::default()));
+    let privacy_supported_init = negotiated
+        .effective_capabilities
+        .as_ref()
+        .is_some_and(|c| c.supports_privacy_mode);
+    let privacy_status = Arc::new(RwLock::new(ClientPrivacyStatus {
+        black_screen: false,
+        lock_physical_input: false,
+        supported: privacy_supported_init,
+        detail: String::new(),
+    }));
+    let tx_privacy_status = privacy_status.clone();
 
     let telemetry = Arc::new(RwLock::new(TelemetryHudModel::new(
         link_profile.kind,
@@ -1018,41 +1839,167 @@ pub async fn connect_to_host(
 
     let discrete_tx = Arc::new(Mutex::new(DiscreteInputSender::new()));
 
-    // Background UDP Rx task: RFC 6479 replay + AES-128-GCM + RS-FEC video + Opus audio + Haptics + SACK
-    let rx_udp = udp_sock.clone();
-    let rx_cipher = cipher.clone();
+    // Task 1: Dedicated Audio Decode + Gated AEC3 Reference task (off video UDP RX hot loop!)
+    {
+        let aud_telemetry = telemetry.clone();
+        let aud_evict = audio_rx.clone();
+        let aud_tap = audio_ref_tap.clone();
+        let aud_aec = voice_aec.clone();
+        let aud_voice_active = voice_tx_active.clone();
+        let aud_last_voice_ms = last_voice_tx_ms.clone();
+        let mut aud_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut audio_jitter = AudioJitterDecoder::new(audio_layout, audio_frame_ms).ok();
+            loop {
+                tokio::select! {
+                    _ = aud_shutdown.changed() => break,
+                    Some((new_layout, new_frame_ms)) = audio_reconfig_rx.recv() => {
+                        audio_jitter = AudioJitterDecoder::new(new_layout, new_frame_ms).ok();
+                    }
+                    Some(pkt) = audio_pkt_rx.recv() => {
+                        if let Some(jitter) = &mut audio_jitter {
+                            let frames = jitter.push_and_decode(pkt);
+                            {
+                                let mut t = aud_telemetry.write().unwrap();
+                                t.waterfall.audio_buffer_ms = jitter.buffered_ms();
+                                t.audio_fec_recovered = jitter.packets_fec_recovered;
+                            }
+                            let tap = aud_tap.read().unwrap().clone();
+                            let now_ms = session_epoch.elapsed().as_millis() as u64 + 1;
+                            let last_v = aud_last_voice_ms.load(Ordering::Acquire);
+                            let feed_aec = aud_voice_active.load(Ordering::Acquire)
+                                || (last_v > 0 && now_ms.saturating_sub(last_v) <= 2_000);
+                            for pcm in frames {
+                                if feed_aec {
+                                    aud_aec
+                                        .lock()
+                                        .unwrap()
+                                        .feed_far_end_interleaved(&pcm.samples, pcm.channels);
+                                }
+                                if let Some(cb) = &tap {
+                                    cb(&pcm);
+                                }
+                                let mut to_send = pcm;
+                                while let Err(TrySendError::Full(ret)) = audio_tx.try_send(to_send) {
+                                    to_send = ret;
+                                    if aud_evict.try_recv().is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Task 2: Lock-free UDP Rx task (supports hot UDP socket rebind + transparent PLRY relay unwrap!)
+    let rx_udp_target = udp_target.clone();
+    let mut rx_udp_swap = udp_swap_rx;
+    let rx_tx_cipher = tx_cipher.clone();
     let rx_telemetry = telemetry.clone();
     let rx_discrete = discrete_tx.clone();
-    let rx_video_evict = video_rx.clone();
-    let rx_audio_evict = audio_rx.clone();
-    let rx_audio_tap = audio_ref_tap.clone();
-    let rx_voice_aec = voice_aec.clone();
+    let rx_video_streams = video_streams.clone();
+    let rx_audio_rec_tap = audio_recorder_tap.clone();
+    let rx_session_epoch = session_epoch;
+    let stream0_vtx = video_tx;
+    let stream0_vevict = video_rx.clone();
     let mut rx_shutdown = shutdown_rx.clone();
     tokio::spawn(async move {
+        let mut stream0_engine = VideoReceiveEngine::new();
         let mut buf = vec![0u8; 2048];
-        let mut video_engine = VideoReceiveEngine::new();
-        let mut audio_jitter = AudioJitterDecoder::new(audio_layout, audio_frame_ms).ok();
+        let mut plaintext = Vec::with_capacity(2048);
+        let mut wire_scratch = Vec::with_capacity(2048);
         let mut last_frame_at: Option<Instant> = None;
         let mut bytes_in_window: u64 = 0;
         let mut window_start = Instant::now();
+        let mut tel_window_start = Instant::now();
+        let mut max_rx_seq: Option<u64> = None;
+        let mut window_rx_pkts: u32 = 0;
+        let mut window_expected_pkts: u32 = 0;
+        let mut prev_fec_recovered: u64 = 0;
+        let mut prev_unrecovered_gaps: u64 = 0;
+        let mut last_pkt_arrival: Option<Instant> = None;
+        let mut last_inter_arrival_us: Option<f64> = None;
+        let mut jitter_us_est: f64 = 0.0;
+        let mut rx_udp = rx_udp_target.read().unwrap().sock.clone();
 
         loop {
             tokio::select! {
                 _ = rx_shutdown.changed() => break,
-                Some((new_layout, new_frame_ms)) = audio_reconfig_rx.recv() => {
-                    audio_jitter = AudioJitterDecoder::new(new_layout, new_frame_ms).ok();
+                _ = rx_udp_swap.changed() => {
+                    rx_udp = rx_udp_target.read().unwrap().sock.clone();
                 }
                 res = rx_udp.recv_from(&mut buf) => {
-                    let Ok((n, _from)) = res else { continue };
-                    let opened = {
-                        let mut c = rx_cipher.lock().unwrap();
-                        c.open_packet(&buf[..n])
+                    let Ok((n, from)) = res else { continue };
+                    let raw = &buf[..n];
+                    if let Some((tid, dir_h2c, challenge_nonce)) = decode_relay_challenge(raw) {
+                        let cur = rx_udp_target.read().unwrap().clone();
+                        if from == cur.dest
+                            && let Some(ticket) = cur.relay_ticket
+                            && ticket.ticket_id == tid
+                            && !dir_h2c
+                        {
+                            let resp = encode_relay_response(ticket, false, challenge_nonce);
+                            let _ = rx_udp.send_to(&resp, cur.dest).await;
+                        }
+                        continue;
+                    }
+                    let pkt = if let Some((_tid, _dir, _tok, inner)) = unwrap_relay_udp_packet(raw) {
+                        inner
+                    } else {
+                        raw
                     };
-                    let Ok((_outer, plaintext)) = opened else {
+                    let Ok(outer) = rx_cipher.open_packet_into(pkt, &mut plaintext) else {
                         continue;
                     };
-                    if plaintext.is_empty() {
+
+                    // Respond to Host UDP PATH_CHALLENGE immediately so path migration validates (M-2)
+                    if outer.pkt_type == UdpPacketType::PathChallenge {
+                        if plaintext.len() >= 8 {
+                            let ok = rx_tx_cipher
+                                .lock()
+                                .unwrap()
+                                .seal_packet_into(
+                                    UdpPacketType::PathResponse,
+                                    0,
+                                    &plaintext[..8],
+                                    &mut wire_scratch,
+                                )
+                                .is_ok();
+                            if ok {
+                                send_client_udp_datagram(&rx_udp_target, &wire_scratch).await;
+                            }
+                        }
                         continue;
+                    }
+
+                    // Track pre-FEC sequence-gap packet loss & RFC 3550 inter-arrival jitter
+                    let now_pkt = Instant::now();
+                    if let Some(prev_arr) = last_pkt_arrival {
+                        let dt_us = now_pkt.saturating_duration_since(prev_arr).as_micros() as f64;
+                        if let Some(prev_dt) = last_inter_arrival_us {
+                            let d = (dt_us - prev_dt).abs();
+                            jitter_us_est += (d - jitter_us_est) / 16.0;
+                        }
+                        last_inter_arrival_us = Some(dt_us);
+                    }
+                    last_pkt_arrival = Some(now_pkt);
+
+                    window_rx_pkts = window_rx_pkts.saturating_add(1);
+                    match max_rx_seq {
+                        None => {
+                            max_rx_seq = Some(outer.packet_seq);
+                            window_expected_pkts = window_expected_pkts.saturating_add(1);
+                        }
+                        Some(prev_max) => {
+                            if outer.packet_seq > prev_max {
+                                let delta = (outer.packet_seq - prev_max).min(1024) as u32;
+                                window_expected_pkts = window_expected_pkts.saturating_add(delta);
+                                max_rx_seq = Some(outer.packet_seq);
+                            }
+                        }
                     }
 
                     bytes_in_window += n as u64;
@@ -1064,115 +2011,362 @@ pub async fn connect_to_host(
                         window_start = Instant::now();
                     }
 
-                    match ChannelId::from_u8(plaintext[0]) {
-                        Ok(ChannelId::VideoDown) => {
-                            if let Ok(shard) = VideoFecShard::decode_inner_plaintext(&plaintext)
-                                && let Ok(outcome) = video_engine.ingest_verified_shard(shard)
-                            {
-                                if outcome.request_idr {
-                                    let _ = pli_tx.try_send("unrecovered-frame-gap".into());
-                                }
-                                if let Some(frame) = outcome.frame {
-                                    let now = Instant::now();
-                                    if let Some(prev) = last_frame_at {
-                                        let dt_ms = now.saturating_duration_since(prev).as_secs_f32() * 1000.0;
-                                        let mut t = rx_telemetry.write().unwrap();
-                                        t.push_frame_time_ms(dt_ms);
-                                        t.fec_recovered_shards = video_engine.total_fec_recovered_shards();
-                                    }
-                                    last_frame_at = Some(now);
-                                    let incoming_is_idr = frame.is_idr;
-                                    if push_latest_video(&video_tx, &rx_video_evict, frame)
-                                        && !incoming_is_idr
-                                    {
-                                        let _ = pli_tx.try_send("client-rx-queue-eviction".into());
-                                    }
-                                }
-                            }
-                        }
-                        Ok(ChannelId::AudioDown) => {
-                            if let Ok((ChannelId::AudioDown, pkt)) = decode_audio_datagram(&plaintext)
-                                && let Some(jitter) = &mut audio_jitter
-                            {
-                                let frames = jitter.push_and_decode(pkt);
+                    if !plaintext.is_empty() {
+                        match ChannelId::from_u8(plaintext[0]) {
+                            Ok(ChannelId::VideoDown) => {
+                                if let Ok((hdr, payload)) =
+                                    VideoFecShard::decode_inner_parts(&plaintext)
                                 {
-                                    let mut t = rx_telemetry.write().unwrap();
-                                    t.waterfall.audio_buffer_ms = jitter.buffered_ms();
-                                    t.audio_fec_recovered = jitter.packets_fec_recovered;
-                                }
-                                let tap = rx_audio_tap.read().unwrap().clone();
-                                for pcm in frames {
-                                    // Always feed downlink speaker PCM as far-end reference into WebRTC AEC3!
-                                    rx_voice_aec
-                                        .lock()
-                                        .unwrap()
-                                        .feed_far_end_interleaved(&pcm.samples, pcm.channels);
-                                    if let Some(cb) = &tap {
-                                        cb(&pcm);
-                                    }
-                                    // Drop oldest if audio playback falls behind so latency never balloons
-                                    let mut to_send = pcm;
-                                    while let Err(TrySendError::Full(ret)) = audio_tx.try_send(to_send) {
-                                        to_send = ret;
-                                        if rx_audio_evict.try_recv().is_err() {
-                                            break;
+                                    let sid = hdr.stream_id;
+                                    if sid == 0 {
+                                        if let Ok(outcome) =
+                                            stream0_engine.ingest_verified_parts(hdr, payload)
+                                        {
+                                            if outcome.request_idr {
+                                                let _ = pli_tx.try_send((
+                                                    0,
+                                                    "unrecovered-frame-gap".into(),
+                                                ));
+                                            }
+                                            if let Some(frame) = outcome.frame {
+                                                let now = Instant::now();
+                                                if let Some(prev) = last_frame_at {
+                                                    let dt_ms = now
+                                                        .saturating_duration_since(prev)
+                                                        .as_secs_f32()
+                                                        * 1000.0;
+                                                    let mut t = rx_telemetry.write().unwrap();
+                                                    t.push_frame_time_ms(dt_ms);
+                                                    t.fec_recovered_shards = stream0_engine
+                                                        .total_fec_recovered_shards();
+                                                }
+                                                last_frame_at = Some(now);
+                                                let incoming_is_idr = frame.is_idr;
+                                                if push_latest_video(
+                                                    &stream0_vtx,
+                                                    &stream0_vevict,
+                                                    frame,
+                                                ) && !incoming_is_idr
+                                                {
+                                                    let _ = pli_tx.try_send((
+                                                        0,
+                                                        "client-rx-queue-eviction".into(),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        let mut streams = rx_video_streams.lock().unwrap();
+                                        if let Some((engine, vtx, vevict)) = streams.get_mut(&sid)
+                                            && let Ok(outcome) =
+                                                engine.ingest_verified_parts(hdr, payload)
+                                        {
+                                            if outcome.request_idr {
+                                                let _ = pli_tx.try_send((
+                                                    sid,
+                                                    "unrecovered-frame-gap".into(),
+                                                ));
+                                            }
+                                            if let Some(frame) = outcome.frame {
+                                                let incoming_is_idr = frame.is_idr;
+                                                if push_latest_video(vtx, vevict, frame)
+                                                    && !incoming_is_idr
+                                                {
+                                                    let _ = pli_tx.try_send((
+                                                        sid,
+                                                        "client-rx-queue-eviction".into(),
+                                                    ));
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        Ok(ChannelId::HapticsDown) => {
-                            if let Ok((_seq, ev)) = decode_haptics_datagram(&plaintext) {
-                                let _ = haptics_tx.try_send(ev);
+                            Ok(ChannelId::AudioDown) => {
+                                if let Ok((ChannelId::AudioDown, pkt)) = decode_audio_datagram(&plaintext) {
+                                    if !pkt.dtx_silence
+                                        && !pkt.opus_payload.is_empty()
+                                        && let Some(tap) = rx_audio_rec_tap.lock().unwrap().as_ref()
+                                    {
+                                        let pts_us = rx_session_epoch.elapsed().as_micros() as u64;
+                                        let _ = tap.try_send((pkt.opus_payload.clone(), pts_us));
+                                    }
+                                    let _ = audio_pkt_tx.try_send(pkt);
+                                }
                             }
-                        }
-                        Ok(ChannelId::DiscreteInput) => {
-                            if let Ok(hdr) = DiscreteInputInnerHeader::decode(&plaintext) {
-                                let retransmit = rx_discrete.lock().unwrap().on_peer_ack(
-                                    hdr.peer_ack_seq,
-                                    hdr.peer_ack_bitmap,
-                                    0,
-                                    0,
-                                );
-                                if let Some(pkt) = retransmit {
-                                    let sealed = rx_cipher.lock().unwrap().seal_packet(
-                                        UdpPacketType::EncryptedData,
+                            Ok(ChannelId::HapticsDown) => {
+                                if let Ok((_seq, ev)) = decode_haptics_datagram(&plaintext) {
+                                    let _ = haptics_tx.try_send(ev);
+                                }
+                            }
+                            Ok(ChannelId::DiscreteInput) => {
+                                if let Ok(hdr) = DiscreteInputInnerHeader::decode(&plaintext) {
+                                    let retransmit = rx_discrete.lock().unwrap().on_peer_ack(
+                                        hdr.peer_ack_seq,
+                                        hdr.peer_ack_bitmap,
                                         0,
-                                        &pkt,
+                                        0,
                                     );
-                                    if let Ok((_, wire)) = sealed {
-                                        let _ = rx_udp.send_to(&wire, host_udp_addr).await;
+                                    if let Some(pkt) = retransmit {
+                                        let ok = rx_tx_cipher
+                                            .lock()
+                                            .unwrap()
+                                            .seal_packet_into(
+                                                UdpPacketType::EncryptedData,
+                                                0,
+                                                &pkt,
+                                                &mut wire_scratch,
+                                            )
+                                            .is_ok();
+                                        if ok {
+                                            send_client_udp_datagram(&rx_udp_target, &wire_scratch).await;
+                                        }
                                     }
                                 }
                             }
+                            _ => {}
                         }
-                        _ => {}
+                    }
+
+                    // Emit 250 ms telemetry report to activate Host ABR & dynamic RS-FEC!
+                    if tel_window_start.elapsed() >= Duration::from_millis(250) {
+                        tel_window_start = Instant::now();
+                        let (dropped_incomplete, cur_gaps, cur_fec) = (
+                            stream0_engine.take_dropped_incomplete_frames(),
+                            stream0_engine.unrecovered_frame_gaps(),
+                            stream0_engine.total_fec_recovered_shards(),
+                        );
+                        let delta_gaps = cur_gaps.saturating_sub(prev_unrecovered_gaps) as u32;
+                        prev_unrecovered_gaps = cur_gaps;
+                        let delta_fec = cur_fec.saturating_sub(prev_fec_recovered) as u32;
+                        prev_fec_recovered = cur_fec;
+
+                        let loss_ppm = if window_expected_pkts > 0 && window_expected_pkts > window_rx_pkts {
+                            let lost = u64::from(window_expected_pkts - window_rx_pkts);
+                            ((lost * 1_000_000) / u64::from(window_expected_pkts)).min(1_000_000) as u32
+                        } else {
+                            0
+                        };
+                        window_rx_pkts = 0;
+                        window_expected_pkts = 0;
+
+                        let _ = rx_tel_tx.try_send(RxTelemetryReport {
+                            packet_loss_ppm: loss_ppm,
+                            jitter_us: jitter_us_est.min(500_000.0) as u32,
+                            fec_recovered_packets: delta_fec,
+                            unrecovered_frames: dropped_incomplete.saturating_add(delta_gaps),
+                        });
                     }
                 }
             }
         }
     });
 
-    // Background Control + Input Tx task
-    let tx_udp = udp_sock.clone();
-    let tx_cipher = cipher.clone();
-    let tx_discrete = discrete_tx.clone();
+    // Task 3: Dedicated High-Priority P0 UDP Input/Voice + Tail-Flush Coalescer + Latest-Wins Camera Uplink
+    {
+        let p0_udp_target = udp_target.clone();
+        let p0_cipher = tx_cipher.clone();
+        let p0_discrete = discrete_tx.clone();
+        let mut p0_profile_rx = link_profile_rx;
+        let p0_cam_latest = camera_latest.clone();
+        let p0_cam_notify = camera_notify.clone();
+        let mut p0_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut coalescer = MouseCoalescer::from_profile(&p0_profile_rx.borrow());
+            let mut input_seq: u16 = 0;
+            let mut wire_buf = Vec::with_capacity(2048);
+            let mut hf_buf = [0u8; 64];
+            let mut flush_armed = false;
+            let flush_sleep = tokio::time::sleep(Duration::from_secs(3600));
+            tokio::pin!(flush_sleep);
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = p0_shutdown.changed() => break,
+                    Ok(()) = p0_profile_rx.changed() => {
+                        let new_prof = p0_profile_rx.borrow().clone();
+                        coalescer.update_profile(&new_prof);
+                    }
+                    Some(inp) = p0_udp_rx.recv() => {
+                        match inp {
+                            P0UdpInput::RelativeMouse { dx, dy } => {
+                                let now = Instant::now();
+                                if let Some(rec) = coalescer.push(now, dx, dy) {
+                                    input_seq = input_seq.wrapping_add(1);
+                                    let ts = session_epoch.elapsed().as_micros() as u32;
+                                    if let Ok(inner) = encode_high_freq_batch_into(input_seq, ts, &[rec], &mut hf_buf)
+                                        && p0_cipher.lock().unwrap().seal_packet_into(
+                                            UdpPacketType::EncryptedData, 0, inner, &mut wire_buf
+                                        ).is_ok()
+                                    {
+                                        send_client_udp_datagram(&p0_udp_target, &wire_buf).await;
+                                    }
+                                }
+                                if coalescer.has_pending() && !flush_armed {
+                                    flush_sleep.as_mut().reset(
+                                        tokio::time::Instant::now() + coalescer.coalesce_interval(),
+                                    );
+                                    flush_armed = true;
+                                } else if !coalescer.has_pending() {
+                                    flush_armed = false;
+                                }
+                            }
+                            P0UdpInput::AbsoluteMouse { norm_x_u16, norm_y_u16, display_id } => {
+                                input_seq = input_seq.wrapping_add(1);
+                                let ts = session_epoch.elapsed().as_micros() as u32;
+                                if let Ok(inner) = encode_high_freq_batch_into(
+                                    input_seq,
+                                    ts,
+                                    &[HighFreqInputRecord::AbsoluteMouse {
+                                        norm_x_u16,
+                                        norm_y_u16,
+                                        display_id,
+                                    }],
+                                    &mut hf_buf,
+                                ) && p0_cipher.lock().unwrap().seal_packet_into(
+                                    UdpPacketType::EncryptedData, 0, inner, &mut wire_buf
+                                ).is_ok() {
+                                    send_client_udp_datagram(&p0_udp_target, &wire_buf).await;
+                                }
+                            }
+                            P0UdpInput::MouseScroll { dx, dy } => {
+                                input_seq = input_seq.wrapping_add(1);
+                                let ts = session_epoch.elapsed().as_micros() as u32;
+                                if let Ok(inner) = encode_high_freq_batch_into(
+                                    input_seq,
+                                    ts,
+                                    &[HighFreqInputRecord::MouseScroll { dx, dy }],
+                                    &mut hf_buf,
+                                ) && p0_cipher.lock().unwrap().seal_packet_into(
+                                    UdpPacketType::EncryptedData, 0, inner, &mut wire_buf
+                                ).is_ok() {
+                                    send_client_udp_datagram(&p0_udp_target, &wire_buf).await;
+                                }
+                            }
+                            P0UdpInput::Discrete(ev) => {
+                                // Flush any pending coalesced mouse delta right before a button click/key
+                                let now = Instant::now();
+                                if let Some(rec) = coalescer.flush_now(now) {
+                                    flush_armed = false;
+                                    input_seq = input_seq.wrapping_add(1);
+                                    let ts = session_epoch.elapsed().as_micros() as u32;
+                                    if let Ok(inner) = encode_high_freq_batch_into(input_seq, ts, &[rec], &mut hf_buf)
+                                        && p0_cipher.lock().unwrap().seal_packet_into(
+                                            UdpPacketType::EncryptedData, 0, inner, &mut wire_buf
+                                        ).is_ok()
+                                    {
+                                        send_client_udp_datagram(&p0_udp_target, &wire_buf).await;
+                                    }
+                                }
+                                let inner = p0_discrete.lock().unwrap().push_and_build_packet(ev, 0, 0);
+                                if p0_cipher.lock().unwrap().seal_packet_into(
+                                    UdpPacketType::EncryptedData, 0, &inner, &mut wire_buf
+                                ).is_ok() {
+                                    send_client_udp_datagram(&p0_udp_target, &wire_buf).await;
+                                }
+                            }
+                            P0UdpInput::GamepadAnalog { slot, lx, ly, rx, ry, lt, rt } => {
+                                input_seq = input_seq.wrapping_add(1);
+                                let ts = session_epoch.elapsed().as_micros() as u32;
+                                if let Ok(inner) = encode_high_freq_batch_into(
+                                    input_seq,
+                                    ts,
+                                    &[HighFreqInputRecord::GamepadAnalog {
+                                        slot, lx, ly, rx, ry, lt, rt,
+                                    }],
+                                    &mut hf_buf,
+                                ) && p0_cipher.lock().unwrap().seal_packet_into(
+                                    UdpPacketType::EncryptedData, 0, inner, &mut wire_buf
+                                ).is_ok() {
+                                    send_client_udp_datagram(&p0_udp_target, &wire_buf).await;
+                                }
+                            }
+                            P0UdpInput::GamepadImu { slot, gyro, accel } => {
+                                input_seq = input_seq.wrapping_add(1);
+                                let ts = session_epoch.elapsed().as_micros() as u32;
+                                if let Ok(inner) = encode_high_freq_batch_into(
+                                    input_seq,
+                                    ts,
+                                    &[HighFreqInputRecord::GamepadImu { slot, gyro, accel }],
+                                    &mut hf_buf,
+                                ) && p0_cipher.lock().unwrap().seal_packet_into(
+                                    UdpPacketType::EncryptedData, 0, inner, &mut wire_buf
+                                ).is_ok() {
+                                    send_client_udp_datagram(&p0_udp_target, &wire_buf).await;
+                                }
+                            }
+                            P0UdpInput::VoiceOpusDatagram(datagram) => {
+                                if p0_cipher.lock().unwrap().seal_packet_into(
+                                    UdpPacketType::EncryptedData, 0, &datagram, &mut wire_buf
+                                ).is_ok() {
+                                    send_client_udp_datagram(&p0_udp_target, &wire_buf).await;
+                                }
+                            }
+                        }
+                    }
+                    _ = &mut flush_sleep, if flush_armed => {
+                        flush_armed = false;
+                        if let Some(rec) = coalescer.flush_now(Instant::now()) {
+                            input_seq = input_seq.wrapping_add(1);
+                            let ts = session_epoch.elapsed().as_micros() as u32;
+                            if let Ok(inner) = encode_high_freq_batch_into(input_seq, ts, &[rec], &mut hf_buf)
+                                && p0_cipher.lock().unwrap().seal_packet_into(
+                                    UdpPacketType::EncryptedData, 0, inner, &mut wire_buf
+                                ).is_ok()
+                            {
+                                send_client_udp_datagram(&p0_udp_target, &wire_buf).await;
+                            }
+                        }
+                    }
+                    _ = p0_cam_notify.notified() => {
+                        let chunks = p0_cam_latest.lock().unwrap().take();
+                        if let Some(chunks) = chunks {
+                            for datagram in chunks {
+                                if p0_cipher.lock().unwrap().seal_packet_into(
+                                    UdpPacketType::EncryptedData, 0, &datagram, &mut wire_buf
+                                ).is_ok() {
+                                    send_client_udp_datagram(&p0_udp_target, &wire_buf).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Task 4: Background TCP Control, ABR Telemetry Feedback, Seamless Roaming & Bidirectional File Transfer
+    let tx_udp_target = udp_target.clone();
+    let tx_udp_swap = udp_swap_tx;
+    let tx_active_profile = active_link_profile.clone();
+    let tx_link_profile_tx = link_profile_tx;
+    let tx_cipher_ctrl = tx_cipher.clone();
     let tx_telemetry = telemetry.clone();
-    let tx_profile = link_profile.clone();
     let tx_clip_engine = clipboard_engine.clone();
     let tx_clip_ev = clipboard_tx;
     let tx_file_ev = file_event_tx;
+    let tx_fb_ev = file_browser_tx;
     let tx_power_ev = power_result_tx;
+    let tx_chat_ev = chat_tx;
+    let tx_ann_ev = annotation_tx;
+    let tx_session_perms = session_permissions.clone();
+    let tcp_virtual_display_id = active_virtual_display_id.clone();
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let tx_disconnected = disconnected.clone();
+    let tx_shutdown_sender = shutdown_tx.clone();
     let mut tx_shutdown = shutdown_rx.clone();
     tokio::spawn(async move {
-        let mut coalescer = MouseCoalescer::from_profile(&tx_profile);
-        let mut input_seq: u16 = 0;
-        let session_epoch = Instant::now();
         let mut keepalive_tick = tokio::time::interval(Duration::from_secs(2));
         let mut ping_nonce: u64 = 1;
         let mut pending_ping: Option<(u64, Instant)> = None;
-        let mut incoming_files: HashMap<u64, (String, IncomingFileReceiver)> = HashMap::new();
-        type OutboundOfferWaiters = Arc<Mutex<HashMap<u64, oneshot::Sender<(bool, u32, String)>>>>;
+        let mut missed_pongs: u8 = 0;
+        let mut last_pli_sent: Option<Instant> = None;
+        let mut pending_incoming_offers: HashMap<u64, PendingIncomingFileOffer> = HashMap::new();
+        let mut incoming_files: HashMap<u64, (String, Arc<Mutex<IncomingFileReceiver>>)> =
+            HashMap::new();
+        type OutboundOfferWaiters =
+            Arc<Mutex<HashMap<u64, oneshot::Sender<(bool, u32, u64, String)>>>>;
         let pending_outbound_offers: OutboundOfferWaiters = Arc::new(Mutex::new(HashMap::new()));
         let outbound_filenames: Arc<Mutex<HashMap<u64, String>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -1183,14 +2377,21 @@ pub async fn connect_to_host(
             tokio::select! {
                 _ = tx_shutdown.changed() => break,
                 _ = keepalive_tick.tick() => {
+                    if pending_ping.is_some() {
+                        missed_pongs = missed_pongs.saturating_add(1);
+                        if missed_pongs >= 3 {
+                            warn!("Host keepalive timed out after 3 missed pongs (6s); closing dead TCP session");
+                            break;
+                        }
+                    }
                     // Send UDP keepalive + TCP RTT ping
-                    let sealed = tx_cipher.lock().unwrap().seal_packet(
+                    let sealed = tx_cipher_ctrl.lock().unwrap().seal_packet(
                         UdpPacketType::EncryptedKeepalive,
                         0,
                         &[],
                     );
                     if let Ok((_, wire)) = sealed {
-                        let _ = tx_udp.send_to(&wire, host_udp_addr).await;
+                        send_client_udp_datagram(&tx_udp_target, &wire).await;
                     }
                     let nonce = ping_nonce;
                     ping_nonce += 1;
@@ -1202,33 +2403,97 @@ pub async fn connect_to_host(
                         })),
                     };
                     let mut w = tcp_tx.lock().await;
-                    let _ = write_tcp_mux_frame(
+                    if write_tcp_mux_frame(
                         &mut *w,
                         &TcpMuxFrame::new(
                             ChannelId::ControlSignaling,
                             Bytes::from(env.encode_to_vec()),
                         ),
-                    ).await;
+                    )
+                    .await
+                    .is_err()
+                    {
+                        warn!("Host TCP control stream write failed during keepalive");
+                        break;
+                    }
                 }
-                Some(reason) = pli_rx.recv() => {
-                    debug!(%reason, "sending PLI/RequestIdr to host");
+                Some(rep) = rx_tel_rx.recv() => {
+                    let (rtt_us, decode_us, fps_x10, bitrate_kbps) = {
+                        let mut t = tx_telemetry.write().unwrap();
+                        t.packet_loss_percent = rep.packet_loss_ppm as f32 / 10_000.0;
+                        (
+                            (t.waterfall.network_rtt_ms.max(0.0) * 1000.0) as u32,
+                            (t.waterfall.decode_ms.max(0.0) * 1000.0) as u32,
+                            (t.fps.max(0.0) * 10.0) as u32,
+                            (t.bitrate_mbps.max(0.0) * 1000.0) as u32,
+                        )
+                    };
+                    let env = ControlEnvelope {
+                        payload: Some(control_envelope::Payload::Telemetry(proto::TelemetrySnapshot {
+                            timestamp_us: session_epoch.elapsed().as_micros() as u64,
+                            rtt_us,
+                            jitter_us: rep.jitter_us,
+                            packet_loss_permille: (rep.packet_loss_ppm / 1000).min(1000),
+                            fec_recovered_packets: rep.fec_recovered_packets,
+                            capture_us: 0,
+                            encode_us: 0,
+                            decode_us,
+                            render_fps_x10: fps_x10,
+                            bitrate_kbps,
+                            convert_us: 0,
+                            is_software_encoder: false,
+                            encoder_label: String::new(),
+                            unrecovered_frames: rep.unrecovered_frames,
+                        })),
+                    };
+                    let mut w = tcp_tx.lock().await;
+                    if write_tcp_mux_frame(
+                        &mut *w,
+                        &TcpMuxFrame::new(
+                            ChannelId::ControlSignaling,
+                            Bytes::from(env.encode_to_vec()),
+                        ),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        warn!("Host TCP control stream write failed during keepalive");
+                        break;
+                    }
+                }
+                Some((stream_id, reason)) = pli_rx.recv() => {
+                    if last_pli_sent.is_some_and(|t| t.elapsed() < CLIENT_PLI_COOLDOWN) {
+                        continue;
+                    }
+                    last_pli_sent = Some(Instant::now());
+                    debug!(stream_id, %reason, "sending PLI/RequestIdr to host");
                     let env = ControlEnvelope {
                         payload: Some(control_envelope::Payload::RequestIdr(proto::RequestIdr {
-                            stream_id: 0,
+                            stream_id: u32::from(stream_id),
                             last_received_frame_id: 0,
                             reason,
                         })),
                     };
                     let mut w = tcp_tx.lock().await;
-                    let _ = write_tcp_mux_frame(
+                    if write_tcp_mux_frame(
                         &mut *w,
                         &TcpMuxFrame::new(
                             ChannelId::ControlSignaling,
                             Bytes::from(env.encode_to_vec()),
                         ),
-                    ).await;
+                    )
+                    .await
+                    .is_err()
+                    {
+                        warn!("Host TCP control stream write failed during keepalive");
+                        break;
+                    }
                 }
-                Ok(tcp_frame) = read_tcp_mux_frame(&mut tcp_rx) => {
+                frame_res = read_tcp_mux_frame(&mut tcp_rx) => {
+                    let Ok(tcp_frame) = frame_res else {
+                        warn!("Host TCP control stream closed");
+                        break;
+                    };
                     if let Ok(env) = ControlEnvelope::decode(tcp_frame.payload.as_ref()) {
                         match (tcp_frame.channel, env.payload) {
                             (
@@ -1238,6 +2503,8 @@ pub async fn connect_to_host(
                                 if let Some((nonce, sent_at)) = pending_ping
                                     && pong.nonce == nonce
                                 {
+                                    pending_ping = None;
+                                    missed_pongs = 0;
                                     let rtt_ms = sent_at.elapsed().as_secs_f32() * 1000.0;
                                     tx_telemetry.write().unwrap().waterfall.network_rtt_ms = rtt_ms;
                                 }
@@ -1256,7 +2523,11 @@ pub async fn connect_to_host(
                                 ChannelId::Clipboard,
                                 Some(control_envelope::Payload::ClipboardOffer(offer_proto)),
                             ) => {
-                                if offer_proto.sha256_hash.len() == 32 {
+                                // Enforce client clipboard policy & direction on incoming Host offers (R2-M5).
+                                if client_clipboard_enabled
+                                    && client_clipboard_direction != ClipboardDirection::ClientToHost
+                                    && offer_proto.sha256_hash.len() == 32
+                                {
                                     let mut sha = [0u8; 32];
                                     sha.copy_from_slice(&offer_proto.sha256_hash);
                                     let meta = ClipboardOfferMeta {
@@ -1285,18 +2556,51 @@ pub async fn connect_to_host(
                                 ChannelId::Clipboard,
                                 Some(control_envelope::Payload::ClipboardFetchRequest(req)),
                             ) => {
-                                let _ = tx_clip_ev.try_send(
-                                    ClientClipboardEvent::RemoteFetchRequest {
-                                        offer_id: req.offer_id,
-                                        mime_type: req.mime_type,
-                                        max_bytes: req.max_bytes,
-                                    },
-                                );
+                                // Enforce client clipboard policy & direction before exposing local clipboard (R2-M5).
+                                if !client_clipboard_enabled
+                                    || client_clipboard_direction == ClipboardDirection::HostToClient
+                                {
+                                    let cancel = ControlEnvelope {
+                                        payload: Some(
+                                            control_envelope::Payload::ClipboardFetchCancel(
+                                                proto::ClipboardFetchCancel {
+                                                    offer_id: req.offer_id,
+                                                    reason: "client clipboard upload disabled by policy"
+                                                        .into(),
+                                                },
+                                            ),
+                                        ),
+                                    };
+                                    let mut w = tcp_tx.lock().await;
+                                    let _ = write_tcp_mux_frame(
+                                        &mut *w,
+                                        &TcpMuxFrame::new(
+                                            ChannelId::Clipboard,
+                                            Bytes::from(cancel.encode_to_vec()),
+                                        ),
+                                    )
+                                    .await;
+                                } else {
+                                    let _ = tx_clip_ev.try_send(
+                                        ClientClipboardEvent::RemoteFetchRequest {
+                                            offer_id: req.offer_id,
+                                            mime_type: req.mime_type,
+                                            max_bytes: req
+                                                .max_bytes
+                                                .min(client_clipboard_max_bytes as u64),
+                                        },
+                                    );
+                                }
                             }
                             (
                                 ChannelId::Clipboard,
                                 Some(control_envelope::Payload::ClipboardFetchChunk(chunk)),
                             ) => {
+                                if !client_clipboard_enabled
+                                    || client_clipboard_direction == ClipboardDirection::ClientToHost
+                                {
+                                    continue;
+                                }
                                 let res = tx_clip_engine.lock().unwrap().ingest_lazy_chunk(
                                     chunk.offer_id,
                                     &chunk.mime_type,
@@ -1348,62 +2652,302 @@ pub async fn connect_to_host(
                                 });
                             }
                             (
+                                ChannelId::ControlSignaling,
+                                Some(control_envelope::Payload::SessionPermissions(upd)),
+                            ) => {
+                                *tx_session_perms.write().unwrap() = ClientSessionPermissions {
+                                    allow_keyboard_mouse: upd.allow_keyboard_mouse,
+                                    allow_gamepad: upd.allow_gamepad,
+                                    allow_clipboard: upd.allow_clipboard,
+                                    allow_file_transfer: upd.allow_file_transfer,
+                                    allow_remote_power: upd.allow_remote_power,
+                                    view_only: upd.view_only,
+                                };
+                            }
+                            (
+                                ChannelId::ControlSignaling,
+                                Some(control_envelope::Payload::PrivacyModeResponse(pr)),
+                            ) => {
+                                *tx_privacy_status.write().unwrap() = ClientPrivacyStatus {
+                                    black_screen: pr.black_screen,
+                                    lock_physical_input: pr.lock_physical_input,
+                                    supported: pr.supported,
+                                    detail: pr.detail,
+                                };
+                            }
+                            (
+                                ChannelId::ControlSignaling,
+                                Some(control_envelope::Payload::LinkProfileUpdate(upd)),
+                            ) => {
+                                let kind = proto::LinkProfileKind::try_from(upd.profile)
+                                    .unwrap_or(proto::LinkProfileKind::LanDirect);
+                                let reg_opt =
+                                    (!upd.derp_region.is_empty()).then_some(upd.derp_region.clone());
+                                let mut prof = match kind {
+                                    proto::LinkProfileKind::LanDirect => LinkProfile::lan_direct(),
+                                    proto::LinkProfileKind::TailscaleP2p => {
+                                        LinkProfile::tailscale_p2p()
+                                    }
+                                    proto::LinkProfileKind::RelayP2p => LinkProfile::relay_p2p(),
+                                    proto::LinkProfileKind::TailscaleDerp => {
+                                        LinkProfile::tailscale_derp(reg_opt)
+                                    }
+                                    proto::LinkProfileKind::RelayTunnel => {
+                                        LinkProfile::relay_tunnel(reg_opt)
+                                    }
+                                    proto::LinkProfileKind::Unspecified => {
+                                        LinkProfile::tailscale_p2p()
+                                    }
+                                };
+                                if upd.max_udp_payload_bytes >= 1000 {
+                                    let clamped = (upd.max_udp_payload_bytes as usize)
+                                        .min(prof.max_udp_payload_bytes);
+                                    prof.set_max_udp_payload_bytes(clamped);
+                                }
+                                if upd.mouse_coalesce_us >= 250 {
+                                    prof.mouse_coalesce_us = upd.mouse_coalesce_us;
+                                }
+                                *tx_active_profile.write().unwrap() = prof.clone();
+                                tx_cipher_ctrl.lock().unwrap().update_link_profile(&prof);
+                                let _ = tx_link_profile_tx.send(prof.clone());
+                                {
+                                    let mut tel = tx_telemetry.write().unwrap();
+                                    tel.link_kind = prof.kind;
+                                    tel.max_udp_payload_bytes = prof.max_udp_payload_bytes;
+                                    tel.derp_region = prof.derp_region.clone();
+                                }
+                                info!(
+                                    new_profile = ?prof.kind,
+                                    mtu = prof.max_udp_payload_bytes,
+                                    coalesce_us = prof.mouse_coalesce_us,
+                                    "Applied live LinkProfileUpdate from Host"
+                                );
+                            }
+                            (
+                                ChannelId::ControlSignaling,
+                                Some(control_envelope::Payload::PathMigrationAck(ack)),
+                            ) => {
+                                info!(
+                                    migration_id = ack.migration_id,
+                                    accepted = ack.accepted,
+                                    reason = %ack.reason,
+                                    "Received Host PathMigrationAck"
+                                );
+                            }
+                            (
+                                ChannelId::VirtualDisplay | ChannelId::ControlSignaling,
+                                Some(control_envelope::Payload::VirtualDisplayResponse(vdr)),
+                            ) => {
+                                let mut slot = tcp_virtual_display_id.write().unwrap();
+                                if vdr.created {
+                                    *slot = Some(vdr.display_id);
+                                    info!(
+                                        display_id = vdr.display_id,
+                                        width = vdr.width,
+                                        height = vdr.height,
+                                        "Host created dynamic virtual display"
+                                    );
+                                } else if *slot == Some(vdr.display_id) {
+                                    *slot = None;
+                                    info!(
+                                        display_id = vdr.display_id,
+                                        "Host destroyed dynamic virtual display"
+                                    );
+                                }
+                            }
+                            (
+                                ChannelId::ControlSignaling,
+                                Some(control_envelope::Payload::ChatMessage(chat)),
+                            ) => {
+                                let _ = tx_chat_ev.try_send(ClientChatMessage {
+                                    message_id: chat.message_id,
+                                    sender_name: chat.sender_name,
+                                    from_host: chat.from_host,
+                                    text: chat.text,
+                                    timestamp_unix: chat.timestamp_unix,
+                                });
+                            }
+                            (
+                                ChannelId::ControlSignaling,
+                                Some(control_envelope::Payload::AnnotationEvent(ann)),
+                            ) => {
+                                let action = match proto::AnnotationAction::try_from(ann.action) {
+                                    Ok(proto::AnnotationAction::Stroke) => {
+                                        ClientAnnotationAction::Stroke
+                                    }
+                                    Ok(proto::AnnotationAction::Laser) => {
+                                        ClientAnnotationAction::Laser
+                                    }
+                                    Ok(proto::AnnotationAction::Undo) => {
+                                        ClientAnnotationAction::Undo
+                                    }
+                                    Ok(proto::AnnotationAction::Clear) => {
+                                        ClientAnnotationAction::Clear
+                                    }
+                                    _ => ClientAnnotationAction::Unspecified,
+                                };
+                                let _ = tx_ann_ev.try_send(ClientAnnotationEvent {
+                                    stroke_id: ann.stroke_id,
+                                    action,
+                                    display_id: ann.display_id,
+                                    color_argb: ann.color_argb,
+                                    stroke_width: ann.stroke_width,
+                                    points: ann.points.into_iter().map(|p| (p.x, p.y)).collect(),
+                                    from_host: ann.from_host,
+                                });
+                            }
+                            (
                                 ChannelId::FileTransfer,
                                 Some(control_envelope::Payload::FileOffer(offer)),
                             ) => {
-                                // Host -> Client bidirectional file receive (Guardrail #2: safe basename + .part + SHA-256)
-                                let mut expected_sha = [0u8; 32];
-                                let sha_ok = offer.sha256.len() == 32;
-                                if sha_ok {
-                                    expected_sha.copy_from_slice(&offer.sha256);
+                                let mut reject_reason: Option<String> = None;
+                                if !client_file_transfer_enabled {
+                                    reject_reason = Some("file transfer disabled by client settings".into());
+                                } else if offer.sha256.len() != 32 {
+                                    reject_reason = Some("invalid SHA-256 length in file offer".into());
+                                } else if offer.total_bytes > client_file_max_bytes {
+                                    reject_reason = Some(format!(
+                                        "file size {} exceeds client limit {} bytes",
+                                        offer.total_bytes, client_file_max_bytes
+                                    ));
+                                } else if incoming_files.contains_key(&offer.transfer_id)
+                                    || pending_incoming_offers.contains_key(&offer.transfer_id)
+                                {
+                                    reject_reason = Some("duplicate transfer_id".into());
+                                } else if incoming_files.len() >= MAX_CONCURRENT_INCOMING_FILES {
+                                    reject_reason = Some("too many concurrent file transfers".into());
                                 }
-                                let created = if sha_ok {
-                                    IncomingFileReceiver::create(
-                                        offer.transfer_id,
-                                        &client_file_save_dir,
-                                        &offer.filename,
-                                        offer.total_bytes,
-                                        expected_sha,
-                                        client_file_max_bytes,
-                                    )
-                                } else {
-                                    Err("invalid SHA-256 length in file offer".into())
-                                };
-                                let (accepted, reason) = match created {
-                                    Ok(recv) => {
-                                        incoming_files
-                                            .insert(offer.transfer_id, (offer.filename.clone(), recv));
-                                        let _ = tx_file_ev.try_send(
-                                            ClientFileTransferEvent::Started {
+
+                                if let Some(reason) = reject_reason {
+                                    let ack = ControlEnvelope {
+                                        payload: Some(control_envelope::Payload::FileAccept(
+                                            proto::FileTransferAccept {
                                                 transfer_id: offer.transfer_id,
-                                                direction: "download".into(),
-                                                filename: offer.filename.clone(),
-                                                total_bytes: offer.total_bytes,
+                                                accepted: false,
+                                                reason,
+                                                rate_limit_mbps: client_file_rate_limit,
+                                                accepted_resume_offset: 0,
                                             },
-                                        );
-                                        (true, String::new())
+                                        )),
+                                    };
+                                    let mut w = tcp_tx.lock().await;
+                                    let _ = write_tcp_mux_frame(
+                                        &mut *w,
+                                        &TcpMuxFrame::new(
+                                            ChannelId::FileTransfer,
+                                            Bytes::from(ack.encode_to_vec()),
+                                        ),
+                                    )
+                                    .await;
+                                } else {
+                                    let mut expected_sha = [0u8; 32];
+                                    expected_sha.copy_from_slice(&offer.sha256);
+
+                                    if client_file_receive_mode == FileReceiveMode::Prompt {
+                                        if pending_incoming_offers.len() >= MAX_PENDING_INCOMING_FILE_OFFERS {
+                                            let ack = ControlEnvelope {
+                                                payload: Some(control_envelope::Payload::FileAccept(
+                                                    proto::FileTransferAccept {
+                                                        transfer_id: offer.transfer_id,
+                                                        accepted: false,
+                                                        reason: "too many pending file prompts".into(),
+                                                        rate_limit_mbps: client_file_rate_limit,
+                                                        accepted_resume_offset: 0,
+                                                    },
+                                                )),
+                                            };
+                                            let mut w = tcp_tx.lock().await;
+                                            let _ = write_tcp_mux_frame(
+                                                &mut *w,
+                                                &TcpMuxFrame::new(
+                                                    ChannelId::FileTransfer,
+                                                    Bytes::from(ack.encode_to_vec()),
+                                                ),
+                                            )
+                                            .await;
+                                        } else {
+                                            let tid = offer.transfer_id;
+                                            let fname = offer.filename.clone();
+                                            let total = offer.total_bytes;
+                                            pending_incoming_offers.insert(
+                                                tid,
+                                                PendingIncomingFileOffer {
+                                                    filename: fname.clone(),
+                                                    total_bytes: total,
+                                                    expected_sha256: expected_sha,
+                                                    relative_dir: offer.relative_dir.clone(),
+                                                },
+                                            );
+                                            let _ = tx_file_ev.try_send(
+                                                ClientFileTransferEvent::PendingOffer {
+                                                    transfer_id: tid,
+                                                    filename: fname,
+                                                    total_bytes: total,
+                                                },
+                                            );
+                                        }
+                                    } else {
+                                        // AutoSave mode: create resumable `.part` receiver off Tokio worker
+                                        let save_dir = client_file_save_dir_task.read().unwrap().clone();
+                                        let fname = offer.filename.clone();
+                                        let rel_dir = offer.relative_dir.clone();
+                                        let tid = offer.transfer_id;
+                                        let total = offer.total_bytes;
+                                        let req_resume = offer.resume_offset;
+                                        let created = tokio::task::spawn_blocking(move || {
+                                            IncomingFileReceiver::create_resumable(
+                                                tid,
+                                                &save_dir,
+                                                (!rel_dir.is_empty()).then_some(rel_dir.as_str()),
+                                                &fname,
+                                                total,
+                                                expected_sha,
+                                                client_file_max_bytes,
+                                                req_resume,
+                                            )
+                                        })
+                                        .await
+                                        .unwrap_or_else(|e| Err(format!("receiver task panicked: {e}")));
+                                        let (accepted, reason, acc_off) = match created {
+                                            Ok((recv, off)) => {
+                                                incoming_files.insert(
+                                                    tid,
+                                                    (offer.filename.clone(), Arc::new(Mutex::new(recv))),
+                                                );
+                                                let _ = tx_file_ev.try_send(
+                                                    ClientFileTransferEvent::Started {
+                                                        transfer_id: tid,
+                                                        direction: "download".into(),
+                                                        filename: offer.filename.clone(),
+                                                        total_bytes: total,
+                                                    },
+                                                );
+                                                (true, String::new(), off)
+                                            }
+                                            Err(e) => (false, e, 0),
+                                        };
+                                        let ack = ControlEnvelope {
+                                            payload: Some(control_envelope::Payload::FileAccept(
+                                                proto::FileTransferAccept {
+                                                    transfer_id: tid,
+                                                    accepted,
+                                                    reason,
+                                                    rate_limit_mbps: client_file_rate_limit,
+                                                    accepted_resume_offset: acc_off,
+                                                },
+                                            )),
+                                        };
+                                        let mut w = tcp_tx.lock().await;
+                                        let _ = write_tcp_mux_frame(
+                                            &mut *w,
+                                            &TcpMuxFrame::new(
+                                                ChannelId::FileTransfer,
+                                                Bytes::from(ack.encode_to_vec()),
+                                            ),
+                                        )
+                                        .await;
                                     }
-                                    Err(e) => (false, e),
-                                };
-                                let ack = ControlEnvelope {
-                                    payload: Some(control_envelope::Payload::FileAccept(
-                                        proto::FileTransferAccept {
-                                            transfer_id: offer.transfer_id,
-                                            accepted,
-                                            reason,
-                                            rate_limit_mbps: client_file_rate_limit,
-                                        },
-                                    )),
-                                };
-                                let mut w = tcp_tx.lock().await;
-                                let _ = write_tcp_mux_frame(
-                                    &mut *w,
-                                    &TcpMuxFrame::new(
-                                        ChannelId::FileTransfer,
-                                        Bytes::from(ack.encode_to_vec()),
-                                    ),
-                                )
-                                .await;
+                                }
                             }
                             (
                                 ChannelId::FileTransfer,
@@ -1417,6 +2961,7 @@ pub async fn connect_to_host(
                                     let _ = tx_reply.send((
                                         accept.accepted,
                                         accept.rate_limit_mbps,
+                                        accept.accepted_resume_offset,
                                         accept.reason,
                                     ));
                                 }
@@ -1427,19 +2972,34 @@ pub async fn connect_to_host(
                             ) => {
                                 let tid = chunk.transfer_id;
                                 let mut err_msg: Option<(String, String)> = None;
-                                if let Some((fname, recv)) = incoming_files.get_mut(&tid) {
-                                    if let Err(e) = recv.write_chunk(chunk.offset, &chunk.data) {
-                                        err_msg = Some((fname.clone(), e));
-                                    } else {
-                                        let _ = tx_file_ev.try_send(
-                                            ClientFileTransferEvent::Progress {
-                                                transfer_id: tid,
-                                                direction: "download".into(),
-                                                filename: fname.clone(),
-                                                transferred_bytes: recv.received_bytes(),
-                                                total_bytes: recv.expected_bytes(),
-                                            },
-                                        );
+                                if let Some((fname, recv_arc)) = incoming_files.get(&tid).cloned() {
+                                    let data = chunk.data;
+                                    let offset = chunk.offset;
+                                    let write_res = tokio::task::spawn_blocking(move || {
+                                        let mut r = recv_arc.lock().unwrap();
+                                        r.write_chunk(offset, &data)?;
+                                        Ok::<(u64, u64), String>((
+                                            r.received_bytes(),
+                                            r.expected_bytes(),
+                                        ))
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| Err(format!("chunk task panicked: {e}")));
+                                    match write_res {
+                                        Ok((received, expected)) => {
+                                            let _ = tx_file_ev.try_send(
+                                                ClientFileTransferEvent::Progress {
+                                                    transfer_id: tid,
+                                                    direction: "download".into(),
+                                                    filename: fname,
+                                                    transferred_bytes: received,
+                                                    total_bytes: expected,
+                                                },
+                                            );
+                                        }
+                                        Err(e) => {
+                                            err_msg = Some((fname, e));
+                                        }
                                     }
                                 }
                                 if let Some((fname, e)) = err_msg {
@@ -1470,57 +3030,77 @@ pub async fn connect_to_host(
                                     )
                                     .await;
                                 } else if chunk.is_last
-                                    && let Some((fname, recv)) = incoming_files.remove(&tid)
+                                    && let Some((fname, recv_arc)) = incoming_files.remove(&tid)
                                 {
-                                    match recv.finish() {
-                                        Ok(final_path) => {
-                                            let digest = sha256_file(&final_path).unwrap_or([0u8; 32]);
-                                            let sha_hex: String =
-                                                digest.iter().map(|b| format!("{b:02x}")).collect();
-                                            let saved_str =
-                                                final_path.to_string_lossy().into_owned();
-                                            let _ = tx_file_ev.try_send(
-                                                ClientFileTransferEvent::Completed {
-                                                    transfer_id: tid,
-                                                    direction: "download".into(),
-                                                    filename: fname,
-                                                    saved_path: saved_str.clone(),
-                                                    sha256_hex: sha_hex,
-                                                },
-                                            );
-                                            let done = ControlEnvelope {
-                                                payload: Some(
-                                                    control_envelope::Payload::FileComplete(
-                                                        proto::FileTransferComplete {
-                                                            transfer_id: tid,
-                                                            verified: true,
-                                                            saved_path: saved_str,
-                                                            error: String::new(),
-                                                        },
+                                    let fin_file_ev = tx_file_ev.clone();
+                                    let fin_tcp_tx = tcp_tx.clone();
+                                    tokio::spawn(async move {
+                                        let fin_res = tokio::task::spawn_blocking(move || {
+                                            let recv = Arc::try_unwrap(recv_arc)
+                                                .map_err(|_| {
+                                                    "incoming file receiver still in use".to_owned()
+                                                })?
+                                                .into_inner()
+                                                .map_err(|_| {
+                                                    "incoming file lock poisoned".to_owned()
+                                                })?;
+                                            recv.finish_with_digest()
+                                        })
+                                        .await
+                                        .unwrap_or_else(|e| {
+                                            Err(format!("finish task panicked: {e}"))
+                                        });
+                                        match fin_res {
+                                            Ok((final_path, digest)) => {
+                                                let sha_hex: String = digest
+                                                    .iter()
+                                                    .map(|b| format!("{b:02x}"))
+                                                    .collect();
+                                                let saved_str =
+                                                    final_path.to_string_lossy().into_owned();
+                                                let _ = fin_file_ev.try_send(
+                                                    ClientFileTransferEvent::Completed {
+                                                        transfer_id: tid,
+                                                        direction: "download".into(),
+                                                        filename: fname,
+                                                        saved_path: saved_str.clone(),
+                                                        sha256_hex: sha_hex,
+                                                    },
+                                                );
+                                                let done = ControlEnvelope {
+                                                    payload: Some(
+                                                        control_envelope::Payload::FileComplete(
+                                                            proto::FileTransferComplete {
+                                                                transfer_id: tid,
+                                                                verified: true,
+                                                                saved_path: saved_str,
+                                                                error: String::new(),
+                                                            },
+                                                        ),
                                                     ),
-                                                ),
-                                            };
-                                            let mut w = tcp_tx.lock().await;
-                                            let _ = write_tcp_mux_frame(
-                                                &mut *w,
-                                                &TcpMuxFrame::new(
-                                                    ChannelId::FileTransfer,
-                                                    Bytes::from(done.encode_to_vec()),
-                                                ),
-                                            )
-                                            .await;
+                                                };
+                                                let mut w = fin_tcp_tx.lock().await;
+                                                let _ = write_tcp_mux_frame(
+                                                    &mut *w,
+                                                    &TcpMuxFrame::new(
+                                                        ChannelId::FileTransfer,
+                                                        Bytes::from(done.encode_to_vec()),
+                                                    ),
+                                                )
+                                                .await;
+                                            }
+                                            Err(e) => {
+                                                let _ = fin_file_ev.try_send(
+                                                    ClientFileTransferEvent::Failed {
+                                                        transfer_id: tid,
+                                                        direction: "download".into(),
+                                                        filename: fname,
+                                                        reason: e,
+                                                    },
+                                                );
+                                            }
                                         }
-                                        Err(e) => {
-                                            let _ = tx_file_ev.try_send(
-                                                ClientFileTransferEvent::Failed {
-                                                    transfer_id: tid,
-                                                    direction: "download".into(),
-                                                    filename: fname,
-                                                    reason: e.clone(),
-                                                },
-                                            );
-                                        }
-                                    }
+                                    });
                                 }
                             }
                             (
@@ -1555,11 +3135,49 @@ pub async fn connect_to_host(
                                 ChannelId::FileTransfer,
                                 Some(control_envelope::Payload::FileCancel(cancel)),
                             ) => {
-                                incoming_files.remove(&cancel.transfer_id);
+                                pending_incoming_offers.remove(&cancel.transfer_id);
+                                if let Some((_, recv_arc)) =
+                                    incoming_files.remove(&cancel.transfer_id)
+                                {
+                                    recv_arc.lock().unwrap().discard_part();
+                                }
                                 cancelled_outbound
                                     .lock()
                                     .unwrap()
                                     .insert(cancel.transfer_id);
+                            }
+                            (
+                                ChannelId::FileTransfer,
+                                Some(control_envelope::Payload::FileBrowserResponse(resp)),
+                            ) => {
+                                let op = match proto::FileBrowserOp::try_from(resp.op) {
+                                    Ok(proto::FileBrowserOp::List) => ClientFileBrowserOp::List,
+                                    Ok(proto::FileBrowserOp::Mkdir) => ClientFileBrowserOp::Mkdir,
+                                    Ok(proto::FileBrowserOp::Delete) => ClientFileBrowserOp::Delete,
+                                    Ok(proto::FileBrowserOp::Download) => {
+                                        ClientFileBrowserOp::Download
+                                    }
+                                    _ => ClientFileBrowserOp::Unspecified,
+                                };
+                                let _ = tx_fb_ev.try_send(ClientFileBrowserResponse {
+                                    request_id: resp.request_id,
+                                    op,
+                                    ok: resp.ok,
+                                    current_path: resp.current_path,
+                                    root_label: resp.root_label,
+                                    error: resp.error,
+                                    entries: resp
+                                        .entries
+                                        .into_iter()
+                                        .map(|e| ClientFileBrowserEntry {
+                                            name: e.name,
+                                            rel_path: e.rel_path,
+                                            is_dir: e.is_dir,
+                                            size_bytes: e.size_bytes,
+                                            modified_unix_secs: e.modified_unix_secs,
+                                        })
+                                        .collect(),
+                                });
                             }
                             _ => {}
                         }
@@ -1567,93 +3185,109 @@ pub async fn connect_to_host(
                 }
                 Some(cmd) = cmd_rx.recv() => {
                     match cmd {
-                        ClientCommand::RelativeMouse { dx, dy } => {
-                            let now = Instant::now();
-                            if let Some(rec) = coalescer.push(now, dx, dy) {
-                                input_seq = input_seq.wrapping_add(1);
-                                let ts = session_epoch.elapsed().as_micros() as u32;
-                                if let Ok(inner) = encode_high_freq_batch(input_seq, ts, &[rec]) {
-                                    let sealed = tx_cipher.lock().unwrap().seal_packet(
-                                        UdpPacketType::EncryptedData,
-                                        0,
-                                        &inner,
-                                    );
-                                    if let Ok((_, wire)) = sealed {
-                                        let _ = tx_udp.send_to(&wire, host_udp_addr).await;
-                                    }
-                                }
-                            }
+                        ClientCommand::RelativeMouse { .. }
+                        | ClientCommand::AbsoluteMouse { .. }
+                        | ClientCommand::MouseScroll { .. }
+                        | ClientCommand::Discrete(_)
+                        | ClientCommand::GamepadAnalog { .. }
+                        | ClientCommand::GamepadImu { .. }
+                        | ClientCommand::VoiceOpusDatagram(_)
+                        | ClientCommand::CameraUplinkDatagram(_) => {
+                            // Handled directly on the dedicated high-priority P0 UDP task.
                         }
-                        ClientCommand::AbsoluteMouse {
-                            norm_x_u16,
-                            norm_y_u16,
-                            display_id,
+                        ClientCommand::RespondIncomingFileOffer {
+                            transfer_id,
+                            accept,
                         } => {
-                            input_seq = input_seq.wrapping_add(1);
-                            let ts = session_epoch.elapsed().as_micros() as u32;
-                            if let Ok(inner) = encode_high_freq_batch(
-                                input_seq,
-                                ts,
-                                &[HighFreqInputRecord::AbsoluteMouse {
-                                    norm_x_u16,
-                                    norm_y_u16,
-                                    display_id,
-                                }],
-                            ) {
-                                let sealed = tx_cipher.lock().unwrap().seal_packet(
-                                    UdpPacketType::EncryptedData,
-                                    0,
-                                    &inner,
-                                );
-                                if let Ok((_, wire)) = sealed {
-                                    let _ = tx_udp.send_to(&wire, host_udp_addr).await;
-                                }
-                            }
-                        }
-                        ClientCommand::MouseScroll { dx, dy } => {
-                            input_seq = input_seq.wrapping_add(1);
-                            let ts = session_epoch.elapsed().as_micros() as u32;
-                            if let Ok(inner) = encode_high_freq_batch(
-                                input_seq,
-                                ts,
-                                &[HighFreqInputRecord::MouseScroll { dx, dy }],
-                            ) {
-                                let sealed = tx_cipher.lock().unwrap().seal_packet(
-                                    UdpPacketType::EncryptedData,
-                                    0,
-                                    &inner,
-                                );
-                                if let Ok((_, wire)) = sealed {
-                                    let _ = tx_udp.send_to(&wire, host_udp_addr).await;
-                                }
-                            }
-                        }
-                        ClientCommand::Discrete(ev) => {
-                            // Flush any pending coalesced mouse delta right before a button click
-                            let now = Instant::now();
-                            if let Some(rec) = coalescer.flush_now(now) {
-                                input_seq = input_seq.wrapping_add(1);
-                                let ts = session_epoch.elapsed().as_micros() as u32;
-                                if let Ok(inner) = encode_high_freq_batch(input_seq, ts, &[rec]) {
-                                    let sealed = tx_cipher.lock().unwrap().seal_packet(
-                                        UdpPacketType::EncryptedData,
-                                        0,
-                                        &inner,
-                                    );
-                                    if let Ok((_, wire)) = sealed {
-                                        let _ = tx_udp.send_to(&wire, host_udp_addr).await;
+                            if let Some(offer) = pending_incoming_offers.remove(&transfer_id) {
+                                let (accepted, reason, acc_off) = if !accept {
+                                    (false, "declined by user".to_owned(), 0)
+                                } else if incoming_files.len() >= MAX_CONCURRENT_INCOMING_FILES {
+                                    (false, "too many concurrent file transfers".to_owned(), 0)
+                                } else {
+                                    let save_dir = client_file_save_dir_task.read().unwrap().clone();
+                                    let fname = offer.filename.clone();
+                                    let rel_dir = offer.relative_dir.clone();
+                                    let total = offer.total_bytes;
+                                    let sha = offer.expected_sha256;
+                                    let created = tokio::task::spawn_blocking(move || {
+                                        IncomingFileReceiver::create_resumable(
+                                            transfer_id,
+                                            &save_dir,
+                                            (!rel_dir.is_empty()).then_some(rel_dir.as_str()),
+                                            &fname,
+                                            total,
+                                            sha,
+                                            client_file_max_bytes,
+                                            0,
+                                        )
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| Err(format!("receiver task panicked: {e}")));
+                                    match created {
+                                        Ok((recv, off)) => {
+                                            incoming_files.insert(
+                                                transfer_id,
+                                                (offer.filename.clone(), Arc::new(Mutex::new(recv))),
+                                            );
+                                            let _ = tx_file_ev.try_send(
+                                                ClientFileTransferEvent::Started {
+                                                    transfer_id,
+                                                    direction: "download".into(),
+                                                    filename: offer.filename,
+                                                    total_bytes: total,
+                                                },
+                                            );
+                                            (true, String::new(), off)
+                                        }
+                                        Err(e) => (false, e, 0),
                                     }
-                                }
+                                };
+                                let ack = ControlEnvelope {
+                                    payload: Some(control_envelope::Payload::FileAccept(
+                                        proto::FileTransferAccept {
+                                            transfer_id,
+                                            accepted,
+                                            reason,
+                                            rate_limit_mbps: client_file_rate_limit,
+                                            accepted_resume_offset: acc_off,
+                                        },
+                                    )),
+                                };
+                                let mut w = tcp_tx.lock().await;
+                                let _ = write_tcp_mux_frame(
+                                    &mut *w,
+                                    &TcpMuxFrame::new(
+                                        ChannelId::FileTransfer,
+                                        Bytes::from(ack.encode_to_vec()),
+                                    ),
+                                )
+                                .await;
                             }
-                            let inner = tx_discrete.lock().unwrap().push_and_build_packet(ev, 0, 0);
-                            let sealed = tx_cipher.lock().unwrap().seal_packet(
-                                UdpPacketType::EncryptedData,
-                                0,
-                                &inner,
-                            );
-                            if let Ok((_, wire)) = sealed {
-                                let _ = tx_udp.send_to(&wire, host_udp_addr).await;
-                            }
+                        }
+                        ClientCommand::FileBrowser {
+                            request_id,
+                            op,
+                            path,
+                        } => {
+                            let env = ControlEnvelope {
+                                payload: Some(control_envelope::Payload::FileBrowserRequest(
+                                    proto::FileBrowserRequest {
+                                        request_id,
+                                        op: op as i32,
+                                        path,
+                                    },
+                                )),
+                            };
+                            let mut w = tcp_tx.lock().await;
+                            let _ = write_tcp_mux_frame(
+                                &mut *w,
+                                &TcpMuxFrame::new(
+                                    ChannelId::FileTransfer,
+                                    Bytes::from(env.encode_to_vec()),
+                                ),
+                            )
+                            .await;
                         }
                         ClientCommand::GamepadLifecycle {
                             slot,
@@ -1688,68 +3322,6 @@ pub async fn connect_to_host(
                                 ),
                             )
                             .await;
-                        }
-                        ClientCommand::GamepadAnalog {
-                            slot,
-                            lx,
-                            ly,
-                            rx,
-                            ry,
-                            lt,
-                            rt,
-                        } => {
-                            input_seq = input_seq.wrapping_add(1);
-                            let ts = session_epoch.elapsed().as_micros() as u32;
-                            if let Ok(inner) = encode_high_freq_batch(
-                                input_seq,
-                                ts,
-                                &[HighFreqInputRecord::GamepadAnalog {
-                                    slot,
-                                    lx,
-                                    ly,
-                                    rx,
-                                    ry,
-                                    lt,
-                                    rt,
-                                }],
-                            ) {
-                                let sealed = tx_cipher.lock().unwrap().seal_packet(
-                                    UdpPacketType::EncryptedData,
-                                    0,
-                                    &inner,
-                                );
-                                if let Ok((_, wire)) = sealed {
-                                    let _ = tx_udp.send_to(&wire, host_udp_addr).await;
-                                }
-                            }
-                        }
-                        ClientCommand::GamepadImu { slot, gyro, accel } => {
-                            input_seq = input_seq.wrapping_add(1);
-                            let ts = session_epoch.elapsed().as_micros() as u32;
-                            if let Ok(inner) = encode_high_freq_batch(
-                                input_seq,
-                                ts,
-                                &[HighFreqInputRecord::GamepadImu { slot, gyro, accel }],
-                            ) {
-                                let sealed = tx_cipher.lock().unwrap().seal_packet(
-                                    UdpPacketType::EncryptedData,
-                                    0,
-                                    &inner,
-                                );
-                                if let Ok((_, wire)) = sealed {
-                                    let _ = tx_udp.send_to(&wire, host_udp_addr).await;
-                                }
-                            }
-                        }
-                        ClientCommand::VoiceOpusDatagram(datagram) => {
-                            let sealed = tx_cipher.lock().unwrap().seal_packet(
-                                UdpPacketType::EncryptedData,
-                                0,
-                                &datagram,
-                            );
-                            if let Ok((_, wire)) = sealed {
-                                let _ = tx_udp.send_to(&wire, host_udp_addr).await;
-                            }
                         }
                         ClientCommand::AsrTextInject {
                             sequence,
@@ -1956,6 +3528,70 @@ pub async fn connect_to_host(
                             )
                             .await;
                         }
+                        ClientCommand::OpenDisplayStream {
+                            stream_id,
+                            display_id,
+                            video,
+                        } => {
+                            let env = ControlEnvelope {
+                                payload: Some(control_envelope::Payload::OpenDisplayStream(
+                                    proto::OpenDisplayStreamRequest {
+                                        stream_id: u32::from(stream_id),
+                                        display_id,
+                                        video: Some(video_cfg_to_proto(&video)),
+                                    },
+                                )),
+                            };
+                            let mut w = tcp_tx.lock().await;
+                            let _ = write_tcp_mux_frame(
+                                &mut *w,
+                                &TcpMuxFrame::new(
+                                    ChannelId::ControlSignaling,
+                                    Bytes::from(env.encode_to_vec()),
+                                ),
+                            )
+                            .await;
+                        }
+                        ClientCommand::CloseDisplayStream { stream_id } => {
+                            let env = ControlEnvelope {
+                                payload: Some(control_envelope::Payload::CloseDisplayStream(
+                                    proto::CloseDisplayStreamRequest {
+                                        stream_id: u32::from(stream_id),
+                                    },
+                                )),
+                            };
+                            let mut w = tcp_tx.lock().await;
+                            let _ = write_tcp_mux_frame(
+                                &mut *w,
+                                &TcpMuxFrame::new(
+                                    ChannelId::ControlSignaling,
+                                    Bytes::from(env.encode_to_vec()),
+                                ),
+                            )
+                            .await;
+                        }
+                        ClientCommand::SetPrivacyMode {
+                            black_screen,
+                            lock_physical_input,
+                        } => {
+                            let env = ControlEnvelope {
+                                payload: Some(control_envelope::Payload::PrivacyMode(
+                                    proto::PrivacyModeRequest {
+                                        black_screen,
+                                        lock_physical_input,
+                                    },
+                                )),
+                            };
+                            let mut w = tcp_tx.lock().await;
+                            let _ = write_tcp_mux_frame(
+                                &mut *w,
+                                &TcpMuxFrame::new(
+                                    ChannelId::ControlSignaling,
+                                    Bytes::from(env.encode_to_vec()),
+                                ),
+                            )
+                            .await;
+                        }
                         ClientCommand::SetHostAudioMute { muted } => {
                             let env = ControlEnvelope {
                                 payload: Some(control_envelope::Payload::HostAudioMute(
@@ -1999,16 +3635,6 @@ pub async fn connect_to_host(
                             )
                             .await;
                         }
-                        ClientCommand::CameraUplinkDatagram(datagram) => {
-                            let sealed = tx_cipher.lock().unwrap().seal_packet(
-                                UdpPacketType::EncryptedData,
-                                0,
-                                &datagram,
-                            );
-                            if let Ok((_, wire)) = sealed {
-                                let _ = tx_udp.send_to(&wire, host_udp_addr).await;
-                            }
-                        }
                         ClientCommand::SendSpecialKey { action } => {
                             let env = ControlEnvelope {
                                 payload: Some(control_envelope::Payload::SpecialKey(
@@ -2049,6 +3675,7 @@ pub async fn connect_to_host(
                         ClientCommand::SendFile {
                             transfer_id,
                             path,
+                            relative_dir,
                             rate_limit_mbps,
                         } => {
                             // Guardrail #2: Offload SHA-256 + 24KB paced streaming so P0 input/control never stalls!
@@ -2093,9 +3720,29 @@ pub async fn connect_to_host(
                                         return;
                                     }
                                 };
+                                struct OutboundCleanupGuard {
+                                    transfer_id: u64,
+                                    pending_map: OutboundOfferWaiters,
+                                    fname_map: Arc<Mutex<HashMap<u64, String>>>,
+                                    keep_filename_until_complete: bool,
+                                }
+                                impl Drop for OutboundCleanupGuard {
+                                    fn drop(&mut self) {
+                                        self.pending_map.lock().unwrap().remove(&self.transfer_id);
+                                        if !self.keep_filename_until_complete {
+                                            self.fname_map.lock().unwrap().remove(&self.transfer_id);
+                                        }
+                                    }
+                                }
                                 let (accept_tx, accept_rx) = oneshot::channel();
                                 pending_map.lock().unwrap().insert(transfer_id, accept_tx);
                                 fname_map.lock().unwrap().insert(transfer_id, fname.clone());
+                                let mut outbound_guard = OutboundCleanupGuard {
+                                    transfer_id,
+                                    pending_map: pending_map.clone(),
+                                    fname_map: fname_map.clone(),
+                                    keep_filename_until_complete: false,
+                                };
                                 let _ = ev_tx.try_send(ClientFileTransferEvent::Started {
                                     transfer_id,
                                     direction: "upload".into(),
@@ -2110,6 +3757,8 @@ pub async fn connect_to_host(
                                             total_bytes,
                                             sha256: Bytes::copy_from_slice(&digest),
                                             from_host: false,
+                                            resume_offset: 0,
+                                            relative_dir,
                                         },
                                     )),
                                 };
@@ -2128,7 +3777,7 @@ pub async fn connect_to_host(
                                         return;
                                     }
                                 }
-                                let Ok(Ok((accepted, host_rate, reason))) =
+                                let Ok(Ok((accepted, host_rate, resume_off, reason))) =
                                     tokio::time::timeout(Duration::from_secs(10), accept_rx).await
                                 else {
                                     let _ = ev_tx.try_send(ClientFileTransferEvent::Failed {
@@ -2139,6 +3788,7 @@ pub async fn connect_to_host(
                                     });
                                     return;
                                 };
+                                pending_map.lock().unwrap().remove(&transfer_id);
                                 if !accepted {
                                     let _ = ev_tx.try_send(ClientFileTransferEvent::Failed {
                                         transfer_id,
@@ -2153,8 +3803,18 @@ pub async fn connect_to_host(
                                 let Ok(mut file) = tokio::fs::File::open(&path).await else {
                                     return;
                                 };
+                                let mut offset: u64 = resume_off.min(total_bytes);
+                                if offset > 0
+                                    && tokio::io::AsyncSeekExt::seek(
+                                        &mut file,
+                                        std::io::SeekFrom::Start(offset),
+                                    )
+                                    .await
+                                    .is_err()
+                                {
+                                    offset = 0;
+                                }
                                 let mut buf = vec![0u8; FILE_TRANSFER_CHUNK_BYTES];
-                                let mut offset: u64 = 0;
                                 loop {
                                     if cancel_set.lock().unwrap().remove(&transfer_id) {
                                         break;
@@ -2202,6 +3862,7 @@ pub async fn connect_to_host(
                                         total_bytes,
                                     });
                                     if is_last {
+                                        outbound_guard.keep_filename_until_complete = true;
                                         break;
                                     }
                                 }
@@ -2209,7 +3870,9 @@ pub async fn connect_to_host(
                         }
                         ClientCommand::CancelFileTransfer { transfer_id } => {
                             cancelled_outbound.lock().unwrap().insert(transfer_id);
-                            incoming_files.remove(&transfer_id);
+                            if let Some((_, recv_arc)) = incoming_files.remove(&transfer_id) {
+                                recv_arc.lock().unwrap().discard_part();
+                            }
                             let env = ControlEnvelope {
                                 payload: Some(control_envelope::Payload::FileCancel(
                                     proto::FileTransferCancel {
@@ -2228,11 +3891,11 @@ pub async fn connect_to_host(
                             )
                             .await;
                         }
-                        ClientCommand::RequestIdr { reason } => {
+                        ClientCommand::RequestIdr { stream_id, reason } => {
                             let env = ControlEnvelope {
                                 payload: Some(control_envelope::Payload::RequestIdr(
                                     proto::RequestIdr {
-                                        stream_id: 0,
+                                        stream_id: u32::from(stream_id),
                                         last_received_frame_id: 0,
                                         reason,
                                     },
@@ -2276,11 +3939,79 @@ pub async fn connect_to_host(
                             )
                             .await;
                         }
-                        ClientCommand::Disconnect => {
+                        ClientCommand::MigrateUdpPath {
+                            new_udp_addr,
+                            new_profile,
+                            relay_ticket,
+                        } => {
+                            let baddr: SocketAddr = match new_udp_addr {
+                                SocketAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
+                                SocketAddr::V6(_) => "[::]:0".parse().unwrap(),
+                            };
+                            if let Ok((new_sock, _)) =
+                                bind_tuned_udp_socket(baddr, RECOMMENDED_UDP_BUF_BYTES)
+                            {
+                                {
+                                    let mut guard = tx_udp_target.write().unwrap();
+                                    guard.sock = Arc::new(new_sock);
+                                    guard.dest = new_udp_addr;
+                                    guard.relay_ticket = relay_ticket;
+                                }
+                                let next_gen = tx_udp_swap.borrow().wrapping_add(1);
+                                let _ = tx_udp_swap.send(next_gen);
+                                // Trigger Host QUIC-style PathChallenge/PathResponse from the rebound UDP socket!
+                                let sealed = {
+                                    tx_cipher_ctrl.lock().unwrap().seal_packet(
+                                        UdpPacketType::EncryptedKeepalive,
+                                        outer_flags::PATH_MIGRATION,
+                                        &[],
+                                    )
+                                };
+                                if let Ok((_, ping_wire)) = sealed {
+                                    send_client_udp_datagram(&tx_udp_target, &ping_wire).await;
+                                }
+                                let offer_id = ping_nonce;
+                                ping_nonce += 1;
+                                let offer_env = ControlEnvelope {
+                                    payload: Some(control_envelope::Payload::PathMigrationOffer(
+                                        proto::PathMigrationOffer {
+                                            migration_id: offer_id,
+                                            target_profile: proto_from_link_kind(new_profile.kind)
+                                                as i32,
+                                            probed_mtu_payload: new_profile.max_udp_payload_bytes
+                                                as u32,
+                                            relay_region: new_profile
+                                                .derp_region
+                                                .clone()
+                                                .unwrap_or_default(),
+                                        },
+                                    )),
+                                };
+                                let mut w = tcp_tx.lock().await;
+                                let _ = write_tcp_mux_frame(
+                                    &mut *w,
+                                    &TcpMuxFrame::new(
+                                        ChannelId::ControlSignaling,
+                                        Bytes::from(offer_env.encode_to_vec()),
+                                    ),
+                                )
+                                .await;
+                            }
+                        }
+                        ClientCommand::SendChat {
+                            message_id,
+                            sender_name,
+                            text,
+                            timestamp_unix,
+                        } => {
                             let env = ControlEnvelope {
-                                payload: Some(control_envelope::Payload::StopStream(
-                                    proto::StopStreamRequest {
-                                        reason: "client-disconnect".into(),
+                                payload: Some(control_envelope::Payload::ChatMessage(
+                                    proto::ChatMessage {
+                                        message_id,
+                                        sender_name,
+                                        from_host: false,
+                                        text,
+                                        timestamp_unix,
                                     },
                                 )),
                             };
@@ -2291,7 +4022,67 @@ pub async fn connect_to_host(
                                     ChannelId::ControlSignaling,
                                     Bytes::from(env.encode_to_vec()),
                                 ),
-                            ).await;
+                            )
+                            .await;
+                        }
+                        ClientCommand::SendAnnotation(ann) => {
+                            let action_proto = match ann.action {
+                                ClientAnnotationAction::Stroke => proto::AnnotationAction::Stroke,
+                                ClientAnnotationAction::Laser => proto::AnnotationAction::Laser,
+                                ClientAnnotationAction::Undo => proto::AnnotationAction::Undo,
+                                ClientAnnotationAction::Clear => proto::AnnotationAction::Clear,
+                                ClientAnnotationAction::Unspecified => {
+                                    proto::AnnotationAction::Unspecified
+                                }
+                            };
+                            let env = ControlEnvelope {
+                                payload: Some(control_envelope::Payload::AnnotationEvent(
+                                    proto::AnnotationEvent {
+                                        stroke_id: ann.stroke_id,
+                                        action: action_proto as i32,
+                                        display_id: ann.display_id,
+                                        color_argb: ann.color_argb,
+                                        stroke_width: ann.stroke_width,
+                                        points: ann
+                                            .points
+                                            .into_iter()
+                                            .take(512)
+                                            .map(|(x, y)| proto::AnnotationPoint { x, y })
+                                            .collect(),
+                                        from_host: false,
+                                    },
+                                )),
+                            };
+                            let mut w = tcp_tx.lock().await;
+                            let _ = write_tcp_mux_frame(
+                                &mut *w,
+                                &TcpMuxFrame::new(
+                                    ChannelId::ControlSignaling,
+                                    Bytes::from(env.encode_to_vec()),
+                                ),
+                            )
+                            .await;
+                        }
+                        ClientCommand::Disconnect => {
+                            let env = ControlEnvelope {
+                                payload: Some(control_envelope::Payload::StopStream(
+                                    proto::StopStreamRequest {
+                                        reason: "client-disconnect".into(),
+                                    },
+                                )),
+                            };
+                            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                                let mut w = tcp_tx.lock().await;
+                                let _ = write_tcp_mux_frame(
+                                    &mut *w,
+                                    &TcpMuxFrame::new(
+                                        ChannelId::ControlSignaling,
+                                        Bytes::from(env.encode_to_vec()),
+                                    ),
+                                )
+                                .await;
+                            })
+                            .await;
                             break;
                         }
                     }
@@ -2299,6 +4090,8 @@ pub async fn connect_to_host(
             }
         }
         warn!("client control/input task stopped");
+        tx_disconnected.store(true, Ordering::Release);
+        let _ = tx_shutdown_sender.send(true);
     });
 
     Ok(ConnectOutcome::Connected(Box::new(ActiveClientSession {
@@ -2307,6 +4100,7 @@ pub async fn connect_to_host(
         host_tcp_addr: target_ep.tcp_addr,
         session_id: secrets.session_id,
         link_profile,
+        active_link_profile,
         link_warning,
         negotiated,
         negotiated_codec: video_cfg.codec,
@@ -2317,20 +4111,41 @@ pub async fn connect_to_host(
         haptics_rx,
         clipboard_rx,
         file_event_rx,
+        file_browser_rx,
         power_result_rx,
+        chat_rx,
+        annotation_rx,
+        session_permissions,
+        privacy_status,
+        active_virtual_display_id,
         telemetry,
+        client_name: options.client_name,
+        resume_token: session_resume_token,
+        file_save_dir: client_file_save_dir_shared,
+        video_streams,
         audio_ref_tap,
+        audio_recorder_tap,
         voice_aec,
+        voice_tx_active,
+        last_voice_tx_ms,
+        session_epoch,
         voice_encoder: Mutex::new(None),
         voice_seq: std::sync::atomic::AtomicU16::new(0),
         voice_ts_48k: std::sync::atomic::AtomicU32::new(0),
         asr_seq: std::sync::atomic::AtomicU64::new(0),
         next_transfer_id: AtomicU64::new(0),
         camera_frame_seq: std::sync::atomic::AtomicU32::new(0),
+        camera_latest,
+        camera_notify,
         clipboard_engine,
+        clipboard_enabled: client_clipboard_enabled,
+        clipboard_direction: client_clipboard_direction,
+        clipboard_max_bytes: client_clipboard_max_bytes,
         audio_reconfig_tx,
+        p0_udp_tx,
         cmd_tx,
         shutdown_tx,
+        disconnected,
     })))
 }
 
@@ -2468,6 +4283,14 @@ fn default_client_capabilities() -> Capabilities {
         max_file_transfer_mb: 1024,
         supports_remote_power: true,
         supports_host_speaker_mute: true,
+        supports_multi_stream: true,
+        supports_file_browser: true,
+        supports_privacy_mode: true,
+        supports_unattended_password: true,
+        supports_chat: true,
+        supports_whiteboard: true,
+        supports_session_resume: true,
+        supports_relay_roaming: true,
     }
 }
 
@@ -2499,7 +4322,9 @@ fn proto_from_link_kind(kind: LinkProfileKind) -> proto::LinkProfileKind {
     match kind {
         LinkProfileKind::LanDirect => proto::LinkProfileKind::LanDirect,
         LinkProfileKind::TailscaleP2p => proto::LinkProfileKind::TailscaleP2p,
+        LinkProfileKind::RelayP2p => proto::LinkProfileKind::RelayP2p,
         LinkProfileKind::TailscaleDerp => proto::LinkProfileKind::TailscaleDerp,
+        LinkProfileKind::RelayTunnel => proto::LinkProfileKind::RelayTunnel,
     }
 }
 

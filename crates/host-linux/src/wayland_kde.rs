@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use prismlink_host_core::{
@@ -19,9 +19,19 @@ use crate::WaylandSessionBackend;
 use crate::pipeline::LinuxLivePipelineFactory;
 use crate::session::AcquiredWaylandSession;
 
+#[derive(Clone)]
+struct KdeOutputMeta {
+    output: wl_output::WlOutput,
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+    name: String,
+    description: String,
+}
+
 struct KdeScreencastState {
     screencast: Option<zkde_screencast_unstable_v1::ZkdeScreencastUnstableV1>,
-    outputs: Vec<(wl_output::WlOutput, u32, u32)>,
+    outputs: Vec<KdeOutputMeta>,
     stream: Option<zkde_screencast_stream_unstable_v1::ZkdeScreencastStreamUnstableV1>,
     pipewire_node_id: Option<u32>,
     closed_reason: Option<String>,
@@ -53,7 +63,14 @@ impl Dispatch<wl_registry::WlRegistry, ()> for KdeScreencastState {
                 state.screencast = Some(bound);
             } else if interface == "wl_output" {
                 let out = registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ());
-                state.outputs.push((out, 0, 0));
+                state.outputs.push(KdeOutputMeta {
+                    output: out,
+                    width: 0,
+                    height: 0,
+                    refresh_mhz: 60_000,
+                    name: String::new(),
+                    description: String::new(),
+                });
             }
         }
     }
@@ -68,22 +85,35 @@ impl Dispatch<wl_output::WlOutput, ()> for KdeScreencastState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Mode {
-            flags,
-            width,
-            height,
-            ..
-        } = event
-        {
-            let is_current = matches!(
+        let Some(entry) = state.outputs.iter_mut().find(|o| &o.output == proxy) else {
+            return;
+        };
+        match event {
+            wl_output::Event::Mode {
                 flags,
-                wayland_client::WEnum::Value(f) if f.contains(wl_output::Mode::Current)
-            );
-            if is_current && let Some(entry) = state.outputs.iter_mut().find(|(o, _, _)| o == proxy)
-            {
-                entry.1 = width.max(0) as u32;
-                entry.2 = height.max(0) as u32;
+                width,
+                height,
+                refresh,
+            } => {
+                let is_current = matches!(
+                    flags,
+                    wayland_client::WEnum::Value(f) if f.contains(wl_output::Mode::Current)
+                );
+                if is_current {
+                    entry.width = width.max(0) as u32;
+                    entry.height = height.max(0) as u32;
+                    if refresh > 0 {
+                        entry.refresh_mhz = refresh as u32;
+                    }
+                }
             }
+            wl_output::Event::Name { name } => {
+                entry.name = name;
+            }
+            wl_output::Event::Description { description } => {
+                entry.description = description;
+            }
+            _ => {}
         }
     }
 }
@@ -120,7 +150,7 @@ impl Dispatch<zkde_screencast_stream_unstable_v1::ZkdeScreencastStreamUnstableV1
                 state.pipewire_node_id = Some(node);
             }
             zkde_screencast_stream_unstable_v1::Event::Closed => {
-                state.closed_reason = Some("KWin closed zkde_screencast stream (check /usr/share/applications/org.prismlink.Host.desktop)".into());
+                state.closed_reason = Some("KWin closed zkde_screencast stream (check /usr/share/applications/com.crackrammer.prismlink.desktop)".into());
             }
             _ => {}
         }
@@ -190,15 +220,41 @@ pub async fn try_acquire_kde_native() -> Result<AcquiredWaylandSession, HostErro
             "zkde_screencast_unstable_v1 not advertised by compositor".into(),
         )
     })?;
-    let (output, width, height) = state
+    let primary = state
         .outputs
         .first()
         .ok_or_else(|| HostError::Capture("no Wayland wl_output found".into()))?
         .clone();
+    let width = primary.width;
+    let height = primary.height;
+    let displays: Vec<DisplayInfo> = state
+        .outputs
+        .iter()
+        .enumerate()
+        .map(|(idx, meta)| {
+            let label = if !meta.name.is_empty() && !meta.description.is_empty() {
+                format!("{} ({})", meta.name, meta.description)
+            } else if !meta.name.is_empty() {
+                meta.name.clone()
+            } else {
+                format!("KDE-Output-{}", idx + 1)
+            };
+            DisplayInfo {
+                display_id: idx as u32,
+                name: label,
+                width: if meta.width > 0 { meta.width } else { 1920 },
+                height: if meta.height > 0 { meta.height } else { 1080 },
+                refresh_mhz: meta.refresh_mhz.max(30_000),
+                primary: idx == 0,
+                hdr_capable: false,
+                virtual_display: false,
+            }
+        })
+        .collect();
 
     // Pointer::Embedded (2) embeds cursor cleanly into the screencast buffer
     let stream = screencast.stream_output(
-        &output,
+        &primary.output,
         zkde_screencast_unstable_v1::Pointer::Embedded.into(),
         &qh,
         (),
@@ -230,7 +286,7 @@ pub async fn try_acquire_kde_native() -> Result<AcquiredWaylandSession, HostErro
             stream.close();
             let _ = conn.flush();
             return Err(HostError::PermissionDenied(
-                "KWin did not grant zkde_screencast node_id (install /usr/share/applications/org.prismlink.Host.desktop)".into(),
+                "KWin did not grant zkde_screencast node_id (install /usr/share/applications/com.crackrammer.prismlink.desktop)".into(),
             ));
         }
     };
@@ -280,7 +336,10 @@ pub async fn try_acquire_kde_native() -> Result<AcquiredWaylandSession, HostErro
 
     info!(
         pipewire_node_id = node_id,
-        width, height, "Acquired atomic P1 KDE Plasma 6 native screencast + EIS session"
+        width,
+        height,
+        display_count = displays.len(),
+        "Acquired atomic P1 KDE Plasma 6 native screencast + EIS session"
     );
 
     Ok(AcquiredWaylandSession {
@@ -289,7 +348,10 @@ pub async fn try_acquire_kde_native() -> Result<AcquiredWaylandSession, HostErro
         pipewire_node_id: node_id,
         width: if width > 0 { width } else { 1920 },
         height: if height > 0 { height } else { 1080 },
+        displays,
+        display_node_opener: Some(Arc::new(open_kde_output_stream_by_index)),
         eis_fd,
+        clipboard_session_path: None,
         _guard: Box::new(KdeSessionGuard {
             _conn: conn,
             _stream: stream,
@@ -297,6 +359,106 @@ pub async fn try_acquire_kde_native() -> Result<AcquiredWaylandSession, HostErro
             eis_cookie,
         }),
     })
+}
+
+struct SingleKdeStreamGuard {
+    conn: Connection,
+    stream: zkde_screencast_stream_unstable_v1::ZkdeScreencastStreamUnstableV1,
+}
+
+impl Drop for SingleKdeStreamGuard {
+    fn drop(&mut self) {
+        self.stream.close();
+        let _ = self.conn.flush();
+    }
+}
+
+/// Result of opening an on-demand PipeWire screencast stream: `(optional_pw_fd, node_id, lifetime_guard)`.
+pub type OpenedDisplayStream = (Option<OwnedFd>, u32, Box<dyn Send>);
+
+/// Open an on-demand KDE `zkde_screencast_unstable_v1` PipeWire stream for the `display_id`-th
+/// physical `wl_output` (used for live display switching and concurrent multi-window streaming).
+pub fn open_kde_output_stream_by_index(display_id: u32) -> Result<OpenedDisplayStream, HostError> {
+    let conn = Connection::connect_to_env()
+        .map_err(|e| HostError::Capture(format!("Wayland connect failed: {e}")))?;
+    let display = conn.display();
+    let mut event_queue = conn.new_event_queue::<KdeScreencastState>();
+    let qh = event_queue.handle();
+
+    let mut state = KdeScreencastState {
+        screencast: None,
+        outputs: Vec::new(),
+        stream: None,
+        pipewire_node_id: None,
+        closed_reason: None,
+    };
+
+    let _registry = display.get_registry(&qh, ());
+    event_queue
+        .roundtrip(&mut state)
+        .map_err(|e| HostError::Capture(format!("Wayland output roundtrip failed: {e}")))?;
+    event_queue
+        .roundtrip(&mut state)
+        .map_err(|e| HostError::Capture(format!("Wayland output mode roundtrip failed: {e}")))?;
+
+    let screencast = state.screencast.as_ref().ok_or_else(|| {
+        HostError::PermissionDenied("zkde_screencast_unstable_v1 unavailable".into())
+    })?;
+    let target = state
+        .outputs
+        .get(display_id as usize)
+        .ok_or_else(|| {
+            HostError::Capture(format!(
+                "KDE wl_output index {display_id} out of range (found {} outputs)",
+                state.outputs.len()
+            ))
+        })?
+        .clone();
+
+    let stream = screencast.stream_output(
+        &target.output,
+        zkde_screencast_unstable_v1::Pointer::Embedded.into(),
+        &qh,
+        (),
+    );
+    state.stream = Some(stream.clone());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        event_queue
+            .roundtrip(&mut state)
+            .map_err(|e| HostError::PermissionDenied(format!("KWin screencast rejected: {e}")))?;
+        if state.pipewire_node_id.is_some() || state.closed_reason.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+
+    if let Some(reason) = state.closed_reason {
+        stream.close();
+        let _ = conn.flush();
+        return Err(HostError::PermissionDenied(reason));
+    }
+    let node_id = state.pipewire_node_id.ok_or_else(|| {
+        stream.close();
+        let _ = conn.flush();
+        HostError::Capture(format!(
+            "timed out waiting for KWin screencast node_id on output {display_id}"
+        ))
+    })?;
+
+    info!(
+        display_id,
+        output = %target.name,
+        pipewire_node_id = node_id,
+        "Opened on-demand KDE Plasma 6 wl_output PipeWire stream"
+    );
+
+    Ok((
+        None,
+        node_id,
+        Box::new(SingleKdeStreamGuard { conn, stream }),
+    ))
 }
 
 struct ActiveKdeVirtualOutput {
@@ -317,6 +479,7 @@ impl Drop for ActiveKdeVirtualOutput {
 pub struct KdeVirtualDisplayBackend {
     next_display_id: AtomicU32,
     active: Mutex<HashMap<u32, ActiveKdeVirtualOutput>>,
+    supported_verified: AtomicBool,
 }
 
 impl KdeVirtualDisplayBackend {
@@ -324,6 +487,7 @@ impl KdeVirtualDisplayBackend {
         Self {
             next_display_id: AtomicU32::new(1),
             active: Mutex::new(HashMap::new()),
+            supported_verified: AtomicBool::new(false),
         }
     }
 }
@@ -336,6 +500,9 @@ impl Default for KdeVirtualDisplayBackend {
 
 impl VirtualDisplayBackend for KdeVirtualDisplayBackend {
     fn is_supported(&self) -> bool {
+        if self.supported_verified.load(Ordering::Acquire) {
+            return true;
+        }
         let Ok(conn) = Connection::connect_to_env() else {
             return false;
         };
@@ -353,10 +520,14 @@ impl VirtualDisplayBackend for KdeVirtualDisplayBackend {
         if queue.roundtrip(&mut state).is_err() {
             return false;
         }
-        state
+        let ok = state
             .screencast
             .as_ref()
-            .is_some_and(|sc| sc.version() >= 2)
+            .is_some_and(|sc| sc.version() >= 2);
+        if ok {
+            self.supported_verified.store(true, Ordering::Release);
+        }
+        ok
     }
 
     fn create_virtual_display(

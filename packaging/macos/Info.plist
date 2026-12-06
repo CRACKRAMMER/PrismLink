@@ -5,9 +5,9 @@
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleExecutable</key>
-  <string>prismlink-client</string>
+  <string>prismlink</string>
   <key>CFBundleIdentifier</key>
-  <string>org.prismlink.PrismLink</string>
+  <string>com.crackrammer.prismlink</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
@@ -22,6 +22,8 @@
   <string>12.3</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>PrismLink captures your display via ScreenCaptureKit for ultra-low-latency remote control.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>PrismLink captures microphone audio with echo cancellation for full-duplex remote voice input.</string>
   <key>NSLocalNetworkUsageDescription</key>

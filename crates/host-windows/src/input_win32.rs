@@ -1,3 +1,6 @@
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use prismlink_host_core::{HostError, InputInjector};
 use prismlink_media_common::MouseButton;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -5,20 +8,91 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    SendInput,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
-/// Win32 raw relative mouse & PS/2 Set-1 scancode injector (`SendInput`).
+use crate::capture_dxgi::enumerate_all_dxgi_displays;
+use crate::keymap::{WinRect, hid_usage_to_win_scancode, map_monitor_norm_to_virtual_desktop};
+
+#[derive(Debug)]
+struct CachedTopology {
+    refreshed_at: Instant,
+    vdesk: WinRect,
+    monitors: Vec<(u32, WinRect)>,
+}
+
+/// Win32 raw relative mouse, multi-monitor `MOUSEEVENTF_VIRTUALDESK` absolute pointer,
+/// and full PS/2 Set-1 scancode injector (`SendInput`).
 #[derive(Debug, Default)]
-pub struct WindowsInputInjector;
+pub struct WindowsInputInjector {
+    topology_cache: Mutex<Option<CachedTopology>>,
+}
 
 impl WindowsInputInjector {
+    fn lookup_display_geometry(&self, display_id: u32) -> (WinRect, Option<WinRect>) {
+        if let Ok(mut guard) = self.topology_cache.lock() {
+            let needs_refresh = guard
+                .as_ref()
+                .is_none_or(|c| c.refreshed_at.elapsed() >= Duration::from_secs(2));
+            if needs_refresh {
+                let vdesk = Self::virtual_desktop_rect();
+                let monitors = enumerate_all_dxgi_displays()
+                    .map(|ds| {
+                        ds.into_iter()
+                            .map(|d| (d.info.display_id, d.rect))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                *guard = Some(CachedTopology {
+                    refreshed_at: Instant::now(),
+                    vdesk,
+                    monitors,
+                });
+            }
+            if let Some(cache) = guard.as_ref() {
+                let mon = cache
+                    .monitors
+                    .iter()
+                    .find(|(id, _)| *id == display_id)
+                    .map(|(_, rect)| *rect);
+                return (cache.vdesk, mon);
+            }
+        }
+        (Self::virtual_desktop_rect(), None)
+    }
+
     fn send_single(input: INPUT) -> Result<(), HostError> {
         let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
         if sent == 0 {
+            // Re-attach to active input desktop (e.g. UAC / Winlogon) and retry once.
+            if crate::service_scm::ensure_active_input_desktop() {
+                let retry = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+                if retry > 0 {
+                    return Ok(());
+                }
+            }
             return Err(HostError::Input("Win32 SendInput failed".into()));
         }
         Ok(())
+    }
+
+    fn virtual_desktop_rect() -> WinRect {
+        unsafe {
+            let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+            let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+            WinRect {
+                left,
+                top,
+                right: left + w,
+                bottom: top + h,
+            }
+        }
     }
 }
 
@@ -44,16 +118,25 @@ impl InputInjector for WindowsInputInjector {
         &self,
         norm_x: f32,
         norm_y: f32,
-        _display_id: u32,
+        display_id: u32,
     ) -> Result<(), HostError> {
+        let (vdesk, mon_opt) = self.lookup_display_geometry(display_id);
+        let (dx, dy) = if let Some(mon_rect) = mon_opt {
+            map_monitor_norm_to_virtual_desktop(norm_x, norm_y, mon_rect, vdesk)
+        } else {
+            (
+                (norm_x.clamp(0.0, 1.0) * 65535.0).round() as i32,
+                (norm_y.clamp(0.0, 1.0) * 65535.0).round() as i32,
+            )
+        };
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
                 mi: MOUSEINPUT {
-                    dx: (norm_x.clamp(0.0, 1.0) * 65535.0) as i32,
-                    dy: (norm_y.clamp(0.0, 1.0) * 65535.0) as i32,
+                    dx,
+                    dy,
                     mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                     time: 0,
                     dwExtraInfo: 0,
                 },
@@ -183,56 +266,5 @@ impl InputInjector for WindowsInputInjector {
             Self::send_single(up)?;
         }
         Ok(())
-    }
-}
-
-/// USB HID Usage Page 0x07 -> Windows PS/2 Set-1 scancode (+ extended flag).
-fn hid_usage_to_win_scancode(hid: u16) -> Option<(u16, bool)> {
-    match hid {
-        0x04 => Some((0x1E, false)),                              // A
-        0x05 => Some((0x30, false)),                              // B
-        0x06 => Some((0x2E, false)),                              // C
-        0x07 => Some((0x20, false)),                              // D
-        0x08 => Some((0x12, false)),                              // E
-        0x09 => Some((0x21, false)),                              // F
-        0x0A => Some((0x22, false)),                              // G
-        0x0B => Some((0x23, false)),                              // H
-        0x0C => Some((0x17, false)),                              // I
-        0x0D => Some((0x24, false)),                              // J
-        0x0E => Some((0x25, false)),                              // K
-        0x0F => Some((0x26, false)),                              // L
-        0x10 => Some((0x32, false)),                              // M
-        0x11 => Some((0x31, false)),                              // N
-        0x12 => Some((0x18, false)),                              // O
-        0x13 => Some((0x19, false)),                              // P
-        0x14 => Some((0x10, false)),                              // Q
-        0x15 => Some((0x13, false)),                              // R
-        0x16 => Some((0x1F, false)),                              // S
-        0x17 => Some((0x14, false)),                              // T
-        0x18 => Some((0x16, false)),                              // U
-        0x19 => Some((0x2F, false)),                              // V
-        0x1A => Some((0x11, false)),                              // W
-        0x1B => Some((0x2D, false)),                              // X
-        0x1C => Some((0x15, false)),                              // Y
-        0x1D => Some((0x2C, false)),                              // Z
-        0x1E..=0x27 => Some(((hid - 0x1E + 0x02) as u16, false)), // 1..0
-        0x28 => Some((0x1C, false)),                              // Enter
-        0x29 => Some((0x01, false)),                              // Esc
-        0x2A => Some((0x0E, false)),                              // Backspace
-        0x2B => Some((0x0F, false)),                              // Tab
-        0x2C => Some((0x39, false)),                              // Space
-        0x4F => Some((0x4D, true)),                               // Right
-        0x50 => Some((0x4B, true)),                               // Left
-        0x51 => Some((0x50, true)),                               // Down
-        0x52 => Some((0x48, true)),                               // Up
-        0xE0 => Some((0x1D, false)),                              // LCtrl
-        0xE1 => Some((0x2A, false)),                              // LShift
-        0xE2 => Some((0x38, false)),                              // LAlt
-        0xE3 => Some((0x5B, true)),                               // LWin
-        0xE4 => Some((0x1D, true)),                               // RCtrl
-        0xE5 => Some((0x36, false)),                              // RShift
-        0xE6 => Some((0x38, true)),                               // RAlt
-        0xE7 => Some((0x5C, true)),                               // RWin
-        _ => None,
     }
 }

@@ -11,6 +11,7 @@ mod linux_build {
         println!("cargo:rerun-if-changed=csrc/pw_capture_shim.c");
         println!("cargo:rerun-if-changed=csrc/pw_audio_shim.c");
         println!("cargo:rerun-if-changed=csrc/pw_camera_shim.c");
+        println!("cargo:rerun-if-changed=csrc/drm_kms_shim.c");
 
         let va = pkg_config::Config::new()
             .probe("libva")
@@ -41,6 +42,7 @@ mod linux_build {
             .file("csrc/pw_capture_shim.c")
             .file("csrc/pw_audio_shim.c")
             .file("csrc/pw_camera_shim.c")
+            .file("csrc/drm_kms_shim.c")
             .std("c99")
             .flag("-Wall")
             .flag("-Wextra")

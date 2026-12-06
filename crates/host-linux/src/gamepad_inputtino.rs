@@ -1,4 +1,15 @@
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
+
+const MAX_HAPTICS_QUEUE: usize = 64;
+
+fn push_bounded_haptics(q: &Mutex<VecDeque<GamepadHapticsEvent>>, ev: GamepadHapticsEvent) {
+    let mut guard = q.lock().unwrap();
+    if guard.len() >= MAX_HAPTICS_QUEUE {
+        guard.pop_front();
+    }
+    guard.push_back(ev);
+}
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -116,7 +127,7 @@ struct FfRumbleEffect {
     weak_magnitude: u16,
 }
 
-#[repr(C)]
+#[repr(C, align(8))]
 #[derive(Clone, Copy)]
 struct FfEffect {
     eff_type: u16,
@@ -126,18 +137,22 @@ struct FfEffect {
     trigger_interval: u16,
     replay_length: u16,
     replay_delay: u16,
-    // Union padded to 32 bytes (sizeof(struct ff_effect) = 48B on x86_64)
+    /// Padding aligning `union u` to 8 bytes (offset 16), matching kernel `struct ff_effect` (48B).
+    _pad: u16,
     rumble: FfRumbleEffect,
-    _pad: [u8; 28],
+    _union_pad: [u8; 28],
 }
 
-#[repr(C)]
+#[repr(C, align(8))]
 struct UinputFfUpload {
     request_id: u32,
     retval: i32,
     effect: FfEffect,
     old: FfEffect,
 }
+
+const _: () = assert!(std::mem::size_of::<FfEffect>() == 48);
+const _: () = assert!(std::mem::size_of::<UinputFfUpload>() == 0x68);
 
 #[repr(C)]
 struct UinputFfErase {
@@ -214,7 +229,7 @@ enum VirtualPadDevice {
 impl VirtualPadDevice {
     fn create_uinput(
         slot: u8,
-        haptics_queue: Arc<Mutex<Vec<GamepadHapticsEvent>>>,
+        haptics_queue: Arc<Mutex<VecDeque<GamepadHapticsEvent>>>,
     ) -> Result<Self, HostError> {
         let file = OpenOptions::new()
             .read(true)
@@ -353,13 +368,16 @@ impl VirtualPadDevice {
                             } else if ev.ev_type == EV_FF {
                                 let id = (ev.code as usize) % 16;
                                 let (low, high) = if ev.value > 0 { effects[id] } else { (0, 0) };
-                                haptics_queue.lock().unwrap().push(GamepadHapticsEvent {
-                                    slot,
-                                    low_freq_motor: low,
-                                    high_freq_motor: high,
-                                    left_trigger_motor: 0,
-                                    right_trigger_motor: 0,
-                                });
+                                push_bounded_haptics(
+                                    &haptics_queue,
+                                    GamepadHapticsEvent {
+                                        slot,
+                                        low_freq_motor: low,
+                                        high_freq_motor: high,
+                                        left_trigger_motor: 0,
+                                        right_trigger_motor: 0,
+                                    },
+                                );
                             }
                         }
                         _ => thread::sleep(Duration::from_millis(8)),
@@ -378,7 +396,7 @@ impl VirtualPadDevice {
 
     fn create_uhid(
         slot: u8,
-        haptics_queue: Arc<Mutex<Vec<GamepadHapticsEvent>>>,
+        haptics_queue: Arc<Mutex<VecDeque<GamepadHapticsEvent>>>,
     ) -> Result<Self, HostError> {
         let mut file = OpenOptions::new()
             .read(true)
@@ -424,13 +442,16 @@ impl VirtualPadDevice {
                                 let high = u16::from(buf[5]) * 257;
                                 let lt = u16::from(buf[6]) * 257;
                                 let rt = u16::from(buf[7]) * 257;
-                                haptics_queue.lock().unwrap().push(GamepadHapticsEvent {
-                                    slot,
-                                    low_freq_motor: low,
-                                    high_freq_motor: high,
-                                    left_trigger_motor: lt,
-                                    right_trigger_motor: rt,
-                                });
+                                push_bounded_haptics(
+                                    &haptics_queue,
+                                    GamepadHapticsEvent {
+                                        slot,
+                                        low_freq_motor: low,
+                                        high_freq_motor: high,
+                                        left_trigger_motor: lt,
+                                        right_trigger_motor: rt,
+                                    },
+                                );
                             }
                         }
                         _ => thread::sleep(Duration::from_millis(8)),
@@ -523,7 +544,7 @@ impl VirtualPadDevice {
                     report[20 + i * 2..22 + i * 2].copy_from_slice(&accel[i].to_le_bytes());
                 }
 
-                let mut ev = vec![0u8; 4380];
+                let mut ev = [0u8; 4380];
                 ev[0..4].copy_from_slice(&UHID_INPUT2.to_ne_bytes());
                 ev[4..6].copy_from_slice(&(report.len() as u16).to_ne_bytes());
                 ev[6..6 + report.len()].copy_from_slice(&report);
@@ -573,7 +594,7 @@ pub struct InputtinoGamepadInjector {
     uinput_available: bool,
     uhid_available: bool,
     slots: Mutex<[Option<VirtualPadDevice>; 4]>,
-    haptics_queue: Arc<Mutex<Vec<GamepadHapticsEvent>>>,
+    haptics_queue: Arc<Mutex<VecDeque<GamepadHapticsEvent>>>,
 }
 
 impl Default for InputtinoGamepadInjector {
@@ -602,7 +623,7 @@ impl InputtinoGamepadInjector {
             uinput_available,
             uhid_available,
             slots: Mutex::new([None, None, None, None]),
-            haptics_queue: Arc::new(Mutex::new(Vec::new())),
+            haptics_queue: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_HAPTICS_QUEUE))),
         }
     }
 
@@ -659,6 +680,6 @@ impl GamepadInjector for InputtinoGamepadInjector {
     }
 
     fn poll_haptics(&self) -> Vec<GamepadHapticsEvent> {
-        std::mem::take(&mut *self.haptics_queue.lock().unwrap())
+        self.haptics_queue.lock().unwrap().drain(..).collect()
     }
 }

@@ -1,0 +1,30 @@
+[package]
+name = "prismlink-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "prismlink-relay"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+prismlink-net.workspace = true
+prismlink-protocol.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+crossbeam-channel.workspace = true
+prismlink-client-core.workspace = true
+prismlink-host-core.workspace = true
+prismlink-media-common.workspace = true
+

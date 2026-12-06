@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from "react";
+import { usePrismUi } from "../i18n";
 import { parsePairUri } from "../pairUri";
 import type { ParsedPairUri } from "../types";
 
@@ -21,6 +22,8 @@ export const PinSixBox: React.FC<PinSixBoxProps> = ({
   error = false,
   autoFocus = true,
 }) => {
+  const { locale } = usePrismUi();
+  const zh = locale === "zh-CN";
   const inputsRef = useRef<Array<HTMLInputElement | null>>([]);
   const digits = value.replace(/\D/g, "").slice(0, 6);
 
@@ -75,7 +78,7 @@ export const PinSixBox: React.FC<PinSixBoxProps> = ({
         gridTemplateColumns: "repeat(6, minmax(0, 1fr))",
         gap: "8px",
       }}
-      aria-label="6-digit pairing PIN"
+      aria-label={zh ? "6 位配对码" : "6-digit pairing PIN"}
     >
       {Array.from({ length: 6 }, (_, i) => {
         const ch = digits[i] ?? "";
@@ -88,12 +91,12 @@ export const PinSixBox: React.FC<PinSixBoxProps> = ({
             className="pl-pin-cell font-mono"
             type="text"
             inputMode="numeric"
-            autoFocus={i === 0}
+            autoFocus={autoFocus && i === 0}
             autoComplete={i === 0 ? "one-time-code" : "off"}
             maxLength={6}
             value={ch}
             disabled={disabled}
-            aria-label={`PIN digit ${i + 1}`}
+            aria-label={zh ? `配对码第 ${i + 1} 位` : `PIN digit ${i + 1}`}
             aria-invalid={error || undefined}
             onChange={(ev) => {
               const nextVal = ev.target.value;

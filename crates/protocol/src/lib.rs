@@ -15,16 +15,16 @@ pub mod proto {
 
 pub use channel::{ChannelId, TcpMuxFrame};
 pub use crypto::{
-    ReplayWindow, SessionRole, TLS_EKM_CONTEXT, TLS_EKM_LABEL, TLS_EKM_LEN, UdpCipherSession,
-    UdpSessionSecrets,
+    REKEY_PACKET_THRESHOLD, ReplayWindow, SessionRole, TLS_EKM_CONTEXT, TLS_EKM_LABEL, TLS_EKM_LEN,
+    UdpCipherSession, UdpRxCipher, UdpSessionSecrets, UdpTxCipher,
 };
 pub use discrete_input::{
     DiscreteEventKind, DiscreteInputReceiver, DiscreteInputSender, SequencedDiscreteEvent,
 };
 pub use error::ProtocolError;
 pub use fec::{
-    MAX_DATA_SHARDS_PER_BLOCK, ReassembledVideoFrame, VideoFecShard, VideoFrameFecDecoder,
-    VideoFrameFecEncoder, compute_parity_shards,
+    MAX_DATA_SHARDS_PER_BLOCK, ReassembledVideoFrame, StatefulFecEncoder, VideoFecShard,
+    VideoFrameFecDecoder, VideoFrameFecEncoder, compute_parity_shards,
 };
 pub use identity::{IdentityKeypair, NodeId};
 pub use link::{LinkProfile, LinkProfileKind};
@@ -208,8 +208,8 @@ mod tests {
         let (_, dec_reply) = client.open_packet(&reply).unwrap();
         assert_eq!(dec_reply, b"host-video-shard");
 
-        // Packet older than 64-bit sliding window must be rejected
-        for _ in 0..70 {
+        // Packet older than 1024-bit sliding window must be rejected
+        for _ in 0..(ReplayWindow::WINDOW_SIZE + 10) {
             let (_, p) = client
                 .seal_packet(UdpPacketType::EncryptedData, 0, b"advance")
                 .unwrap();
@@ -218,6 +218,44 @@ mod tests {
         assert!(matches!(
             host.open_packet(&pkt2),
             Err(ProtocolError::PacketTooOld { .. })
+        ));
+    }
+
+    #[test]
+    fn replay_window_1024_no_slot_aliasing_across_block_16() {
+        let mut win = ReplayWindow::new();
+        // Commit seq 1..=63 (block 0)
+        for seq in 1..=63u64 {
+            win.check(seq).unwrap();
+            win.commit(seq).unwrap();
+        }
+        // Advance directly to seq 1024 (block 16): diff from seq 1..63 is 961..1023 < 1024
+        win.check(1024).unwrap();
+        win.commit(1024).unwrap();
+
+        // Every previously received packet in block 0 MUST still be rejected as ReplayDetected (R2-C1)
+        for seq in 1..=63u64 {
+            assert!(
+                matches!(win.check(seq), Err(ProtocolError::ReplayDetected { seq: s }) if s == seq),
+                "seq {seq} must remain marked received after committing 1024"
+            );
+        }
+        // Unseen packet seq 64 (diff = 960 < 1024) must still be accepted cleanly
+        win.check(64).unwrap();
+        win.commit(64).unwrap();
+        assert!(matches!(
+            win.check(64),
+            Err(ProtocolError::ReplayDetected { seq: 64 })
+        ));
+        // Future unseen packet seq 1088 (block 17) must not collide with block 1 (seq 64)
+        win.check(1088).unwrap();
+        win.commit(1088).unwrap();
+        assert!(matches!(
+            win.check(64),
+            Err(ProtocolError::PacketTooOld {
+                seq: 64,
+                highest: 1088
+            })
         ));
     }
 
@@ -528,6 +566,14 @@ mod tests {
             max_file_transfer_mb: 2048,
             supports_remote_power: true,
             supports_host_speaker_mute: true,
+            supports_multi_stream: true,
+            supports_file_browser: true,
+            supports_privacy_mode: true,
+            supports_unattended_password: true,
+            supports_chat: true,
+            supports_whiteboard: true,
+            supports_session_resume: true,
+            supports_relay_roaming: true,
         };
 
         // Older/macOS host: no AV1, no gamepad, smaller clipboard chunk
@@ -561,6 +607,14 @@ mod tests {
             max_file_transfer_mb: 1024,
             supports_remote_power: true,
             supports_host_speaker_mute: false,
+            supports_multi_stream: true,
+            supports_file_browser: true,
+            supports_privacy_mode: false,
+            supports_unattended_password: true,
+            supports_chat: true,
+            supports_whiteboard: false,
+            supports_session_resume: true,
+            supports_relay_roaming: false,
         };
 
         // Protobuf encode/decode round-trip
@@ -598,5 +652,148 @@ mod tests {
         let der = kp.to_pkcs8_der();
         assert_eq!(der.len(), 48);
         assert_eq!(&der[16..], &kp.seed_bytes());
+    }
+
+    #[test]
+    fn key_epoch_rekey_rotates_seamlessly_with_reordered_packets_and_1024_replay_window() {
+        let secrets = UdpSessionSecrets::from_ekm(&test_ekm()).unwrap();
+        let profile = LinkProfile::lan_direct();
+        // Low threshold (8 packets) to exercise multi-epoch transitions & grace-window reordering.
+        let (mut c_tx, _c_rx) =
+            UdpCipherSession::new_with_rekey_threshold(SessionRole::Client, &secrets, &profile, 8)
+                .split();
+        let (_h_tx, mut h_rx) =
+            UdpCipherSession::new_with_rekey_threshold(SessionRole::Host, &secrets, &profile, 8)
+                .split();
+
+        let mut packets = Vec::new();
+        for i in 0..25u32 {
+            let payload = format!("pkt-{i}");
+            let (seq, wire) = c_tx
+                .seal_packet(UdpPacketType::EncryptedData, 0, payload.as_bytes())
+                .unwrap();
+            packets.push((seq, wire, payload));
+        }
+        assert_eq!(c_tx.epoch_index(), 3);
+
+        // Deliver epoch 0 packets 0..7 except hold pkt 6 for cross-epoch reorder test.
+        for &(seq, ref wire, ref expected) in &packets[..6] {
+            let (h, pt) = h_rx.open_packet(wire).unwrap();
+            assert_eq!(h.packet_seq, seq);
+            assert_eq!(pt, expected.as_bytes());
+        }
+        // Hold packets[6] (epoch 0) and packets[7] (epoch 0); deliver packets[8] (epoch 1) FIRST!
+        let (h8, pt8) = h_rx.open_packet(&packets[8].1).unwrap();
+        assert_eq!(h8.flags & outer_flags::KEY_EPOCH, outer_flags::KEY_EPOCH);
+        assert_eq!(pt8, b"pkt-8");
+        assert_eq!(h_rx.epoch_index(), 1);
+
+        // Now deliver delayed epoch-0 packets[6] and [7] inside grace window — must succeed!
+        let (h6, pt6) = h_rx.open_packet(&packets[6].1).unwrap();
+        assert_eq!(h6.packet_seq, packets[6].0);
+        assert_eq!(pt6, b"pkt-6");
+        let (h7, pt7) = h_rx.open_packet(&packets[7].1).unwrap();
+        assert_eq!(h7.packet_seq, packets[7].0);
+        assert_eq!(pt7, b"pkt-7");
+
+        // Spoofed flipped KEY_EPOCH bit must fail AEAD auth and NOT rotate epoch.
+        let mut spoofed = packets[9].1.to_vec();
+        spoofed[3] ^= outer_flags::KEY_EPOCH as u8;
+        assert!(matches!(
+            h_rx.open_packet(&spoofed),
+            Err(ProtocolError::CryptoFailed)
+        ));
+        assert_eq!(h_rx.epoch_index(), 1);
+
+        // Deliver remaining packets across epoch 1 -> 2 -> 3.
+        for &(seq, ref wire, ref expected) in &packets[9..] {
+            let (h, pt) = h_rx.open_packet(wire).unwrap();
+            assert_eq!(h.packet_seq, seq);
+            assert_eq!(pt, expected.as_bytes());
+        }
+        assert_eq!(h_rx.epoch_index(), 3);
+
+        // Verify 1024-packet replay window accepts 500-packet reorder cleanly.
+        let (mut tx2, _) = UdpCipherSession::new(SessionRole::Client, &secrets, &profile).split();
+        let (_, mut rx2) = UdpCipherSession::new(SessionRole::Host, &secrets, &profile).split();
+        let mut burst = Vec::new();
+        for i in 0..600u32 {
+            let (_, wire) = tx2
+                .seal_packet(UdpPacketType::EncryptedData, 0, &i.to_be_bytes())
+                .unwrap();
+            burst.push(wire);
+        }
+        let _ = rx2.open_packet(&burst[599]).unwrap();
+        let (_, late) = rx2.open_packet(&burst[99]).unwrap(); // 500 packets behind highest
+        assert_eq!(late, 99u32.to_be_bytes());
+    }
+
+    #[test]
+    fn fec_corrupted_length_prefix_and_stateful_reuse() {
+        let profile = LinkProfile::lan_direct();
+        let mut enc = StatefulFecEncoder::new();
+        let mut dec = VideoFrameFecDecoder::new(4);
+
+        // Encode two frames reusing StatefulFecEncoder workspace and decode with loss recovery.
+        for frame_id in 1..=2u32 {
+            let payload = vec![(frame_id as u8).wrapping_mul(31); 48_000];
+            let shards = enc
+                .encode_frame_vec(
+                    frame_id,
+                    u64::from(frame_id) * 8333,
+                    0,
+                    true,
+                    false,
+                    &payload,
+                    &profile,
+                    150,
+                )
+                .unwrap();
+            let mut completed = None;
+            for (idx, shard) in shards.into_iter().enumerate() {
+                if idx == 1 {
+                    continue; // simulate loss
+                }
+                if let Some(frame) = dec.ingest_verified_shard(shard).unwrap() {
+                    completed = Some(frame);
+                }
+            }
+            let frame = completed.expect("frame should recover via RS-FEC");
+            assert_eq!(frame.payload, payload);
+            assert!(frame.fec_recovered_shards >= 1);
+        }
+
+        // Crafted u32::MAX length prefix must return clean FecError (never overflow/panic, M-5).
+        let mut bad_payload = vec![0u8; profile.video_shard_bytes];
+        bad_payload[0..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        let bad_shard = VideoFecShard {
+            header: VideoInnerHeader {
+                channel_id: ChannelId::VideoDown,
+                media_flags: video_flags::IS_IDR | video_flags::FRAME_END,
+                stream_id: 0,
+                fec_block_idx: 0,
+                frame_id: 99,
+                timestamp_us: 99_000,
+                fec_block_count: 1,
+                shard_idx: 0,
+                data_shards: 1,
+                parity_shards: 0,
+                payload_len: profile.video_shard_bytes as u16,
+                reserved: 0,
+            },
+            payload: bad_payload,
+        };
+        assert!(matches!(
+            dec.ingest_verified_shard(bad_shard),
+            Err(ProtocolError::FecError(_))
+        ));
+    }
+
+    #[test]
+    fn path_challenge_and_response_packet_types_roundtrip() {
+        for ty in [UdpPacketType::PathChallenge, UdpPacketType::PathResponse] {
+            let hdr = OuterHeader::new(ty, outer_flags::PATH_MIGRATION, 0xCAFE_BABE, 7);
+            assert_eq!(OuterHeader::decode(&hdr.encode()).unwrap(), hdr);
+        }
     }
 }

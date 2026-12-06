@@ -51,6 +51,14 @@ impl MouseCoalescer {
         self.coalesce_interval = Duration::from_micros(u64::from(profile.mouse_coalesce_us));
     }
 
+    pub fn coalesce_interval(&self) -> Duration {
+        self.coalesce_interval
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.acc_dx != 0 || self.acc_dy != 0
+    }
+
     /// Accumulate a raw relative mouse movement; emits a coalesced `HighFreqInputRecord`
     /// once the active `LinkProfile` coalescing interval has elapsed.
     pub fn push(&mut self, now: Instant, dx: i16, dy: i16) -> Option<HighFreqInputRecord> {
@@ -128,15 +136,35 @@ impl VideoReceiveEngine {
         self.unrecovered_frame_gaps
     }
 
+    pub fn take_dropped_incomplete_frames(&mut self) -> u32 {
+        self.fec_decoder
+            .take_dropped_incomplete_frames()
+            .min(u64::from(u32::MAX)) as u32
+    }
+
     pub fn ingest_verified_shard(
         &mut self,
         shard: VideoFecShard,
     ) -> Result<VideoIngestOutcome, ProtocolError> {
-        let Some(frame) = self.fec_decoder.ingest_verified_shard(shard)? else {
-            return Ok(VideoIngestOutcome {
+        let opt = self.fec_decoder.ingest_verified_shard(shard)?;
+        Ok(self.finish_ingest(opt))
+    }
+
+    pub fn ingest_verified_parts(
+        &mut self,
+        header: prismlink_protocol::VideoInnerHeader,
+        payload: &[u8],
+    ) -> Result<VideoIngestOutcome, ProtocolError> {
+        let opt = self.fec_decoder.ingest_verified_parts(header, payload)?;
+        Ok(self.finish_ingest(opt))
+    }
+
+    fn finish_ingest(&mut self, opt: Option<ReassembledVideoFrame>) -> VideoIngestOutcome {
+        let Some(frame) = opt else {
+            return VideoIngestOutcome {
                 frame: None,
                 request_idr: false,
-            });
+            };
         };
 
         self.total_fec_recovered_shards += frame.fec_recovered_shards as u64;
@@ -150,10 +178,10 @@ impl VideoReceiveEngine {
         }
         self.last_delivered_frame_id = Some(frame.frame_id);
 
-        Ok(VideoIngestOutcome {
+        VideoIngestOutcome {
             frame: Some(frame),
             request_idr,
-        })
+        }
     }
 }
 

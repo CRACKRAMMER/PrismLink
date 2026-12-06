@@ -11,6 +11,7 @@ pub enum WaylandBackendMode {
     Auto,
     Kde,
     Gnome,
+    Wlroots,
     Portal,
 }
 
@@ -60,6 +61,9 @@ pub struct HostConfig {
     pub test_pattern: bool,
     /// Issue a 6-digit pairing PIN immediately on startup and print it + QR payload to logs.
     pub issue_pin_on_start: bool,
+    /// Linux system-level SDDM greeter daemon mode (`--system-greeter`: DRM/KMS + `/dev/uinput` + `logind` handover).
+    #[serde(default)]
+    pub system_greeter: bool,
 }
 
 pub const DEFAULT_WEB_PORT: u16 = 48991;
@@ -85,7 +89,7 @@ impl Default for HostConfig {
             tcp_port: DEFAULT_TCP_PORT,
             udp_port: DEFAULT_UDP_PORT,
             require_pin_always: false,
-            data_dir: PathBuf::from(".prismlink-host"),
+            data_dir: crate::default_host_data_dir(),
             enable_mdns: true,
             enable_webrtc_gateway: false,
             web_port: DEFAULT_WEB_PORT,
@@ -99,6 +103,7 @@ impl Default for HostConfig {
             wayland_backend: WaylandBackendMode::Auto,
             test_pattern: false,
             issue_pin_on_start: false,
+            system_greeter: false,
         }
     }
 }

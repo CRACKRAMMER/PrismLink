@@ -1,0 +1,35 @@
+import { describe, expect, it } from "vitest";
+import { parsePairUri, translateErrorToGuide } from "../pairUri";
+
+describe("parsePairUri", () => {
+  it("parses compact multi-candidate pair URI with PIN and future expiry", () => {
+    const futureExp = Math.floor(Date.now() / 1000) + 300;
+    const parsed = parsePairUri(
+      `prismlink://pair?v=1&hid=pl-11223344-55667788&name=Studio%20Linux&addrs=192.168.1.10,[fd7a::1]&tcp=48989&udp=48990&pin=654321&exp=${futureExp}`,
+    );
+    expect(parsed).not.toBeNull();
+    expect(parsed?.hid).toBe("pl-11223344-55667788");
+    expect(parsed?.hostName).toBe("Studio Linux");
+    expect(parsed?.addrs).toEqual(["192.168.1.10", "fd7a::1"]);
+    expect(parsed?.pin).toBe("654321");
+    expect(parsed?.expired).toBe(false);
+  });
+
+  it("marks past expiry and rejects invalid schemes", () => {
+    const expired = parsePairUri("prismlink://pair?v=1&hid=pl-11223344&exp=1000");
+    expect(expired?.expired).toBe(true);
+    expect(parsePairUri("https://example.com")).toBeNull();
+    expect(parsePairUri("prismlink://pair?v=1&hid=short")).toBeNull();
+  });
+});
+
+describe("translateErrorToGuide", () => {
+  it("maps security, approval, password, and network errors accurately", () => {
+    expect(translateErrorToGuide("HTTP 429 too_many_attempts", "en").code).toBe("PIN_RATE_LIMITED");
+    expect(translateErrorToGuide("approval_denied: operator declined", "zh-CN").code).toBe("APPROVAL_DENIED");
+    expect(translateErrorToGuide("Invalid unattended password (401)", "en").code).toBe("PASSWORD_INVALID");
+    expect(translateErrorToGuide("401 invalid_pin", "en").code).toBe("PIN_INVALID");
+    expect(translateErrorToGuide("Relayed via DERP", "en").code).toBe("TAILSCALE_DERP");
+    expect(translateErrorToGuide("peer identity mismatch", "en").code).toBe("HOST_IDENTITY_MISMATCH");
+  });
+});

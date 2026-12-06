@@ -23,6 +23,9 @@ pub enum NetError {
     #[error("mdns discovery error: {0}")]
     Mdns(String),
 
+    #[error("invalid network configuration: {0}")]
+    InvalidConfig(String),
+
     #[error("probe failed: no reachable endpoints")]
     NoReachableEndpoint,
 

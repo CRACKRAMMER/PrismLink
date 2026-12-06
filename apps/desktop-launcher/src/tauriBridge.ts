@@ -10,9 +10,11 @@ import {
   type HudDisplayMode,
   type LocalAudioDevicesDto,
   type LocalCameraDto,
+  type PendingApprovalInfo,
   type PersistedHostSettings,
   type PinStatusSnapshot,
   type ScenePresetId,
+  type SessionPermissionsDto,
   type UnifiedHostCardDto,
 } from "@prismlink/ui";
 
@@ -22,13 +24,25 @@ export interface LocalHostServiceStatus {
   managedBy: "systemd-user" | "child-process" | "external" | "stopped";
 }
 
+export interface LauncherActiveSessionInfo {
+  sessionId: string;
+  hostName: string;
+  target: string;
+}
+
 export interface SessionIpcEvent {
+  session_id?: string;
   ev:
     | "ready"
     | "connecting"
     | "pin_required"
     | "pin_rejected"
+    | "pending_approval"
+    | "approval_denied"
     | "handshake_accepted"
+    | "session_permissions_updated"
+    | "reconnecting"
+    | "reconnected"
     | "stream_started"
     | "file_progress"
     | "file_completed"
@@ -40,8 +54,12 @@ export interface SessionIpcEvent {
   target?: string;
   host_name?: string;
   fingerprint?: string;
+  unattended_password_accepted?: boolean;
   reason?: string;
   retry_after_secs?: number | null;
+  attempt?: number;
+  max_attempts?: number;
+  retry_in_secs?: number;
   link_profile?: string;
   rtt_ms?: number;
   derp_region?: string | null;
@@ -53,9 +71,16 @@ export interface SessionIpcEvent {
   total?: number;
   saved_path?: string;
   enabled?: boolean;
+  allow_keyboard_mouse?: boolean;
+  allow_gamepad?: boolean;
+  allow_clipboard?: boolean;
+  allow_file_transfer?: boolean;
+  allow_remote_power?: boolean;
+  view_only?: boolean;
 }
 
 export interface LaunchSessionPayload {
+  sessionId?: string;
   target: string;
   candidateAddrs: string[];
   udpPort: number;
@@ -63,9 +88,12 @@ export interface LaunchSessionPayload {
   hostName: string | null;
   preset: ScenePresetId;
   pin: string | null;
+  unattendedPassword?: string | null;
+  appId?: string | null;
   theme: "dark" | "light";
   locale: "zh-CN" | "en";
   hudMode: HudDisplayMode;
+  keepLauncherOpen?: boolean;
   settings?: ClientSettings;
 }
 
@@ -89,6 +117,21 @@ export async function listenSessionEvents(
   const { listen } = await import("@tauri-apps/api/event");
   const unlisten = await listen<SessionIpcEvent>("prismlink://session-event", (event) => {
     handler(event.payload);
+  });
+  return unlisten;
+}
+
+export async function listenTrayActions(
+  handler: (action: "toggle_host" | "pin_qr") => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<string>("prismlink-tray-action", (event) => {
+    if (event.payload === "toggle_host" || event.payload === "pin_qr") {
+      handler(event.payload);
+    }
   });
   return unlisten;
 }
@@ -136,19 +179,26 @@ const PREVIEW_HOSTS: UnifiedHostCardDto[] = [
   },
 ];
 
-export async function listDiscoveredHosts(): Promise<UnifiedHostCardDto[]> {
+export async function listDiscoveredHosts(
+  enableLanMdns = true,
+  includeSelf = false,
+): Promise<UnifiedHostCardDto[]> {
   if (!isTauriRuntime()) {
     return PREVIEW_HOSTS;
   }
-  return tauriInvoke<UnifiedHostCardDto[]>("list_hosts");
+  return tauriInvoke<UnifiedHostCardDto[]>("list_hosts", { enableLanMdns, includeSelf });
 }
 
 export interface UpdateKnownHostPayload {
   hostId: string;
   displayName?: string;
-  address: string;
-  tcpPort: number;
-  udpPort: number;
+  customAlias?: string;
+  tags?: string[];
+  favorite?: boolean;
+  notes?: string;
+  address?: string;
+  tcpPort?: number;
+  udpPort?: number;
   wolMac?: string | null;
 }
 
@@ -161,14 +211,28 @@ export async function updateKnownHost(
         ? {
             ...h,
             displayName: params.displayName?.trim() || h.displayName,
-            primaryTcpAddr: `${params.address}:${params.tcpPort}`,
-            udpPort: params.udpPort,
-            wolMac: params.wolMac || undefined,
+            customAlias: params.customAlias !== undefined ? params.customAlias : h.customAlias,
+            tags: params.tags !== undefined ? params.tags : h.tags,
+            favorite: params.favorite !== undefined ? params.favorite : h.favorite,
+            notes: params.notes !== undefined ? params.notes : h.notes,
+            primaryTcpAddr:
+              params.address && params.tcpPort
+                ? `${params.address.includes(":") && !params.address.startsWith("[") ? `[${params.address}]` : params.address}:${params.tcpPort}`
+                : h.primaryTcpAddr,
+            udpPort: params.udpPort || h.udpPort,
+            wolMac: params.wolMac !== undefined ? params.wolMac || undefined : h.wolMac,
           }
         : h,
     );
   }
-  return tauriInvoke<UnifiedHostCardDto[]>("update_known_host", { params });
+  return tauriInvoke<UnifiedHostCardDto[]>("update_known_host", {
+    params: {
+      ...params,
+      address: params.address ?? "",
+      tcpPort: params.tcpPort ?? 0,
+      udpPort: params.udpPort ?? 0,
+    },
+  });
 }
 
 export async function removeKnownHost(hostId: string): Promise<UnifiedHostCardDto[]> {
@@ -183,36 +247,46 @@ export async function wakeHostByMac(mac: string): Promise<void> {
   await tauriInvoke("wake_host", { mac });
 }
 
-export async function launchNativeSession(params: LaunchSessionPayload): Promise<void> {
+export async function launchNativeSession(params: LaunchSessionPayload): Promise<string> {
   if (!isTauriRuntime()) {
     throw new Error("Preview mode: launch inside PrismLink Desktop Launcher to stream natively.");
   }
-  await tauriInvoke("start_session", { params });
+  return tauriInvoke<string>("start_session", { params });
 }
 
-export async function submitSessionPin(pin: string): Promise<void> {
+export async function submitSessionPin(pin: string, sessionId?: string): Promise<void> {
   if (!isTauriRuntime()) return;
-  await tauriInvoke("submit_session_pin", { pin });
+  await tauriInvoke("submit_session_pin", { pin, sessionId: sessionId ?? null });
 }
 
-export async function sendSessionFile(path: string): Promise<void> {
+export async function submitSessionPassword(password: string, sessionId?: string): Promise<void> {
   if (!isTauriRuntime()) return;
-  await tauriInvoke("send_session_file", { path });
+  await tauriInvoke("submit_session_password", { password, sessionId: sessionId ?? null });
 }
 
-export async function cancelSessionFile(transferId: number): Promise<void> {
-  if (!isTauriRuntime()) return;
-  await tauriInvoke("cancel_session_file", { transferId });
+export async function listActiveSessions(): Promise<LauncherActiveSessionInfo[]> {
+  if (!isTauriRuntime()) return [];
+  return tauriInvoke<LauncherActiveSessionInfo[]>("list_active_sessions");
 }
 
-export async function toggleSessionCamera(enabled: boolean): Promise<void> {
+export async function sendSessionFile(path: string, sessionId?: string): Promise<void> {
   if (!isTauriRuntime()) return;
-  await tauriInvoke("toggle_session_camera", { enabled });
+  await tauriInvoke("send_session_file", { path, sessionId: sessionId ?? null });
 }
 
-export async function cancelNativeSession(): Promise<void> {
+export async function cancelSessionFile(transferId: number, sessionId?: string): Promise<void> {
   if (!isTauriRuntime()) return;
-  await tauriInvoke("cancel_session");
+  await tauriInvoke("cancel_session_file", { transferId, sessionId: sessionId ?? null });
+}
+
+export async function toggleSessionCamera(enabled: boolean, sessionId?: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke("toggle_session_camera", { enabled, sessionId: sessionId ?? null });
+}
+
+export async function cancelNativeSession(sessionId?: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke("cancel_session", { sessionId: sessionId ?? null });
 }
 
 export async function getClientSettings(): Promise<ClientSettings> {
@@ -287,15 +361,23 @@ export async function listLocalCameras(): Promise<LocalCameraDto[]> {
   return tauriInvoke<LocalCameraDto[]>("list_local_cameras");
 }
 
+let previewLocalHostRunning =
+  typeof window !== "undefined" &&
+  (window.location.hash.includes("host=on") || window.location.hash.startsWith("#admin="));
+let previewHostAutostart = false;
+
 export async function getLocalHostStatus(): Promise<LocalHostServiceStatus> {
   if (!isTauriRuntime()) {
-    return { running: true, adminPort: 48992, managedBy: "systemd-user" };
+    return previewLocalHostRunning
+      ? { running: true, adminPort: 48992, managedBy: "systemd-user" }
+      : { running: false, adminPort: null, managedBy: "stopped" };
   }
   return tauriInvoke<LocalHostServiceStatus>("local_host_status");
 }
 
 export async function startLocalHostService(): Promise<LocalHostServiceStatus> {
   if (!isTauriRuntime()) {
+    previewLocalHostRunning = true;
     return { running: true, adminPort: 48992, managedBy: "systemd-user" };
   }
   return tauriInvoke<LocalHostServiceStatus>("start_local_host");
@@ -303,9 +385,25 @@ export async function startLocalHostService(): Promise<LocalHostServiceStatus> {
 
 export async function stopLocalHostService(): Promise<LocalHostServiceStatus> {
   if (!isTauriRuntime()) {
+    previewLocalHostRunning = false;
     return { running: false, adminPort: null, managedBy: "stopped" };
   }
   return tauriInvoke<LocalHostServiceStatus>("stop_local_host");
+}
+
+export async function getHostAutostart(): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    return previewHostAutostart;
+  }
+  return tauriInvoke<boolean>("get_host_autostart");
+}
+
+export async function setHostAutostart(enabled: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    previewHostAutostart = enabled;
+    return enabled;
+  }
+  return tauriInvoke<boolean>("set_host_autostart", { enabled });
 }
 
 export function createLocalHostAdminAdapter(): HostAdminAdapter {
@@ -409,6 +507,8 @@ export function createLocalHostAdminAdapter(): HostAdminAdapter {
       tailscale_state: "Running",
       tailscale_derp_region: null,
       require_pin_always: settings.require_pin_always,
+      unattended_password_configured: Boolean(settings.unattended_password_configured),
+      pending_approvals: [],
       virtual_display_supported: true,
       active_virtual_display_id: null,
       virtual_camera_supported: true,
@@ -442,6 +542,24 @@ export function createLocalHostAdminAdapter(): HostAdminAdapter {
       supports_sw_444: true,
       settings: { ...settings },
     });
+    let mockDevices: AuthorizedClient[] = [
+      {
+        client_id: "pl-3e88a102-9b44-41c0-88d2-90ff12a7e511",
+        client_name: "Studio-MacBookPro",
+        ed25519_pubkey_hex: "0123456789abcdef",
+        trust_source: "TailscaleWhoIs",
+        allow_auto_unlock: true,
+        skip_approval: true,
+      },
+      {
+        client_id: "pl-aa91d204-21f4-4c09-a201-77bc3180f219",
+        client_name: "Pixel-9-Pro",
+        ed25519_pubkey_hex: "fedcba9876543210",
+        trust_source: "PairingPin",
+        allow_auto_unlock: false,
+        skip_approval: true,
+      },
+    ];
     return {
       getOverview: async () => mockOverview(),
       getPinStatus: async (): Promise<PinStatusSnapshot> => ({
@@ -475,21 +593,30 @@ export function createLocalHostAdminAdapter(): HostAdminAdapter {
             : null,
         };
       },
-      listDevices: async (): Promise<AuthorizedClient[]> => [
-        {
-          client_id: "pl-3e88a102-9b44-41c0-88d2-90ff12a7e511",
-          client_name: "Studio-MacBookPro",
-          ed25519_pubkey_hex: "0123456789abcdef",
-          trust_source: "TailscaleWhoIs",
-        },
-        {
-          client_id: "pl-aa91d204-21f4-4c09-a201-77bc3180f219",
-          client_name: "Pixel-9-Pro",
-          ed25519_pubkey_hex: "fedcba9876543210",
-          trust_source: "PairingPin",
-        },
-      ],
-      revokeDevice: async () => true,
+      listDevices: async (): Promise<AuthorizedClient[]> => mockDevices.map((d) => ({ ...d })),
+      updateDevicePolicy: async (clientId, patch): Promise<AuthorizedClient> => {
+        let updated: AuthorizedClient | null = null;
+        mockDevices = mockDevices.map((d) => {
+          if (d.client_id !== clientId) return d;
+          updated = {
+            ...d,
+            ...(patch.allow_auto_unlock !== undefined
+              ? { allow_auto_unlock: patch.allow_auto_unlock }
+              : {}),
+            ...(patch.skip_approval !== undefined ? { skip_approval: patch.skip_approval } : {}),
+            ...(patch.client_name !== undefined && patch.client_name.trim()
+              ? { client_name: patch.client_name.trim() }
+              : {}),
+          };
+          return updated;
+        });
+        if (!updated) throw new Error("Device not found");
+        return updated;
+      },
+      revokeDevice: async (id) => {
+        mockDevices = mockDevices.filter((d) => d.client_id !== id);
+        return true;
+      },
       disconnectSession: async () => true,
       getHealth: async (): Promise<AdminHealthItem[]> => [
         {
@@ -536,6 +663,21 @@ export function createLocalHostAdminAdapter(): HostAdminAdapter {
         session_id: sid ?? "90418273",
         sha256: "e3b0c44298fc1c149afbf4c8996fb924",
       }),
+      setUnattendedPassword: async (password) => {
+        const configured = Boolean(password && password.length > 0);
+        settings = { ...settings, unattended_password_configured: configured };
+        return { unattended_password_configured: configured };
+      },
+      listApprovals: async () => [],
+      decideApproval: async () => ({ decided: true }),
+      updateSessionPermissions: async (_sid, perms) => ({
+        allow_keyboard_mouse: perms.allow_keyboard_mouse ?? true,
+        allow_gamepad: perms.allow_gamepad ?? true,
+        allow_clipboard: perms.allow_clipboard ?? true,
+        allow_file_transfer: perms.allow_file_transfer ?? true,
+        allow_remote_power: perms.allow_remote_power ?? false,
+        view_only: perms.view_only ?? false,
+      }),
     };
   }
 
@@ -551,6 +693,8 @@ export function createLocalHostAdminAdapter(): HostAdminAdapter {
     getPinStatus: () => proxy<PinStatusSnapshot>("GET", "/admin/api/pin"),
     issuePin: () => proxy<PinStatusSnapshot>("POST", "/admin/api/pin", {}),
     listDevices: () => proxy<AuthorizedClient[]>("GET", "/admin/api/devices"),
+    updateDevicePolicy: (id, patch) =>
+      proxy<AuthorizedClient>("PATCH", `/admin/api/devices/${encodeURIComponent(id)}`, patch),
     revokeDevice: async (id) => {
       const r = await proxy<{ removed: boolean }>(
         "DELETE",
@@ -580,6 +724,36 @@ export function createLocalHostAdminAdapter(): HostAdminAdapter {
         "POST",
         "/admin/api/files/send",
         { path, session_id: sessionId ?? null },
+      ),
+    setUnattendedPassword: (password) =>
+      proxy<{ unattended_password_configured: boolean }>("POST", "/admin/api/password", {
+        password: password ?? "",
+      }),
+    listApprovals: () => proxy<PendingApprovalInfo[]>("GET", "/admin/api/approvals"),
+    decideApproval: (approvalId, decision) =>
+      proxy<{ decided: boolean }>(
+        "POST",
+        `/admin/api/approvals/${encodeURIComponent(approvalId)}/decide`,
+        decision,
+      ),
+    updateSessionPermissions: async (sessionId, permissions) => {
+      const res = await proxy<{ updated: boolean; permissions: SessionPermissionsDto }>(
+        "PATCH",
+        `/admin/api/sessions/${encodeURIComponent(sessionId)}/permissions`,
+        permissions,
+      );
+      return res.permissions;
+    },
+    listSessionChat: (sessionId) =>
+      proxy<import("@prismlink/ui").ChatLogEntry[]>(
+        "GET",
+        `/admin/api/sessions/${encodeURIComponent(sessionId)}/chat`,
+      ),
+    sendSessionChat: (sessionId, text) =>
+      proxy<import("@prismlink/ui").ChatLogEntry>(
+        "POST",
+        `/admin/api/sessions/${encodeURIComponent(sessionId)}/chat`,
+        { text },
       ),
   };
 }

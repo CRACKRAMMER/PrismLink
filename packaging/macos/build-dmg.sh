@@ -2,33 +2,81 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-APP_DIR="$ROOT_DIR/target/macos/PrismLink.app"
-HAL_DIR="$ROOT_DIR/target/macos/PrismLinkAudio.driver"
+VERSION="${PRISMLINK_VERSION:-0.1.0}"
+VERSION="${VERSION#v}"
+RAW_ARCH="${PRISMLINK_ARCH:-$(uname -m)}"
+case "$RAW_ARCH" in
+  arm64|aarch64)
+    ARCH="arm64"
+    ;;
+  x86_64|amd64|x64)
+    ARCH="x64"
+    ;;
+  *)
+    ARCH="$RAW_ARCH"
+    ;;
+esac
+OUT_DIR="${PRISMLINK_OUT_DIR:-$ROOT_DIR/releases}"
+STAGE_BUILD="$ROOT_DIR/target/macos"
+APP_DIR="$STAGE_BUILD/PrismLink.app"
+HAL_DIR="$STAGE_BUILD/PrismLinkVirtualMic.driver"
+if [ -n "${PRISMLINK_DMG_OUT:-}" ]; then
+  OUT_DMG="$PRISMLINK_DMG_OUT"
+elif [ "${PRISMLINK_CANONICAL_NAMES:-0}" = "1" ]; then
+  OUT_DMG="$OUT_DIR/prismlink-macos-${ARCH}.dmg"
+else
+  OUT_DMG="$OUT_DIR/prismlink-v${VERSION}-macos-${ARCH}.dmg"
+fi
 
-echo "[1/4] Building Lite Web frontend & macOS release binaries..."
-(cd "$ROOT_DIR/apps/web" && npm ci --no-audit --no-fund && npm run build)
-(cd "$ROOT_DIR" && cargo build --release --bin prismlink-host --bin prismlink-client)
+if [ "${PRISMLINK_SKIP_BUILD:-0}" != "1" ]; then
+  echo "[1/4] Building Web + Desktop UI assets & unified macOS binary..."
+  (cd "$ROOT_DIR" && pnpm install --frozen-lockfile && pnpm --filter @prismlink/web build && pnpm --filter @prismlink/desktop-launcher build)
+  (cd "$ROOT_DIR" && cargo build --release --locked --bin prismlink-relay)
+  (cd "$ROOT_DIR" && cargo build --release --locked --manifest-path apps/desktop-launcher/src-tauri/Cargo.toml --bin prismlink)
+else
+  echo "[1/4] Reusing prebuilt macOS release binaries (PRISMLINK_SKIP_BUILD=1)..."
+fi
+
+UNIFIED_BIN="$ROOT_DIR/apps/desktop-launcher/src-tauri/target/release/prismlink"
+if [ ! -f "$UNIFIED_BIN" ] && [ -f "$ROOT_DIR/target/release/prismlink" ]; then
+  UNIFIED_BIN="$ROOT_DIR/target/release/prismlink"
+fi
 
 echo "[2/4] Assembling PrismLink.app bundle..."
 rm -rf "$APP_DIR" "$HAL_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$ROOT_DIR/packaging/macos/Info.plist" "$APP_DIR/Contents/Info.plist"
-cp "$ROOT_DIR/target/release/prismlink-client" "$APP_DIR/Contents/MacOS/prismlink-client"
-cp "$ROOT_DIR/target/release/prismlink-host" "$APP_DIR/Contents/MacOS/prismlink-host"
+cp "$UNIFIED_BIN" "$APP_DIR/Contents/MacOS/prismlink"
+cp "$ROOT_DIR/target/release/prismlink-relay" "$APP_DIR/Contents/MacOS/prismlink-relay"
+if command -v /usr/libexec/PlistBuddy >/dev/null 2>&1; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$APP_DIR/Contents/Info.plist" || true
+  /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable prismlink" "$APP_DIR/Contents/Info.plist" || true
+fi
 
 echo "[3/4] Building CoreAudio user-space AudioServerPlugIn virtual mic driver..."
 mkdir -p "$HAL_DIR/Contents/MacOS"
 cp "$ROOT_DIR/packaging/macos/PrismLinkAudioPlugin/Info.plist" "$HAL_DIR/Contents/Info.plist"
-clang -bundle -O3 -framework CoreAudio -framework CoreFoundation \
+clang -bundle -O3 -Wall -Wextra -Werror -framework CoreAudio -framework CoreFoundation \
   "$ROOT_DIR/packaging/macos/PrismLinkAudioPlugin/PrismLinkAudioPlugin.c" \
-  -o "$HAL_DIR/Contents/MacOS/PrismLinkAudioPlugin"
+  -o "$HAL_DIR/Contents/MacOS/PrismLinkVirtualMic"
 
-echo "[4/4] Creating PrismLink-0.1.0-macOS.dmg..."
-STAGE="$ROOT_DIR/target/macos/dmg-stage"
+if [ -n "${APPLE_SIGNING_IDENTITY:-}" ] && [ "${APPLE_SIGNING_IDENTITY}" != "-" ]; then
+  echo "Signing macOS bundles with Developer ID: ${APPLE_SIGNING_IDENTITY}..."
+  codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$HAL_DIR"
+  codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_DIR"
+else
+  echo "APPLE_SIGNING_IDENTITY not set (or '-'); falling back to ad-hoc codesign..."
+  codesign --force --deep --sign - "$HAL_DIR"
+  codesign --force --deep --sign - "$APP_DIR"
+fi
+
+echo "[4/4] Creating ${OUT_DMG}..."
+STAGE="$STAGE_BUILD/dmg-stage"
 rm -rf "$STAGE"
-mkdir -p "$STAGE"
+mkdir -p "$STAGE" "$(dirname "$OUT_DMG")"
 cp -R "$APP_DIR" "$STAGE/"
 cp -R "$HAL_DIR" "$STAGE/"
-hdiutil create -volname "PrismLink 0.1.0" -srcfolder "$STAGE" -ov -format UDZO \
-  "$ROOT_DIR/target/macos/PrismLink-0.1.0-macOS.dmg"
-echo "Created target/macos/PrismLink-0.1.0-macOS.dmg"
+cp "$ROOT_DIR/packaging/macos/install-hal-plugin.sh" "$STAGE/"
+chmod 0755 "$STAGE/install-hal-plugin.sh"
+hdiutil create -volname "PrismLink ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO "$OUT_DMG"
+echo "Created $OUT_DMG"

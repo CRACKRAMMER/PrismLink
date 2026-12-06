@@ -1,9 +1,13 @@
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use prismlink_protocol::{
     IdentityKeypair, NodeId, TLS_EKM_CONTEXT, TLS_EKM_LABEL, TLS_EKM_LEN, UdpSessionSecrets,
 };
-use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ED25519};
+use rcgen::{
+    CertificateParams, DistinguishedName, DnType, Ia5String, KeyPair, PKCS_ECDSA_P256_SHA256,
+    PKCS_ED25519, SanType,
+};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::ring::default_provider;
 use rustls::crypto::{CryptoProvider, verify_tls13_signature};
@@ -15,6 +19,7 @@ use rustls::{
 };
 use x509_parser::oid_registry::OID_SIG_ED25519;
 use x509_parser::prelude::FromDer;
+use zeroize::Zeroizing;
 
 use crate::NetError;
 
@@ -33,7 +38,7 @@ pub fn generate_ed25519_tls_identity(
     identity: &IdentityKeypair,
 ) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), NetError> {
     let pkcs8_der = identity.to_pkcs8_der();
-    let pkcs8_key_der = PrivatePkcs8KeyDer::from(pkcs8_der.clone());
+    let pkcs8_key_der = PrivatePkcs8KeyDer::from(pkcs8_der.as_slice().to_vec());
     let key_pair = KeyPair::from_pkcs8_der_and_sign_algo(&pkcs8_key_der, &PKCS_ED25519)
         .map_err(|e| NetError::Tls(format!("rcgen Ed25519 keypair import failed: {e}")))?;
 
@@ -53,8 +58,81 @@ pub fn generate_ed25519_tls_identity(
 
     Ok((
         cert.der().clone().into_owned(),
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der)),
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_der.as_slice().to_vec())),
     ))
+}
+
+fn encode_pem_block(label: &str, der: &[u8]) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+    for chunk in der.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        b64.push(B64[((n >> 18) & 0x3F) as usize] as char);
+        b64.push(B64[((n >> 12) & 0x3F) as usize] as char);
+        b64.push(if chunk.len() > 1 {
+            B64[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        b64.push(if chunk.len() > 2 {
+            B64[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    let mut pem = String::with_capacity(b64.len() + 96);
+    pem.push_str("-----BEGIN ");
+    pem.push_str(label);
+    pem.push_str("-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line).unwrap_or(""));
+        pem.push('\n');
+    }
+    pem.push_str("-----END ");
+    pem.push_str(label);
+    pem.push_str("-----\n");
+    pem
+}
+
+/// Generate a self-signed ECDSA P-256 certificate + PKCS#8 key PEM pair for the built-in WebRTC
+/// HTTPS portal (`str0m` Web portal), binding DNS names and LAN/Tailscale IP SANs (`M-1`).
+pub fn generate_self_signed_web_tls_pem(
+    san_names: &[String],
+    san_ips: &[IpAddr],
+) -> Result<(String, String), NetError> {
+    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| NetError::Tls(format!("rcgen ECDSA P-256 keygen failed: {e}")))?;
+    let mut params = CertificateParams::new(Vec::<String>::new())
+        .map_err(|e| NetError::Tls(format!("rcgen certificate params failed: {e}")))?;
+    for name in san_names {
+        let trimmed = name.trim();
+        if !trimmed.is_empty()
+            && let Ok(ia5) = Ia5String::try_from(trimmed.to_owned())
+        {
+            let san = SanType::DnsName(ia5);
+            if !params.subject_alt_names.contains(&san) {
+                params.subject_alt_names.push(san);
+            }
+        }
+    }
+    for &ip in san_ips {
+        let san = SanType::IpAddress(ip);
+        if !params.subject_alt_names.contains(&san) {
+            params.subject_alt_names.push(san);
+        }
+    }
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, "PrismLink Web Portal");
+    params.distinguished_name = dn;
+    let cert = params
+        .self_signed(&key_pair)
+        .map_err(|e| NetError::Tls(format!("rcgen Web TLS self-sign failed: {e}")))?;
+    let cert_pem = encode_pem_block("CERTIFICATE", cert.der().as_ref());
+    let key_pem = encode_pem_block("PRIVATE KEY", &key_pair.serialize_der());
+    Ok((cert_pem, key_pem))
 }
 
 /// Extract the raw 32-byte Ed25519 public key and `NodeId` from a peer's X.509 DER certificate.
@@ -88,10 +166,10 @@ pub fn extract_peer_ed25519_identity(
 pub fn export_udp_session_secrets<T>(
     conn: &ConnectionCommon<T>,
 ) -> Result<UdpSessionSecrets, NetError> {
-    let mut ekm = [0u8; TLS_EKM_LEN];
-    conn.export_keying_material(&mut ekm, TLS_EKM_LABEL, Some(TLS_EKM_CONTEXT))
+    let mut ekm = Zeroizing::new([0u8; TLS_EKM_LEN]);
+    conn.export_keying_material(ekm.as_mut_slice(), TLS_EKM_LABEL, Some(TLS_EKM_CONTEXT))
         .map_err(|e| NetError::Tls(format!("RFC 5705 export_keying_material failed: {e}")))?;
-    let secrets = UdpSessionSecrets::from_ekm(&ekm)?;
+    let secrets = UdpSessionSecrets::from_ekm(ekm.as_slice())?;
     Ok(secrets)
 }
 

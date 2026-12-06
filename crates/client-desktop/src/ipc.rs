@@ -1,5 +1,7 @@
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::sync::mpsc;
+
+const MAX_IPC_LINE_BYTES: usize = 1024 * 1024;
 
 use prismlink_client_core::ClientSettings;
 use serde::{Deserialize, Serialize};
@@ -7,6 +9,7 @@ use serde::{Deserialize, Serialize};
 /// Commands sent from `apps/desktop-launcher` (Tauri v2) to `prismlink-client --session-ipc` via stdin JSON-Lines.
 /// Sensitive fields such as `pin` travel ONLY over stdin (never in CLI arguments / `/proc/<pid>/cmdline`).
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[allow(clippy::large_enum_variant)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcCommand {
     Connect {
@@ -25,6 +28,8 @@ pub enum IpcCommand {
         preset: String,
         #[serde(default)]
         pin: Option<String>,
+        #[serde(default)]
+        unattended_password: Option<String>,
         /// `"dark"` | `"light"`
         #[serde(default = "default_theme")]
         theme: String,
@@ -37,9 +42,15 @@ pub enum IpcCommand {
         /// Full resolved client settings (global + per-host override) passed from Launcher.
         #[serde(default)]
         settings: Option<Box<ClientSettings>>,
+        /// Optional Host catalog app ID to launch on connect (defaults to `"desktop"`).
+        #[serde(default)]
+        app_id: Option<String>,
     },
     SubmitPin {
         pin: String,
+    },
+    SubmitUnattendedPassword {
+        password: String,
     },
     SendFile {
         path: String,
@@ -89,10 +100,37 @@ pub enum IpcEvent {
     PinRequired {
         host_name: String,
         fingerprint: String,
+        #[serde(default)]
+        unattended_password_accepted: bool,
+    },
+    PendingApproval {
+        host_name: String,
+        detail: String,
+        timeout_secs: u32,
+    },
+    ApprovalDenied {
+        reason: String,
     },
     PinRejected {
         reason: String,
         retry_after_secs: Option<u32>,
+    },
+    SessionPermissionsUpdated {
+        allow_keyboard_mouse: bool,
+        allow_gamepad: bool,
+        allow_clipboard: bool,
+        allow_file_transfer: bool,
+        allow_remote_power: bool,
+        view_only: bool,
+    },
+    Reconnecting {
+        host_name: String,
+        attempt: u32,
+        max_attempts: u32,
+        retry_in_secs: u32,
+    },
+    Reconnected {
+        host_name: String,
     },
     /// Emitted IMMEDIATELY after TLS 1.3 + NegotiatedSession succeeds (before SDL3 window map)
     /// so Wayland compositors never deadlock waiting for a hidden window's swapchain configure.
@@ -163,12 +201,34 @@ impl IpcBridge {
                 let mut line = String::new();
                 loop {
                     line.clear();
-                    match reader.read_line(&mut line) {
+                    // Strictly bound IPC stdin line reads to 1 MiB to prevent unbounded OOM (R2-L5).
+                    let read_res = reader
+                        .by_ref()
+                        .take((MAX_IPC_LINE_BYTES + 1) as u64)
+                        .read_line(&mut line);
+                    match read_res {
                         Ok(0) => {
                             let _ = tx.send(IpcCommand::StdinEof);
                             break;
                         }
-                        Ok(_) => {
+                        Ok(n) => {
+                            if n > MAX_IPC_LINE_BYTES && !line.ends_with('\n') {
+                                // Drain the rest of the oversized line without buffering it in memory.
+                                loop {
+                                    let avail = match reader.fill_buf() {
+                                        Ok([]) => break,
+                                        Ok(b) => b,
+                                        Err(_) => break,
+                                    };
+                                    if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                                        reader.consume(pos + 1);
+                                        break;
+                                    }
+                                    let len = avail.len();
+                                    reader.consume(len);
+                                }
+                                continue;
+                            }
                             let trimmed = line.trim();
                             if trimmed.is_empty() {
                                 continue;

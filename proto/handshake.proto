@@ -38,6 +38,14 @@ message Capabilities {
   uint32 max_file_transfer_mb = 18;
   bool supports_remote_power = 19;
   bool supports_host_speaker_mute = 20;
+  bool supports_multi_stream = 21;
+  bool supports_file_browser = 22;
+  bool supports_privacy_mode = 23;
+  bool supports_unattended_password = 24;
+  bool supports_chat = 25;
+  bool supports_whiteboard = 26;
+  bool supports_session_resume = 27;
+  bool supports_relay_roaming = 28;
 }
 
 message ClientAuthClaim {
@@ -45,6 +53,7 @@ message ClientAuthClaim {
     bool already_paired = 1;
     string pairing_pin = 2;
     bool tailscale_whois = 3;
+    string unattended_password = 4;
   }
 }
 
@@ -59,6 +68,9 @@ message ClientHello {
   LinkProfileKind detected_link_profile = 8;
   uint32 probed_mtu_payload = 9;
   string tailscale_derp_region = 10;
+  // Optional mid-session TCP control channel resumption credentials (Phase 10B seamless roaming).
+  uint64 resume_session_id = 11;
+  bytes resume_token = 12;
 }
 
 enum AuthStatus {
@@ -67,12 +79,19 @@ enum AuthStatus {
   AUTH_STATUS_PIN_REQUIRED = 2;
   AUTH_STATUS_PIN_INVALID = 3;
   AUTH_STATUS_REJECTED = 4;
+  AUTH_STATUS_PENDING_APPROVAL = 5;
+  AUTH_STATUS_APPROVAL_DENIED = 6;
 }
 
 message HealthCheckItem {
   string component = 1;
   bool ok = 2;
   string detail = 3;
+}
+
+message HostAppDescriptor {
+  string id = 1;
+  string name = 2;
 }
 
 message NegotiatedSession {
@@ -84,6 +103,8 @@ message NegotiatedSession {
   repeated DisplayInfo displays = 6;
   bool virtual_mic_ready = 7;
   repeated HealthCheckItem health_checks = 8;
+  repeated HostAppDescriptor apps = 9;
+  uint64 session_id = 10;
 }
 
 message HostHello {
@@ -95,4 +116,8 @@ message HostHello {
   AuthStatus auth_status = 6;
   string auth_message = 7;
   NegotiatedSession session = 8;
+  // Pre-auth hint so clients know whether an unattended password may be submitted alongside PIN.
+  bool unattended_password_accepted = 9;
+  // 32-byte opaque session resumption token issued on Accepted for seamless roaming TCP recovery.
+  bytes resume_token = 10;
 }

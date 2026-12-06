@@ -6,8 +6,9 @@ add_library(prismlink_aaudio SHARED oboe_aaudio_bridge.cpp)
 target_compile_features(prismlink_aaudio PRIVATE cxx_std_20)
 target_compile_options(prismlink_aaudio PRIVATE -Wall -Wextra -Werror -O3 -fno-exceptions -fno-rtti)
 
-# Android 15/16 16 KB ELF LOAD segment alignment
+# Android 15/16 16 KB ELF LOAD segment alignment + static C++ STL
 target_link_options(prismlink_aaudio PRIVATE
+    -static-libstdc++
     -Wl,-z,max-page-size=16384
     -Wl,-z,common-page-size=16384
 )

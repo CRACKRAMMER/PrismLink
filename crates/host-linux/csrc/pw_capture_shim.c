@@ -11,6 +11,8 @@
 #include <spa/param/video/format-utils.h>
 #include <spa/pod/builder.h>
 
+extern void pl_ensure_pw_init(void);
+
 typedef struct PlDmaBufDesc {
     uint32_t width;
     uint32_t height;
@@ -24,6 +26,7 @@ typedef struct PlDmaBufDesc {
     uint32_t data_type; /* 0 = DmaBuf, 1 = MemFd, 2 = MemPtr */
     uint32_t _pad;
     const uint8_t *cpu_ptr;
+    const uint8_t *cpu_ptrs[4];
 } PlDmaBufDesc;
 
 typedef struct PlPwCapture {
@@ -155,6 +158,10 @@ static void on_process(void *userdata) {
     memset(&desc, 0, sizeof(desc));
     desc.width = cap->video_info.size.width;
     desc.height = cap->video_info.size.height;
+    if (desc.width == 0 || desc.height == 0 || desc.width > 16384U || desc.height > 16384U) {
+        pw_stream_queue_buffer(cap->stream, newest);
+        return;
+    }
     desc.drm_fourcc = cap->drm_fourcc;
     desc.modifier = cap->video_info.modifier;
     uint32_t planes = sb->n_datas > 4 ? 4 : sb->n_datas;
@@ -168,8 +175,14 @@ static void on_process(void *userdata) {
         desc.strides[i] =
             (sb->datas[i].chunk && sb->datas[i].chunk->stride > 0)
                 ? (uint32_t)sb->datas[i].chunk->stride
-                : desc.width * 4;
-        desc.sizes[i] = sb->datas[i].maxsize > 0 ? sb->datas[i].maxsize : desc.strides[i] * desc.height;
+                : (uint32_t)((uint64_t)desc.width * 4ULL);
+        desc.cpu_ptrs[i] = cap->allow_shm_fallback ? (const uint8_t *)sb->datas[i].data : NULL;
+        uint64_t fallback_sz = (uint64_t)desc.strides[i] * (uint64_t)desc.height;
+        if (fallback_sz > (uint64_t)UINT32_MAX) {
+            pw_stream_queue_buffer(cap->stream, newest);
+            return;
+        }
+        desc.sizes[i] = sb->datas[i].maxsize > 0 ? sb->datas[i].maxsize : (uint32_t)fallback_sz;
     }
 
     cap->active_buf = newest;
@@ -215,7 +228,7 @@ PlPwCapture *pl_pw_cap_create(
     char *err_buf,
     size_t err_cap
 ) {
-    pw_init(NULL, NULL);
+    pl_ensure_pw_init();
 
     PlPwCapture *cap = (PlPwCapture *)calloc(1, sizeof(PlPwCapture));
     if (!cap) {

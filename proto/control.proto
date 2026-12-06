@@ -17,6 +17,8 @@ message StartStreamRequest {
   bool quit_app_on_disconnect = 10;
   // 0 = Bidirectional, 1 = Client -> Host only, 2 = Host -> Client only
   uint32 clipboard_direction = 11;
+  // Client opt-in request to auto-unlock the Host lock screen (requires Host opt-in + paired trust)
+  bool request_auto_unlock = 12;
 }
 
 message StopStreamRequest {
@@ -60,6 +62,7 @@ message TelemetrySnapshot {
   uint32 convert_us = 11;
   bool is_software_encoder = 12;
   string encoder_label = 13;
+  uint32 unrecovered_frames = 14;
 }
 
 message ClipboardMimeMeta {
@@ -115,6 +118,15 @@ message CreateVirtualDisplay {
 
 message DestroyVirtualDisplay {
   uint32 display_id = 1;
+}
+
+message VirtualDisplayResponse {
+  bool created = 1;
+  uint32 display_id = 2;
+  string name = 3;
+  uint32 width = 4;
+  uint32 height = 5;
+  uint32 refresh_mhz = 6;
 }
 
 message KeepalivePing {
@@ -193,6 +205,8 @@ message FileTransferOffer {
   uint64 total_bytes = 3;
   bytes sha256 = 4;
   bool from_host = 5;
+  uint64 resume_offset = 6;
+  string relative_dir = 7;
 }
 
 message FileTransferAccept {
@@ -200,6 +214,7 @@ message FileTransferAccept {
   bool accepted = 2;
   string reason = 3;
   uint32 rate_limit_mbps = 4;
+  uint64 accepted_resume_offset = 5;
 }
 
 message FileTransferChunk {
@@ -219,6 +234,115 @@ message FileTransferComplete {
 message FileTransferCancel {
   uint64 transfer_id = 1;
   string reason = 2;
+}
+
+message SessionPermissionsUpdate {
+  bool allow_keyboard_mouse = 1;
+  bool allow_gamepad = 2;
+  bool allow_clipboard = 3;
+  bool allow_file_transfer = 4;
+  bool allow_remote_power = 5;
+  bool view_only = 6;
+}
+
+message OpenDisplayStreamRequest {
+  uint32 stream_id = 1;
+  uint32 display_id = 2;
+  VideoStreamConfig video = 3;
+}
+
+message CloseDisplayStreamRequest {
+  uint32 stream_id = 1;
+}
+
+message PrivacyModeRequest {
+  bool black_screen = 1;
+  bool lock_physical_input = 2;
+}
+
+enum FileBrowserOp {
+  FILE_BROWSER_OP_UNSPECIFIED = 0;
+  FILE_BROWSER_OP_LIST = 1;
+  FILE_BROWSER_OP_MKDIR = 2;
+  FILE_BROWSER_OP_DELETE = 3;
+  FILE_BROWSER_OP_DOWNLOAD = 4;
+}
+
+message FileBrowserEntry {
+  string name = 1;
+  string rel_path = 2;
+  bool is_dir = 3;
+  uint64 size_bytes = 4;
+  uint64 modified_unix_secs = 5;
+}
+
+message FileBrowserRequest {
+  uint64 request_id = 1;
+  FileBrowserOp op = 2;
+  string path = 3;
+}
+
+message FileBrowserResponse {
+  uint64 request_id = 1;
+  bool ok = 2;
+  string current_path = 3;
+  string root_label = 4;
+  string error = 5;
+  repeated FileBrowserEntry entries = 6;
+  FileBrowserOp op = 7;
+}
+
+message PrivacyModeResponse {
+  bool black_screen = 1;
+  bool lock_physical_input = 2;
+  bool supported = 3;
+  string detail = 4;
+}
+
+message ChatMessage {
+  uint64 message_id = 1;
+  string sender_name = 2;
+  bool from_host = 3;
+  string text = 4;
+  uint64 timestamp_unix = 5;
+}
+
+enum AnnotationAction {
+  ANNOTATION_ACTION_UNSPECIFIED = 0;
+  ANNOTATION_ACTION_STROKE = 1;
+  ANNOTATION_ACTION_LASER = 2;
+  ANNOTATION_ACTION_UNDO = 3;
+  ANNOTATION_ACTION_CLEAR = 4;
+}
+
+message AnnotationPoint {
+  float x = 1;
+  float y = 2;
+}
+
+message AnnotationEvent {
+  uint64 stroke_id = 1;
+  AnnotationAction action = 2;
+  uint32 display_id = 3;
+  uint32 color_argb = 4;
+  float stroke_width = 5;
+  repeated AnnotationPoint points = 6;
+  bool from_host = 7;
+}
+
+message PathMigrationOffer {
+  uint64 migration_id = 1;
+  LinkProfileKind target_profile = 2;
+  uint32 probed_mtu_payload = 3;
+  string relay_region = 4;
+}
+
+message PathMigrationAck {
+  uint64 migration_id = 1;
+  bool accepted = 2;
+  LinkProfileKind active_profile = 3;
+  uint32 max_udp_payload_bytes = 4;
+  string reason = 5;
 }
 
 message ControlEnvelope {
@@ -249,5 +373,17 @@ message ControlEnvelope {
     FileTransferChunk file_chunk = 24;
     FileTransferComplete file_complete = 25;
     FileTransferCancel file_cancel = 26;
+    SessionPermissionsUpdate session_permissions = 27;
+    OpenDisplayStreamRequest open_display_stream = 28;
+    CloseDisplayStreamRequest close_display_stream = 29;
+    PrivacyModeRequest privacy_mode = 30;
+    FileBrowserRequest file_browser_request = 31;
+    FileBrowserResponse file_browser_response = 32;
+    PrivacyModeResponse privacy_mode_response = 33;
+    ChatMessage chat_message = 34;
+    AnnotationEvent annotation_event = 35;
+    PathMigrationOffer path_migration_offer = 36;
+    PathMigrationAck path_migration_ack = 37;
+    VirtualDisplayResponse virtual_display_response = 38;
   }
 }

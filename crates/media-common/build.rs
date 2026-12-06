@@ -34,8 +34,13 @@ fn main() {
             let root = PathBuf::from(opus_dir);
             build.include(root.join("include"));
             build.include(root.join("include").join("opus"));
-            link_paths.push(root.join("lib"));
-            link_libs.push("opus".to_owned());
+            let lib_dir = root.join("lib");
+            link_paths.push(lib_dir.clone());
+            if lib_dir.join("libopus.a").is_file() {
+                link_libs.push("static=opus".to_owned());
+            } else {
+                link_libs.push("opus".to_owned());
+            }
         } else if let Ok(lib) = pkg_config::Config::new().probe("opus") {
             for inc in lib.include_paths {
                 build.include(inc);

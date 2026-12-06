@@ -155,6 +155,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "argon2"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c3610892ee6e0cbce8ae2700349fcf8f98adb0dbfbee85aec3c9179d29cc072"
+dependencies = [
+ "base64ct",
+ "blake2",
+ "cpufeatures 0.2.17",
+ "password-hash",
+]
+
+[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -426,6 +438,15 @@ name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+
+[[package]]
+name = "blake2"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46502ad458c9a52b69d4d4d32775c788b7a1b85e8bc9d482d92250fc0e3f8efe"
+dependencies = [
+ "digest 0.10.7",
+]
 
 [[package]]
 name = "blake3"
@@ -2679,6 +2700,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "password-hash"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "346f04948ba92c43e8469c1ee6736c7563d71012b17d40745260fe106aac2166"
+dependencies = [
+ "base64ct",
+ "rand_core 0.6.4",
+ "subtle",
+]
+
+[[package]]
 name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2866,6 +2898,7 @@ dependencies = [
  "bytes",
  "cc",
  "clap",
+ "crossbeam-channel",
  "egui",
  "egui-wgpu",
  "libc",
@@ -2875,6 +2908,7 @@ dependencies = [
  "prismlink-media-common",
  "prismlink-net",
  "prismlink-protocol",
+ "rand 0.8.8",
  "sdl3",
  "serde",
  "serde_json",
@@ -2883,6 +2917,7 @@ dependencies = [
  "tracing-subscriber",
  "wgpu",
  "wgpu-hal",
+ "zeroize",
 ]
 
 [[package]]
@@ -2890,8 +2925,11 @@ name = "prismlink-client-ffi"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "libc",
  "prismlink-client-core",
+ "prismlink-host-core",
  "prismlink-media-common",
+ "prismlink-net",
  "prismlink-protocol",
  "thiserror 2.0.21",
  "tokio",
@@ -2916,9 +2954,11 @@ dependencies = [
 name = "prismlink-host-core"
 version = "0.1.0"
 dependencies = [
+ "argon2",
  "async-trait",
  "bytes",
  "crossbeam-channel",
+ "libc",
  "prismlink-media-common",
  "prismlink-net",
  "prismlink-protocol",
@@ -2934,6 +2974,7 @@ dependencies = [
  "tokio-rustls",
  "toml 0.8.2",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -2967,9 +3008,11 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "cc",
  "core-foundation",
  "core-graphics",
  "crossbeam-channel",
+ "libc",
  "prismlink-host-core",
  "prismlink-media-common",
  "prismlink-protocol",
@@ -3000,8 +3043,10 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "cc",
+ "libc",
  "pkg-config",
  "prismlink-protocol",
+ "rand 0.8.8",
  "serde",
  "sha2 0.10.9",
  "thiserror 2.0.21",
@@ -3013,19 +3058,23 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "libc",
  "mdns-sd",
  "prismlink-protocol",
+ "rand 0.8.8",
  "rcgen 0.13.2",
  "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
  "tracing",
  "x509-parser 0.16.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -3044,6 +3093,27 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "zeroize",
+]
+
+[[package]]
+name = "prismlink-relay"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "crossbeam-channel",
+ "prismlink-client-core",
+ "prismlink-host-core",
+ "prismlink-media-common",
+ "prismlink-net",
+ "prismlink-protocol",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -15,13 +15,17 @@ use prismlink_media_common::{
     GamepadHapticsEvent, GamepadKind, GamepadState, HighFreqInputRecord, IncomingFileReceiver,
     LocalClipboardDecision, MouseButton, NetworkTelemetry, OpusAudioDecoder, OpusAudioEncoder,
     StreamVideoConfig, VideoCodec, VirtualMicConfig, decode_audio_datagram, decode_high_freq_batch,
-    encode_audio_datagram, encode_haptics_datagram, sha256_file,
+    encode_audio_datagram, encode_haptics_datagram, remix_interleaved_f32,
 };
 use prismlink_net::{
-    MdnsDiscoveryProvider, PeerTrustPolicy, RECOMMENDED_UDP_BUF_BYTES, TailscaleLocalApi,
-    bind_tuned_udp_socket, build_tls13_server_config, detect_primary_lan_mac,
-    export_udp_session_secrets, extract_peer_ed25519_identity, handle_probe_datagram,
-    read_tcp_mux_frame, write_tcp_mux_frame,
+    MdnsDiscoveryProvider, PeerTrustPolicy, RECOMMENDED_UDP_BUF_BYTES, RelayUdpTicket,
+    TailscaleLocalApi, bind_tuned_udp_socket, build_tls13_server_config, clone_std_udp_socket,
+    compute_relay_hmac_hex, decode_hex, decode_relay_challenge, detect_primary_lan_mac, encode_hex,
+    encode_relay_response, export_udp_session_secrets, extract_peer_ed25519_identity,
+    handle_probe_datagram, read_line_unbuffered, read_tcp_mux_frame, read_tcp_mux_frame_limited,
+    relay_accept_tunnel_signing_bytes, relay_register_canonical_digest, resolve_relay_addr,
+    send_host_udp_keepalive, send_udp_batch_std, unwrap_relay_udp_packet, wrap_relay_udp_packet,
+    wrap_relay_udp_packet_into, write_tcp_mux_frame,
 };
 use prismlink_protocol::proto::{
     self, AuthStatus, Capabilities, ClientHello, ControlEnvelope, HostHello, NegotiatedSession,
@@ -29,13 +33,14 @@ use prismlink_protocol::proto::{
 };
 use prismlink_protocol::{
     ChannelId, DiscreteEventKind, DiscreteInputReceiver, IdentityKeypair, LinkProfile,
-    LinkProfileKind, NodeId, OuterHeader, PROTOCOL_VERSION, SessionRole, TcpMuxFrame,
-    UdpCipherSession, UdpPacketType, VideoFrameFecEncoder, negotiate_capabilities, outer_flags,
+    LinkProfileKind, NodeId, OuterHeader, PROTOCOL_VERSION, SessionRole, StatefulFecEncoder,
+    TcpMuxFrame, UdpCipherSession, UdpPacketType, UdpTxCipher, negotiate_capabilities, outer_flags,
     video_flags,
 };
 use prost::Message;
+use rand::RngCore;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
@@ -46,17 +51,24 @@ use crate::admin_http::{
 };
 use crate::config::HostConfig;
 use crate::error::HostError;
-use crate::hooks::{HookContext, run_lifecycle_hook};
+use crate::file_browser::FileBrowserService;
+use crate::hooks::{
+    HookContext, run_lifecycle_hook, spawn_detached_app_launch, terminate_launched_app_group,
+};
 use crate::host_settings::{
     PersistedHostSettings, default_admin_session_path, default_host_settings_path,
 };
 use crate::identity_store::load_or_create_identity;
-use crate::pairing::{ActivePinChallenge, AuthClaim, AuthDecision, PairingManager, TrustStore};
+use crate::pairing::{
+    ActivePinChallenge, ApprovalDecision, AuthClaim, AuthDecision, PairingManager,
+    SessionPermissions, TrustSource, TrustStore, verify_unattended_password_hash,
+};
 use crate::power::{HostSpeakerMuteGuard, execute_remote_power_action, lock_host_session};
-use crate::runtime::{MediaThreadHandle, spawn_video_media_thread};
+use crate::runtime::{MediaThreadHandle, spawn_video_media_thread_for_stream};
 use crate::traits::{
     AudioBackend, AudioStreamHandle, ClipboardBackend, ClipboardLazyFetcher, CreatedVirtualDisplay,
-    GamepadInjector, InputInjector, NoopVirtualCameraBackend, PlatformHealthItem,
+    GamepadInjector, InputInjector, NoopPrivacyModeBackend, NoopSessionUnlocker,
+    NoopVirtualCameraBackend, PlatformHealthItem, PrivacyModeBackend, SessionUnlocker,
     VideoPipelineFactory, VirtualCameraBackend, VirtualDisplayBackend, VirtualDisplaySpec,
     VirtualMicStatus,
 };
@@ -210,6 +222,8 @@ pub struct HostServer {
     clipboard: Option<Arc<dyn ClipboardBackend>>,
     virtual_display: Arc<dyn VirtualDisplayBackend>,
     virtual_camera: Arc<dyn VirtualCameraBackend>,
+    privacy: Arc<dyn PrivacyModeBackend>,
+    session_unlocker: Arc<dyn SessionUnlocker>,
     health_checks: Vec<PlatformHealthItem>,
     webrtc: Arc<dyn WebRtcGatewayHook>,
     pairing: Arc<Mutex<PairingManager>>,
@@ -242,6 +256,8 @@ impl HostServer {
             clipboard: None,
             virtual_display: Arc::new(DisabledVirtualDisplayBackend),
             virtual_camera: Arc::new(NoopVirtualCameraBackend),
+            privacy: Arc::new(NoopPrivacyModeBackend),
+            session_unlocker: Arc::new(NoopSessionUnlocker),
             health_checks: Vec::new(),
             webrtc: Arc::new(DisabledWebRtcGateway),
             pairing,
@@ -271,6 +287,16 @@ impl HostServer {
 
     pub fn with_virtual_camera(mut self, virtual_camera: Arc<dyn VirtualCameraBackend>) -> Self {
         self.virtual_camera = virtual_camera;
+        self
+    }
+
+    pub fn with_privacy_backend(mut self, privacy: Arc<dyn PrivacyModeBackend>) -> Self {
+        self.privacy = privacy;
+        self
+    }
+
+    pub fn with_session_unlocker(mut self, unlocker: Arc<dyn SessionUnlocker>) -> Self {
+        self.session_unlocker = unlocker;
         self
     }
 
@@ -318,10 +344,10 @@ impl HostServer {
 
         if self.config.issue_pin_on_start {
             let challenge = self.pairing.lock().unwrap().issue_pin(Instant::now());
+            // Security (L-1): never log plaintext 6-digit PIN or pairing URI to INFO logs / journald.
             info!(
-                pin = %challenge.pin,
-                qr = %challenge.qr_payload,
-                "Active 60s pairing PIN issued"
+                expires_unix_secs = challenge.expires_unix_secs,
+                "Active 60s pairing PIN issued (inspect via local /admin console or system tray)"
             );
         }
 
@@ -359,25 +385,94 @@ impl HostServer {
         let tls_cfg = build_tls13_server_config(&self.identity, PeerTrustPolicy::TofuOrAppAuth)?;
         let acceptor = TlsAcceptor::from(tls_cfg);
         let sessions: SessionRegistry = Arc::new(RwLock::new(HashMap::new()));
+        let active_relay_addr: Arc<RwLock<Option<SocketAddr>>> = Arc::new(RwLock::new(None));
+        let active_relay_tickets: RelayTicketMap = Arc::new(RwLock::new(HashMap::new()));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let spawn_udp_demux = |sock: Arc<UdpSocket>,
                                udp_sessions: SessionRegistry,
+                               relay_addr_slot: Arc<RwLock<Option<SocketAddr>>>,
+                               relay_tickets: RelayTicketMap,
                                mut stop_rx: watch::Receiver<bool>| {
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 2048];
+                let mut punch_window_start = Instant::now();
+                let mut punch_count: u8 = 0;
                 loop {
                     tokio::select! {
                         _ = stop_rx.changed() => break,
                         res = sock.recv_from(&mut buf) => {
                             let Ok((n, from)) = res else { continue };
-                            let pkt = &buf[..n];
+                            let raw = &buf[..n];
+                            // Handle `PLCH` 1-RTT UDP address-validation challenge from active Relay (C-2)
+                            if let Some((tid, dir_h2c, challenge_nonce)) = decode_relay_challenge(raw) {
+                                let is_active_relay = *relay_addr_slot.read().unwrap() == Some(from);
+                                let ticket_opt = if is_active_relay && dir_h2c {
+                                    relay_tickets.read().unwrap().get(&tid).copied()
+                                } else {
+                                    None
+                                };
+                                if let Some(ticket) = ticket_opt {
+                                    let resp = encode_relay_response(ticket, true, challenge_nonce);
+                                    let _ = sock.send_to(&resp, from).await;
+                                }
+                                continue;
+                            }
+                            // Handle `prismlink-relay` hole-punch hint (`PLPK`) strictly from active Relay (H-5)
+                            if raw.len() >= 19
+                                && &raw[..4] == prismlink_net::relay_client::MAGIC_PUNCH_HINT
+                            {
+                                if *relay_addr_slot.read().unwrap() == Some(from)
+                                    && let Some((client_udp, _)) =
+                                        prismlink_net::relay_client::decode_udp_addr(&raw[12..])
+                                    && client_udp.port() != 0
+                                    && !client_udp.ip().is_unspecified()
+                                    && !client_udp.ip().is_multicast()
+                                    && (!client_udp.ip().is_loopback() || from.ip().is_loopback())
+                                {
+                                    if punch_window_start.elapsed() >= Duration::from_secs(10) {
+                                        punch_window_start = Instant::now();
+                                        punch_count = 0;
+                                    }
+                                    if punch_count < 10 {
+                                        punch_count += 1;
+                                        let punch = [0u8; 4];
+                                        for _ in 0..3 {
+                                            let _ = sock.send_to(&punch, client_udp).await;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            // Unwrap zero-knowledge relayed UDP packet (`PLRY`) only from active Relay & ticket
+                            let pkt = if raw.len() >= 4
+                                && &raw[..4] == prismlink_net::relay_client::MAGIC_RELAY_UDP
+                            {
+                                let Some((tid, dir_h2c, _tok, inner)) =
+                                    unwrap_relay_udp_packet(raw)
+                                else {
+                                    continue;
+                                };
+                                let from_relay = *relay_addr_slot.read().unwrap() == Some(from);
+                                if !from_relay
+                                    || dir_h2c
+                                    || !relay_tickets.read().unwrap().contains_key(&tid)
+                                {
+                                    continue;
+                                }
+                                inner
+                            } else {
+                                raw
+                            };
                             let Ok(outer) = OuterHeader::decode(pkt) else { continue };
                             match outer.pkt_type {
                                 UdpPacketType::ProbePing => {
                                     let _ = handle_probe_datagram(&sock, pkt, from).await;
                                 }
-                                UdpPacketType::EncryptedData | UdpPacketType::EncryptedKeepalive => {
+                                UdpPacketType::EncryptedData
+                                | UdpPacketType::EncryptedKeepalive
+                                | UdpPacketType::PathChallenge
+                                | UdpPacketType::PathResponse => {
                                     let tx = {
                                         udp_sessions.read().unwrap().get(&outer.session_id).cloned()
                                     };
@@ -394,8 +489,13 @@ impl HostServer {
         };
 
         let (mut udp_demux_stop_tx, udp_demux_stop_rx) = watch::channel(false);
-        let mut udp_demux_task =
-            spawn_udp_demux(udp_sock_init, sessions.clone(), udp_demux_stop_rx);
+        let mut udp_demux_task = spawn_udp_demux(
+            udp_sock_init,
+            sessions.clone(),
+            active_relay_addr.clone(),
+            active_relay_tickets.clone(),
+            udp_demux_stop_rx,
+        );
 
         // Optionally spin up built-in sans-I/O `str0m` WebRTC gateway + embedded Vite UI
         let mut initial_webrtc_gw: Option<Arc<Str0mWebRtcGateway>> = None;
@@ -414,6 +514,8 @@ impl HostServer {
                 self.clipboard.clone(),
                 self.pairing.clone(),
             )
+            .with_gamepad(self.gamepad.clone())
+            .with_privacy(self.privacy.clone())
             .with_virtual_camera(self.virtual_camera.clone());
             match gw
                 .start_http_server(
@@ -440,16 +542,20 @@ impl HostServer {
             dynamic_webrtc_proxy.clone()
         };
 
-        let settings_path = self
-            .config
-            .settings_path
-            .clone()
-            .unwrap_or_else(default_host_settings_path);
-        let session_file_path = self
-            .config
-            .admin_session_path
-            .clone()
-            .unwrap_or_else(default_admin_session_path);
+        let settings_path = self.config.settings_path.clone().unwrap_or_else(|| {
+            if self.config.test_pattern {
+                self.config.data_dir.join("host.toml")
+            } else {
+                default_host_settings_path()
+            }
+        });
+        let session_file_path = self.config.admin_session_path.clone().unwrap_or_else(|| {
+            if self.config.test_pattern {
+                self.config.data_dir.join("admin_session.json")
+            } else {
+                default_admin_session_path()
+            }
+        });
         let mut persisted_settings = PersistedHostSettings::load_or_default(&settings_path)
             .ok()
             .flatten()
@@ -467,6 +573,7 @@ impl HostServer {
         self.video_factory
             .update_encoder_tuning(persisted_settings.sw_encoder_tuning());
 
+        let initial_webrtc_gw_ref = initial_webrtc_gw.clone();
         let admin_state = build_admin_state(
             host_id,
             os_label,
@@ -491,6 +598,18 @@ impl HostServer {
             dynamic_webrtc_proxy,
             shutdown_tx.clone(),
         );
+        *admin_state.gamepad.write().unwrap() = Some(self.gamepad.clone());
+        *admin_state.privacy.write().unwrap() = self.privacy.clone();
+        if let Some(gw) = initial_webrtc_gw_ref {
+            let weak_admin = Arc::downgrade(&admin_state);
+            gw.set_admin_state(Arc::downgrade(&admin_state));
+            gw.set_settings_provider(Arc::new(move || {
+                weak_admin
+                    .upgrade()
+                    .map(|s| s.settings.read().unwrap().clone())
+                    .unwrap_or_default()
+            }));
+        }
         let (rebind_tx, mut rebind_rx) = mpsc::unbounded_channel::<NetworkRebindRequest>();
         *admin_state.rebind_net_tx.write().unwrap() = Some(rebind_tx);
         let admin_handle = HostAdminHandle::new(admin_state.clone());
@@ -529,23 +648,40 @@ impl HostServer {
             clipboard: self.clipboard,
             virtual_display: self.virtual_display,
             virtual_camera: self.virtual_camera,
+            privacy: self.privacy,
+            session_unlocker: self.session_unlocker,
             health_checks: self.health_checks,
             webrtc: webrtc_hook,
             pairing: self.pairing.clone(),
             admin_state,
             udp_sock: udp_sock_slot,
             sessions,
+            active_relay_addr,
+            active_relay_tickets,
+            active_session_sem: Arc::new(Semaphore::new(16)),
             tailscale_api: TailscaleLocalApi::default(),
         });
 
         let pairing_ret = self.pairing.clone();
         let accept_shutdown_tx = shutdown_tx.clone();
+        let preauth_sem = Arc::new(Semaphore::new(32));
+
+        // Optional background `prismlink-relay` registrar (hot-reacts to `relay_server` / `relay_key` in host.toml)
+        let relay_task = spawn_host_relay_registrar(
+            shared.clone(),
+            acceptor.clone(),
+            preauth_sem.clone(),
+            os_label.to_owned(),
+            accept_shutdown_tx.subscribe(),
+        );
+
         let join = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => {
                         let _ = udp_demux_stop_tx.send(true);
                         udp_demux_task.abort();
+                        relay_task.abort();
                         if let Some(m) = mdns_guard.take() {
                             let _ = m.shutdown();
                         }
@@ -592,6 +728,8 @@ impl HostServer {
                                     udp_demux_task = spawn_udp_demux(
                                         new_u.clone(),
                                         shared.sessions.clone(),
+                                        shared.active_relay_addr.clone(),
+                                        shared.active_relay_tickets.clone(),
                                         new_stop_rx,
                                     );
                                     *shared.udp_sock.write().unwrap() = new_u;
@@ -654,6 +792,11 @@ impl HostServer {
                     accept_res = tcp_listener.accept() => {
                         match accept_res {
                             Ok((stream, peer_addr)) => {
+                                let Ok(preauth_permit) = preauth_sem.clone().try_acquire_owned() else {
+                                    warn!(%peer_addr, "dropping TCP connection: pre-auth handshake limit reached");
+                                    drop(stream);
+                                    continue;
+                                };
                                 let _ = stream.set_nodelay(true);
                                 let acceptor = acceptor.clone();
                                 let shared = shared.clone();
@@ -665,6 +808,8 @@ impl HostServer {
                                         acceptor,
                                         shared,
                                         conn_shutdown,
+                                        preauth_permit,
+                                        None,
                                     ).await {
                                         warn!(%peer_addr, error = %e, "client session terminated");
                                     }
@@ -693,6 +838,8 @@ impl HostServer {
     }
 }
 
+type RelayTicketMap = Arc<RwLock<HashMap<u64, RelayUdpTicket>>>;
+
 struct ServerShared {
     config: HostConfig,
     identity: IdentityKeypair,
@@ -705,22 +852,297 @@ struct ServerShared {
     clipboard: Option<Arc<dyn ClipboardBackend>>,
     virtual_display: Arc<dyn VirtualDisplayBackend>,
     virtual_camera: Arc<dyn VirtualCameraBackend>,
+    privacy: Arc<dyn PrivacyModeBackend>,
+    session_unlocker: Arc<dyn SessionUnlocker>,
     health_checks: Vec<PlatformHealthItem>,
     webrtc: Arc<dyn WebRtcGatewayHook>,
     pairing: Arc<Mutex<PairingManager>>,
     admin_state: Arc<HostAdminState>,
     udp_sock: Arc<RwLock<Arc<UdpSocket>>>,
     sessions: SessionRegistry,
+    active_relay_addr: Arc<RwLock<Option<SocketAddr>>>,
+    active_relay_tickets: RelayTicketMap,
+    active_session_sem: Arc<Semaphore>,
     tailscale_api: TailscaleLocalApi,
 }
 
-impl ServerShared {
-    fn current_udp_sock(&self) -> Arc<UdpSocket> {
-        self.udp_sock.read().unwrap().clone()
-    }
+fn spawn_host_relay_registrar(
+    shared: Arc<ServerShared>,
+    acceptor: TlsAcceptor,
+    preauth_sem: Arc<Semaphore>,
+    os_label: String,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    use tokio::io::AsyncWriteExt;
 
+    tokio::spawn(async move {
+        let host_id = shared.identity.node_id();
+        let host_id_str = host_id.to_string();
+        let pubkey_hex = encode_hex(&shared.identity.public_key_bytes());
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let (relay_spec, relay_key, host_name, tcp_port, udp_port) = {
+                let s = shared.admin_state.settings.read().unwrap();
+                (
+                    s.relay_server.clone(),
+                    s.relay_key.clone(),
+                    s.host_name.clone(),
+                    *shared.admin_state.tcp_port.read().unwrap(),
+                    *shared.admin_state.udp_port.read().unwrap(),
+                )
+            };
+            let Some(spec) = relay_spec.filter(|s| !s.trim().is_empty()) else {
+                *shared.active_relay_addr.write().unwrap() = None;
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                }
+            };
+            let Ok(relay_addr) = resolve_relay_addr(&spec).await else {
+                *shared.active_relay_addr.write().unwrap() = None;
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
+                }
+            };
+            *shared.active_relay_addr.write().unwrap() = Some(relay_addr);
+
+            // Fire-and-forget Ed25519-signed UDP `PLRG` keepalive on our shared UDP socket
+            let udp_sock = shared.udp_sock.read().unwrap().clone();
+            let _ = send_host_udp_keepalive(
+                relay_addr,
+                relay_key.as_deref(),
+                &shared.identity,
+                &udp_sock,
+            )
+            .await;
+            let pub_udp: Option<SocketAddr> = None;
+
+            let Ok(Ok(mut ctrl_stream)) =
+                tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(relay_addr)).await
+            else {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => continue,
+                }
+            };
+            let _ = ctrl_stream.set_nodelay(true);
+            let ts = unix_now_secs();
+            let mut nonce_raw = [0u8; 8];
+            rand::rngs::OsRng.fill_bytes(&mut nonce_raw);
+            let nonce_hex = encode_hex(&nonce_raw);
+            let local_addrs: Vec<String> = Vec::new();
+            let reg_digest = relay_register_canonical_digest(
+                &host_id_str,
+                &host_name,
+                &os_label,
+                tcp_port,
+                udp_port,
+                &local_addrs,
+                None,
+                ts,
+                &nonce_hex,
+            );
+            let ed25519_sig_hex = encode_hex(&shared.identity.sign(&reg_digest));
+            let reg_scope = format!("{host_id_str}:{nonce_hex}:{}", encode_hex(&reg_digest));
+            let sig_hex = relay_key
+                .as_deref()
+                .filter(|k| !k.is_empty())
+                .map(|k| compute_relay_hmac_hex(k, "register_host", &reg_scope, ts));
+            let reg_line = serde_json::json!({
+                "op": "register_host",
+                "host_id": host_id_str,
+                "host_name": host_name,
+                "platform_os": os_label,
+                "tcp_port": tcp_port,
+                "udp_port": udp_port,
+                "local_addrs": local_addrs,
+                "public_udp_addr": pub_udp.map(|a| a.to_string()),
+                "ts": ts,
+                "nonce_hex": nonce_hex,
+                "pubkey_hex": pubkey_hex,
+                "ed25519_sig_hex": ed25519_sig_hex,
+                "sig_hex": sig_hex,
+            })
+            .to_string();
+            if ctrl_stream
+                .write_all(format!("{reg_line}\n").as_bytes())
+                .await
+                .is_err()
+            {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            let (mut rh, mut wh) = ctrl_stream.into_split();
+            let Ok(Ok(line)) =
+                tokio::time::timeout(Duration::from_secs(5), read_line_unbuffered(&mut rh, 8192))
+                    .await
+            else {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            };
+            if line.is_empty() || !line.contains("\"registered\"") {
+                warn!(relay = %relay_addr, resp = %line.trim(), "prismlink-relay rejected host registration");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+            info!(relay = %relay_addr, %host_id, "Registered Host with prismlink-relay");
+
+            let mut ka_tick = tokio::time::interval(Duration::from_secs(20));
+            ka_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => return,
+                    _ = ka_tick.tick() => {
+                        let cur_spec = shared.admin_state.settings.read().unwrap().relay_server.clone();
+                        if cur_spec.as_deref() != Some(spec.as_str()) {
+                            break;
+                        }
+                        if wh.write_all(b"{\"op\":\"ping\"}\n").await.is_err() {
+                            break;
+                        }
+                        let us = shared.udp_sock.read().unwrap().clone();
+                        let _ = send_host_udp_keepalive(
+                            relay_addr,
+                            relay_key.as_deref(),
+                            &shared.identity,
+                            &us,
+                        )
+                        .await;
+                    }
+                    read_res = read_line_unbuffered(&mut rh, 8192) => {
+                        let Ok(line) = read_res else { break };
+                        if line.is_empty() {
+                            break;
+                        }
+                        let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                            continue;
+                        };
+                        if val.get("op").and_then(|v| v.as_str()) == Some("incoming_tunnel")
+                            && let Some(ticket_id) = val.get("ticket_id").and_then(|v| v.as_u64())
+                            && let Some(host_tok) = val
+                                .get("host_udp_token")
+                                .and_then(|v| v.as_str())
+                                .and_then(decode_hex::<16>)
+                        {
+                            let Ok(permit) = preauth_sem.clone().try_acquire_owned() else {
+                                warn!("Dropping relayed connection: pre-auth semaphore saturated");
+                                continue;
+                            };
+                            let acc_c = acceptor.clone();
+                            let sh_c = shared.clone();
+                            let key_c = relay_key.clone();
+                            let sd_c = shutdown_rx.clone();
+                            let relayed_client_ip = val
+                                .get("client_ip")
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| s.parse::<std::net::IpAddr>().ok());
+                            let relay_ticket = RelayUdpTicket {
+                                ticket_id,
+                                udp_token: host_tok,
+                            };
+                            tokio::spawn(async move {
+                                let Ok(mut data_stream) = TcpStream::connect(relay_addr).await else {
+                                    return;
+                                };
+                                let _ = data_stream.set_nodelay(true);
+                                let ts2 = unix_now_secs();
+                                let mut n2_raw = [0u8; 8];
+                                rand::rngs::OsRng.fill_bytes(&mut n2_raw);
+                                let nonce2 = encode_hex(&n2_raw);
+                                let accept_digest = relay_accept_tunnel_signing_bytes(
+                                    &sh_c.identity.node_id(),
+                                    ticket_id,
+                                    ts2,
+                                    &nonce2,
+                                );
+                                let ed25519_sig2 = encode_hex(&sh_c.identity.sign(&accept_digest));
+                                let sig2 = key_c
+                                    .as_deref()
+                                    .filter(|k| !k.is_empty())
+                                    .map(|k| {
+                                        compute_relay_hmac_hex(
+                                            k,
+                                            "accept_tunnel",
+                                            &format!("{ticket_id}:{nonce2}"),
+                                            ts2,
+                                        )
+                                    });
+                                let acc_json = serde_json::json!({
+                                    "op": "accept_tunnel",
+                                    "ticket_id": ticket_id,
+                                    "ts": ts2,
+                                    "nonce_hex": nonce2,
+                                    "ed25519_sig_hex": ed25519_sig2,
+                                    "sig_hex": sig2,
+                                })
+                                .to_string();
+                                if data_stream.write_all(format!("{acc_json}\n").as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                let ready_res = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    read_line_unbuffered(&mut data_stream, 4096),
+                                )
+                                .await;
+                                if ready_res
+                                    .ok()
+                                    .and_then(Result::ok)
+                                    .is_none_or(|r| !r.contains("tunnel_ready"))
+                                {
+                                    return;
+                                }
+                                if let Err(e) = handle_client_connection(
+                                    data_stream,
+                                    relay_addr,
+                                    acc_c,
+                                    sh_c,
+                                    sd_c,
+                                    permit,
+                                    Some((relay_addr, relay_ticket, relayed_client_ip)),
+                                )
+                                .await
+                                {
+                                    warn!(%relay_addr, ticket_id, error = %e, "relayed client session terminated");
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+}
+
+impl ServerShared {
     fn current_udp_port(&self) -> u16 {
         *self.admin_state.udp_port.read().unwrap()
+    }
+}
+
+const PREAUTH_MAX_FRAME_BYTES: usize = 64 * 1024;
+const PREAUTH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_INCOMING_FILES: usize = 4;
+const MAX_VIRTUAL_DISPLAYS_PER_SESSION: usize = 2;
+const MAX_CONCURRENT_VIDEO_STREAMS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PeerUdpDest {
+    addr: SocketAddr,
+    relay_ticket: Option<RelayUdpTicket>,
+}
+
+struct RelayTicketGuard {
+    tickets: RelayTicketMap,
+    ticket_id: u64,
+}
+
+impl Drop for RelayTicketGuard {
+    fn drop(&mut self) {
+        self.tickets.write().unwrap().remove(&self.ticket_id);
     }
 }
 
@@ -730,10 +1152,17 @@ async fn handle_client_connection(
     acceptor: TlsAcceptor,
     shared: Arc<ServerShared>,
     mut shutdown_rx: watch::Receiver<bool>,
+    preauth_permit: tokio::sync::OwnedSemaphorePermit,
+    relay_tunnel: Option<(SocketAddr, RelayUdpTicket, Option<std::net::IpAddr>)>,
 ) -> Result<(), HostError> {
-    let tls = acceptor
-        .accept(tcp)
+    let preauth_deadline = tokio::time::Instant::now() + PREAUTH_HANDSHAKE_TIMEOUT;
+    let tls = tokio::time::timeout_at(preauth_deadline, acceptor.accept(tcp))
         .await
+        .map_err(|_| {
+            HostError::Net(prismlink_net::NetError::Tls(
+                "TLS 1.3 handshake timed out".into(),
+            ))
+        })?
         .map_err(|e| HostError::Net(prismlink_net::NetError::Tls(e.to_string())))?;
 
     let (client_pubkey, client_node_id, secrets) = {
@@ -751,8 +1180,13 @@ async fn handle_client_connection(
     let (mut tcp_rx, tcp_tx_raw) = tokio::io::split(tls);
     let tcp_tx = Arc::new(AsyncMutex::new(tcp_tx_raw));
 
-    // Read Protobuf ClientHello on ChannelId::ControlSignaling
-    let hello_frame = read_tcp_mux_frame(&mut tcp_rx).await?;
+    // Read Protobuf ClientHello on ChannelId::ControlSignaling with strict 64 KiB pre-auth cap + deadline (C-1)
+    let hello_frame = tokio::time::timeout_at(
+        preauth_deadline,
+        read_tcp_mux_frame_limited(&mut tcp_rx, PREAUTH_MAX_FRAME_BYTES),
+    )
+    .await
+    .map_err(|_| HostError::Config("pre-auth ClientHello timed out".into()))??;
     if hello_frame.channel != ChannelId::ControlSignaling {
         return Err(HostError::Config(
             "first TCP frame must be ControlSignaling".into(),
@@ -761,36 +1195,153 @@ async fn handle_client_connection(
     let client_hello = ClientHello::decode(hello_frame.payload.as_ref())
         .map_err(prismlink_protocol::ProtocolError::from)?;
 
-    // Optional Tailscale LocalAPI WhoIs lookup if peer connected over a Tailscale IP
-    let (peer_whois, host_ts_uid) = if prismlink_net::prober::is_tailscale_cgnat_ip(peer_addr.ip())
-    {
-        let whois = shared.tailscale_api.whois(peer_addr).await.ok();
-        let host_uid = shared
-            .tailscale_api
-            .status()
-            .await
-            .ok()
-            .map(|s| s.self_user_id);
-        (whois, host_uid)
+    // Tailscale LocalAPI WhoIs lookup ONLY for direct Tailscale sockets — NEVER relayed sockets (C-3)
+    let (peer_whois, host_ts_uid, host_is_tagged) =
+        if relay_tunnel.is_none() && prismlink_net::prober::is_tailscale_cgnat_ip(peer_addr.ip()) {
+            let whois = shared.tailscale_api.whois(peer_addr).await.ok();
+            let status = shared.tailscale_api.status().await.ok();
+            let host_uid = status.as_ref().map(|s| s.self_user_id);
+            let is_tagged = status.as_ref().is_some_and(|s| s.self_is_tagged);
+            (whois, host_uid, is_tagged)
+        } else {
+            (None, None, false)
+        };
+
+    // Isolate auth rate-limit buckets per authenticated Ed25519 NodeId for relayed peers (C-3)
+    // while ALSO enforcing the relay-reported client source IP + global password failure window (H-4).
+    let auth_rate_bucket_ip: std::net::IpAddr = if relay_tunnel.is_some() {
+        let mut b = [0u8; 16];
+        b[0] = 0xfd;
+        b[1] = 0x70;
+        b[2..16].copy_from_slice(&client_node_id.as_bytes()[..14]);
+        std::net::IpAddr::V6(std::net::Ipv6Addr::from(b))
     } else {
-        (None, None)
+        peer_addr.ip()
     };
+    let relayed_client_ip: Option<std::net::IpAddr> =
+        relay_tunnel.and_then(|(_, _, client_ip)| client_ip);
 
     let claim = match client_hello.auth.and_then(|a| a.method) {
         Some(client_auth_claim::Method::PairingPin(pin)) => AuthClaim::PairingPin(pin),
         Some(client_auth_claim::Method::TailscaleWhois(true)) => AuthClaim::TailscaleWhoIs,
+        Some(client_auth_claim::Method::UnattendedPassword(pw)) => {
+            AuthClaim::UnattendedPassword(pw)
+        }
         _ => AuthClaim::AlreadyPaired,
     };
 
-    let auth_decision = {
+    let (persist_ts_whois, stored_pw_hash, require_approval, skip_approval_for_paired) = {
+        let s = shared.admin_state.settings.read().unwrap();
+        (
+            s.persist_tailscale_whois_trust,
+            s.unattended_password_hash.clone(),
+            s.require_session_approval,
+            s.skip_approval_for_paired,
+        )
+    };
+    // Optional seamless 30-second session resume token verification preserving original trust & permissions (C-1)
+    let resumed_entry = if client_hello.resume_session_id != 0
+        && client_hello.resume_token.len() == 32
+    {
+        let matched = {
+            let mut reg = shared.admin_state.resumable_sessions.lock().unwrap();
+            let now = Instant::now();
+            reg.retain(|_, e| e.expires_at > now);
+            if let Some(entry) = reg.get(&client_hello.resume_session_id)
+                && entry.client_node_id == client_node_id
+            {
+                let mut diff = 0u8;
+                for (a, b) in entry
+                    .resume_token
+                    .iter()
+                    .zip(client_hello.resume_token.iter())
+                {
+                    diff |= a ^ b;
+                }
+                if diff == 0 {
+                    reg.remove(&client_hello.resume_session_id)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(entry) = matched {
+            let still_authorized = match entry.via {
+                TrustSource::PairingPin | TrustSource::PreProvisioned => shared
+                    .pairing
+                    .lock()
+                    .unwrap()
+                    .trust_store()
+                    .is_authorized(&client_node_id, &client_pubkey),
+                TrustSource::UnattendedPassword => stored_pw_hash.is_some(),
+                TrustSource::TailscaleWhoIs => {
+                    let in_store = shared
+                        .pairing
+                        .lock()
+                        .unwrap()
+                        .trust_store()
+                        .is_authorized(&client_node_id, &client_pubkey);
+                    in_store
+                        || (relay_tunnel.is_none()
+                            && !shared.pairing.lock().unwrap().require_pin_always()
+                            && !host_is_tagged
+                            && matches!(
+                                (&peer_whois, host_ts_uid),
+                                (Some(w), Some(huid))
+                                    if !w.is_shared_in
+                                        && !w.is_tagged
+                                        && w.user_id != 0
+                                        && w.user_id == huid
+                            ))
+                }
+            };
+            if still_authorized {
+                info!(
+                    %client_node_id,
+                    old_session_id = format_args!("0x{:016x}", client_hello.resume_session_id),
+                    via = ?entry.via,
+                    view_only = entry.permissions.view_only,
+                    "Accepted seamless 30s session resume token"
+                );
+                Some(entry)
+            } else {
+                warn!(%client_node_id, "Rejected stale 30s session resume token after trust revocation");
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let resumed_perms = resumed_entry.as_ref().map(|e| e.permissions);
+
+    let mut auth_decision = if let Some(ref entry) = resumed_entry {
+        let already_paired = shared
+            .pairing
+            .lock()
+            .unwrap()
+            .trust_store()
+            .is_authorized(&client_node_id, &client_pubkey);
+        AuthDecision::Accepted {
+            newly_paired: false,
+            already_paired,
+            via: entry.via,
+        }
+    } else {
         let mut mgr = shared.pairing.lock().unwrap();
-        let decision = mgr.evaluate_client(
+        let decision = mgr.evaluate_client_with_policy(
             Instant::now(),
+            auth_rate_bucket_ip,
             &client_pubkey,
             &client_hello.client_name,
             &claim,
             peer_whois.as_ref(),
             host_ts_uid,
+            host_is_tagged,
+            persist_ts_whois,
         );
         if matches!(
             decision,
@@ -807,140 +1358,92 @@ async fn handle_client_connection(
         decision
     };
 
-    let host_caps = build_host_capabilities(&shared);
-    let displays = shared.video_factory.probe_displays().unwrap_or_default();
-
-    let (auth_status, auth_message, negotiated_session, active_profile) = match auth_decision {
-        AuthDecision::Accepted { via, .. } => {
-            let client_caps = client_hello.capabilities.unwrap_or_default();
-            let (neg_ver, effective_caps) = negotiate_capabilities(&client_caps, &host_caps)?;
-            let mut profile = profile_from_proto(
-                proto::LinkProfileKind::try_from(client_hello.detected_link_profile)
-                    .unwrap_or(proto::LinkProfileKind::LanDirect),
-                (!client_hello.tailscale_derp_region.is_empty())
-                    .then_some(client_hello.tailscale_derp_region.clone()),
-            );
-            // Apply Host Sunshine-aligned overrides (Link Profile / MTU / Max Bitrate / Manual FEC floor)
+    // Optional Argon2id fixed unattended password verification with anti-TOCTOU pre-reservation,
+    // bounded Argon2id concurrency semaphore (H-6), single-strike timeout rollback (H-1), and
+    // dual-bucket (Ed25519 + relay client_ip) + host-wide password rate limiting (H-4).
+    if !matches!(auth_decision, AuthDecision::Accepted { .. })
+        && let AuthClaim::UnattendedPassword(submitted_pw) = &claim
+    {
+        let reserved = {
+            let mut mgr = shared.pairing.lock().unwrap();
+            let now = Instant::now();
+            if let Some(retry_after_secs) =
+                mgr.check_password_rate_limit(auth_rate_bucket_ip, relayed_client_ip, now)
             {
-                let hset = shared.admin_state.settings.read().unwrap();
-                match hset.link_profile_override.as_str() {
-                    "lan" => profile = LinkProfile::lan_direct(),
-                    "tailscale_p2p" => profile = LinkProfile::tailscale_p2p(),
-                    "tailscale_derp" => {
-                        profile = LinkProfile::tailscale_derp(profile.derp_region.clone());
+                Err(AuthDecision::RateLimited { retry_after_secs })
+            } else if stored_pw_hash.is_some() {
+                mgr.reserve_password_attempt(auth_rate_bucket_ip, relayed_client_ip, now);
+                Ok(())
+            } else {
+                mgr.reserve_password_attempt(auth_rate_bucket_ip, relayed_client_ip, now);
+                Err(AuthDecision::Rejected(
+                    "unattended password not configured".into(),
+                ))
+            }
+        };
+        match reserved {
+            Err(dec) => {
+                auth_decision = dec;
+            }
+            Ok(()) => {
+                let phc_hash = stored_pw_hash.clone().unwrap();
+                match tokio::time::timeout(
+                    Duration::from_secs(2),
+                    shared.admin_state.argon2_sem.clone().acquire_owned(),
+                )
+                .await
+                {
+                    Ok(Ok(_argon2_permit)) => {
+                        let pw_owned = submitted_pw.clone();
+                        let verified = tokio::task::spawn_blocking(move || {
+                            verify_unattended_password_hash(&pw_owned, &phc_hash)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if verified {
+                            shared
+                                .pairing
+                                .lock()
+                                .unwrap()
+                                .record_password_success(auth_rate_bucket_ip, relayed_client_ip);
+                            auth_decision = AuthDecision::Accepted {
+                                newly_paired: false,
+                                already_paired: false,
+                                via: TrustSource::UnattendedPassword,
+                            };
+                        } else {
+                            auth_decision =
+                                AuthDecision::Rejected("invalid unattended password".into());
+                        }
                     }
-                    _ => {}
-                }
-                if let Some(mtu) = hset.mtu_override {
-                    profile.max_udp_payload_bytes =
-                        usize::from(mtu).min(profile.max_udp_payload_bytes);
-                }
-                if profile.kind == LinkProfileKind::LanDirect {
-                    profile.max_bitrate_kbps = hset.max_bitrate_kbps.clamp(1_000, 200_000);
-                } else {
-                    profile.max_bitrate_kbps = profile
-                        .max_bitrate_kbps
-                        .min(hset.max_bitrate_kbps.clamp(1_000, 200_000));
-                }
-                if hset.fec_mode == "manual" {
-                    let min_permille = (hset.fec_min_parity_percent.clamp(0, 50) * 10) as u16;
-                    profile.base_fec_ratio_permille = min_permille;
-                    profile.max_fec_ratio_permille =
-                        profile.max_fec_ratio_permille.max(min_permille);
+                    _ => {
+                        shared
+                            .pairing
+                            .lock()
+                            .unwrap()
+                            .rollback_password_attempt(auth_rate_bucket_ip, relayed_client_ip);
+                        auth_decision = AuthDecision::RateLimited {
+                            retry_after_secs: 2,
+                        };
+                    }
                 }
             }
-
-            let session = NegotiatedSession {
-                negotiated_protocol_version: neg_ver,
-                host_udp_port: u32::from(shared.current_udp_port()),
-                active_link_profile: proto_from_link_kind(profile.kind) as i32,
-                max_udp_payload_bytes: profile.max_udp_payload_bytes as u32,
-                effective_capabilities: Some(effective_caps),
-                displays: displays.iter().map(display_to_proto).collect(),
-                virtual_mic_ready: matches!(
-                    shared.audio.check_virtual_mic_readiness(),
-                    VirtualMicStatus::Ready { .. }
-                ),
-                health_checks: shared
-                    .health_checks
-                    .iter()
-                    .map(|h| proto::HealthCheckItem {
-                        component: h.component.clone(),
-                        ok: h.ok,
-                        detail: h.detail.clone(),
-                    })
-                    .collect(),
-            };
-            shared.admin_state.audit_log.record(
-                "connected",
-                if client_hello.client_name.trim().is_empty() {
-                    client_node_id.short_fingerprint()
-                } else {
-                    client_hello.client_name.clone()
-                },
-                client_node_id.to_string(),
-                peer_addr.to_string(),
-                format!("{:?}", profile.kind),
-                format!("authorized via {via:?}"),
-            );
-            info!(
-                %peer_addr,
-                %client_node_id,
-                session_id = format_args!("0x{:016x}", secrets.session_id),
-                ?via,
-                profile = ?profile.kind,
-                "authenticated TLS 1.3 client session"
-            );
-            (
-                AuthStatus::Accepted,
-                format!("authorized via {via:?}"),
-                Some(session),
-                Some(profile),
-            )
         }
-        AuthDecision::PinRequired => {
-            shared.admin_state.audit_log.record(
-                "auth_rejected",
-                client_hello.client_name.clone(),
-                client_node_id.to_string(),
-                peer_addr.to_string(),
-                "TLS",
-                "pin_required",
-            );
-            (
-                AuthStatus::PinRequired,
-                "6-digit pairing PIN required".into(),
-                None,
-                None,
-            )
+    }
+    // Release pre-auth concurrency slot and acquire active post-auth session slot (M-3).
+    drop(preauth_permit);
+    let _active_session_permit = if matches!(auth_decision, AuthDecision::Accepted { .. }) {
+        match shared.active_session_sem.clone().try_acquire_owned() {
+            Ok(p) => Some(p),
+            Err(_) => {
+                auth_decision = AuthDecision::Rejected(
+                    "maximum concurrent active host sessions reached".into(),
+                );
+                None
+            }
         }
-        AuthDecision::PinInvalid => {
-            shared.admin_state.audit_log.record(
-                "auth_rejected",
-                client_hello.client_name.clone(),
-                client_node_id.to_string(),
-                peer_addr.to_string(),
-                "TLS",
-                "pin_invalid",
-            );
-            (
-                AuthStatus::PinInvalid,
-                "invalid or expired pairing PIN".into(),
-                None,
-                None,
-            )
-        }
-        AuthDecision::Rejected(reason) => {
-            shared.admin_state.audit_log.record(
-                "auth_rejected",
-                client_hello.client_name.clone(),
-                client_node_id.to_string(),
-                peer_addr.to_string(),
-                "TLS",
-                reason.clone(),
-            );
-            (AuthStatus::Rejected, reason, None, None)
-        }
+    } else {
+        None
     };
 
     let host_name_live = shared
@@ -950,6 +1453,326 @@ async fn handle_client_connection(
         .unwrap()
         .host_name
         .clone();
+    let client_display_name = if client_hello.client_name.trim().is_empty() {
+        client_node_id.short_fingerprint()
+    } else {
+        client_hello.client_name.clone()
+    };
+
+    // Optional Host-side session approval gate (30s operator decision via /admin or Desktop notification).
+    let mut initial_session_permissions = SessionPermissions::default();
+    let mut approval_denied_reason: Option<String> = None;
+    let (auth_trust_source, auth_already_paired) = match &auth_decision {
+        AuthDecision::Accepted {
+            via,
+            already_paired,
+            ..
+        } => (
+            Some(*via),
+            *already_paired
+                && matches!(
+                    via,
+                    TrustSource::PairingPin
+                        | TrustSource::PreProvisioned
+                        | TrustSource::TailscaleWhoIs
+                ),
+        ),
+        _ => (None, false),
+    };
+    if let AuthDecision::Accepted {
+        already_paired,
+        via,
+        ..
+    } = &auth_decision
+    {
+        // Only persistently paired devices in TrustStore with per-device `skip_approval = true`
+        // may bypass the operator approval gate (M-3 + per-device trust policy).
+        let is_pre_paired = *already_paired
+            && matches!(
+                via,
+                TrustSource::PairingPin | TrustSource::PreProvisioned | TrustSource::TailscaleWhoIs
+            );
+        let client_skip_approval = shared
+            .pairing
+            .lock()
+            .unwrap()
+            .get_client(&client_node_id)
+            .is_some_and(|c| c.skip_approval);
+        if require_approval && !(skip_approval_for_paired && is_pre_paired && client_skip_approval)
+        {
+            let pending_hello = HostHello {
+                protocol_version: u32::from(PROTOCOL_VERSION),
+                host_id: Bytes::copy_from_slice(shared.identity.node_id().as_bytes()),
+                host_name: host_name_live.clone(),
+                platform: shared.platform_os as i32,
+                host_ed25519_pubkey: Bytes::copy_from_slice(&shared.identity.public_key_bytes()),
+                auth_status: AuthStatus::PendingApproval as i32,
+                auth_message: "awaiting host operator approval (30s)".into(),
+                session: None,
+                unattended_password_accepted: stored_pw_hash.is_some(),
+                resume_token: Bytes::new(),
+            };
+            {
+                let mut w = tcp_tx.lock().await;
+                write_tcp_mux_frame(
+                    &mut *w,
+                    &TcpMuxFrame::new(
+                        ChannelId::ControlSignaling,
+                        Bytes::from(pending_hello.encode_to_vec()),
+                    ),
+                )
+                .await?;
+            }
+            let admin_helper = HostAdminHandle::new(shared.admin_state.clone());
+            let (req_id, approval_rx) = admin_helper.register_pending_approval(
+                &client_node_id,
+                &client_display_name,
+                peer_addr,
+                &format!("{via:?}"),
+                Duration::from_secs(30),
+            );
+            let outcome = tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    admin_helper.remove_pending_approval(&req_id);
+                    Err("host shutting down".to_owned())
+                }
+                res = tokio::time::timeout(Duration::from_secs(30), approval_rx) => {
+                    match res {
+                        Ok(Ok(ApprovalDecision::Accept(perms))) => Ok(perms),
+                        Ok(Ok(ApprovalDecision::Reject(reason))) => Err(reason),
+                        Ok(Err(_)) => Err("approval request cancelled".to_owned()),
+                        Err(_) => {
+                            admin_helper.remove_pending_approval(&req_id);
+                            Err("host approval timed out (30s)".to_owned())
+                        }
+                    }
+                }
+            };
+            match outcome {
+                Ok(perms) => {
+                    initial_session_permissions = perms;
+                }
+                Err(reason) => {
+                    shared.admin_state.audit_log.record(
+                        "auth_rejected",
+                        &client_display_name,
+                        client_node_id.to_string(),
+                        peer_addr.to_string(),
+                        "TLS",
+                        format!("approval_denied: {reason}"),
+                    );
+                    approval_denied_reason = Some(reason);
+                }
+            }
+        }
+    }
+    if let Some(rp) = resumed_perms {
+        // Intersect resumed permissions with newly approved permissions so resume NEVER escalates (C-1).
+        initial_session_permissions = SessionPermissions {
+            allow_keyboard_mouse: initial_session_permissions.allow_keyboard_mouse
+                && rp.allow_keyboard_mouse,
+            allow_gamepad: initial_session_permissions.allow_gamepad && rp.allow_gamepad,
+            allow_clipboard: initial_session_permissions.allow_clipboard && rp.allow_clipboard,
+            allow_file_transfer: initial_session_permissions.allow_file_transfer
+                && rp.allow_file_transfer,
+            allow_remote_power: initial_session_permissions.allow_remote_power
+                && rp.allow_remote_power,
+            view_only: initial_session_permissions.view_only || rp.view_only,
+        };
+    }
+
+    let host_caps = build_host_capabilities(&shared);
+    let mut displays = shared.video_factory.probe_displays().unwrap_or_default();
+    // Surface any Admin-created virtual display in NegotiatedSession displays so clients can select it.
+    if let Some(admin_vd) = shared
+        .admin_state
+        .active_virtual_display
+        .lock()
+        .unwrap()
+        .as_ref()
+        && !displays
+            .iter()
+            .any(|d| d.display_id == admin_vd.display.display_id)
+    {
+        displays.push(admin_vd.display.clone());
+    }
+
+    let (auth_status, auth_message, negotiated_session, active_profile) = if let Some(reason) =
+        approval_denied_reason
+    {
+        (AuthStatus::ApprovalDenied, reason, None, None)
+    } else {
+        match auth_decision {
+            AuthDecision::Accepted { via, .. } => {
+                let client_caps = client_hello.capabilities.unwrap_or_default();
+                let (neg_ver, effective_caps) = negotiate_capabilities(&client_caps, &host_caps)?;
+                let mut profile = profile_from_proto(
+                    proto::LinkProfileKind::try_from(client_hello.detected_link_profile)
+                        .unwrap_or(proto::LinkProfileKind::LanDirect),
+                    (!client_hello.tailscale_derp_region.is_empty())
+                        .then_some(client_hello.tailscale_derp_region.clone()),
+                );
+                // Apply Host transport overrides (Link Profile / MTU / Max Bitrate / Manual FEC floor)
+                {
+                    let hset = shared.admin_state.settings.read().unwrap();
+                    match hset.link_profile_override.as_str() {
+                        "lan" => profile = LinkProfile::lan_direct(),
+                        "tailscale_p2p" => profile = LinkProfile::tailscale_p2p(),
+                        "tailscale_derp" => {
+                            profile = LinkProfile::tailscale_derp(profile.derp_region.clone());
+                        }
+                        "relay_p2p" => profile = LinkProfile::relay_p2p(),
+                        "relay_tunnel" => {
+                            profile = LinkProfile::relay_tunnel(profile.derp_region.clone());
+                        }
+                        _ => {}
+                    }
+                    if let Some(mtu) = hset.mtu_override {
+                        let clamped = usize::from(mtu).min(profile.max_udp_payload_bytes);
+                        profile.set_max_udp_payload_bytes(clamped);
+                    }
+                    if profile.kind == LinkProfileKind::LanDirect {
+                        profile.max_bitrate_kbps = hset.max_bitrate_kbps.clamp(1_000, 200_000);
+                    } else {
+                        profile.max_bitrate_kbps = profile
+                            .max_bitrate_kbps
+                            .min(hset.max_bitrate_kbps.clamp(1_000, 200_000));
+                    }
+                    if hset.fec_mode == "manual" {
+                        let min_permille = (hset.fec_min_parity_percent.clamp(0, 50) * 10) as u16;
+                        profile.base_fec_ratio_permille = min_permille;
+                        profile.max_fec_ratio_permille =
+                            profile.max_fec_ratio_permille.max(min_permille);
+                    }
+                }
+
+                let apps_proto: Vec<proto::HostAppDescriptor> = {
+                    let hset = shared.admin_state.settings.read().unwrap();
+                    hset.apps
+                        .iter()
+                        .map(|a| proto::HostAppDescriptor {
+                            id: a.id.clone(),
+                            name: a.name.clone(),
+                        })
+                        .collect()
+                };
+                let session = NegotiatedSession {
+                    negotiated_protocol_version: neg_ver,
+                    host_udp_port: u32::from(shared.current_udp_port()),
+                    active_link_profile: proto_from_link_kind(profile.kind) as i32,
+                    max_udp_payload_bytes: profile.max_udp_payload_bytes as u32,
+                    effective_capabilities: Some(effective_caps),
+                    displays: displays.iter().map(display_to_proto).collect(),
+                    virtual_mic_ready: matches!(
+                        shared.audio.check_virtual_mic_readiness(),
+                        VirtualMicStatus::Ready { .. }
+                    ),
+                    health_checks: shared
+                        .health_checks
+                        .iter()
+                        .map(|h| proto::HealthCheckItem {
+                            component: h.component.clone(),
+                            ok: h.ok,
+                            detail: h.detail.clone(),
+                        })
+                        .collect(),
+                    apps: apps_proto,
+                    session_id: secrets.session_id,
+                };
+                shared.admin_state.audit_log.record(
+                    "connected",
+                    if client_hello.client_name.trim().is_empty() {
+                        client_node_id.short_fingerprint()
+                    } else {
+                        client_hello.client_name.clone()
+                    },
+                    client_node_id.to_string(),
+                    peer_addr.to_string(),
+                    format!("{:?}", profile.kind),
+                    format!("authorized via {via:?}"),
+                );
+                info!(
+                    %peer_addr,
+                    %client_node_id,
+                    session_id = format_args!("0x{:016x}", secrets.session_id),
+                    ?via,
+                    profile = ?profile.kind,
+                    "authenticated TLS 1.3 client session"
+                );
+                (
+                    AuthStatus::Accepted,
+                    format!("authorized via {via:?}"),
+                    Some(session),
+                    Some(profile),
+                )
+            }
+            AuthDecision::PinRequired => {
+                shared.admin_state.audit_log.record(
+                    "auth_rejected",
+                    client_hello.client_name.clone(),
+                    client_node_id.to_string(),
+                    peer_addr.to_string(),
+                    "TLS",
+                    "pin_required",
+                );
+                (
+                    AuthStatus::PinRequired,
+                    "6-digit pairing PIN required".into(),
+                    None,
+                    None,
+                )
+            }
+            AuthDecision::PinInvalid => {
+                shared.admin_state.audit_log.record(
+                    "auth_rejected",
+                    client_hello.client_name.clone(),
+                    client_node_id.to_string(),
+                    peer_addr.to_string(),
+                    "TLS",
+                    "pin_invalid",
+                );
+                (
+                    AuthStatus::PinInvalid,
+                    "invalid or expired pairing PIN".into(),
+                    None,
+                    None,
+                )
+            }
+            AuthDecision::RateLimited { retry_after_secs } => {
+                shared.admin_state.audit_log.record(
+                    "auth_rejected",
+                    client_hello.client_name.clone(),
+                    client_node_id.to_string(),
+                    peer_addr.to_string(),
+                    "TLS",
+                    format!("pin_rate_limited retry_after={retry_after_secs}s"),
+                );
+                (
+                    AuthStatus::PinInvalid,
+                    format!("too many failed PIN attempts; retry in {retry_after_secs}s"),
+                    None,
+                    None,
+                )
+            }
+            AuthDecision::Rejected(reason) => {
+                shared.admin_state.audit_log.record(
+                    "auth_rejected",
+                    client_hello.client_name.clone(),
+                    client_node_id.to_string(),
+                    peer_addr.to_string(),
+                    "TLS",
+                    reason.clone(),
+                );
+                (AuthStatus::Rejected, reason, None, None)
+            }
+        }
+    };
+
+    let mut session_resume_token = [0u8; 32];
+    if active_profile.is_some() {
+        rand::rngs::OsRng.fill_bytes(&mut session_resume_token);
+    }
+
     let host_hello = HostHello {
         protocol_version: u32::from(PROTOCOL_VERSION),
         host_id: Bytes::copy_from_slice(shared.identity.node_id().as_bytes()),
@@ -959,7 +1782,23 @@ async fn handle_client_connection(
         auth_status: auth_status as i32,
         auth_message,
         session: negotiated_session,
+        unattended_password_accepted: stored_pw_hash.is_some(),
+        resume_token: if active_profile.is_some() {
+            Bytes::copy_from_slice(&session_resume_token)
+        } else {
+            Bytes::new()
+        },
     };
+
+    struct SessionRegistryGuard {
+        sessions: SessionRegistry,
+        session_id: u64,
+    }
+    impl Drop for SessionRegistryGuard {
+        fn drop(&mut self) {
+            self.sessions.write().unwrap().remove(&self.session_id);
+        }
+    }
 
     // Register SessionID in the UDP router BEFORE sending HostHello so the client's immediate
     // post-handshake EncryptedKeepalive NAT punch can NEVER race ahead of session registration!
@@ -975,6 +1814,10 @@ async fn handle_client_connection(
     } else {
         None
     };
+    let _session_registry_guard = active_profile.is_some().then(|| SessionRegistryGuard {
+        sessions: shared.sessions.clone(),
+        session_id,
+    });
 
     {
         let mut w = tcp_tx.lock().await;
@@ -993,16 +1836,19 @@ async fn handle_client_connection(
     };
 
     let (kick_tx, mut kick_rx) = watch::channel(false);
-    let (file_send_tx, mut file_send_rx) = mpsc::unbounded_channel::<PathBuf>();
-    let client_display_name = if client_hello.client_name.trim().is_empty() {
-        client_node_id.short_fingerprint()
-    } else {
-        client_hello.client_name.clone()
-    };
+    let (permissions_tx, mut permissions_rx) = watch::channel(initial_session_permissions);
+    let (file_send_tx, mut file_send_rx) = mpsc::unbounded_channel::<(PathBuf, u64, [u8; 32])>();
+    let (chat_tx, mut chat_rx) = mpsc::unbounded_channel::<crate::admin_http::ChatLogEntry>();
+    let chat_history = Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(64)));
+    let (browser_download_tx, mut browser_download_rx) =
+        mpsc::channel::<(PathBuf, String, u64, [u8; 32])>(32);
+    let host_file_send_sem = Arc::new(Semaphore::new(4));
     let link_label = match initial_profile.kind {
         LinkProfileKind::LanDirect => "LanDirect",
         LinkProfileKind::TailscaleP2p => "TailscaleP2p",
+        LinkProfileKind::RelayP2p => "RelayP2p",
         LinkProfileKind::TailscaleDerp => "TailscaleDerp",
+        LinkProfileKind::RelayTunnel => "RelayTunnel",
     };
     {
         shared.admin_state.active_sessions.write().unwrap().insert(
@@ -1015,31 +1861,85 @@ async fn handle_client_connection(
                     link_profile: link_label.to_owned(),
                     transport: "native-udp".to_owned(),
                     connected_since_unix: unix_now_secs(),
+                    permissions: initial_session_permissions,
                 },
+                client_node_id,
+                auth_source: auth_trust_source.unwrap_or(TrustSource::PreProvisioned),
                 kick_tx,
+                permissions_tx,
                 file_send_tx,
+                chat_tx,
+                chat_history: chat_history.clone(),
             },
         );
     }
 
-    let cipher = Arc::new(Mutex::new(UdpCipherSession::new(
-        SessionRole::Host,
-        &secrets,
-        &initial_profile,
-    )));
-    let peer_udp_addr: Arc<RwLock<Option<SocketAddr>>> = Arc::new(RwLock::new(None));
+    // Emit Host desktop notification for newly admitted session.
+    shared
+        .admin_state
+        .emit_event_notification(crate::HostEventNotification::ClientConnected {
+            client_name: client_display_name.clone(),
+            peer_addr: peer_addr.to_string(),
+            link_profile: link_label.to_owned(),
+        });
+
+    // Push initial per-session permissions immediately if restricted (e.g. View-Only approval).
+    if initial_session_permissions != SessionPermissions::default() {
+        let perm_env = ControlEnvelope {
+            payload: Some(control_envelope::Payload::SessionPermissions(
+                session_permissions_to_proto(initial_session_permissions),
+            )),
+        };
+        let mut w = tcp_tx.lock().await;
+        let _ = write_tcp_mux_frame(
+            &mut *w,
+            &TcpMuxFrame::new(
+                ChannelId::ControlSignaling,
+                Bytes::from(perm_env.encode_to_vec()),
+            ),
+        )
+        .await;
+    }
+
+    let (tx_cipher_raw, mut rx_cipher) =
+        UdpCipherSession::new(SessionRole::Host, &secrets, &initial_profile).split();
+    let tx_cipher = Arc::new(Mutex::new(tx_cipher_raw));
+    let initial_peer_dest = relay_tunnel.map(|(relay_addr, ticket, _)| PeerUdpDest {
+        addr: relay_addr,
+        relay_ticket: Some(ticket),
+    });
+    let _relay_ticket_guard = relay_tunnel.map(|(_relay_addr, ticket, _)| {
+        shared
+            .active_relay_tickets
+            .write()
+            .unwrap()
+            .insert(ticket.ticket_id, ticket);
+        RelayTicketGuard {
+            tickets: shared.active_relay_tickets.clone(),
+            ticket_id: ticket.ticket_id,
+        }
+    });
+    if let Some((relay_addr, ticket, _)) = relay_tunnel {
+        // Prime UDP relay binding immediately so Relay sends `PLCH` and validates Host's UDP endpoint.
+        let bind_pkt = wrap_relay_udp_packet(ticket, true, &[]);
+        let sock = shared.udp_sock.read().unwrap().clone();
+        let _ = sock.send_to(&bind_pkt, relay_addr).await;
+    }
+    let peer_udp_addr: Arc<RwLock<Option<PeerUdpDest>>> = Arc::new(RwLock::new(initial_peer_dest));
     let active_profile_state = Arc::new(RwLock::new(initial_profile.clone()));
     let abr_state = Arc::new(Mutex::new(AbrController::new(initial_profile)));
     let abr_enabled = Arc::new(AtomicBool::new(true));
 
-    // Spawn UDP input, voice uplink, camera uplink & migration task for this session
-    let input_cipher = cipher.clone();
+    // Spawn UDP input, voice uplink, camera uplink & validated PathChallenge/PathResponse migration task
+    let input_tx_cipher = tx_cipher.clone();
     let input_peer = peer_udp_addr.clone();
     let input_injector = shared.input.clone();
     let input_gamepad = shared.gamepad.clone();
     let input_vcam = shared.virtual_camera.clone();
     let input_settings = shared.admin_state.clone();
-    let input_udp_sock = shared.current_udp_sock();
+    let input_perms_rx = permissions_rx.clone();
+    let input_udp_sock_slot = shared.udp_sock.clone();
+    let peer_tcp_ip = peer_addr.ip().to_canonical();
     let gamepad_states = Arc::new(Mutex::new([GamepadState::default(); 4]));
     let gp_states_in = gamepad_states.clone();
     let vmic_pcm_tx: Arc<Mutex<Option<crossbeam_channel::Sender<AudioPcmFrame>>>> =
@@ -1049,40 +1949,147 @@ async fn handle_client_connection(
         let mut discrete_rx = DiscreteInputReceiver::new();
         let mut voice_dec: Option<OpusAudioDecoder> = None;
         let mut cam_reasm = CameraUplinkReassembler::default();
+        let mut plaintext = Vec::with_capacity(1500);
+        let mut pending_migration: Option<(SocketAddr, [u8; 8], Instant)> = None;
+        let mut last_challenge_sent: Option<Instant> = None;
+        let mut cached_policy = (true, true, true, true);
+        let mut last_policy_refresh: Option<Instant> = None;
+
         while let Some((wire, from)) = udp_in_rx.recv().await {
-            let decoded = {
-                let mut c = input_cipher.lock().unwrap();
-                c.open_packet(&wire)
-            };
-            let Ok((outer, plaintext)) = decoded else {
+            let Ok(outer) = rx_cipher.open_packet_into(&wire, &mut plaintext) else {
                 continue;
             };
 
-            // Transparent SessionID-based client UDP address registration & migration
-            {
-                let mut p = input_peer.write().unwrap();
-                if *p != Some(from) {
+            // Fast read-lock check on peer_udp_addr (zero write-lock contention on steady-state packets).
+            let current_peer = *input_peer.read().unwrap();
+            match current_peer {
+                None if from.ip().to_canonical() == peer_tcp_ip => {
+                    // Initial post-TLS NAT punch from the authenticated TCP peer IP registers directly.
+                    *input_peer.write().unwrap() = Some(PeerUdpDest {
+                        addr: from,
+                        relay_ticket: None,
+                    });
                     debug!(
                         session_id = format_args!("0x{:016x}", outer.session_id),
                         new_addr = %from,
-                        "registered/migrated client UDP address"
+                        "registered initial client UDP address"
                     );
-                    *p = Some(from);
                 }
+                None => {
+                    // Initial UDP source IP differs from TCP peer IP -> require PathChallenge/PathResponse (R2-M6).
+                    if outer.pkt_type == UdpPacketType::PathResponse && plaintext.len() == 8 {
+                        if let Some((cand_addr, expected_tok, issued_at)) = pending_migration
+                            && cand_addr == from
+                            && issued_at.elapsed() <= Duration::from_secs(2)
+                            && plaintext.as_slice() == expected_tok.as_slice()
+                        {
+                            *input_peer.write().unwrap() = Some(PeerUdpDest {
+                                addr: from,
+                                relay_ticket: None,
+                            });
+                            pending_migration = None;
+                            info!(
+                                session_id = format_args!("0x{:016x}", outer.session_id),
+                                new_addr = %from,
+                                "validated initial off-IP client UDP address via PathChallenge/PathResponse"
+                            );
+                        }
+                        continue;
+                    }
+                    if last_challenge_sent.is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                    {
+                        let mut token = [0u8; 8];
+                        rand::rngs::OsRng.fill_bytes(&mut token);
+                        let now = Instant::now();
+                        pending_migration = Some((from, token, now));
+                        last_challenge_sent = Some(now);
+                        let challenge_wire = {
+                            let mut c = input_tx_cipher.lock().unwrap();
+                            c.seal_packet(
+                                UdpPacketType::PathChallenge,
+                                outer_flags::PATH_MIGRATION,
+                                &token,
+                            )
+                        };
+                        if let Ok((_, wire_ch)) = challenge_wire {
+                            let sock = input_udp_sock_slot.read().unwrap().clone();
+                            let _ = sock.send_to(&wire_ch, from).await;
+                        }
+                    }
+                    continue;
+                }
+                Some(existing) if existing.addr != from => {
+                    // Validated QUIC-style PATH_CHALLENGE / PATH_RESPONSE before switching high-bitrate video egress (M-2).
+                    if outer.pkt_type == UdpPacketType::PathResponse && plaintext.len() == 8 {
+                        if let Some((cand_addr, expected_tok, issued_at)) = pending_migration
+                            && cand_addr == from
+                            && issued_at.elapsed() <= Duration::from_secs(2)
+                            && plaintext.as_slice() == expected_tok.as_slice()
+                        {
+                            *input_peer.write().unwrap() = Some(PeerUdpDest {
+                                addr: from,
+                                relay_ticket: None,
+                            });
+                            pending_migration = None;
+                            info!(
+                                session_id = format_args!("0x{:016x}", outer.session_id),
+                                old_addr = %existing.addr,
+                                new_addr = %from,
+                                "validated UDP path migration via PathChallenge/PathResponse"
+                            );
+                        }
+                        continue;
+                    }
+                    // Rate-limit outgoing path challenges to <= 2/sec to prevent reflection abuse.
+                    if last_challenge_sent.is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                    {
+                        let mut token = [0u8; 8];
+                        rand::rngs::OsRng.fill_bytes(&mut token);
+                        let now = Instant::now();
+                        pending_migration = Some((from, token, now));
+                        last_challenge_sent = Some(now);
+                        let challenge_wire = {
+                            let mut c = input_tx_cipher.lock().unwrap();
+                            c.seal_packet(
+                                UdpPacketType::PathChallenge,
+                                outer_flags::PATH_MIGRATION,
+                                &token,
+                            )
+                        };
+                        if let Ok((_, wire_ch)) = challenge_wire {
+                            let sock = input_udp_sock_slot.read().unwrap().clone();
+                            let _ = sock.send_to(&wire_ch, from).await;
+                        }
+                    }
+                    // Do not switch egress or process unvalidated migration path yet.
+                    continue;
+                }
+                Some(_) => {}
             }
 
-            if outer.pkt_type == UdpPacketType::EncryptedKeepalive || plaintext.is_empty() {
+            if matches!(
+                outer.pkt_type,
+                UdpPacketType::EncryptedKeepalive
+                    | UdpPacketType::PathChallenge
+                    | UdpPacketType::PathResponse
+            ) || plaintext.is_empty()
+            {
                 continue;
             }
 
-            let (allow_km, allow_gp, allow_vcam) = {
+            // Refresh cached policy booleans every 50ms instead of taking RwLock on every 1kHz mouse packet.
+            if last_policy_refresh.is_none_or(|t| t.elapsed() >= Duration::from_millis(50)) {
                 let s = input_settings.settings.read().unwrap();
-                (
-                    s.allow_keyboard_mouse,
-                    s.allow_gamepad,
-                    s.virtual_camera_enabled,
-                )
-            };
+                let perms = *input_perms_rx.borrow();
+                cached_policy = (
+                    s.allow_keyboard_mouse && perms.allow_keyboard_mouse && !perms.view_only,
+                    s.allow_gamepad && perms.allow_gamepad && !perms.view_only,
+                    s.virtual_camera_enabled && !perms.view_only,
+                    s.virtual_mic_enabled && !perms.view_only,
+                );
+                last_policy_refresh = Some(Instant::now());
+            }
+            let (allow_km, allow_gp, allow_vcam, allow_vmic) = cached_policy;
 
             match ChannelId::from_u8(plaintext[0]) {
                 Ok(ChannelId::HighFreqInput) => {
@@ -1180,16 +2187,26 @@ async fn handle_client_connection(
                         }
                         .encode();
                         let sealed = {
-                            let mut c = input_cipher.lock().unwrap();
+                            let mut c = input_tx_cipher.lock().unwrap();
                             c.seal_packet(UdpPacketType::EncryptedData, 0, &sack)
                         };
                         if let Ok((_, wire_ack)) = sealed {
-                            let _ = input_udp_sock.send_to(&wire_ack, from).await;
+                            let sock = input_udp_sock_slot.read().unwrap().clone();
+                            let peer_opt = *input_peer.read().unwrap();
+                            if let Some(peer) = peer_opt
+                                && let Some(ticket) = peer.relay_ticket
+                            {
+                                let wrapped = wrap_relay_udp_packet(ticket, true, &wire_ack);
+                                let _ = sock.send_to(&wrapped, peer.addr).await;
+                            } else {
+                                let _ = sock.send_to(&wire_ack, from).await;
+                            }
                         }
                     }
                 }
                 Ok(ChannelId::VoiceUp) => {
-                    if let Ok((_ch, pkt)) = decode_audio_datagram(&plaintext)
+                    if allow_vmic
+                        && let Ok((_ch, pkt)) = decode_audio_datagram(&plaintext)
                         && let Some(tx) = vmic_pcm_tx_in.lock().unwrap().clone()
                     {
                         if voice_dec.is_none() {
@@ -1215,21 +2232,31 @@ async fn handle_client_connection(
                 Ok(ChannelId::CameraUplink) => {
                     if allow_vcam && let Some(frame) = cam_reasm.push_datagram(&plaintext) {
                         if frame.codec_tag == CAMERA_WIRE_CODEC_RAW_I420 {
-                            let w = frame.width as usize;
-                            let h = frame.height as usize;
-                            let y_len = w * h;
-                            let uv_len = (w / 2) * (h / 2);
-                            if frame.payload.len() >= y_len + uv_len * 2 {
-                                let i420 = CameraFrameI420 {
-                                    width: frame.width,
-                                    height: frame.height,
-                                    pts_us: frame.pts_us,
-                                    y_plane: frame.payload[..y_len].to_vec(),
-                                    u_plane: frame.payload[y_len..y_len + uv_len].to_vec(),
-                                    v_plane: frame.payload[y_len + uv_len..y_len + uv_len * 2]
-                                        .to_vec(),
-                                };
-                                let _ = input_vcam.push_frame_i420(&i420);
+                            // Strictly bound frame dimensions & use checked arithmetic to prevent
+                            // huge allocations or integer overflow on untrusted I420 headers (M-6).
+                            let valid_dims = (16..=3840).contains(&frame.width)
+                                && (16..=2160).contains(&frame.height)
+                                && frame.width.is_multiple_of(2)
+                                && frame.height.is_multiple_of(2);
+                            if valid_dims {
+                                let w = frame.width as usize;
+                                let h = frame.height as usize;
+                                if let Some(y_len) = w.checked_mul(h)
+                                    && let Some(uv_len) = (w / 2).checked_mul(h / 2)
+                                    && let Some(uv2) = uv_len.checked_mul(2)
+                                    && let Some(total_len) = y_len.checked_add(uv2)
+                                    && frame.payload.len() >= total_len
+                                {
+                                    let i420 = CameraFrameI420 {
+                                        width: frame.width,
+                                        height: frame.height,
+                                        pts_us: frame.pts_us,
+                                        y_plane: frame.payload[..y_len].to_vec(),
+                                        u_plane: frame.payload[y_len..y_len + uv_len].to_vec(),
+                                        v_plane: frame.payload[y_len + uv_len..total_len].to_vec(),
+                                    };
+                                    let _ = input_vcam.push_frame_i420(&i420);
+                                }
                             }
                         } else if frame.codec_tag == CAMERA_WIRE_CODEC_H264 {
                             let _ = input_vcam.push_encoded_packet(
@@ -1247,9 +2274,9 @@ async fn handle_client_connection(
 
     // Spawn gamepad haptics downlink feedback loop (polls uinput/uhid/ViGEm rumble -> UDP HapticsDown)
     let haptics_gamepad = shared.gamepad.clone();
-    let haptics_cipher = cipher.clone();
+    let haptics_cipher = tx_cipher.clone();
     let haptics_peer = peer_udp_addr.clone();
-    let haptics_sock = shared.current_udp_sock();
+    let haptics_sock_slot = shared.udp_sock.clone();
     let haptics_task = tokio::spawn(async move {
         if !haptics_gamepad.is_supported() {
             return;
@@ -1265,6 +2292,7 @@ async fn handle_client_connection(
             let Some(peer) = *haptics_peer.read().unwrap() else {
                 continue;
             };
+            let haptics_sock = haptics_sock_slot.read().unwrap().clone();
             for ev in events {
                 seq = seq.wrapping_add(1);
                 let inner = encode_haptics_datagram(seq, &ev);
@@ -1273,7 +2301,12 @@ async fn handle_client_connection(
                     c.seal_packet(UdpPacketType::EncryptedData, 0, &inner)
                 };
                 if let Ok((_, wire)) = sealed {
-                    let _ = haptics_sock.send_to(&wire, peer).await;
+                    if let Some(tid) = peer.relay_ticket {
+                        let wrapped = wrap_relay_udp_packet(tid, true, &wire);
+                        let _ = haptics_sock.send_to(&wrapped, peer.addr).await;
+                    } else {
+                        let _ = haptics_sock.send_to(&wire, peer.addr).await;
+                    }
                 }
             }
         }
@@ -1282,9 +2315,11 @@ async fn handle_client_connection(
     // Bidirectional anti-loop lazy-fetch clipboard coordinator
     let clip_engine = Arc::new(Mutex::new(ClipboardSyncEngine::new()));
     let pending_clip_fetches: PendingClipFetches = Arc::new(Mutex::new(HashMap::new()));
+    let clip_fetch_sem = Arc::new(Semaphore::new(2));
     let clip_lazy_fetcher: Arc<dyn ClipboardLazyFetcher> = Arc::new(SessionClipboardLazyFetcher {
         tcp_tx: tcp_tx.clone(),
         pending: pending_clip_fetches.clone(),
+        clip_engine: clip_engine.clone(),
     });
     let clipboard_sync_enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let clipboard_dir_mode = Arc::new(AtomicU8::new(0)); // 0=Both, 1=C2H, 2=H2C
@@ -1296,6 +2331,7 @@ async fn handle_client_connection(
         let enabled_flag = clipboard_sync_enabled.clone();
         let dir_flag = clipboard_dir_mode.clone();
         let host_admin_ref = shared.admin_state.clone();
+        let clip_perms_rx = permissions_rx.clone();
         Some(tokio::spawn(async move {
             loop {
                 match rx.recv().await {
@@ -1303,15 +2339,16 @@ async fn handle_client_connection(
                         if !enabled_flag.load(std::sync::atomic::Ordering::Acquire) {
                             continue;
                         }
+                        if !clip_perms_rx.borrow().can_clipboard() {
+                            continue;
+                        }
                         let client_dir = dir_flag.load(std::sync::atomic::Ordering::Acquire);
-                        let host_dir = host_admin_ref
-                            .settings
-                            .read()
-                            .unwrap()
-                            .clipboard_direction
-                            .clone();
-                        // Block Host->Client broadcast if either side restricts direction to ClientToHost only
-                        if client_dir == 1 || host_dir == "client_to_host" {
+                        let (host_clip_enabled, host_dir) = {
+                            let s = host_admin_ref.settings.read().unwrap();
+                            (s.clipboard_enabled, s.clipboard_direction.clone())
+                        };
+                        // Block Host->Client broadcast if Host disabled clipboard or either side restricts to ClientToHost (R2-H5)
+                        if !host_clip_enabled || client_dir == 1 || host_dir == "client_to_host" {
                             continue;
                         }
                         let decision = eng.lock().unwrap().on_local_change(
@@ -1345,22 +2382,30 @@ async fn handle_client_connection(
         None
     };
 
-    // Active video, downlink audio, virtual displays, speaker mute guard, hooks & file transfers
-    let mut active_media: Option<(MediaThreadHandle, tokio::task::JoinHandle<()>)> = None;
+    // Active video streams (`0` = primary display, `1..=3` = concurrent secondary displays),
+    // downlink audio, virtual displays, privacy mode, speaker mute guard, hooks & file transfers
+    let mut active_media_streams: HashMap<u8, (MediaThreadHandle, VideoPacerHandle)> =
+        HashMap::new();
     let mut active_video_cfg: Option<StreamVideoConfig> = None;
     let mut active_override_factory: Option<Arc<dyn VideoPipelineFactory>> = None;
     let mut active_virtual_display_ids: Vec<u32> = Vec::new();
+    let mut privacy_engaged = false;
     let mut active_audio: Option<(Box<dyn AudioStreamHandle>, tokio::task::JoinHandle<()>)> = None;
     let mut active_vmic: Option<Box<dyn AudioStreamHandle>> = None;
     let mut attached_gamepad_slots: Vec<u8> = Vec::new();
     let mut speaker_mute_guard: Option<HostSpeakerMuteGuard> = None;
-    let mut active_hook_ctx: Option<(HookContext, Option<String>, Option<String>)> = None;
-    let mut incoming_files: HashMap<u64, IncomingFileReceiver> = HashMap::new();
+    type ActiveHookState = (HookContext, Option<String>, Option<String>, Option<String>);
+    let mut active_hook_ctx: Option<ActiveHookState> = None;
+    let mut launched_app_pgid: Option<u32> = None;
+    let mut quit_app_on_disconnect = false;
+    let mut incoming_files: HashMap<u64, Arc<Mutex<IncomingFileReceiver>>> = HashMap::new();
     type HostFileOfferMap =
-        Arc<Mutex<HashMap<u64, (PathBuf, tokio::sync::oneshot::Sender<(bool, u32)>)>>>;
+        Arc<Mutex<HashMap<u64, (PathBuf, tokio::sync::oneshot::Sender<(bool, u32, u64)>)>>>;
     let pending_host_file_offers: HostFileOfferMap = Arc::new(Mutex::new(HashMap::new()));
     let next_host_transfer_id = Arc::new(AtomicU64::new(100_000));
     let mut disconnect_reason = "client_disconnected".to_owned();
+    let mut clean_stop_requested = false;
+    let mut did_auto_unlock = false;
 
     // TCP Control, Clipboard, VirtualDisplay & FileTransfer loop
     loop {
@@ -1376,25 +2421,77 @@ async fn handle_client_connection(
                     break;
                 }
             }
-            Some(file_path) = file_send_rx.recv() => {
-                // Host -> Client bidirectional rate-limited file push (triggered via `/admin/api/files/send`)
+            Ok(()) = permissions_rx.changed() => {
+                let perms = *permissions_rx.borrow();
+                let env = ControlEnvelope {
+                    payload: Some(control_envelope::Payload::SessionPermissions(
+                        session_permissions_to_proto(perms),
+                    )),
+                };
+                let mut w = tcp_tx.lock().await;
+                let _ = write_tcp_mux_frame(
+                    &mut *w,
+                    &TcpMuxFrame::new(
+                        ChannelId::ControlSignaling,
+                        Bytes::from(env.encode_to_vec()),
+                    ),
+                )
+                .await;
+            }
+            Some((file_path, total_bytes, digest)) = file_send_rx.recv() => {
+                let _ = browser_download_tx.try_send((file_path, String::new(), total_bytes, digest));
+            }
+            Some(admin_chat) = chat_rx.recv() => {
+                let env = ControlEnvelope {
+                    payload: Some(control_envelope::Payload::ChatMessage(proto::ChatMessage {
+                        message_id: admin_chat.message_id,
+                        sender_name: admin_chat.sender_name,
+                        from_host: admin_chat.from_host,
+                        text: admin_chat.text,
+                        timestamp_unix: admin_chat.timestamp_unix,
+                    })),
+                };
+                let mut w = tcp_tx.lock().await;
+                let _ = write_tcp_mux_frame(
+                    &mut *w,
+                    &TcpMuxFrame::new(
+                        ChannelId::ControlSignaling,
+                        Bytes::from(env.encode_to_vec()),
+                    ),
+                )
+                .await;
+            }
+            Some((file_path, relative_dir, total_bytes, digest)) = browser_download_rx.recv() => {
+                // Host -> Client bidirectional rate-limited file push capped by `host_file_send_sem` (H-4 & L-5)
                 let hset = shared.admin_state.settings.read().unwrap().clone();
-                if hset.file_transfer_enabled
-                    && let Ok(meta) = std::fs::metadata(&file_path)
-                    && let Ok(digest) = sha256_file(&file_path)
-                {
-                    let tid = next_host_transfer_id.fetch_add(1, Ordering::Relaxed);
-                    let fname = file_path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("file.bin")
-                        .to_owned();
-                    let total_bytes = meta.len();
-                    let (accept_tx, accept_rx) = tokio::sync::oneshot::channel::<(bool, u32)>();
-                    pending_host_file_offers
-                        .lock()
-                        .unwrap()
-                        .insert(tid, (file_path.clone(), accept_tx));
+                let perms = *permissions_rx.borrow();
+                if hset.file_transfer_enabled && perms.can_file_transfer() {
+                    let tx_clone = tcp_tx.clone();
+                    let pending_clone = pending_host_file_offers.clone();
+                    let host_rate_mbps = hset.file_rate_limit_mbps.clamp(5, 100);
+                    let audit_clone = shared.admin_state.audit_log.clone();
+                    let cname = client_display_name.clone();
+                    let cid_str = client_node_id.to_string();
+                    let paddr = peer_addr.to_string();
+                    let llabel = link_label.to_owned();
+                    let next_tid = next_host_transfer_id.clone();
+                    let send_sem = host_file_send_sem.clone();
+                    tokio::spawn(async move {
+                        let Ok(_send_permit) = send_sem.acquire_owned().await else {
+                            return;
+                        };
+                        let tid = next_tid.fetch_add(1, Ordering::Relaxed);
+                        let fname = file_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("file.bin")
+                            .to_owned();
+                        let (accept_tx, accept_rx) =
+                            tokio::sync::oneshot::channel::<(bool, u32, u64)>();
+                        pending_clone
+                            .lock()
+                            .unwrap()
+                            .insert(tid, (file_path.clone(), accept_tx));
 
                         let offer = ControlEnvelope {
                             payload: Some(control_envelope::Payload::FileOffer(
@@ -1404,101 +2501,110 @@ async fn handle_client_connection(
                                     total_bytes,
                                     sha256: Bytes::copy_from_slice(&digest),
                                     from_host: true,
+                                    resume_offset: 0,
+                                    relative_dir,
                                 },
                             )),
                         };
                         {
-                            let mut w = tcp_tx.lock().await;
-                            let _ = write_tcp_mux_frame(
+                            let mut w = tx_clone.lock().await;
+                            if write_tcp_mux_frame(
                                 &mut *w,
                                 &TcpMuxFrame::new(
                                     ChannelId::FileTransfer,
                                     Bytes::from(offer.encode_to_vec()),
                                 ),
                             )
-                            .await;
-                        }
-
-                        // Spawn paced 24KB chunk sender once client accepts
-                        let tx_clone = tcp_tx.clone();
-                        let pending_clone = pending_host_file_offers.clone();
-                        let host_rate_mbps = hset.file_rate_limit_mbps.clamp(5, 100);
-                        let audit_clone = shared.admin_state.audit_log.clone();
-                        let cname = client_display_name.clone();
-                        let cid_str = client_node_id.to_string();
-                        let paddr = peer_addr.to_string();
-                        let llabel = link_label.to_owned();
-                        tokio::spawn(async move {
-                            let Ok(Ok((accepted, client_rate))) =
-                                tokio::time::timeout(Duration::from_secs(15), accept_rx).await
-                            else {
+                            .await
+                            .is_err()
+                            {
                                 pending_clone.lock().unwrap().remove(&tid);
                                 return;
-                            };
-                            if !accepted {
-                                return;
                             }
-                            let eff_rate = if client_rate > 0 {
-                                host_rate_mbps.min(client_rate).clamp(5, 100)
-                            } else {
-                                host_rate_mbps
+                        }
+
+                        let Ok(Ok((accepted, client_rate, resume_off))) =
+                            tokio::time::timeout(Duration::from_secs(15), accept_rx).await
+                        else {
+                            pending_clone.lock().unwrap().remove(&tid);
+                            return;
+                        };
+                        if !accepted {
+                            return;
+                        }
+                        let eff_rate = if client_rate > 0 {
+                            host_rate_mbps.min(client_rate).clamp(5, 100)
+                        } else {
+                            host_rate_mbps
+                        };
+                        let mut pacer = FileRatePacer::new_mb_per_sec(eff_rate);
+                        let Ok(mut f) = tokio::fs::File::open(&file_path).await else {
+                            return;
+                        };
+                        let mut offset = resume_off.min(total_bytes);
+                        if offset > 0
+                            && tokio::io::AsyncSeekExt::seek(
+                                &mut f,
+                                std::io::SeekFrom::Start(offset),
+                            )
+                            .await
+                            .is_err()
+                        {
+                            offset = 0;
+                        }
+                        let mut buf = vec![0u8; FILE_TRANSFER_CHUNK_BYTES];
+                        loop {
+                            let n = match tokio::io::AsyncReadExt::read(&mut f, &mut buf).await {
+                                Ok(0) if offset < total_bytes => break,
+                                Ok(n) => n,
+                                Err(_) => break,
                             };
-                            let mut pacer = FileRatePacer::new_mb_per_sec(eff_rate);
-                            let Ok(mut f) = tokio::fs::File::open(&file_path).await else {
-                                return;
+                            let wait = pacer.reserve(n, Instant::now());
+                            if !wait.is_zero() {
+                                tokio::time::sleep(wait).await;
+                            }
+                            let is_last = n == 0 || offset + (n as u64) >= total_bytes;
+                            let env = ControlEnvelope {
+                                payload: Some(control_envelope::Payload::FileChunk(
+                                    proto::FileTransferChunk {
+                                        transfer_id: tid,
+                                        offset,
+                                        data: Bytes::copy_from_slice(&buf[..n]),
+                                        is_last,
+                                    },
+                                )),
                             };
-                            let mut offset = 0u64;
-                            let mut buf = vec![0u8; FILE_TRANSFER_CHUNK_BYTES];
-                            loop {
-                                let n = match tokio::io::AsyncReadExt::read(&mut f, &mut buf).await {
-                                    Ok(0) => break,
-                                    Ok(n) => n,
-                                    Err(_) => break,
-                                };
-                                let wait = pacer.reserve(n, Instant::now());
-                                if !wait.is_zero() {
-                                    tokio::time::sleep(wait).await;
-                                }
-                                let is_last = offset + (n as u64) >= total_bytes;
-                                let env = ControlEnvelope {
-                                    payload: Some(control_envelope::Payload::FileChunk(
-                                        proto::FileTransferChunk {
-                                            transfer_id: tid,
-                                            offset,
-                                            data: Bytes::copy_from_slice(&buf[..n]),
-                                            is_last,
-                                        },
-                                    )),
-                                };
+                            {
+                                let mut w = tx_clone.lock().await;
+                                if write_tcp_mux_frame(
+                                    &mut *w,
+                                    &TcpMuxFrame::new(
+                                        ChannelId::FileTransfer,
+                                        Bytes::from(env.encode_to_vec()),
+                                    ),
+                                )
+                                .await
+                                .is_err()
                                 {
-                                    let mut w = tx_clone.lock().await;
-                                    if write_tcp_mux_frame(
-                                        &mut *w,
-                                        &TcpMuxFrame::new(
-                                            ChannelId::FileTransfer,
-                                            Bytes::from(env.encode_to_vec()),
-                                        ),
-                                    )
-                                    .await
-                                    .is_err()
-                                    {
-                                        break;
-                                    }
-                                }
-                                offset += n as u64;
-                                if is_last {
                                     break;
                                 }
                             }
-                            audit_clone.record(
-                                "file_transfer",
-                                cname,
-                                cid_str,
-                                paddr,
-                                llabel,
-                                format!("host->client sent {fname} ({total_bytes}B @ {eff_rate}MB/s)"),
-                            );
-                        });
+                            offset += n as u64;
+                            if is_last {
+                                break;
+                            }
+                        }
+                        audit_clone.record(
+                            "file_transfer",
+                            cname,
+                            cid_str,
+                            paddr,
+                            llabel,
+                            format!(
+                                "host->client sent {fname} ({total_bytes}B @ {eff_rate}MB/s, resume={resume_off})"
+                            ),
+                        );
+                    });
                 }
             }
             frame_res = read_tcp_mux_frame(&mut tcp_rx) => {
@@ -1515,58 +2621,150 @@ async fn handle_client_connection(
                 };
                 match env.payload {
                     Some(control_envelope::Payload::StartStream(req)) => {
-                        stop_active_media(&mut active_media);
-                        stop_active_audio(&mut active_audio);
-                        stop_active_vmic(&mut active_vmic, &vmic_pcm_tx);
+                        stop_all_media_streams_async(&mut active_media_streams).await;
+                        stop_active_audio_async(&mut active_audio).await;
+                        stop_active_vmic_async(&mut active_vmic, &vmic_pcm_tx).await;
+                        if privacy_engaged {
+                            shared.privacy.restore();
+                            privacy_engaged = false;
+                        }
+                        // Make repeated StartStream idempotent: clean up prior hooks & virtual displays first (R2-M4).
+                        if let Some((prev_ctx, prev_app_undo, prev_app_cwd, prev_global_undo)) =
+                            active_hook_ctx.take()
+                        {
+                            if let Some(ref u) = prev_app_undo {
+                                let _ = run_lifecycle_hook(
+                                    "app_undo",
+                                    u,
+                                    prev_app_cwd.as_deref(),
+                                    &prev_ctx,
+                                )
+                                .await;
+                            }
+                            if let Some(ref gu) = prev_global_undo {
+                                let _ = run_lifecycle_hook("global_undo", gu, None, &prev_ctx).await;
+                            }
+                        }
+                        for vd_id in active_virtual_display_ids.drain(..) {
+                            let _ = shared.virtual_display.destroy_virtual_display(vd_id);
+                        }
+                        active_override_factory = None;
+                        let perms = *permissions_rx.borrow();
                         let hset = shared.admin_state.settings.read().unwrap().clone();
-                        let clip_ok = req.enable_clipboard_sync && hset.clipboard_enabled;
+                        let clip_ok = req.enable_clipboard_sync
+                            && hset.clipboard_enabled
+                            && perms.can_clipboard();
                         clipboard_sync_enabled.store(clip_ok, Ordering::Release);
                         clipboard_dir_mode.store(req.clipboard_direction as u8, Ordering::Release);
+                        clip_engine
+                            .lock()
+                            .unwrap()
+                            .set_max_item_bytes((hset.clipboard_max_mb.clamp(1, 256) as usize) * 1024 * 1024);
                         abr_enabled.store(req.abr_enabled, Ordering::Release);
 
-                        // Engage host speaker mute guard if requested by client OR host policy (Guardrail #4)
-                        if (req.mute_host_speakers || hset.mute_host_on_connect)
+                        // Engage host speaker mute guard only when session can mutate Host state (H-4)
+                        if perms.can_mutate_host_state()
+                            && (req.mute_host_speakers || hset.mute_host_on_connect)
                             && speaker_mute_guard.is_none()
                         {
-                            speaker_mute_guard = Some(HostSpeakerMuteGuard::engage());
+                            speaker_mute_guard =
+                                tokio::task::spawn_blocking(HostSpeakerMuteGuard::engage)
+                                    .await
+                                    .ok();
                         }
 
-                        // Apply Sunshine-style Prep Command / App launch hooks with strict 15s timeout
+                        // Strict per-device bidirectional lock-screen auto-unlock:
+                        // requires BOTH Host per-device `AuthorizedClient.allow_auto_unlock`
+                        // AND Client per-host `request_auto_unlock`, plus already-paired trust
+                        // and full keyboard/mouse control.
+                        let device_allows_auto_unlock = shared
+                            .pairing
+                            .lock()
+                            .unwrap()
+                            .get_client(&client_node_id)
+                            .is_some_and(|c| c.allow_auto_unlock);
+                        if !did_auto_unlock
+                            && should_auto_unlock_session(
+                                device_allows_auto_unlock,
+                                req.request_auto_unlock,
+                                auth_already_paired,
+                                perms,
+                            )
+                        {
+                            did_auto_unlock = true;
+                            let unlocker = shared.session_unlocker.clone();
+                            let audit_log = shared.admin_state.audit_log.clone();
+                            let audit_client = client_display_name.clone();
+                            let audit_node = client_node_id.to_string();
+                            let audit_peer = peer_addr.to_string();
+                            let audit_link = link_label.to_owned();
+                            tokio::spawn(async move {
+                                match tokio::task::spawn_blocking(move || {
+                                    unlocker.unlock_active_session()
+                                })
+                                .await
+                                {
+                                    Ok(Ok(true)) => {
+                                        info!(
+                                            client = %audit_client,
+                                            peer = %audit_peer,
+                                            "Auto-unlocked Host lock screen for trusted paired session"
+                                        );
+                                        audit_log.record(
+                                            "session_auto_unlocked",
+                                            audit_client,
+                                            audit_node,
+                                            audit_peer,
+                                            audit_link,
+                                            "unlocked active graphical session via mutual auto_unlock_on_connect",
+                                        );
+                                    }
+                                    Ok(Ok(false)) => {
+                                        debug!("auto_unlock_on_connect: session already unlocked or no-op");
+                                    }
+                                    Ok(Err(e)) => {
+                                        warn!(error = %e, "auto_unlock_on_connect failed");
+                                    }
+                                    Err(e) => {
+                                        warn!(error = %e, "auto_unlock_on_connect worker panicked");
+                                    }
+                                }
+                            });
+                        }
+
+                        // Apply Prep Command / detached App launch hooks only when session can mutate Host state (H-4)
                         let profile = active_profile_state.read().unwrap().clone();
                         let video_cfg = video_cfg_from_proto(req.video.as_ref(), &profile);
-                        let app_id = if req.app_id.trim().is_empty() {
-                            "desktop".to_owned()
+                        abr_state
+                            .lock()
+                            .unwrap()
+                            .set_target_bitrate_kbps(video_cfg.target_bitrate_kbps);
+                        let requested_app_id = if req.app_id.trim().is_empty() {
+                            "desktop"
                         } else {
-                            req.app_id.clone()
+                            req.app_id.trim()
                         };
+                        let matched_app = if perms.can_mutate_host_state() {
+                            hset.apps.iter().find(|a| a.id == requested_app_id).cloned()
+                        } else {
+                            None
+                        };
+                        // Only pass validated catalog app_id into hook environment (never untrusted raw input).
+                        let safe_app_id = matched_app
+                            .as_ref()
+                            .map(|a| a.id.clone())
+                            .unwrap_or_else(|| "desktop".to_owned());
                         let hook_ctx = HookContext {
                             client_name: client_display_name.clone(),
-                            app_id: app_id.clone(),
+                            app_id: safe_app_id,
                             width: video_cfg.width,
                             height: video_cfg.height,
                             fps: video_cfg.fps,
                         };
-                        let matched_app = hset.apps.iter().find(|a| a.id == app_id).cloned();
-                        if let Some(ref gprep) = hset.global_prep_cmd {
-                            let res = run_lifecycle_hook("global_prep", gprep, None, &hook_ctx).await;
-                            shared.admin_state.audit_log.record(
-                                "hook_executed",
-                                &client_display_name,
-                                client_node_id.to_string(),
-                                peer_addr.to_string(),
-                                link_label,
-                                res.detail,
-                            );
-                        }
-                        if let Some(ref app) = matched_app {
-                            if let Some(ref aprep) = app.prep_cmd {
-                                let res = run_lifecycle_hook(
-                                    "app_prep",
-                                    aprep,
-                                    app.working_dir.as_deref(),
-                                    &hook_ctx,
-                                )
-                                .await;
+                        if perms.can_mutate_host_state() {
+                            if let Some(ref gprep) = hset.global_prep_cmd {
+                                let res =
+                                    run_lifecycle_hook("global_prep", gprep, None, &hook_ctx).await;
                                 shared.admin_state.audit_log.record(
                                     "hook_executed",
                                     &client_display_name,
@@ -1576,77 +2774,195 @@ async fn handle_client_connection(
                                     res.detail,
                                 );
                             }
-                            if let Some(ref launch) = app.launch_cmd {
-                                let _ = run_lifecycle_hook(
-                                    "app_launch",
-                                    launch,
-                                    app.working_dir.as_deref(),
-                                    &hook_ctx,
-                                )
-                                .await;
+                            if let Some(ref app) = matched_app {
+                                if let Some(ref aprep) = app.prep_cmd {
+                                    let res = run_lifecycle_hook(
+                                        "app_prep",
+                                        aprep,
+                                        app.working_dir.as_deref(),
+                                        &hook_ctx,
+                                    )
+                                    .await;
+                                    shared.admin_state.audit_log.record(
+                                        "hook_executed",
+                                        &client_display_name,
+                                        client_node_id.to_string(),
+                                        peer_addr.to_string(),
+                                        link_label,
+                                        res.detail,
+                                    );
+                                }
+                                if let Some(ref launch) = app.launch_cmd {
+                                    if let Some(prev_pgid) = launched_app_pgid.take()
+                                        && quit_app_on_disconnect
+                                    {
+                                        terminate_launched_app_group(prev_pgid);
+                                    }
+                                    // Detached spawn so foreground games/apps are never killed after 15s!
+                                    let res = spawn_detached_app_launch(
+                                        launch,
+                                        app.working_dir.as_deref(),
+                                        &hook_ctx,
+                                    );
+                                    launched_app_pgid = res.spawned_pid;
+                                    quit_app_on_disconnect = req.quit_app_on_disconnect;
+                                    shared.admin_state.audit_log.record(
+                                        "hook_executed",
+                                        &client_display_name,
+                                        client_node_id.to_string(),
+                                        peer_addr.to_string(),
+                                        link_label,
+                                        res.detail,
+                                    );
+                                }
                             }
-                        }
-                        active_hook_ctx = Some((
-                            hook_ctx,
-                            matched_app.and_then(|a| a.undo_cmd),
-                            hset.global_undo_cmd.clone(),
-                        ));
+                            active_hook_ctx = Some((
+                                hook_ctx,
+                                matched_app.as_ref().and_then(|a| a.undo_cmd.clone()),
+                                matched_app.and_then(|a| a.working_dir),
+                                hset.global_undo_cmd.clone(),
+                            ));
 
-                        // Privacy black-screen mode: switch to virtual display if enabled and supported
-                        if hset.privacy_black_screen
-                            && active_override_factory.is_none()
-                            && shared.virtual_display.is_supported()
-                            && let Ok(created) =
-                                shared.virtual_display.create_virtual_display(VirtualDisplaySpec {
-                                    width: video_cfg.width,
-                                    height: video_cfg.height,
-                                    refresh_mhz: video_cfg.fps.saturating_mul(1000),
-                                    hdr: video_cfg.color_space == ColorSpace::Bt2020Hdr10,
+                            // Privacy black-screen mode (hardware DPMS + optional EVIOCGRAB) and/or
+                            // auto-created virtual display when `virtual_display_enabled` or `privacy_black_screen` is on.
+                            if hset.privacy_black_screen && shared.privacy.is_supported() {
+                                let priv_be = shared.privacy.clone();
+                                let lock_in = hset.privacy_lock_physical_input;
+                                match tokio::task::spawn_blocking(move || {
+                                    priv_be.set_privacy_mode(true, lock_in)
                                 })
-                        {
-                            active_virtual_display_ids.push(created.display.display_id);
-                            active_override_factory = created.override_video_factory;
-                        }
+                                .await
+                                {
+                                    Ok(Ok(_)) => {
+                                        privacy_engaged = true;
+                                    }
+                                    Ok(Err(e)) => {
+                                        warn!(error = %e, "Host privacy backend activation failed");
+                                    }
+                                    Err(e) => {
+                                        warn!(error = %e, "Host privacy task failed");
+                                    }
+                                }
+                            }
+                            if (hset.privacy_black_screen || hset.virtual_display_enabled)
+                                && active_override_factory.is_none()
+                                && shared.virtual_display.is_supported()
+                            {
+                                let vd_be = shared.virtual_display.clone();
+                                let spec = if hset.virtual_display_enabled {
+                                    VirtualDisplaySpec {
+                                        width: hset.virtual_display_width.clamp(640, 7680),
+                                        height: hset.virtual_display_height.clamp(480, 4320),
+                                        refresh_mhz: hset
+                                            .virtual_display_refresh_hz
+                                            .clamp(30, 240)
+                                            .saturating_mul(1000),
+                                        hdr: hset.virtual_display_hdr
+                                            || video_cfg.color_space == ColorSpace::Bt2020Hdr10,
+                                    }
+                                } else {
+                                    VirtualDisplaySpec {
+                                        width: video_cfg.width,
+                                        height: video_cfg.height,
+                                        refresh_mhz: video_cfg.fps.saturating_mul(1000),
+                                        hdr: video_cfg.color_space == ColorSpace::Bt2020Hdr10,
+                                    }
+                                };
+                                if let Ok(Ok(created)) = tokio::task::spawn_blocking(move || {
+                                    vd_be.create_virtual_display(spec)
+                                })
+                                .await
+                                {
+                                    active_virtual_display_ids.push(created.display.display_id);
+                                    active_override_factory = created.override_video_factory;
+                                    let vd_resp = ControlEnvelope {
+                                        payload: Some(
+                                            control_envelope::Payload::VirtualDisplayResponse(
+                                                proto::VirtualDisplayResponse {
+                                                    created: true,
+                                                    display_id: created.display.display_id,
+                                                    name: created.display.name.clone(),
+                                                    width: created.display.width,
+                                                    height: created.display.height,
+                                                    refresh_mhz: created.display.refresh_mhz,
+                                                },
+                                            ),
+                                        ),
+                                    };
+                                    {
+                                        let mut w = tcp_tx.lock().await;
+                                        let _ = write_tcp_mux_frame(
+                                            &mut *w,
+                                            &TcpMuxFrame::new(
+                                                ChannelId::VirtualDisplay,
+                                                Bytes::from(vd_resp.encode_to_vec()),
+                                            ),
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
 
-                        // Optional camera uplink activation
-                        if req.enable_camera_uplink && hset.virtual_camera_enabled {
-                            let _ = shared.virtual_camera.start(1280, 720, 30);
+                            // Optional camera uplink activation
+                            if req.enable_camera_uplink && hset.virtual_camera_enabled {
+                                let vcam = shared.virtual_camera.clone();
+                                let _ = tokio::task::spawn_blocking(move || vcam.start(1280, 720, 30))
+                                    .await;
+                            }
                         }
 
                         let factory = active_override_factory
                             .clone()
+                            .or_else(|| {
+                                shared
+                                    .admin_state
+                                    .active_virtual_display
+                                    .lock()
+                                    .unwrap()
+                                    .as_ref()
+                                    .filter(|vd| vd.display.display_id == video_cfg.display_id)
+                                    .and_then(|vd| vd.override_video_factory.clone())
+                            })
                             .unwrap_or_else(|| shared.video_factory.clone());
                         active_video_cfg = Some(video_cfg.clone());
-                        match spawn_video_media_thread(factory, video_cfg) {
+                        match spawn_video_media_thread_for_stream(factory, video_cfg, 0) {
                             Ok((media_handle, pkt_rx)) => {
                                 let pacer = spawn_udp_video_pacer(
                                     pkt_rx,
-                                    shared.current_udp_sock(),
+                                    shared.udp_sock.clone(),
                                     peer_udp_addr.clone(),
-                                    cipher.clone(),
+                                    tx_cipher.clone(),
                                     active_profile_state.clone(),
                                     abr_state.clone(),
                                     shared.webrtc.clone(),
                                     tcp_tx.clone(),
                                 );
-                                active_media = Some((media_handle, pacer));
-                                shared.webrtc.set_native_stream_active(true);
+                                active_media_streams.insert(0, (media_handle, pacer));
+                                let webrtc = shared.webrtc.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    webrtc.set_native_stream_active(true);
+                                })
+                                .await;
                             }
                             Err(e) => {
                                 warn!(error = %e, "failed to start dedicated video media thread");
                             }
                         }
                         if shared.audio_enabled {
-                            let audio_cfg = audio_cfg_from_proto(req.audio.as_ref(), &profile);
+                            let mut audio_cfg = audio_cfg_from_proto(req.audio.as_ref(), &profile);
+                            audio_cfg.preferred_device = hset.preferred_audio_device.clone();
                             active_audio = spawn_audio_downlink(
                                 shared.audio.clone(),
                                 audio_cfg,
-                                shared.current_udp_sock(),
+                                shared.udp_sock.clone(),
                                 peer_udp_addr.clone(),
-                                cipher.clone(),
+                                tx_cipher.clone(),
                                 shared.webrtc.clone(),
                             );
-                            if req.enable_voice_uplink && hset.virtual_mic_enabled {
+                            if perms.can_mutate_host_state()
+                                && req.enable_voice_uplink
+                                && hset.virtual_mic_enabled
+                            {
                                 let (tx, rx) = crossbeam_channel::bounded::<AudioPcmFrame>(24);
                                 match shared
                                     .audio
@@ -1665,22 +2981,37 @@ async fn handle_client_connection(
                         }
                     }
                     Some(control_envelope::Payload::StopStream(stop_req)) => {
+                        clean_stop_requested = true;
                         if !stop_req.reason.is_empty() {
                             disconnect_reason = stop_req.reason;
                         }
-                        stop_active_media(&mut active_media);
-                        stop_active_audio(&mut active_audio);
-                        stop_active_vmic(&mut active_vmic, &vmic_pcm_tx);
-                        shared.virtual_camera.stop();
+                        stop_all_media_streams_async(&mut active_media_streams).await;
+                        stop_active_audio_async(&mut active_audio).await;
+                        stop_active_vmic_async(&mut active_vmic, &vmic_pcm_tx).await;
+                        let vcam = shared.virtual_camera.clone();
+                        let _ = tokio::task::spawn_blocking(move || vcam.stop()).await;
+                        if privacy_engaged {
+                            let priv_be = shared.privacy.clone();
+                            let _ = tokio::task::spawn_blocking(move || priv_be.restore()).await;
+                            privacy_engaged = false;
+                        }
                         if let Some(guard) = speaker_mute_guard.take() {
-                            guard.restore();
+                            let _ = tokio::task::spawn_blocking(move || guard.restore()).await;
                         }
                     }
                     Some(control_envelope::Payload::ReconfigureStream(req)) => {
+                        if permissions_rx.borrow().view_only {
+                            debug!("ReconfigureStream blocked in view-only session");
+                            continue;
+                        }
                         abr_enabled.store(req.abr_enabled, Ordering::Release);
                         clipboard_dir_mode.store(req.clipboard_direction as u8, Ordering::Release);
                         let profile = active_profile_state.read().unwrap().clone();
                         let video_cfg = video_cfg_from_proto(req.video.as_ref(), &profile);
+                        abr_state
+                            .lock()
+                            .unwrap()
+                            .set_target_bitrate_kbps(video_cfg.target_bitrate_kbps);
                         let only_bitrate_changed = active_video_cfg.as_ref().is_some_and(|prev| {
                             prev.display_id == video_cfg.display_id
                                 && prev.width == video_cfg.width
@@ -1691,7 +3022,7 @@ async fn handle_client_connection(
                                 && prev.color_space == video_cfg.color_space
                         });
                         active_video_cfg = Some(video_cfg.clone());
-                        if let Some((media_handle, _)) = &active_media {
+                        if let Some((media_handle, _)) = active_media_streams.get(&0) {
                             if only_bitrate_changed {
                                 media_handle.set_target_bitrate_kbps(video_cfg.target_bitrate_kbps);
                                 media_handle.request_idr();
@@ -1703,39 +3034,63 @@ async fn handle_client_connection(
                                 .clone()
                                 .unwrap_or_else(|| shared.video_factory.clone());
                             if let Ok((media_handle, pkt_rx)) =
-                                spawn_video_media_thread(factory, video_cfg)
+                                spawn_video_media_thread_for_stream(factory, video_cfg, 0)
                             {
                                 media_handle.request_idr();
                                 let pacer = spawn_udp_video_pacer(
                                     pkt_rx,
-                                    shared.current_udp_sock(),
+                                    shared.udp_sock.clone(),
                                     peer_udp_addr.clone(),
-                                    cipher.clone(),
+                                    tx_cipher.clone(),
                                     active_profile_state.clone(),
                                     abr_state.clone(),
                                     shared.webrtc.clone(),
                                     tcp_tx.clone(),
                                 );
-                                active_media = Some((media_handle, pacer));
+                                active_media_streams.insert(0, (media_handle, pacer));
                             }
                         }
                         if shared.audio_enabled && req.audio.is_some() {
-                            stop_active_audio(&mut active_audio);
-                            let audio_cfg = audio_cfg_from_proto(req.audio.as_ref(), &profile);
+                            stop_active_audio_async(&mut active_audio).await;
+                            let mut audio_cfg = audio_cfg_from_proto(req.audio.as_ref(), &profile);
+                            audio_cfg.preferred_device = shared
+                                .admin_state
+                                .settings
+                                .read()
+                                .unwrap()
+                                .preferred_audio_device
+                                .clone();
                             active_audio = spawn_audio_downlink(
                                 shared.audio.clone(),
                                 audio_cfg,
-                                shared.current_udp_sock(),
+                                shared.udp_sock.clone(),
                                 peer_udp_addr.clone(),
-                                cipher.clone(),
+                                tx_cipher.clone(),
                                 shared.webrtc.clone(),
                             );
                         }
                     }
                     Some(control_envelope::Payload::SwitchDisplay(sw)) => {
+                        if permissions_rx.borrow().view_only {
+                            debug!("SwitchDisplay blocked in view-only session");
+                            continue;
+                        }
                         info!(display_id = sw.display_id, "In-stream hot monitor switch requested");
+                        let admin_vd_factory = shared
+                            .admin_state
+                            .active_virtual_display
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .filter(|vd| vd.display.display_id == sw.display_id)
+                            .and_then(|vd| vd.override_video_factory.clone());
+                        if let Some(vf) = admin_vd_factory {
+                            active_override_factory = Some(vf);
+                        } else if !active_virtual_display_ids.contains(&sw.display_id) {
+                            active_override_factory = None;
+                        }
                         let _ = shared.video_factory.select_display(sw.display_id);
-                        stop_active_media(&mut active_media);
+                        stop_media_stream_async(&mut active_media_streams, 0).await;
                         if let Some(mut vcfg) = active_video_cfg.clone() {
                             vcfg.display_id = sw.display_id;
                             active_video_cfg = Some(vcfg.clone());
@@ -1743,56 +3098,244 @@ async fn handle_client_connection(
                                 .clone()
                                 .unwrap_or_else(|| shared.video_factory.clone());
                             if let Ok((media_handle, pkt_rx)) =
-                                spawn_video_media_thread(factory, vcfg)
+                                spawn_video_media_thread_for_stream(factory, vcfg, 0)
                             {
                                 media_handle.request_idr();
                                 let pacer = spawn_udp_video_pacer(
                                     pkt_rx,
-                                    shared.current_udp_sock(),
+                                    shared.udp_sock.clone(),
                                     peer_udp_addr.clone(),
-                                    cipher.clone(),
+                                    tx_cipher.clone(),
                                     active_profile_state.clone(),
                                     abr_state.clone(),
                                     shared.webrtc.clone(),
                                     tcp_tx.clone(),
                                 );
-                                active_media = Some((media_handle, pacer));
+                                active_media_streams.insert(0, (media_handle, pacer));
                             }
                         }
                     }
-                    Some(control_envelope::Payload::HostAudioMute(req)) => {
-                        if req.muted {
-                            if let Some(g) = speaker_mute_guard.as_mut() {
-                                g.set_muted_live(true);
-                            } else {
-                                speaker_mute_guard = Some(HostSpeakerMuteGuard::engage());
+                    Some(control_envelope::Payload::OpenDisplayStream(open_req)) => {
+                        if permissions_rx.borrow().view_only {
+                            debug!("OpenDisplayStream blocked in view-only session");
+                            continue;
+                        }
+                        let sid = open_req.stream_id as u8;
+                        if sid == 0 || usize::from(sid) >= MAX_CONCURRENT_VIDEO_STREAMS {
+                            warn!(
+                                stream_id = open_req.stream_id,
+                                "OpenDisplayStream rejected: stream_id must be in 1..=3"
+                            );
+                        } else {
+                            stop_media_stream_async(&mut active_media_streams, sid).await;
+                            let profile = active_profile_state.read().unwrap().clone();
+                            let mut vcfg = video_cfg_from_proto(open_req.video.as_ref(), &profile);
+                            vcfg.display_id = open_req.display_id;
+                            match spawn_video_media_thread_for_stream(
+                                shared.video_factory.clone(),
+                                vcfg,
+                                sid,
+                            ) {
+                                Ok((media_handle, pkt_rx)) => {
+                                    media_handle.request_idr();
+                                    let pacer = spawn_udp_video_pacer(
+                                        pkt_rx,
+                                        shared.udp_sock.clone(),
+                                        peer_udp_addr.clone(),
+                                        tx_cipher.clone(),
+                                        active_profile_state.clone(),
+                                        abr_state.clone(),
+                                        Arc::new(DisabledWebRtcGateway),
+                                        tcp_tx.clone(),
+                                    );
+                                    active_media_streams.insert(sid, (media_handle, pacer));
+                                    info!(
+                                        stream_id = sid,
+                                        display_id = open_req.display_id,
+                                        "Opened concurrent secondary display video stream"
+                                    );
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        stream_id = sid,
+                                        display_id = open_req.display_id,
+                                        error = %e,
+                                        "Failed to open secondary display video stream"
+                                    );
+                                }
                             }
-                        } else if let Some(g) = speaker_mute_guard.as_mut() {
-                            g.set_muted_live(false);
+                        }
+                    }
+                    Some(control_envelope::Payload::CloseDisplayStream(close_req)) => {
+                        let sid = close_req.stream_id as u8;
+                        if sid >= 1 && usize::from(sid) < MAX_CONCURRENT_VIDEO_STREAMS {
+                            stop_media_stream_async(&mut active_media_streams, sid).await;
+                            info!(stream_id = sid, "Closed concurrent secondary display video stream");
+                        }
+                    }
+                    Some(control_envelope::Payload::PrivacyMode(priv_req)) => {
+                        let perms = *permissions_rx.borrow();
+                        let hset = shared.admin_state.settings.read().unwrap().clone();
+                        let allowed = !perms.view_only && perms.allow_keyboard_mouse;
+                        let supported = shared.privacy.is_supported();
+                        let (actual_black, actual_lock, detail) = if !allowed {
+                            (
+                                privacy_engaged,
+                                false,
+                                "privacy mode blocked in view-only / restricted session".to_owned(),
+                            )
+                        } else if !priv_req.black_screen {
+                            shared.privacy.restore();
+                            privacy_engaged = false;
+                            shared.admin_state.audit_log.record(
+                                "privacy_mode",
+                                &client_display_name,
+                                client_node_id.to_string(),
+                                peer_addr.to_string(),
+                                link_label,
+                                "restored",
+                            );
+                            (false, false, "restored".to_owned())
+                        } else if !supported {
+                            (
+                                false,
+                                false,
+                                "privacy mode backend unavailable on this host".to_owned(),
+                            )
+                        } else {
+                            let lock_input = priv_req.lock_physical_input
+                                && hset.privacy_lock_physical_input;
+                            let priv_be = shared.privacy.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                priv_be.set_privacy_mode(true, lock_input)
+                            })
+                            .await
+                            {
+                                Ok(Ok(d)) => {
+                                    privacy_engaged = true;
+                                    shared.admin_state.audit_log.record(
+                                        "privacy_mode",
+                                        &client_display_name,
+                                        client_node_id.to_string(),
+                                        peer_addr.to_string(),
+                                        link_label,
+                                        format!("engaged ({d}) lock_input={lock_input}"),
+                                    );
+                                    (true, lock_input, d)
+                                }
+                                Ok(Err(e)) => {
+                                    warn!(error = %e, "PrivacyMode request failed");
+                                    (privacy_engaged, false, format!("failed: {e}"))
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "PrivacyMode task failed");
+                                    (privacy_engaged, false, format!("failed: {e}"))
+                                }
+                            }
+                        };
+                        let resp = ControlEnvelope {
+                            payload: Some(control_envelope::Payload::PrivacyModeResponse(
+                                proto::PrivacyModeResponse {
+                                    black_screen: actual_black,
+                                    lock_physical_input: actual_lock,
+                                    supported,
+                                    detail,
+                                },
+                            )),
+                        };
+                        let mut w = tcp_tx.lock().await;
+                        let _ = write_tcp_mux_frame(
+                            &mut *w,
+                            &TcpMuxFrame::new(
+                                ChannelId::ControlSignaling,
+                                Bytes::from(resp.encode_to_vec()),
+                            ),
+                        )
+                        .await;
+                    }
+                    Some(control_envelope::Payload::HostAudioMute(req)) => {
+                        if !permissions_rx.borrow().can_mutate_host_state() {
+                            debug!("HostAudioMute blocked in view-only session");
+                            continue;
+                        }
+                        if let Some(mut g) = speaker_mute_guard.take() {
+                            let muted = req.muted;
+                            speaker_mute_guard = tokio::task::spawn_blocking(move || {
+                                g.set_muted_live(muted);
+                                g
+                            })
+                            .await
+                            .ok();
+                        } else if req.muted
+                            && let Ok(mut g) = tokio::task::spawn_blocking(HostSpeakerMuteGuard::engage).await
+                        {
+                            let g = tokio::task::spawn_blocking(move || {
+                                g.set_muted_live(true);
+                                g
+                            })
+                            .await
+                            .ok();
+                            speaker_mute_guard = g;
                         }
                     }
                     Some(control_envelope::Payload::CameraUplinkConfig(cam)) => {
-                        let allowed = shared.admin_state.settings.read().unwrap().virtual_camera_enabled;
-                        if cam.enabled && allowed {
+                        let perms = *permissions_rx.borrow();
+                        let allowed = shared.admin_state.settings.read().unwrap().virtual_camera_enabled
+                            && perms.can_mutate_host_state();
+                        if !allowed {
+                            debug!("CameraUplinkConfig blocked by host policy or view-only session");
+                            continue;
+                        }
+                        let vcam = shared.virtual_camera.clone();
+                        if cam.enabled {
                             let w = cam.width.clamp(320, 1920);
                             let h = cam.height.clamp(240, 1080);
                             let fps = cam.fps.clamp(10, 60);
-                            if let Err(e) = shared.virtual_camera.start(w, h, fps) {
-                                warn!(error = %e, "Failed to start Host virtual camera");
+                            match tokio::task::spawn_blocking(move || vcam.start(w, h, fps)).await {
+                                Ok(Err(e)) => warn!(error = %e, "Failed to start Host virtual camera"),
+                                Err(e) => warn!(error = %e, "Virtual camera start task failed"),
+                                Ok(Ok(())) => {}
                             }
                         } else {
-                            shared.virtual_camera.stop();
+                            let _ = tokio::task::spawn_blocking(move || vcam.stop()).await;
                         }
                     }
                     Some(control_envelope::Payload::SpecialKey(sk)) => {
-                        if shared.admin_state.settings.read().unwrap().allow_keyboard_mouse {
+                        let perms = *permissions_rx.borrow();
+                        if shared.admin_state.settings.read().unwrap().allow_keyboard_mouse
+                            && perms.allow_keyboard_mouse
+                            && !perms.view_only
+                        {
                             inject_special_key(&*shared.input, SpecialKeyAction::try_from(sk.key).unwrap_or(SpecialKeyAction::Unspecified));
                         }
                     }
                     Some(control_envelope::Payload::RemotePower(pwr)) => {
                         let action = RemotePowerAction::try_from(pwr.action)
                             .unwrap_or(RemotePowerAction::Unspecified);
-                        let (accepted, message) = execute_remote_power_action(action, pwr.dry_run);
+                        let perms = *permissions_rx.borrow();
+                        let allow_power = shared
+                            .admin_state
+                            .settings
+                            .read()
+                            .unwrap()
+                            .allow_remote_power
+                            && perms.allow_remote_power
+                            && !perms.view_only;
+                        let (accepted, message) = if !allow_power {
+                            (
+                                false,
+                                "remote power actions disabled by host policy (enable in /admin)"
+                                    .to_owned(),
+                            )
+                        } else {
+                            let act = action;
+                            let dry = pwr.dry_run;
+                            tokio::task::spawn_blocking(move || {
+                                execute_remote_power_action(act, dry)
+                            })
+                            .await
+                            .unwrap_or_else(|e| (false, format!("power task failed: {e}")))
+                        };
                         shared.admin_state.audit_log.record(
                             "power_action",
                             &client_display_name,
@@ -1818,30 +3361,82 @@ async fn handle_client_connection(
                     }
                     Some(control_envelope::Payload::FileOffer(offer)) => {
                         let hset = shared.admin_state.settings.read().unwrap().clone();
+                        let perms = *permissions_rx.borrow();
                         let max_bytes = u64::from(hset.file_max_mb.clamp(1, 16_384)) * 1024 * 1024;
                         let mut sha = [0u8; 32];
                         let sha_ok = offer.sha256.len() == 32;
                         if sha_ok {
                             sha.copy_from_slice(&offer.sha256);
                         }
-                        let (accepted, reason) = if !hset.file_transfer_enabled {
-                            (false, "file transfer disabled by host".to_owned())
+                        let (accepted, reason, accepted_resume_offset) = if !hset
+                            .file_transfer_enabled
+                            || !perms.can_file_transfer()
+                        {
+                            (
+                                false,
+                                if perms.view_only {
+                                    "file upload blocked in view-only session".to_owned()
+                                } else {
+                                    "file transfer disabled by host policy".to_owned()
+                                },
+                                0,
+                            )
                         } else if !sha_ok {
-                            (false, "invalid sha256 digest length".to_owned())
+                            (false, "invalid sha256 digest length".to_owned(), 0)
+                        } else if incoming_files.contains_key(&offer.transfer_id) {
+                            (false, "duplicate active transfer_id".to_owned(), 0)
+                        } else if incoming_files.len() >= MAX_CONCURRENT_INCOMING_FILES {
+                            (false, "too many concurrent incoming file transfers".to_owned(), 0)
                         } else {
-                            match IncomingFileReceiver::create(
-                                offer.transfer_id,
-                                std::path::Path::new(&hset.file_save_dir),
-                                &offer.filename,
-                                offer.total_bytes,
-                                sha,
-                                max_bytes,
-                            ) {
-                                Ok(recv) => {
-                                    incoming_files.insert(offer.transfer_id, recv);
-                                    (true, "accepted".to_owned())
+                            let fname = offer.filename.clone();
+                            let tid = offer.transfer_id;
+                            let total = offer.total_bytes;
+                            let req_resume = offer.resume_offset;
+                            let raw_rel_dir = offer.relative_dir.clone();
+                            let fb_enabled = hset.file_browser_enabled;
+                            let fb_root = hset.file_browser_root.clone();
+                            let save_dir_str = hset.file_save_dir.clone();
+                            let created = tokio::task::spawn_blocking(move || {
+                                // Validate ALL upload subdirectories and filenames against root
+                                // containment, symlinks, AND sensitive-path denylist (H-2).
+                                let (base_dir, sub_rel_opt, safe_fname) =
+                                    if let Some(browse_sub) = raw_rel_dir.strip_prefix("@browse:") {
+                                        if !fb_enabled {
+                                            return Err("file browser disabled by host policy".to_owned());
+                                        }
+                                        let fb = FileBrowserService::from_settings(
+                                            fb_root.as_deref(),
+                                            &save_dir_str,
+                                            false,
+                                        );
+                                        fb.resolve_upload_target(browse_sub, &fname)?
+                                    } else {
+                                        let fb = FileBrowserService::new(
+                                            PathBuf::from(&save_dir_str),
+                                            false,
+                                        );
+                                        fb.resolve_upload_target(&raw_rel_dir, &fname)?
+                                    };
+                                IncomingFileReceiver::create_resumable(
+                                    tid,
+                                    &base_dir,
+                                    sub_rel_opt.as_deref(),
+                                    &safe_fname,
+                                    total,
+                                    sha,
+                                    max_bytes,
+                                    req_resume,
+                                )
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("spawn_blocking failed: {e}")));
+                            match created {
+                                Ok((recv, acc_off)) => {
+                                    incoming_files
+                                        .insert(offer.transfer_id, Arc::new(Mutex::new(recv)));
+                                    (true, "accepted".to_owned(), acc_off)
                                 }
-                                Err(err) => (false, err),
+                                Err(err) => (false, err, 0),
                             }
                         };
                         let ack = ControlEnvelope {
@@ -1851,6 +3446,7 @@ async fn handle_client_connection(
                                     accepted,
                                     reason,
                                     rate_limit_mbps: hset.file_rate_limit_mbps.clamp(5, 100),
+                                    accepted_resume_offset,
                                 },
                             )),
                         };
@@ -1868,45 +3464,106 @@ async fn handle_client_connection(
                         if let Some((_path, tx)) =
                             pending_host_file_offers.lock().unwrap().remove(&acc.transfer_id)
                         {
-                            let _ = tx.send((acc.accepted, acc.rate_limit_mbps));
+                            let _ = tx.send((
+                                acc.accepted,
+                                acc.rate_limit_mbps,
+                                acc.accepted_resume_offset,
+                            ));
                         }
                     }
                     Some(control_envelope::Payload::FileChunk(chunk)) => {
-                        let mut done_result: Option<(bool, String, String)> = None;
-                        if let Some(recv) = incoming_files.get_mut(&chunk.transfer_id) {
-                            if let Err(err) = recv.write_chunk(chunk.offset, &chunk.data) {
-                                incoming_files.remove(&chunk.transfer_id);
-                                done_result = Some((false, String::new(), err));
+                        let tid = chunk.transfer_id;
+                        let mut early_err: Option<String> = None;
+                        if let Some(recv_arc) = incoming_files.get(&tid).cloned() {
+                            let offset = chunk.offset;
+                            let data = chunk.data;
+                            let write_res = tokio::task::spawn_blocking(move || {
+                                recv_arc.lock().unwrap().write_chunk(offset, &data)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("write task failed: {e}")));
+                            if let Err(err) = write_res {
+                                incoming_files.remove(&tid);
+                                early_err = Some(err);
                             } else if chunk.is_last
-                                && let Some(fin) = incoming_files.remove(&chunk.transfer_id)
+                                && let Some(fin_arc) = incoming_files.remove(&tid)
                             {
-                                let expected_b = fin.expected_bytes();
-                                match fin.finish() {
-                                    Ok(saved) => {
-                                        let saved_str = saved.to_string_lossy().into_owned();
-                                        shared.admin_state.audit_log.record(
-                                            "file_transfer",
-                                            &client_display_name,
-                                            client_node_id.to_string(),
-                                            peer_addr.to_string(),
-                                            link_label,
-                                            format!("client->host saved {saved_str} ({expected_b}B SHA-256 verified)"),
-                                        );
-                                        done_result = Some((true, saved_str, String::new()));
-                                    }
-                                    Err(err) => {
-                                        done_result = Some((false, String::new(), err));
-                                    }
-                                }
+                                // Offload SHA-256 verification + rename so large files never stall the TCP loop (M1).
+                                let fin_tcp_tx = tcp_tx.clone();
+                                let fin_admin = shared.admin_state.clone();
+                                let fin_audit = shared.admin_state.audit_log.clone();
+                                let fin_cname = client_display_name.clone();
+                                let fin_cid = client_node_id.to_string();
+                                let fin_peer = peer_addr.to_string();
+                                let fin_link = link_label.to_owned();
+                                tokio::spawn(async move {
+                                    let fin_res = tokio::task::spawn_blocking(move || {
+                                        let recv = Arc::try_unwrap(fin_arc)
+                                            .map_err(|_| "file receiver still in use".to_owned())?
+                                            .into_inner()
+                                            .map_err(|_| "file receiver lock poisoned".to_owned())?;
+                                        let expected_b = recv.expected_bytes();
+                                        recv.finish().map(|saved| (saved, expected_b))
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| Err(format!("finish task failed: {e}")));
+                                    let (verified, saved_path, error) = match fin_res {
+                                        Ok((saved, expected_b)) => {
+                                            let file_name = saved
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| saved.to_string_lossy().into_owned());
+                                            let saved_str = saved.to_string_lossy().into_owned();
+                                            fin_audit.record(
+                                                "file_transfer",
+                                                &fin_cname,
+                                                fin_cid,
+                                                fin_peer,
+                                                fin_link,
+                                                format!(
+                                                    "client->host saved {saved_str} ({expected_b}B SHA-256 verified)"
+                                                ),
+                                            );
+                                            fin_admin.emit_event_notification(
+                                                crate::HostEventNotification::FileReceived {
+                                                    sender_name: fin_cname.clone(),
+                                                    file_name,
+                                                    size_bytes: expected_b,
+                                                },
+                                            );
+                                            (true, saved_str, String::new())
+                                        }
+                                        Err(err) => (false, String::new(), err),
+                                    };
+                                    let comp = ControlEnvelope {
+                                        payload: Some(control_envelope::Payload::FileComplete(
+                                            proto::FileTransferComplete {
+                                                transfer_id: tid,
+                                                verified,
+                                                saved_path,
+                                                error,
+                                            },
+                                        )),
+                                    };
+                                    let mut w = fin_tcp_tx.lock().await;
+                                    let _ = write_tcp_mux_frame(
+                                        &mut *w,
+                                        &TcpMuxFrame::new(
+                                            ChannelId::FileTransfer,
+                                            Bytes::from(comp.encode_to_vec()),
+                                        ),
+                                    )
+                                    .await;
+                                });
                             }
                         }
-                        if let Some((verified, saved_path, error)) = done_result {
+                        if let Some(error) = early_err {
                             let comp = ControlEnvelope {
                                 payload: Some(control_envelope::Payload::FileComplete(
                                     proto::FileTransferComplete {
-                                        transfer_id: chunk.transfer_id,
-                                        verified,
-                                        saved_path,
+                                        transfer_id: tid,
+                                        verified: false,
+                                        saved_path: String::new(),
                                         error,
                                     },
                                 )),
@@ -1923,23 +3580,287 @@ async fn handle_client_connection(
                         }
                     }
                     Some(control_envelope::Payload::FileCancel(cancel)) => {
-                        incoming_files.remove(&cancel.transfer_id);
+                        if let Some(recv_arc) = incoming_files.remove(&cancel.transfer_id) {
+                            recv_arc.lock().unwrap().discard_part();
+                        }
                         pending_host_file_offers
                             .lock()
                             .unwrap()
                             .remove(&cancel.transfer_id);
                     }
+                    Some(control_envelope::Payload::FileBrowserRequest(req)) => {
+                        let hset = shared.admin_state.settings.read().unwrap().clone();
+                        let perms = *permissions_rx.borrow();
+                        let req_id = req.request_id;
+                        let op = proto::FileBrowserOp::try_from(req.op)
+                            .unwrap_or(proto::FileBrowserOp::Unspecified);
+                        let mut resp = if !hset.file_transfer_enabled
+                            || !hset.file_browser_enabled
+                            || !perms.can_file_transfer()
+                        {
+                            proto::FileBrowserResponse {
+                                request_id: req_id,
+                                ok: false,
+                                current_path: String::new(),
+                                root_label: String::new(),
+                                error: if perms.view_only {
+                                    "file browser blocked in view-only session".into()
+                                } else {
+                                    "remote file browser disabled by host policy".into()
+                                },
+                                entries: Vec::new(),
+                                op: op as i32,
+                            }
+                        } else {
+                            let svc = FileBrowserService::from_settings(
+                                hset.file_browser_root.as_deref(),
+                                &hset.file_save_dir,
+                                hset.allow_file_browser_delete,
+                            );
+                            let rel_path = req.path.clone();
+                            match op {
+                                proto::FileBrowserOp::List => {
+                                    let res =
+                                        tokio::task::spawn_blocking(move || svc.list_dir(&rel_path))
+                                            .await
+                                            .unwrap_or_else(|e| Err(format!("task failed: {e}")));
+                                    match res {
+                                        Ok(list) => proto::FileBrowserResponse {
+                                            request_id: req_id,
+                                            ok: true,
+                                            current_path: list.current_path,
+                                            root_label: list.root_label,
+                                            error: String::new(),
+                                            entries: list
+                                                .entries
+                                                .into_iter()
+                                                .map(|e| proto::FileBrowserEntry {
+                                                    name: e.name,
+                                                    rel_path: e.rel_path,
+                                                    is_dir: e.is_dir,
+                                                    size_bytes: e.size_bytes,
+                                                    modified_unix_secs: e.modified_unix_secs,
+                                                })
+                                                .collect(),
+                                            op: op as i32,
+                                        },
+                                        Err(err) => proto::FileBrowserResponse {
+                                            request_id: req_id,
+                                            ok: false,
+                                            current_path: String::new(),
+                                            root_label: String::new(),
+                                            error: err,
+                                            entries: Vec::new(),
+                                            op: op as i32,
+                                        },
+                                    }
+                                }
+                                proto::FileBrowserOp::Mkdir => {
+                                    if perms.view_only {
+                                        proto::FileBrowserResponse {
+                                            request_id: req_id,
+                                            ok: false,
+                                            current_path: String::new(),
+                                            root_label: String::new(),
+                                            error: "mkdir blocked in view-only session".into(),
+                                            entries: Vec::new(),
+                                            op: op as i32,
+                                        }
+                                    } else {
+                                        let res = tokio::task::spawn_blocking(move || {
+                                            svc.mkdir(&rel_path)
+                                        })
+                                        .await
+                                        .unwrap_or_else(|e| Err(format!("task failed: {e}")));
+                                        match res {
+                                            Ok(created) => proto::FileBrowserResponse {
+                                                request_id: req_id,
+                                                ok: true,
+                                                current_path: created,
+                                                root_label: String::new(),
+                                                error: String::new(),
+                                                entries: Vec::new(),
+                                                op: op as i32,
+                                            },
+                                            Err(err) => proto::FileBrowserResponse {
+                                                request_id: req_id,
+                                                ok: false,
+                                                current_path: String::new(),
+                                                root_label: String::new(),
+                                                error: err,
+                                                entries: Vec::new(),
+                                                op: op as i32,
+                                            },
+                                        }
+                                    }
+                                }
+                                proto::FileBrowserOp::Delete => {
+                                    if perms.view_only {
+                                        proto::FileBrowserResponse {
+                                            request_id: req_id,
+                                            ok: false,
+                                            current_path: String::new(),
+                                            root_label: String::new(),
+                                            error: "delete blocked in view-only session".into(),
+                                            entries: Vec::new(),
+                                            op: op as i32,
+                                        }
+                                    } else {
+                                        let audit_path = rel_path.clone();
+                                        let res = tokio::task::spawn_blocking(move || {
+                                            svc.delete_entry(&rel_path)
+                                        })
+                                        .await
+                                        .unwrap_or_else(|e| Err(format!("task failed: {e}")));
+                                        match res {
+                                            Ok(()) => {
+                                                shared.admin_state.audit_log.record(
+                                                    "file_browser_delete",
+                                                    &client_display_name,
+                                                    client_node_id.to_string(),
+                                                    peer_addr.to_string(),
+                                                    link_label,
+                                                    format!("deleted {audit_path}"),
+                                                );
+                                                proto::FileBrowserResponse {
+                                                    request_id: req_id,
+                                                    ok: true,
+                                                    current_path: String::new(),
+                                                    root_label: String::new(),
+                                                    error: String::new(),
+                                                    entries: Vec::new(),
+                                                    op: op as i32,
+                                                }
+                                            }
+                                            Err(err) => proto::FileBrowserResponse {
+                                                request_id: req_id,
+                                                ok: false,
+                                                current_path: String::new(),
+                                                root_label: String::new(),
+                                                error: err,
+                                                entries: Vec::new(),
+                                                op: op as i32,
+                                            },
+                                        }
+                                    }
+                                }
+                                proto::FileBrowserOp::Download => {
+                                    let max_bytes = u64::from(hset.file_max_mb.clamp(1, 16_384))
+                                        * 1024
+                                        * 1024;
+                                    let dl_tx = browser_download_tx.clone();
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        let items = svc.resolve_download_items(&rel_path)?;
+                                        for (path, _rel_dir, sz) in &items {
+                                            if *sz > max_bytes {
+                                                return Err(format!(
+                                                    "file {} ({sz}B) exceeds limit {max_bytes}B",
+                                                    path.display()
+                                                ));
+                                            }
+                                        }
+                                        Ok::<Vec<(PathBuf, String, u64)>, String>(items)
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| Err(format!("task failed: {e}")));
+                                    match res {
+                                        Ok(items) => {
+                                            let queued = items.len();
+                                            tokio::spawn(async move {
+                                                for (path, rel_dir, sz) in items {
+                                                    let path_c = path.clone();
+                                                    let Ok(Ok(digest)) = tokio::task::spawn_blocking(
+                                                        move || prismlink_media_common::sha256_file(&path_c),
+                                                    )
+                                                    .await
+                                                    else {
+                                                        break;
+                                                    };
+                                                    if dl_tx
+                                                        .send((path, rel_dir, sz, digest))
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                            });
+                                            proto::FileBrowserResponse {
+                                                request_id: req_id,
+                                                ok: true,
+                                                current_path: format!("queued {queued} file(s)"),
+                                                root_label: String::new(),
+                                                error: String::new(),
+                                                entries: Vec::new(),
+                                                op: op as i32,
+                                            }
+                                        }
+                                        Err(err) => proto::FileBrowserResponse {
+                                            request_id: req_id,
+                                            ok: false,
+                                            current_path: String::new(),
+                                            root_label: String::new(),
+                                            error: err,
+                                            entries: Vec::new(),
+                                            op: op as i32,
+                                        },
+                                    }
+                                }
+                                proto::FileBrowserOp::Unspecified => proto::FileBrowserResponse {
+                                    request_id: req_id,
+                                    ok: false,
+                                    current_path: String::new(),
+                                    root_label: String::new(),
+                                    error: "unspecified file browser operation".into(),
+                                    entries: Vec::new(),
+                                    op: op as i32,
+                                },
+                            }
+                        };
+                        resp.op = op as i32;
+                        let env = ControlEnvelope {
+                            payload: Some(control_envelope::Payload::FileBrowserResponse(resp)),
+                        };
+                        let mut w = tcp_tx.lock().await;
+                        let _ = write_tcp_mux_frame(
+                            &mut *w,
+                            &TcpMuxFrame::new(
+                                ChannelId::FileTransfer,
+                                Bytes::from(env.encode_to_vec()),
+                            ),
+                        )
+                        .await;
+                    }
                     Some(control_envelope::Payload::GamepadLifecycle(gp)) => {
+                        let perms = *permissions_rx.borrow();
+                        let (allow_gp_setting, emu_pref) = {
+                            let s = shared.admin_state.settings.read().unwrap();
+                            (s.allow_gamepad, s.gamepad_emulation.clone())
+                        };
+                        let allow_gp = allow_gp_setting && perms.allow_gamepad && !perms.view_only;
                         let slot = gp.slot as u8;
                         if gp.attached {
-                            let kind = match proto::GamepadKindProto::try_from(gp.kind) {
-                                Ok(proto::GamepadKindProto::GamepadKindDualsense) => {
-                                    GamepadKind::DualSense
-                                }
-                                Ok(proto::GamepadKindProto::GamepadKindSwitchPro) => {
-                                    GamepadKind::SwitchPro
-                                }
-                                _ => GamepadKind::Xbox360,
+                            if !allow_gp {
+                                debug!(slot, "Gamepad attach rejected by host policy");
+                                continue;
+                            }
+                            let kind = match emu_pref.as_str() {
+                                "xbox360" => GamepadKind::Xbox360,
+                                "dualsense" => match proto::GamepadKindProto::try_from(gp.kind) {
+                                    Ok(proto::GamepadKindProto::GamepadKindSwitchPro) => {
+                                        GamepadKind::SwitchPro
+                                    }
+                                    _ => GamepadKind::DualSense,
+                                },
+                                _ => match proto::GamepadKindProto::try_from(gp.kind) {
+                                    Ok(proto::GamepadKindProto::GamepadKindDualsense) => {
+                                        GamepadKind::DualSense
+                                    }
+                                    Ok(proto::GamepadKindProto::GamepadKindSwitchPro) => {
+                                        GamepadKind::SwitchPro
+                                    }
+                                    _ => GamepadKind::Xbox360,
+                                },
                             };
                             match shared.gamepad.attach(slot, kind) {
                                 Ok(()) => {
@@ -1963,8 +3884,14 @@ async fn handle_client_connection(
                         }
                     }
                     Some(control_envelope::Payload::RequestIdr(req)) => {
-                        debug!(reason = %req.reason, "PLI/IDR requested by client");
-                        if let Some((media, _)) = &active_media {
+                        debug!(stream_id = req.stream_id, reason = %req.reason, "PLI/IDR requested by client");
+                        if req.stream_id == 255 {
+                            for (media, _) in active_media_streams.values() {
+                                media.request_idr();
+                            }
+                        } else if let Some((media, _)) =
+                            active_media_streams.get(&(req.stream_id as u8))
+                        {
                             media.request_idr();
                         }
                     }
@@ -1973,9 +3900,9 @@ async fn handle_client_connection(
                             rtt_us: tel.rtt_us,
                             jitter_us: tel.jitter_us,
                             packet_loss_permille: tel.packet_loss_permille as u16,
-                            unrecovered_frames: 0,
+                            unrecovered_frames: tel.unrecovered_frames,
                         });
-                        if let Some((media, _)) = &active_media {
+                        if let Some((media, _)) = active_media_streams.get(&0) {
                             if abr_enabled.load(Ordering::Acquire) {
                                 media.set_target_bitrate_kbps(decision.target_bitrate_kbps);
                             }
@@ -1985,8 +3912,19 @@ async fn handle_client_connection(
                         }
                     }
                     Some(control_envelope::Payload::AsrTextInject(asr)) => {
-                        if asr.commit_final
+                        let perms = *permissions_rx.borrow();
+                        let allow_km = shared
+                            .admin_state
+                            .settings
+                            .read()
+                            .unwrap()
+                            .allow_keyboard_mouse
+                            && perms.allow_keyboard_mouse
+                            && !perms.view_only;
+                        if allow_km
+                            && asr.commit_final
                             && !asr.utf8_text.is_empty()
+                            && asr.utf8_text.len() <= 4096
                             && let Err(e) = shared.input.inject_utf8_text(&asr.utf8_text)
                         {
                             warn!(error = %e, "ASR UTF-8 text injection failed");
@@ -1994,9 +3932,11 @@ async fn handle_client_connection(
                     }
                     Some(control_envelope::Payload::ClipboardOffer(offer_proto)) => {
                         let hset = shared.admin_state.settings.read().unwrap().clone();
+                        let perms = *permissions_rx.borrow();
                         let dir_allows_c2h = clipboard_dir_mode.load(Ordering::Acquire) != 2
                             && hset.clipboard_direction != "host_to_client"
-                            && hset.clipboard_enabled;
+                            && hset.clipboard_enabled
+                            && perms.can_clipboard();
                         if dir_allows_c2h
                             && clipboard_sync_enabled.load(Ordering::Acquire)
                             && let Some(meta) = clipboard_offer_from_proto(offer_proto)
@@ -2016,21 +3956,70 @@ async fn handle_client_connection(
                         }
                     }
                     Some(control_envelope::Payload::ClipboardFetchRequest(req)) => {
-                        if let Some(cb) = shared.clipboard.clone() {
+                        // Enforce Host clipboard policy & direction before returning Host clipboard contents (H-1)
+                        let hset = shared.admin_state.settings.read().unwrap().clone();
+                        let perms = *permissions_rx.borrow();
+                        let dir_allows_h2c = hset.clipboard_enabled
+                            && perms.can_clipboard()
+                            && clipboard_sync_enabled.load(Ordering::Acquire)
+                            && hset.clipboard_direction != "client_to_host"
+                            && clipboard_dir_mode.load(Ordering::Acquire) != 1;
+                        if !dir_allows_h2c {
+                            let cancel = ControlEnvelope {
+                                payload: Some(control_envelope::Payload::ClipboardFetchCancel(
+                                    proto::ClipboardFetchCancel {
+                                        offer_id: req.offer_id,
+                                        reason: "host clipboard reading disabled by policy".into(),
+                                    },
+                                )),
+                            };
+                            let mut w = tcp_tx.lock().await;
+                            let _ = write_tcp_mux_frame(
+                                &mut *w,
+                                &TcpMuxFrame::new(
+                                    ChannelId::Clipboard,
+                                    Bytes::from(cancel.encode_to_vec()),
+                                ),
+                            )
+                            .await;
+                        } else if let Some(cb) = shared.clipboard.clone() {
+                            let Ok(fetch_permit) = clip_fetch_sem.clone().try_acquire_owned() else {
+                                let cancel = ControlEnvelope {
+                                    payload: Some(control_envelope::Payload::ClipboardFetchCancel(
+                                        proto::ClipboardFetchCancel {
+                                            offer_id: req.offer_id,
+                                            reason: "too many concurrent clipboard fetches".into(),
+                                        },
+                                    )),
+                                };
+                                let mut w = tcp_tx.lock().await;
+                                let _ = write_tcp_mux_frame(
+                                    &mut *w,
+                                    &TcpMuxFrame::new(
+                                        ChannelId::Clipboard,
+                                        Bytes::from(cancel.encode_to_vec()),
+                                    ),
+                                )
+                                .await;
+                                continue;
+                            };
                             let tx = tcp_tx.clone();
+                            let host_max_bytes =
+                                (hset.clipboard_max_mb.clamp(1, 256) as usize) * 1024 * 1024;
                             let (max_chunk, max_bps) = {
                                 let eng = clip_engine.lock().unwrap();
                                 (eng.max_chunk_bytes(), eng.max_transfer_bytes_per_sec())
                             };
                             tokio::spawn(async move {
+                                let _permit = fetch_permit;
                                 match cb.read_local_mime(&req.mime_type).await {
                                     Ok(bytes) => {
-                                        let max_allowed = if req.max_bytes > 0 {
-                                            req.max_bytes as usize
+                                        let req_max = if req.max_bytes > 0 {
+                                            (req.max_bytes as usize).min(host_max_bytes)
                                         } else {
-                                            32 * 1024 * 1024
+                                            host_max_bytes
                                         };
-                                        if bytes.len() > max_allowed {
+                                        if bytes.len() > req_max {
                                             let cancel = ControlEnvelope {
                                                 payload: Some(
                                                     control_envelope::Payload::ClipboardFetchCancel(
@@ -2125,6 +4114,18 @@ async fn handle_client_connection(
                         }
                     }
                     Some(control_envelope::Payload::ClipboardFetchChunk(chunk)) => {
+                        let (host_clip_enabled, host_dir) = {
+                            let s = shared.admin_state.settings.read().unwrap();
+                            (s.clipboard_enabled, s.clipboard_direction.clone())
+                        };
+                        if !host_clip_enabled
+                            || !permissions_rx.borrow().allow_clipboard
+                            || !clipboard_sync_enabled.load(Ordering::Acquire)
+                            || host_dir == "host_to_client"
+                            || clipboard_dir_mode.load(Ordering::Acquire) == 2
+                        {
+                            continue;
+                        }
                         let res = clip_engine.lock().unwrap().ingest_lazy_chunk(
                             chunk.offer_id,
                             &chunk.mime_type,
@@ -2165,15 +4166,36 @@ async fn handle_client_connection(
                         }
                     }
                     Some(control_envelope::Payload::VirtualDisplay(vd_cmd)) => {
+                        if !permissions_rx.borrow().can_mutate_host_state() {
+                            warn!("VirtualDisplay command rejected in view-only session");
+                            continue;
+                        }
                         match vd_cmd.command {
                             Some(proto::virtual_display_command::Command::Create(create_req)) => {
+                                if !shared.virtual_display.is_supported() {
+                                    warn!("Virtual display create rejected: backend unsupported");
+                                    continue;
+                                }
+                                if active_virtual_display_ids.len() >= MAX_VIRTUAL_DISPLAYS_PER_SESSION {
+                                    warn!("Virtual display limit per session reached");
+                                    continue;
+                                }
                                 let spec = VirtualDisplaySpec {
                                     width: create_req.width.clamp(640, 7680),
                                     height: create_req.height.clamp(360, 4320),
                                     refresh_mhz: create_req.refresh_mhz.clamp(30_000, 240_000),
                                     hdr: create_req.hdr,
                                 };
-                                match shared.virtual_display.create_virtual_display(spec) {
+                                let vd_be = shared.virtual_display.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    vd_be.create_virtual_display(spec)
+                                })
+                                .await
+                                .unwrap_or_else(|e| {
+                                    Err(HostError::Capture(format!(
+                                        "virtual display task failed: {e}"
+                                    )))
+                                }) {
                                     Ok(created) => {
                                         let vd = created.display;
                                         info!(
@@ -2187,9 +4209,34 @@ async fn handle_client_connection(
                                             active_virtual_display_ids.push(vd.display_id);
                                         }
                                         active_override_factory = created.override_video_factory;
+                                        let vd_resp = ControlEnvelope {
+                                            payload: Some(
+                                                control_envelope::Payload::VirtualDisplayResponse(
+                                                    proto::VirtualDisplayResponse {
+                                                        created: true,
+                                                        display_id: vd.display_id,
+                                                        name: vd.name.clone(),
+                                                        width: vd.width,
+                                                        height: vd.height,
+                                                        refresh_mhz: vd.refresh_mhz,
+                                                    },
+                                                ),
+                                            ),
+                                        };
+                                        {
+                                            let mut w = tcp_tx.lock().await;
+                                            let _ = write_tcp_mux_frame(
+                                                &mut *w,
+                                                &TcpMuxFrame::new(
+                                                    ChannelId::VirtualDisplay,
+                                                    Bytes::from(vd_resp.encode_to_vec()),
+                                                ),
+                                            )
+                                            .await;
+                                        }
 
-                                        // Hot-restart VideoPipeline at the new virtual display dimensions & immediately emit IDR
-                                        stop_active_media(&mut active_media);
+                                        // Hot-restart primary VideoPipeline at the new virtual display dimensions & immediately emit IDR
+                                        stop_media_stream_async(&mut active_media_streams, 0).await;
                                         let profile = active_profile_state.read().unwrap().clone();
                                         let mut vcfg = active_video_cfg.clone().unwrap_or_else(|| {
                                             video_cfg_from_proto(None, &profile)
@@ -2205,20 +4252,20 @@ async fn handle_client_connection(
                                         let factory = active_override_factory
                                             .clone()
                                             .unwrap_or_else(|| shared.video_factory.clone());
-                                        match spawn_video_media_thread(factory, vcfg) {
+                                        match spawn_video_media_thread_for_stream(factory, vcfg, 0) {
                                             Ok((media_handle, pkt_rx)) => {
                                                 media_handle.request_idr();
                                                 let pacer = spawn_udp_video_pacer(
                                                     pkt_rx,
-                                                    shared.current_udp_sock(),
+                                                    shared.udp_sock.clone(),
                                                     peer_udp_addr.clone(),
-                                                    cipher.clone(),
+                                                    tx_cipher.clone(),
                                                     active_profile_state.clone(),
                                                     abr_state.clone(),
                                                     shared.webrtc.clone(),
                                                     tcp_tx.clone(),
                                                 );
-                                                active_media = Some((media_handle, pacer));
+                                                active_media_streams.insert(0, (media_handle, pacer));
                                             }
                                             Err(e) => {
                                                 warn!(error = %e, "failed to hot-restart VideoPipeline onto virtual display");
@@ -2231,15 +4278,49 @@ async fn handle_client_connection(
                                 }
                             }
                             Some(proto::virtual_display_command::Command::Destroy(destroy_req)) => {
-                                let _ = shared
-                                    .virtual_display
-                                    .destroy_virtual_display(destroy_req.display_id);
-                                active_virtual_display_ids
-                                    .retain(|&id| id != destroy_req.display_id);
+                                let did = destroy_req.display_id;
+                                if !active_virtual_display_ids.contains(&did) {
+                                    warn!(
+                                        display_id = did,
+                                        "VirtualDisplay::Destroy rejected: display_id was not created by this session"
+                                    );
+                                    continue;
+                                }
+                                let vd_be = shared.virtual_display.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    vd_be.destroy_virtual_display(did)
+                                })
+                                .await;
+                                active_virtual_display_ids.retain(|&id| id != did);
                                 active_override_factory = None;
+                                let vd_resp = ControlEnvelope {
+                                    payload: Some(
+                                        control_envelope::Payload::VirtualDisplayResponse(
+                                            proto::VirtualDisplayResponse {
+                                                created: false,
+                                                display_id: did,
+                                                name: String::new(),
+                                                width: 0,
+                                                height: 0,
+                                                refresh_mhz: 0,
+                                            },
+                                        ),
+                                    ),
+                                };
+                                {
+                                    let mut w = tcp_tx.lock().await;
+                                    let _ = write_tcp_mux_frame(
+                                        &mut *w,
+                                        &TcpMuxFrame::new(
+                                            ChannelId::VirtualDisplay,
+                                            Bytes::from(vd_resp.encode_to_vec()),
+                                        ),
+                                    )
+                                    .await;
+                                }
 
-                                // Hot-restart VideoPipeline back onto physical display 0 with immediate IDR
-                                stop_active_media(&mut active_media);
+                                // Hot-restart primary VideoPipeline back onto physical display 0 with immediate IDR
+                                stop_media_stream_async(&mut active_media_streams, 0).await;
                                 if let Some(mut vcfg) = active_video_cfg.clone() {
                                     vcfg.display_id = 0;
                                     if let Ok(displays) = shared.video_factory.probe_displays()
@@ -2250,24 +4331,199 @@ async fn handle_client_connection(
                                     }
                                     active_video_cfg = Some(vcfg.clone());
                                     if let Ok((media_handle, pkt_rx)) =
-                                        spawn_video_media_thread(shared.video_factory.clone(), vcfg)
+                                        spawn_video_media_thread_for_stream(
+                                            shared.video_factory.clone(),
+                                            vcfg,
+                                            0,
+                                        )
                                     {
                                         media_handle.request_idr();
                                         let pacer = spawn_udp_video_pacer(
                                             pkt_rx,
-                                            shared.current_udp_sock(),
+                                            shared.udp_sock.clone(),
                                             peer_udp_addr.clone(),
-                                            cipher.clone(),
+                                            tx_cipher.clone(),
                                             active_profile_state.clone(),
                                             abr_state.clone(),
                                             shared.webrtc.clone(),
                                             tcp_tx.clone(),
                                         );
-                                        active_media = Some((media_handle, pacer));
+                                        active_media_streams.insert(0, (media_handle, pacer));
                                     }
                                 }
                             }
                             None => {}
+                        }
+                    }
+                    Some(control_envelope::Payload::PathMigrationOffer(offer)) => {
+                        let req_kind = proto::LinkProfileKind::try_from(offer.target_profile)
+                            .unwrap_or(proto::LinkProfileKind::LanDirect);
+                        let reg_opt =
+                            (!offer.relay_region.is_empty()).then_some(offer.relay_region.clone());
+                        let mut new_prof = match req_kind {
+                            proto::LinkProfileKind::LanDirect => LinkProfile::lan_direct(),
+                            proto::LinkProfileKind::TailscaleP2p => LinkProfile::tailscale_p2p(),
+                            proto::LinkProfileKind::RelayP2p => LinkProfile::relay_p2p(),
+                            proto::LinkProfileKind::TailscaleDerp => {
+                                LinkProfile::tailscale_derp(reg_opt)
+                            }
+                            proto::LinkProfileKind::RelayTunnel => {
+                                LinkProfile::relay_tunnel(reg_opt)
+                            }
+                            proto::LinkProfileKind::Unspecified => LinkProfile::tailscale_p2p(),
+                        };
+                        if offer.probed_mtu_payload >= 1000 {
+                            let clamped = (offer.probed_mtu_payload as usize)
+                                .min(new_prof.max_udp_payload_bytes);
+                            new_prof.set_max_udp_payload_bytes(clamped);
+                        }
+                        let new_label = match new_prof.kind {
+                            LinkProfileKind::LanDirect => "LanDirect",
+                            LinkProfileKind::TailscaleP2p => "TailscaleP2p",
+                            LinkProfileKind::RelayP2p => "RelayP2p",
+                            LinkProfileKind::TailscaleDerp => "TailscaleDerp",
+                            LinkProfileKind::RelayTunnel => "RelayTunnel",
+                        };
+                        *active_profile_state.write().unwrap() = new_prof.clone();
+                        tx_cipher.lock().unwrap().update_link_profile(&new_prof);
+                        abr_state.lock().unwrap().set_link_profile(new_prof.clone());
+                        if let Some(entry) = shared
+                            .admin_state
+                            .active_sessions
+                            .write()
+                            .unwrap()
+                            .get_mut(&session_id)
+                        {
+                            entry.info.link_profile = new_label.to_owned();
+                        }
+                        info!(
+                            session_id = format_args!("0x{:016x}", session_id),
+                            new_profile = new_label,
+                            mtu = new_prof.max_udp_payload_bytes,
+                            "Accepted mid-session PathMigrationOffer and updated LinkProfile live"
+                        );
+                        let ack_env = ControlEnvelope {
+                            payload: Some(control_envelope::Payload::PathMigrationAck(
+                                proto::PathMigrationAck {
+                                    migration_id: offer.migration_id,
+                                    accepted: true,
+                                    active_profile: proto_from_link_kind(new_prof.kind) as i32,
+                                    max_udp_payload_bytes: new_prof.max_udp_payload_bytes as u32,
+                                    reason: format!("migrated to {new_label}"),
+                                },
+                            )),
+                        };
+                        let upd_env = ControlEnvelope {
+                            payload: Some(control_envelope::Payload::LinkProfileUpdate(
+                                proto::LinkProfileUpdate {
+                                    profile: proto_from_link_kind(new_prof.kind) as i32,
+                                    max_udp_payload_bytes: new_prof.max_udp_payload_bytes as u32,
+                                    recommended_bitrate_kbps: new_prof.max_bitrate_kbps,
+                                    fec_ratio_permille: u32::from(
+                                        new_prof.base_fec_ratio_permille,
+                                    ),
+                                    mouse_coalesce_us: new_prof.mouse_coalesce_us,
+                                    derp_region: new_prof.derp_region.clone().unwrap_or_default(),
+                                },
+                            )),
+                        };
+                        let mut w = tcp_tx.lock().await;
+                        let _ = write_tcp_mux_frame(
+                            &mut *w,
+                            &TcpMuxFrame::new(
+                                ChannelId::ControlSignaling,
+                                Bytes::from(ack_env.encode_to_vec()),
+                            ),
+                        )
+                        .await;
+                        let _ = write_tcp_mux_frame(
+                            &mut *w,
+                            &TcpMuxFrame::new(
+                                ChannelId::ControlSignaling,
+                                Bytes::from(upd_env.encode_to_vec()),
+                            ),
+                        )
+                        .await;
+                    }
+                    Some(control_envelope::Payload::ChatMessage(chat)) => {
+                        let clipped: String = chat.text.trim().chars().take(2048).collect();
+                        if !clipped.is_empty() {
+                            let ts = if chat.timestamp_unix > 0 {
+                                chat.timestamp_unix
+                            } else {
+                                unix_now_secs()
+                            };
+                            let sender = if chat.sender_name.trim().is_empty() {
+                                client_display_name.clone()
+                            } else {
+                                chat.sender_name.chars().take(64).collect()
+                            };
+                            let msg_id = if chat.message_id > 0 {
+                                chat.message_id
+                            } else {
+                                (ts << 16) ^ (rand::random::<u16>() as u64)
+                            };
+                            let entry = crate::admin_http::ChatLogEntry {
+                                message_id: msg_id,
+                                sender_name: sender,
+                                from_host: false,
+                                text: clipped,
+                                timestamp_unix: ts,
+                            };
+                            {
+                                let mut hist = chat_history.lock().unwrap();
+                                if hist.len() >= 100 {
+                                    hist.pop_front();
+                                }
+                                hist.push_back(entry.clone());
+                            }
+                            let ws_json = serde_json::json!({
+                                "type": "chat",
+                                "message_id": entry.message_id,
+                                "sender": entry.sender_name,
+                                "from_host": false,
+                                "text": entry.text,
+                                "timestamp_unix": entry.timestamp_unix,
+                            })
+                            .to_string();
+                            shared.webrtc.broadcast_chat_json(&ws_json);
+                            shared.admin_state.emit_event_notification(
+                                crate::HostEventNotification::ChatMessage {
+                                    sender_name: entry.sender_name,
+                                    text: entry.text,
+                                },
+                            );
+                        }
+                    }
+                    Some(control_envelope::Payload::AnnotationEvent(mut ann)) => {
+                        let perms = *permissions_rx.borrow();
+                        if !perms.view_only {
+                            ann.points.truncate(512);
+                            ann.from_host = false;
+                            let action_str = match proto::AnnotationAction::try_from(ann.action) {
+                                Ok(proto::AnnotationAction::Stroke) => "stroke",
+                                Ok(proto::AnnotationAction::Laser) => "laser",
+                                Ok(proto::AnnotationAction::Undo) => "undo",
+                                Ok(proto::AnnotationAction::Clear) => "clear",
+                                _ => "stroke",
+                            };
+                            let pts: Vec<[f32; 2]> = ann
+                                .points
+                                .iter()
+                                .map(|p| [p.x.clamp(0.0, 1.0), p.y.clamp(0.0, 1.0)])
+                                .collect();
+                            let ws_json = serde_json::json!({
+                                "type": "annotation",
+                                "stroke_id": ann.stroke_id,
+                                "action": action_str,
+                                "display_id": ann.display_id,
+                                "color_argb": ann.color_argb,
+                                "stroke_width": ann.stroke_width.clamp(0.5, 40.0),
+                                "points": pts,
+                                "from_host": false,
+                            })
+                            .to_string();
+                            shared.webrtc.broadcast_annotation_json(&ws_json);
                         }
                     }
                     Some(control_envelope::Payload::Ping(ping)) => {
@@ -2294,17 +4550,60 @@ async fn handle_client_connection(
         }
     }
 
-    stop_active_media(&mut active_media);
-    shared.webrtc.set_native_stream_active(false);
-    stop_active_audio(&mut active_audio);
-    stop_active_vmic(&mut active_vmic, &vmic_pcm_tx);
-    shared.virtual_camera.stop();
-    if let Some(guard) = speaker_mute_guard.take() {
-        guard.restore();
+    stop_all_media_streams_async(&mut active_media_streams).await;
+    // Retain a 30s resumable session token ONLY for unexpected drops (never clean StopStream/kick/shutdown),
+    // recording live permissions + original auth trust source (C-1).
+    if !clean_stop_requested
+        && disconnect_reason == "client_disconnected"
+        && let Some(via) = auth_trust_source
+    {
+        let mut reg = shared.admin_state.resumable_sessions.lock().unwrap();
+        let now = Instant::now();
+        reg.retain(|_, e| e.expires_at > now);
+        if reg.len() < 128 {
+            reg.insert(
+                session_id,
+                crate::pairing::ResumableSessionEntry {
+                    client_node_id,
+                    resume_token: session_resume_token,
+                    permissions: *permissions_rx.borrow(),
+                    via,
+                    expires_at: now + Duration::from_secs(30),
+                },
+            );
+        }
     }
-    if let Some((hook_ctx, app_undo, global_undo)) = active_hook_ctx.take() {
+    {
+        let webrtc = shared.webrtc.clone();
+        let _ = tokio::task::spawn_blocking(move || webrtc.set_native_stream_active(false)).await;
+    }
+    stop_active_audio_async(&mut active_audio).await;
+    stop_active_vmic_async(&mut active_vmic, &vmic_pcm_tx).await;
+    {
+        let vcam = shared.virtual_camera.clone();
+        let _ = tokio::task::spawn_blocking(move || vcam.stop()).await;
+    }
+    if privacy_engaged {
+        let priv_be = shared.privacy.clone();
+        let _ = tokio::task::spawn_blocking(move || priv_be.restore()).await;
+    }
+    if let Some(guard) = speaker_mute_guard.take() {
+        let _ = tokio::task::spawn_blocking(move || guard.restore()).await;
+    }
+    if quit_app_on_disconnect && let Some(pgid) = launched_app_pgid.take() {
+        terminate_launched_app_group(pgid);
+        shared.admin_state.audit_log.record(
+            "app_terminated",
+            &client_display_name,
+            client_node_id.to_string(),
+            peer_addr.to_string(),
+            link_label,
+            format!("quit_app_on_disconnect terminated pgid={pgid}"),
+        );
+    }
+    if let Some((hook_ctx, app_undo, app_cwd, global_undo)) = active_hook_ctx.take() {
         if let Some(ref u) = app_undo {
-            let res = run_lifecycle_hook("app_undo", u, None, &hook_ctx).await;
+            let res = run_lifecycle_hook("app_undo", u, app_cwd.as_deref(), &hook_ctx).await;
             shared.admin_state.audit_log.record(
                 "hook_executed",
                 &client_display_name,
@@ -2332,7 +4631,7 @@ async fn handle_client_connection(
         .read()
         .unwrap()
         .lock_on_disconnect
-        && let Err(e) = lock_host_session()
+        && let Ok(Err(e)) = tokio::task::spawn_blocking(lock_host_session).await
     {
         warn!(error = %e, "lock_on_disconnect failed");
     }
@@ -2342,13 +4641,25 @@ async fn handle_client_connection(
         client_node_id.to_string(),
         peer_addr.to_string(),
         link_label,
-        disconnect_reason,
+        disconnect_reason.clone(),
     );
+    shared
+        .admin_state
+        .emit_event_notification(crate::HostEventNotification::ClientDisconnected {
+            client_name: client_display_name.clone(),
+            reason: disconnect_reason,
+        });
     for slot in attached_gamepad_slots {
         let _ = shared.gamepad.detach(slot);
     }
-    for vd_id in active_virtual_display_ids {
-        let _ = shared.virtual_display.destroy_virtual_display(vd_id);
+    if !active_virtual_display_ids.is_empty() {
+        let vd_be = shared.virtual_display.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for vd_id in active_virtual_display_ids {
+                let _ = vd_be.destroy_virtual_display(vd_id);
+            }
+        })
+        .await;
     }
     shared
         .admin_state
@@ -2371,11 +4682,16 @@ type PendingClipFetches =
 struct SessionClipboardLazyFetcher {
     tcp_tx: Arc<AsyncMutex<tokio::io::WriteHalf<tokio_rustls::server::TlsStream<TcpStream>>>>,
     pending: PendingClipFetches,
+    clip_engine: Arc<Mutex<ClipboardSyncEngine>>,
 }
 
 #[async_trait]
 impl ClipboardLazyFetcher for SessionClipboardLazyFetcher {
     async fn fetch_mime(&self, offer_id: u64, mime_type: &str) -> Result<Bytes, HostError> {
+        self.clip_engine
+            .lock()
+            .unwrap()
+            .register_fetch_request(offer_id);
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.pending.lock().unwrap().insert(offer_id, tx);
 
@@ -2447,29 +4763,65 @@ fn clipboard_offer_from_proto(offer: proto::ClipboardOffer) -> Option<ClipboardO
     })
 }
 
-fn stop_active_vmic(
+struct VideoPacerHandle {
+    stop_flag: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl VideoPacerHandle {
+    fn stop(mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+async fn stop_active_vmic_async(
     active: &mut Option<Box<dyn AudioStreamHandle>>,
     tx_slot: &Arc<Mutex<Option<crossbeam_channel::Sender<AudioPcmFrame>>>>,
 ) {
     *tx_slot.lock().unwrap() = None;
     if let Some(handle) = active.take() {
-        handle.stop();
+        let _ = tokio::task::spawn_blocking(move || handle.stop()).await;
     }
 }
 
-fn stop_active_media(active: &mut Option<(MediaThreadHandle, tokio::task::JoinHandle<()>)>) {
-    if let Some((handle, pacer)) = active.take() {
-        let _ = handle.stop();
-        pacer.abort();
+async fn stop_media_stream_async(
+    streams: &mut HashMap<u8, (MediaThreadHandle, VideoPacerHandle)>,
+    stream_id: u8,
+) {
+    if let Some((handle, pacer)) = streams.remove(&stream_id) {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = handle.stop();
+            pacer.stop();
+        })
+        .await;
     }
 }
 
-fn stop_active_audio(
+async fn stop_all_media_streams_async(
+    streams: &mut HashMap<u8, (MediaThreadHandle, VideoPacerHandle)>,
+) {
+    let drained: Vec<(MediaThreadHandle, VideoPacerHandle)> =
+        streams.drain().map(|(_, v)| v).collect();
+    if !drained.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || {
+            for (handle, pacer) in drained {
+                let _ = handle.stop();
+                pacer.stop();
+            }
+        })
+        .await;
+    }
+}
+
+async fn stop_active_audio_async(
     active: &mut Option<(Box<dyn AudioStreamHandle>, tokio::task::JoinHandle<()>)>,
 ) {
     if let Some((handle, task)) = active.take() {
-        handle.stop();
         task.abort();
+        let _ = tokio::task::spawn_blocking(move || handle.stop()).await;
     }
 }
 
@@ -2477,9 +4829,9 @@ fn stop_active_audio(
 fn spawn_audio_downlink(
     audio_backend: Arc<dyn AudioBackend>,
     cfg: AudioCaptureConfig,
-    udp_sock: Arc<UdpSocket>,
-    peer_udp_addr: Arc<RwLock<Option<SocketAddr>>>,
-    cipher: Arc<Mutex<UdpCipherSession>>,
+    udp_sock_slot: Arc<RwLock<Arc<UdpSocket>>>,
+    peer_udp_addr: Arc<RwLock<Option<PeerUdpDest>>>,
+    cipher: Arc<Mutex<UdpTxCipher>>,
     webrtc: Arc<dyn WebRtcGatewayHook>,
 ) -> Option<(Box<dyn AudioStreamHandle>, tokio::task::JoinHandle<()>)> {
     let (pcm_tx, pcm_rx) = crossbeam_channel::bounded::<AudioPcmFrame>(16);
@@ -2512,10 +4864,16 @@ fn spawn_audio_downlink(
             let mut ts_48k: u32 = 0;
 
             while let Ok(pcm) = pcm_rx.recv() {
-                if usize::from(pcm.channels) != ch {
+                let src_ch = usize::from(pcm.channels);
+                if src_ch == 0 {
                     continue;
                 }
-                accum.extend_from_slice(&pcm.samples);
+                if src_ch == ch {
+                    accum.extend_from_slice(&pcm.samples);
+                } else {
+                    let remixed = remix_interleaved_f32(&pcm.samples, src_ch, ch);
+                    accum.extend_from_slice(&remixed);
+                }
                 while accum.len() >= frame_floats {
                     let frame_slice = &accum[..frame_floats];
                     let peak = frame_slice.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
@@ -2568,7 +4926,13 @@ fn spawn_audio_downlink(
                 c.seal_packet(UdpPacketType::EncryptedData, 0, &inner)
             };
             if let Ok((_, wire)) = sealed {
-                let _ = udp_sock.send_to(&wire, peer).await;
+                let sock = udp_sock_slot.read().unwrap().clone();
+                if let Some(tid) = peer.relay_ticket {
+                    let wrapped = wrap_relay_udp_packet(tid, true, &wire);
+                    let _ = sock.send_to(&wrapped, peer.addr).await;
+                } else {
+                    let _ = sock.send_to(&wire, peer.addr).await;
+                }
             }
         }
     });
@@ -2576,190 +4940,310 @@ fn spawn_audio_downlink(
     Some((capture_handle, sender_task))
 }
 
-/// FEC-then-Encrypt IDR micro-pacer bridging the dedicated OS media thread to the async UDP socket.
+/// Dedicated OS sub-millisecond token-bucket FEC-then-Encrypt video pacer.
+///
+/// Directly consumes the 2-slot `crossbeam::Receiver<EncodedPacket>` (eliminating the second
+/// Tokio queue and Tokio's 1 ms `sleep(120µs)` timer stall that previously added 22-92 ms on IDRs),
+/// reuses a persistent `StatefulFecEncoder` + pre-allocated wire slab, and transmits in batched
+/// `sendmmsg` bursts smoothly spread across <= 2.5 ms for large keyframes & P-frames.
 #[allow(clippy::too_many_arguments)]
 fn spawn_udp_video_pacer(
     pkt_rx: crossbeam_channel::Receiver<EncodedPacket>,
-    udp_sock: Arc<UdpSocket>,
-    peer_udp_addr: Arc<RwLock<Option<SocketAddr>>>,
-    cipher: Arc<Mutex<UdpCipherSession>>,
+    udp_sock_slot: Arc<RwLock<Arc<UdpSocket>>>,
+    peer_udp_addr: Arc<RwLock<Option<PeerUdpDest>>>,
+    cipher: Arc<Mutex<UdpTxCipher>>,
     profile_state: Arc<RwLock<LinkProfile>>,
     abr_state: Arc<Mutex<AbrController>>,
     webrtc: Arc<dyn WebRtcGatewayHook>,
     tcp_tx: Arc<AsyncMutex<tokio::io::WriteHalf<tokio_rustls::server::TlsStream<TcpStream>>>>,
-) -> tokio::task::JoinHandle<()> {
-    let (async_tx, mut async_rx) = mpsc::channel::<EncodedPacket>(4);
+) -> VideoPacerHandle {
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_clone = stop_flag.clone();
+    let rt_handle = tokio::runtime::Handle::current();
 
-    // Lightweight OS bridge draining crossbeam_channel into tokio mpsc without blocking tokio worker threads.
-    std::thread::Builder::new()
-        .name("prismlink-pkt-bridge".into())
+    let join = std::thread::Builder::new()
+        .name("prismlink-udp-pacer".into())
         .spawn(move || {
-            while let Ok(pkt) = pkt_rx.recv() {
-                if async_tx.blocking_send(pkt).is_err() {
-                    break;
+            let mut active_udp_sock = udp_sock_slot.read().unwrap().clone();
+            let mut std_udp_opt = clone_std_udp_socket(&active_udp_sock).ok();
+            let mut fec_encoder = StatefulFecEncoder::new();
+            // Reusable wire packet ring for zero-alloc encryption + `sendmmsg` batching (up to 8/burst).
+            const BURST_CAP: usize = 8;
+            let mut burst_bufs: Vec<Vec<u8>> =
+                (0..BURST_CAP).map(|_| Vec::with_capacity(1500)).collect();
+            let mut burst_len: usize;
+            let mut relay_scratch = Vec::with_capacity(1536);
+
+            let mut enc_count: u64 = 0;
+            let mut cap_sum_us: u64 = 0;
+            let mut conv_sum_us: u64 = 0;
+            let mut enc_sum_us: u64 = 0;
+            let mut enc_max_us: u32 = 0;
+            let mut win_start = Instant::now();
+            let mut tel_last_sent = Instant::now();
+            let mut tel_frames: u32 = 0;
+            let mut tel_cap_us: u64 = 0;
+            let mut tel_conv_us: u64 = 0;
+            let mut tel_enc_us: u64 = 0;
+            let mut tel_bytes: u64 = 0;
+
+            while !stop_clone.load(Ordering::Acquire) {
+                let pkt = match pkt_rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(p) => p,
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                };
+                enc_count += 1;
+                cap_sum_us += u64::from(pkt.capture_duration_us);
+                conv_sum_us += u64::from(pkt.convert_duration_us);
+                enc_sum_us += u64::from(pkt.encode_duration_us);
+                enc_max_us = enc_max_us.max(pkt.encode_duration_us);
+
+                tel_frames += 1;
+                tel_cap_us += u64::from(pkt.capture_duration_us);
+                tel_conv_us += u64::from(pkt.convert_duration_us);
+                tel_enc_us += u64::from(pkt.encode_duration_us);
+                tel_bytes += pkt.payload.len() as u64;
+
+                if enc_count.is_multiple_of(120) {
+                    let win_secs = win_start.elapsed().as_secs_f64().max(0.001);
+                    let host_fps = 120.0 / win_secs;
+                    let avg_cap_ms = (cap_sum_us as f64 / 120.0) / 1000.0;
+                    let avg_conv_ms = (conv_sum_us as f64 / 120.0) / 1000.0;
+                    let avg_enc_ms = (enc_sum_us as f64 / 120.0) / 1000.0;
+                    info!(
+                        frames = enc_count,
+                        host_fps = format_args!("{host_fps:.1}"),
+                        is_sw = pkt.is_software_encoder,
+                        avg_capture_ms = format_args!("{avg_cap_ms:.2}"),
+                        avg_convert_ms = format_args!("{avg_conv_ms:.2}"),
+                        avg_encode_ms = format_args!("{avg_enc_ms:.2}"),
+                        max_encode_ms = format_args!("{:.2}", enc_max_us as f64 / 1000.0),
+                        last_payload_bytes = pkt.payload.len(),
+                        "Host video encode window stats"
+                    );
+                    cap_sum_us = 0;
+                    conv_sum_us = 0;
+                    enc_sum_us = 0;
+                    enc_max_us = 0;
+                    win_start = Instant::now();
+                }
+
+                // Emit real Host capture/convert/encode telemetry to client every ~250ms (primary stream only)
+                let tel_elapsed = tel_last_sent.elapsed();
+                if pkt.stream_id == 0 && tel_elapsed >= Duration::from_millis(250) && tel_frames > 0
+                {
+                    let avg_cap_us = (tel_cap_us / u64::from(tel_frames)) as u32;
+                    let avg_conv_us = (tel_conv_us / u64::from(tel_frames)) as u32;
+                    let avg_enc_us = (tel_enc_us / u64::from(tel_frames)) as u32;
+                    let secs = tel_elapsed.as_secs_f64().max(0.001);
+                    let fps_x10 = ((f64::from(tel_frames) / secs) * 10.0).round() as u32;
+                    let kbps = ((tel_bytes as f64 * 8.0) / (secs * 1000.0)).round() as u32;
+                    let is_sw = pkt.is_software_encoder;
+                    let snap = proto::TelemetrySnapshot {
+                        timestamp_us: pkt.capture_ts_us,
+                        rtt_us: 0,
+                        jitter_us: 0,
+                        packet_loss_permille: 0,
+                        fec_recovered_packets: 0,
+                        capture_us: avg_cap_us,
+                        encode_us: avg_enc_us,
+                        decode_us: 0,
+                        render_fps_x10: fps_x10,
+                        bitrate_kbps: kbps,
+                        convert_us: avg_conv_us,
+                        is_software_encoder: is_sw,
+                        encoder_label: if is_sw {
+                            format!("SW {:?}", pkt.codec)
+                        } else {
+                            format!("HW {:?}", pkt.codec)
+                        },
+                        unrecovered_frames: 0,
+                    };
+                    let env = ControlEnvelope {
+                        payload: Some(control_envelope::Payload::Telemetry(snap)),
+                    };
+                    let tx_clone = tcp_tx.clone();
+                    rt_handle.spawn(async move {
+                        if let Ok(mut w) = tx_clone.try_lock() {
+                            let _ = write_tcp_mux_frame(
+                                &mut *w,
+                                &TcpMuxFrame::new(
+                                    ChannelId::ControlSignaling,
+                                    Bytes::from(env.encode_to_vec()),
+                                ),
+                            )
+                            .await;
+                        }
+                    });
+                    tel_last_sent = Instant::now();
+                    tel_frames = 0;
+                    tel_cap_us = 0;
+                    tel_conv_us = 0;
+                    tel_enc_us = 0;
+                    tel_bytes = 0;
+                }
+                if webrtc.is_enabled() {
+                    webrtc.publish_encoded_video(&pkt);
+                }
+
+                let Some(peer) = *peer_udp_addr.read().unwrap() else {
+                    continue;
+                };
+                // Pick up any live UDP socket rebind transparently (R2-M6).
+                {
+                    let latest_sock = udp_sock_slot.read().unwrap().clone();
+                    if !Arc::ptr_eq(&latest_sock, &active_udp_sock) {
+                        std_udp_opt = clone_std_udp_socket(&latest_sock).ok();
+                        active_udp_sock = latest_sock;
+                    }
+                }
+
+                let profile = profile_state.read().unwrap().clone();
+                let fec_permille = abr_state.lock().unwrap().current_fec_permille();
+
+                // Estimate total shard count so large frames (> 16 shards, IDR or large P-frame)
+                // pace smoothly across <= 2.5 ms total (sub-ms token bucket, zero 22-92 ms Tokio stalls!).
+                let est_shards = pkt.payload.len().div_ceil(profile.video_shard_bytes.max(1))
+                    * (1000 + usize::from(fec_permille))
+                    / 1000;
+                let total_pace_window_us: u64 = if est_shards > 16 {
+                    // Spread large frames smoothly up to 2.5 ms max (10-15 µs/shard typical)
+                    (est_shards as u64 * 10).min(2_500)
+                } else {
+                    0
+                };
+                let frame_start = Instant::now();
+                let mut shards_sent: u64 = 0;
+                burst_len = 0;
+
+                let mut flush_burst = |bufs: &[Vec<u8>], count: usize| {
+                    if count == 0 {
+                        return;
+                    }
+                    if let Some(ticket) = peer.relay_ticket {
+                        for buf in &bufs[..count] {
+                            wrap_relay_udp_packet_into(ticket, true, buf, &mut relay_scratch);
+                            if let Some(ref std_sock) = std_udp_opt {
+                                let mut retries = 0u8;
+                                loop {
+                                    match std_sock.send_to(&relay_scratch, peer.addr) {
+                                        Ok(_) => break,
+                                        Err(e)
+                                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                                && retries < 6 =>
+                                        {
+                                            retries += 1;
+                                            std::thread::yield_now();
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            } else {
+                                let _ = active_udp_sock.try_send_to(&relay_scratch, peer.addr);
+                            }
+                        }
+                        return;
+                    }
+                    if let Some(ref std_sock) = std_udp_opt {
+                        let mut slices: [&[u8]; BURST_CAP] = [&[]; BURST_CAP];
+                        for i in 0..count {
+                            slices[i] = bufs[i].as_slice();
+                        }
+                        let mut sent = 0usize;
+                        let mut retries = 0u8;
+                        while sent < count && retries < 6 {
+                            match send_udp_batch_std(std_sock, peer.addr, &slices[sent..count]) {
+                                Ok(n) if n > 0 => sent += n,
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    retries += 1;
+                                    std::thread::yield_now();
+                                }
+                                _ => break,
+                            }
+                        }
+                    } else {
+                        for buf in &bufs[..count] {
+                            let _ = active_udp_sock.try_send_to(buf, peer.addr);
+                        }
+                    }
+                };
+
+                if let Err(e) = fec_encoder.encode_frame_with_sink(
+                    pkt.frame_id,
+                    pkt.capture_ts_us,
+                    pkt.stream_id,
+                    pkt.is_idr,
+                    pkt.has_codec_config,
+                    &pkt.payload,
+                    &profile,
+                    fec_permille,
+                    |header, shard_payload| {
+                        let inner_hdr = header.encode();
+                        let mut flags = 0u16;
+                        if pkt.is_idr {
+                            flags |= outer_flags::IS_KEYFRAME;
+                        }
+                        if (header.media_flags & video_flags::IS_PARITY) != 0 {
+                            flags |= outer_flags::IS_FEC_PARITY;
+                        }
+                        if (header.media_flags & video_flags::FRAME_END) != 0 {
+                            flags |= outer_flags::END_OF_FRAME;
+                        }
+
+                        {
+                            let mut c = cipher.lock().unwrap();
+                            let _ = c.seal_parts_into(
+                                UdpPacketType::EncryptedData,
+                                flags,
+                                &inner_hdr,
+                                shard_payload,
+                                &mut burst_bufs[burst_len],
+                            )?;
+                        }
+                        burst_len += 1;
+                        shards_sent += 1;
+
+                        if burst_len == BURST_CAP {
+                            flush_burst(&burst_bufs, burst_len);
+                            burst_len = 0;
+
+                            // Sub-millisecond token-bucket pacing (accurate to ~10µs on OS thread)
+                            if total_pace_window_us > 0 && est_shards > 0 {
+                                let target_us = (total_pace_window_us * shards_sent)
+                                    / (est_shards as u64).max(1);
+                                let target = Duration::from_micros(target_us);
+                                while frame_start.elapsed() < target {
+                                    let rem = target.saturating_sub(frame_start.elapsed());
+                                    if rem > Duration::from_micros(250) {
+                                        std::thread::sleep(Duration::from_micros(100));
+                                    } else {
+                                        std::thread::yield_now();
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    },
+                ) {
+                    tracing::warn!(
+                        error = %e,
+                        stream_id = pkt.stream_id,
+                        frame_id = pkt.frame_id,
+                        max_udp = profile.max_udp_payload_bytes,
+                        shard_bytes = profile.video_shard_bytes,
+                        "FEC frame encoding failed"
+                    );
+                }
+
+                if burst_len > 0 {
+                    flush_burst(&burst_bufs, burst_len);
                 }
             }
         })
         .ok();
 
-    tokio::spawn(async move {
-        let mut enc_count: u64 = 0;
-        let mut cap_sum_us: u64 = 0;
-        let mut conv_sum_us: u64 = 0;
-        let mut enc_sum_us: u64 = 0;
-        let mut enc_max_us: u32 = 0;
-        let mut win_start = Instant::now();
-        let mut tel_last_sent = Instant::now();
-        let mut tel_frames: u32 = 0;
-        let mut tel_cap_us: u64 = 0;
-        let mut tel_conv_us: u64 = 0;
-        let mut tel_enc_us: u64 = 0;
-        let mut tel_bytes: u64 = 0;
-        while let Some(pkt) = async_rx.recv().await {
-            enc_count += 1;
-            cap_sum_us += u64::from(pkt.capture_duration_us);
-            conv_sum_us += u64::from(pkt.convert_duration_us);
-            enc_sum_us += u64::from(pkt.encode_duration_us);
-            enc_max_us = enc_max_us.max(pkt.encode_duration_us);
-
-            tel_frames += 1;
-            tel_cap_us += u64::from(pkt.capture_duration_us);
-            tel_conv_us += u64::from(pkt.convert_duration_us);
-            tel_enc_us += u64::from(pkt.encode_duration_us);
-            tel_bytes += pkt.payload.len() as u64;
-
-            if enc_count.is_multiple_of(120) {
-                let win_secs = win_start.elapsed().as_secs_f64().max(0.001);
-                let host_fps = 120.0 / win_secs;
-                let avg_cap_ms = (cap_sum_us as f64 / 120.0) / 1000.0;
-                let avg_conv_ms = (conv_sum_us as f64 / 120.0) / 1000.0;
-                let avg_enc_ms = (enc_sum_us as f64 / 120.0) / 1000.0;
-                info!(
-                    frames = enc_count,
-                    host_fps = format_args!("{host_fps:.1}"),
-                    is_sw = pkt.is_software_encoder,
-                    avg_capture_ms = format_args!("{avg_cap_ms:.2}"),
-                    avg_convert_ms = format_args!("{avg_conv_ms:.2}"),
-                    avg_encode_ms = format_args!("{avg_enc_ms:.2}"),
-                    max_encode_ms = format_args!("{:.2}", enc_max_us as f64 / 1000.0),
-                    last_payload_bytes = pkt.payload.len(),
-                    "Host video encode window stats"
-                );
-                cap_sum_us = 0;
-                conv_sum_us = 0;
-                enc_sum_us = 0;
-                enc_max_us = 0;
-                win_start = Instant::now();
-            }
-
-            // Emit real Host capture/convert/encode telemetry to client every ~250ms (non-blocking)
-            let tel_elapsed = tel_last_sent.elapsed();
-            if tel_elapsed >= Duration::from_millis(250) && tel_frames > 0 {
-                let avg_cap_us = (tel_cap_us / u64::from(tel_frames)) as u32;
-                let avg_conv_us = (tel_conv_us / u64::from(tel_frames)) as u32;
-                let avg_enc_us = (tel_enc_us / u64::from(tel_frames)) as u32;
-                let secs = tel_elapsed.as_secs_f64().max(0.001);
-                let fps_x10 = ((f64::from(tel_frames) / secs) * 10.0).round() as u32;
-                let kbps = ((tel_bytes as f64 * 8.0) / (secs * 1000.0)).round() as u32;
-                let is_sw = pkt.is_software_encoder;
-                let snap = proto::TelemetrySnapshot {
-                    timestamp_us: pkt.capture_ts_us,
-                    rtt_us: 0,
-                    jitter_us: 0,
-                    packet_loss_permille: 0,
-                    fec_recovered_packets: 0,
-                    capture_us: avg_cap_us,
-                    encode_us: avg_enc_us,
-                    decode_us: 0,
-                    render_fps_x10: fps_x10,
-                    bitrate_kbps: kbps,
-                    convert_us: avg_conv_us,
-                    is_software_encoder: is_sw,
-                    encoder_label: if is_sw {
-                        format!("SW {:?}", pkt.codec)
-                    } else {
-                        format!("HW {:?}", pkt.codec)
-                    },
-                };
-                let env = ControlEnvelope {
-                    payload: Some(control_envelope::Payload::Telemetry(snap)),
-                };
-                let tx_clone = tcp_tx.clone();
-                tokio::spawn(async move {
-                    if let Ok(mut w) = tx_clone.try_lock() {
-                        let _ = write_tcp_mux_frame(
-                            &mut *w,
-                            &TcpMuxFrame::new(
-                                ChannelId::ControlSignaling,
-                                Bytes::from(env.encode_to_vec()),
-                            ),
-                        )
-                        .await;
-                    }
-                });
-                tel_last_sent = Instant::now();
-                tel_frames = 0;
-                tel_cap_us = 0;
-                tel_conv_us = 0;
-                tel_enc_us = 0;
-                tel_bytes = 0;
-            }
-            if webrtc.is_enabled() {
-                webrtc.publish_encoded_video(&pkt);
-            }
-
-            let Some(peer) = *peer_udp_addr.read().unwrap() else {
-                continue;
-            };
-
-            let profile = profile_state.read().unwrap().clone();
-            let fec_permille = abr_state.lock().unwrap().current_fec_permille();
-
-            // Strict FEC-then-Encrypt: plaintext video frame -> aligned RS-FEC shards
-            let Ok(shards) = VideoFrameFecEncoder::encode_frame(
-                pkt.frame_id,
-                pkt.capture_ts_us,
-                pkt.stream_id,
-                pkt.is_idr,
-                pkt.has_codec_config,
-                &pkt.payload,
-                &profile,
-                fec_permille,
-            ) else {
-                continue;
-            };
-
-            let shard_count = shards.len();
-            // Micro-pace large IDR bursts gently (groups of 8 shards) to prevent NIC/Wi-Fi queue overflow.
-            let pace_every = if pkt.is_idr && shard_count > 32 { 8 } else { 0 };
-
-            for (idx, shard) in shards.into_iter().enumerate() {
-                let inner = shard.encode_inner_plaintext();
-                let mut flags = 0u16;
-                if pkt.is_idr {
-                    flags |= outer_flags::IS_KEYFRAME;
-                }
-                if (shard.header.media_flags & video_flags::IS_PARITY) != 0 {
-                    flags |= outer_flags::IS_FEC_PARITY;
-                }
-                if (shard.header.media_flags & video_flags::FRAME_END) != 0 {
-                    flags |= outer_flags::END_OF_FRAME;
-                }
-
-                let sealed = {
-                    let mut c = cipher.lock().unwrap();
-                    c.seal_packet(UdpPacketType::EncryptedData, flags, &inner)
-                };
-                if let Ok((_, wire)) = sealed {
-                    let _ = udp_sock.send_to(&wire, peer).await;
-                }
-
-                if pace_every > 0 && idx > 0 && idx % pace_every == 0 {
-                    tokio::time::sleep(Duration::from_micros(120)).await;
-                }
-            }
-        }
-    })
+    VideoPacerHandle { stop_flag, join }
 }
 
 fn apply_discrete_event(
@@ -2857,6 +5341,14 @@ fn build_host_capabilities(shared: &ServerShared) -> Capabilities {
         max_file_transfer_mb: shared.admin_state.settings.read().unwrap().file_max_mb,
         supports_remote_power: true,
         supports_host_speaker_mute: true,
+        supports_multi_stream: true,
+        supports_file_browser: true,
+        supports_privacy_mode: shared.privacy.is_supported(),
+        supports_unattended_password: true,
+        supports_chat: true,
+        supports_whiteboard: true,
+        supports_session_resume: true,
+        supports_relay_roaming: true,
     }
 }
 
@@ -2904,6 +5396,7 @@ fn audio_cfg_from_proto(
             sample_rate_hz: 48_000,
             frame_duration_ms: default_ms,
             bitrate_kbps: 192,
+            preferred_device: None,
         };
     };
     let layout = match proto::AudioChannelLayout::try_from(p.layout) {
@@ -2932,6 +5425,18 @@ fn audio_cfg_from_proto(
         } else {
             default_br
         },
+        preferred_device: None,
+    }
+}
+
+fn session_permissions_to_proto(p: SessionPermissions) -> proto::SessionPermissionsUpdate {
+    proto::SessionPermissionsUpdate {
+        allow_keyboard_mouse: p.allow_keyboard_mouse,
+        allow_gamepad: p.allow_gamepad,
+        allow_clipboard: p.allow_clipboard,
+        allow_file_transfer: p.allow_file_transfer,
+        allow_remote_power: p.allow_remote_power,
+        view_only: p.view_only,
     }
 }
 
@@ -2951,7 +5456,9 @@ fn display_to_proto(d: &DisplayInfo) -> proto::DisplayInfo {
 fn profile_from_proto(kind: proto::LinkProfileKind, derp_region: Option<String>) -> LinkProfile {
     match kind {
         proto::LinkProfileKind::TailscaleP2p => LinkProfile::tailscale_p2p(),
+        proto::LinkProfileKind::RelayP2p => LinkProfile::relay_p2p(),
         proto::LinkProfileKind::TailscaleDerp => LinkProfile::tailscale_derp(derp_region),
+        proto::LinkProfileKind::RelayTunnel => LinkProfile::relay_tunnel(derp_region),
         _ => LinkProfile::lan_direct(),
     }
 }
@@ -2960,7 +5467,9 @@ fn proto_from_link_kind(kind: LinkProfileKind) -> proto::LinkProfileKind {
     match kind {
         LinkProfileKind::LanDirect => proto::LinkProfileKind::LanDirect,
         LinkProfileKind::TailscaleP2p => proto::LinkProfileKind::TailscaleP2p,
+        LinkProfileKind::RelayP2p => proto::LinkProfileKind::RelayP2p,
         LinkProfileKind::TailscaleDerp => proto::LinkProfileKind::TailscaleDerp,
+        LinkProfileKind::RelayTunnel => proto::LinkProfileKind::RelayTunnel,
     }
 }
 
@@ -2973,8 +5482,8 @@ fn video_cfg_from_proto(
     };
     StreamVideoConfig {
         display_id: p.display_id,
-        width: p.width.max(320),
-        height: p.height.max(240),
+        width: p.width.clamp(320, 7680) & !1,
+        height: p.height.clamp(240, 4320) & !1,
         fps: p.fps.clamp(15, 360),
         codec: match proto::VideoCodec::try_from(p.codec) {
             Ok(proto::VideoCodec::H264) => VideoCodec::H264,
@@ -2994,5 +5503,63 @@ fn video_cfg_from_proto(
             .clamp(profile.min_bitrate_kbps, profile.max_bitrate_kbps),
         intra_refresh: p.intra_refresh,
         static_frame_downclock: p.static_frame_downclock,
+    }
+}
+
+/// Strict security gating predicate for bidirectional opt-in lock-screen auto-unlock (Scheme B).
+///
+/// Guarantees an unpaired client, a view-only session, or a session where EITHER Host or Client
+/// has not explicitly enabled `auto_unlock_on_connect` NEVER unlocks the OS lock screen.
+pub(crate) fn should_auto_unlock_session(
+    host_opt_in: bool,
+    client_opt_in: bool,
+    already_paired_trusted: bool,
+    permissions: SessionPermissions,
+) -> bool {
+    host_opt_in
+        && client_opt_in
+        && already_paired_trusted
+        && !permissions.view_only
+        && permissions.allow_keyboard_mouse
+}
+
+#[cfg(test)]
+mod auto_unlock_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingUnlocker(AtomicUsize);
+    impl SessionUnlocker for CountingUnlocker {
+        fn unlock_active_session(&self) -> Result<bool, HostError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn auto_unlock_gating_strictly_requires_opt_in_paired_and_full_control() {
+        let full = SessionPermissions::default();
+        let view_only = SessionPermissions::view_only_preset();
+        let no_kbm = SessionPermissions {
+            allow_keyboard_mouse: false,
+            ..SessionPermissions::default()
+        };
+
+        // Host disabled -> NEVER unlocks
+        assert!(!should_auto_unlock_session(false, true, true, full));
+        // Client disabled -> NEVER unlocks
+        assert!(!should_auto_unlock_session(true, false, true, full));
+        // Unpaired / first-time PIN / ephemeral -> NEVER unlocks
+        assert!(!should_auto_unlock_session(true, true, false, full));
+        // View-only -> NEVER unlocks
+        assert!(!should_auto_unlock_session(true, true, true, view_only));
+        // No keyboard/mouse control -> NEVER unlocks
+        assert!(!should_auto_unlock_session(true, true, true, no_kbm));
+        // Mutual Host + Client opt-in + already paired + full control -> ALLOWED
+        assert!(should_auto_unlock_session(true, true, true, full));
+
+        let unlocker = CountingUnlocker(AtomicUsize::new(0));
+        assert!(unlocker.unlock_active_session().unwrap());
+        assert_eq!(unlocker.0.load(Ordering::SeqCst), 1);
     }
 }

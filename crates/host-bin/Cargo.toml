@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[lib]
+name = "prismlink_host_bin"
+path = "src/lib.rs"
+
 [[bin]]
 name = "prismlink-host"
 path = "src/main.rs"

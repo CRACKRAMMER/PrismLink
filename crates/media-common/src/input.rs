@@ -1,4 +1,4 @@
-use bytes::{BufMut, BytesMut};
+use bytes::BytesMut;
 use prismlink_protocol::{
     ChannelId, HIGH_FREQ_INPUT_INNER_HEADER_LEN, HighFreqInputInnerHeader, ProtocolError,
 };
@@ -75,17 +75,27 @@ pub enum HighFreqInputRecord {
 }
 
 impl HighFreqInputRecord {
-    pub fn encode(&self, out: &mut BytesMut) {
+    pub fn encode_into(&self, dst: &mut [u8]) -> Result<usize, ProtocolError> {
+        let needed = match *self {
+            Self::RelativeMouse { .. } | Self::MouseScroll { .. } => 5,
+            Self::GamepadAnalog { .. } | Self::GamepadImu { .. } => 14,
+            Self::AbsoluteMouse { .. } => 6,
+        };
+        if dst.len() < needed {
+            return Err(ProtocolError::InvalidPayload(
+                "high-freq input buffer too small".into(),
+            ));
+        }
         match *self {
             Self::RelativeMouse { dx, dy } => {
-                out.put_u8(1);
-                out.put_i16(dx);
-                out.put_i16(dy);
+                dst[0] = 1;
+                dst[1..3].copy_from_slice(&dx.to_be_bytes());
+                dst[3..5].copy_from_slice(&dy.to_be_bytes());
             }
             Self::MouseScroll { dx, dy } => {
-                out.put_u8(2);
-                out.put_i16(dx);
-                out.put_i16(dy);
+                dst[0] = 2;
+                dst[1..3].copy_from_slice(&dx.to_be_bytes());
+                dst[3..5].copy_from_slice(&dy.to_be_bytes());
             }
             Self::GamepadAnalog {
                 slot,
@@ -96,23 +106,26 @@ impl HighFreqInputRecord {
                 lt,
                 rt,
             } => {
-                out.put_u8(3);
-                out.put_u8(slot);
-                out.put_i16(lx);
-                out.put_i16(ly);
-                out.put_i16(rx);
-                out.put_i16(ry);
-                out.put_u16(lt);
-                out.put_u16(rt);
+                dst[0] = 3;
+                dst[1] = slot;
+                dst[2..4].copy_from_slice(&lx.to_be_bytes());
+                dst[4..6].copy_from_slice(&ly.to_be_bytes());
+                dst[6..8].copy_from_slice(&rx.to_be_bytes());
+                dst[8..10].copy_from_slice(&ry.to_be_bytes());
+                dst[10..12].copy_from_slice(&lt.to_be_bytes());
+                dst[12..14].copy_from_slice(&rt.to_be_bytes());
             }
             Self::GamepadImu { slot, gyro, accel } => {
-                out.put_u8(4);
-                out.put_u8(slot);
+                dst[0] = 4;
+                dst[1] = slot;
+                let mut off = 2;
                 for g in gyro {
-                    out.put_i16(g);
+                    dst[off..off + 2].copy_from_slice(&g.to_be_bytes());
+                    off += 2;
                 }
                 for a in accel {
-                    out.put_i16(a);
+                    dst[off..off + 2].copy_from_slice(&a.to_be_bytes());
+                    off += 2;
                 }
             }
             Self::AbsoluteMouse {
@@ -120,11 +133,19 @@ impl HighFreqInputRecord {
                 norm_y_u16,
                 display_id,
             } => {
-                out.put_u8(5);
-                out.put_u16(norm_x_u16);
-                out.put_u16(norm_y_u16);
-                out.put_u8(display_id);
+                dst[0] = 5;
+                dst[1..3].copy_from_slice(&norm_x_u16.to_be_bytes());
+                dst[3..5].copy_from_slice(&norm_y_u16.to_be_bytes());
+                dst[5] = display_id;
             }
+        }
+        Ok(needed)
+    }
+
+    pub fn encode(&self, out: &mut BytesMut) {
+        let mut tmp = [0u8; 16];
+        if let Ok(n) = self.encode_into(&mut tmp) {
+            out.extend_from_slice(&tmp[..n]);
         }
     }
 
@@ -233,6 +254,37 @@ impl HighFreqInputRecord {
     }
 }
 
+/// Encode a batch of high-frequency input records into a caller-provided stack/scratch buffer.
+pub fn encode_high_freq_batch_into<'a>(
+    input_seq: u16,
+    client_ts_us: u32,
+    records: &[HighFreqInputRecord],
+    out: &'a mut [u8],
+) -> Result<&'a [u8], ProtocolError> {
+    if records.len() > usize::from(u8::MAX) {
+        return Err(ProtocolError::InvalidPayload(
+            "high-freq input batch exceeds u8::MAX records".into(),
+        ));
+    }
+    if out.len() < HIGH_FREQ_INPUT_INNER_HEADER_LEN {
+        return Err(ProtocolError::InvalidPayload(
+            "high-freq input buffer smaller than header".into(),
+        ));
+    }
+    let header = HighFreqInputInnerHeader {
+        channel_id: ChannelId::HighFreqInput,
+        record_count: records.len() as u8,
+        input_seq,
+        client_ts_us,
+    };
+    out[..HIGH_FREQ_INPUT_INNER_HEADER_LEN].copy_from_slice(&header.encode());
+    let mut cursor = HIGH_FREQ_INPUT_INNER_HEADER_LEN;
+    for rec in records {
+        cursor += rec.encode_into(&mut out[cursor..])?;
+    }
+    Ok(&out[..cursor])
+}
+
 /// Encode a batch of high-frequency input records using the lightweight 8-byte inner header.
 pub fn encode_high_freq_batch(
     input_seq: u16,
@@ -244,18 +296,10 @@ pub fn encode_high_freq_batch(
             "high-freq input batch exceeds u8::MAX records".into(),
         ));
     }
-    let header = HighFreqInputInnerHeader {
-        channel_id: ChannelId::HighFreqInput,
-        record_count: records.len() as u8,
-        input_seq,
-        client_ts_us,
-    };
-    let mut buf = BytesMut::with_capacity(HIGH_FREQ_INPUT_INNER_HEADER_LEN + records.len() * 14);
-    buf.extend_from_slice(&header.encode());
-    for rec in records {
-        rec.encode(&mut buf);
-    }
-    Ok(buf.to_vec())
+    let mut buf = vec![0u8; HIGH_FREQ_INPUT_INNER_HEADER_LEN + records.len() * 14];
+    let used = encode_high_freq_batch_into(input_seq, client_ts_us, records, &mut buf)?.len();
+    buf.truncate(used);
+    Ok(buf)
 }
 
 pub fn decode_high_freq_batch(

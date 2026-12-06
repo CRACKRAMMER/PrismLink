@@ -179,14 +179,27 @@ impl VirtualCameraBackend for PipeWireVirtualCamera {
                 );
 
                 while !stop_clone.load(Ordering::Acquire) {
-                    // Drain to latest frame so consumer never lags behind
-                    let mut latest: Option<CameraInputPacket> = None;
-                    while let Ok(pkt) = rx.try_recv() {
-                        latest = Some(pkt);
-                    }
-                    if let Some(pkt) = latest {
-                        match pkt {
-                            CameraInputPacket::I420(f) => {
+                    // Coalesce raw I420 frames to latest to keep latency low, while delivering H.264
+                    // NAL units sequentially so SPS/PPS/IDR dependency chains are never dropped (M5).
+                    let mut latest_i420: Option<CameraInputPacket> = None;
+                    let push_packet = |pkt: CameraInputPacket| match pkt {
+                        CameraInputPacket::I420(f) => {
+                            let valid_dims = f.width >= 2
+                                && f.height >= 2
+                                && f.width <= 3840
+                                && f.height <= 2160
+                                && f.width.is_multiple_of(2)
+                                && f.height.is_multiple_of(2);
+                            let planes_ok = valid_dims
+                                && (f.width as usize)
+                                    .checked_mul(f.height as usize)
+                                    .is_some_and(|y_req| f.y_plane.len() >= y_req)
+                                && ((f.width / 2) as usize)
+                                    .checked_mul((f.height / 2) as usize)
+                                    .is_some_and(|uv_req| {
+                                        f.u_plane.len() >= uv_req && f.v_plane.len() >= uv_req
+                                    });
+                            if planes_ok {
                                 let rc = unsafe {
                                     pl_pw_vcam_push_i420(
                                         raw,
@@ -200,8 +213,19 @@ impl VirtualCameraBackend for PipeWireVirtualCamera {
                                 if rc == 0 {
                                     frames_counter.fetch_add(1, Ordering::Relaxed);
                                 }
+                            } else {
+                                warn!(
+                                    width = f.width,
+                                    height = f.height,
+                                    y_len = f.y_plane.len(),
+                                    u_len = f.u_plane.len(),
+                                    v_len = f.v_plane.len(),
+                                    "rejected malformed I420 camera frame before FFI"
+                                );
                             }
-                            CameraInputPacket::H264 { payload, pts_us } => {
+                        }
+                        CameraInputPacket::H264 { payload, pts_us } => {
+                            if !payload.is_empty() && payload.len() <= 16 * 1024 * 1024 {
                                 let rc = unsafe {
                                     pl_pw_vcam_push_h264(
                                         raw,
@@ -215,6 +239,22 @@ impl VirtualCameraBackend for PipeWireVirtualCamera {
                                 }
                             }
                         }
+                    };
+                    while let Ok(pkt) = rx.try_recv() {
+                        match pkt {
+                            p @ CameraInputPacket::I420(_) => {
+                                latest_i420 = Some(p);
+                            }
+                            h264 @ CameraInputPacket::H264 { .. } => {
+                                if let Some(prev_i420) = latest_i420.take() {
+                                    push_packet(prev_i420);
+                                }
+                                push_packet(h264);
+                            }
+                        }
+                    }
+                    if let Some(pkt) = latest_i420 {
+                        push_packet(pkt);
                     }
                     let rc = unsafe { pl_pw_vcam_iterate(raw, 10) };
                     if rc < 0 {

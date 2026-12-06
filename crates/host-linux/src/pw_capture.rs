@@ -107,6 +107,7 @@ impl PipeWireDmaBufCapture {
             data_type: 0,
             _pad: 0,
             cpu_ptr: ptr::null(),
+            cpu_ptrs: [ptr::null(); 4],
         };
         let timeout_ms = timeout.as_millis().min(c_int::MAX as u128) as c_int;
         let rc = unsafe { pl_pw_cap_poll(self.raw, timeout_ms, &mut desc) };

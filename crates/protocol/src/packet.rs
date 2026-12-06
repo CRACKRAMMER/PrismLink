@@ -56,6 +56,10 @@ pub enum UdpPacketType {
     ProbePong = 0x21,
     /// Encrypted lightweight UDP NAT keepalive / path migration ping.
     EncryptedKeepalive = 0x30,
+    /// Encrypted 8-byte path migration challenge sent by Host to validate a newly observed peer address.
+    PathChallenge = 0x31,
+    /// Encrypted 8-byte path migration response echoing the Host's challenge token.
+    PathResponse = 0x32,
 }
 
 impl UdpPacketType {
@@ -65,6 +69,8 @@ impl UdpPacketType {
             0x20 => Ok(Self::ProbePing),
             0x21 => Ok(Self::ProbePong),
             0x30 => Ok(Self::EncryptedKeepalive),
+            0x31 => Ok(Self::PathChallenge),
+            0x32 => Ok(Self::PathResponse),
             other => Err(ProtocolError::UnknownPacketType(other)),
         }
     }

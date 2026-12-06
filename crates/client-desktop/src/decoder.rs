@@ -63,6 +63,7 @@ unsafe extern "C" {
         data: *const u8,
         len: usize,
         pts_us: i64,
+        want_drm_prime: c_int,
         out_frame: *mut *mut PlDecodedFrameOpaque,
         err_buf: *mut c_char,
         err_cap: usize,
@@ -104,6 +105,7 @@ pub enum PixelLayout {
     Nv12 = 0,
     P010 = 1,
     Yuv444p = 2,
+    Yuv420p = 3,
 }
 
 /// Borrowed multi-plane video frame view valid strictly for the lifetime of `DecodedVideoFrame`.
@@ -163,6 +165,7 @@ impl DecodedVideoFrame {
         match unsafe { pl_dec_frame_pixel_layout(self.raw) } {
             1 => PixelLayout::P010,
             2 => PixelLayout::Yuv444p,
+            3 => PixelLayout::Yuv420p,
             _ => PixelLayout::Nv12,
         }
     }
@@ -206,19 +209,43 @@ impl DecodedVideoFrame {
         let layout = match info.pixel_layout {
             1 => PixelLayout::P010,
             2 => PixelLayout::Yuv444p,
+            3 => PixelLayout::Yuv420p,
             _ => PixelLayout::Nv12,
         };
-        let p0_len = (info.plane0_stride as usize) * (info.height as usize);
+        if info.width < 2
+            || info.height < 2
+            || info.plane0_ptr.is_null()
+            || info.plane1_ptr.is_null()
+            || info.plane0_stride == 0
+            || info.plane1_stride == 0
+        {
+            return Err("invalid decoded plane pointer or dimensions".into());
+        }
+        let p0_len = (info.plane0_stride as usize)
+            .checked_mul(info.height as usize)
+            .ok_or_else(|| "plane 0 size overflow".to_owned())?;
         let p1_rows = if layout == PixelLayout::Yuv444p {
             info.height as usize
         } else {
-            (info.height as usize) / 2
+            (info.height as usize).div_ceil(2)
         };
-        let p1_len = (info.plane1_stride as usize) * p1_rows;
+        let p1_len = (info.plane1_stride as usize)
+            .checked_mul(p1_rows)
+            .ok_or_else(|| "plane 1 size overflow".to_owned())?;
         let plane0 = unsafe { slice::from_raw_parts(info.plane0_ptr, p0_len) };
         let plane1 = unsafe { slice::from_raw_parts(info.plane1_ptr, p1_len) };
-        let plane2 = if layout == PixelLayout::Yuv444p && !info.plane2_ptr.is_null() {
-            let p2_len = (info.plane2_stride as usize) * (info.height as usize);
+        let plane2 = if matches!(layout, PixelLayout::Yuv444p | PixelLayout::Yuv420p) {
+            if info.plane2_ptr.is_null() || info.plane2_stride == 0 {
+                return Err("3-plane decoded frame missing plane 2".into());
+            }
+            let p2_rows = if layout == PixelLayout::Yuv444p {
+                info.height as usize
+            } else {
+                (info.height as usize).div_ceil(2)
+            };
+            let p2_len = (info.plane2_stride as usize)
+                .checked_mul(p2_rows)
+                .ok_or_else(|| "plane 2 size overflow".to_owned())?;
             Some((
                 unsafe { slice::from_raw_parts(info.plane2_ptr, p2_len) },
                 info.plane2_stride,
@@ -257,6 +284,7 @@ pub struct VideoDecoder {
     raw: *mut PlVideoDecoderOpaque,
     codec: VideoCodec,
     pref: DecoderPreference,
+    want_drm_prime: bool,
     consecutive_hw_errors: u32,
 }
 
@@ -269,8 +297,14 @@ impl VideoDecoder {
             raw,
             codec,
             pref,
+            want_drm_prime: true,
             consecutive_hw_errors: 0,
         })
+    }
+
+    /// Skip `av_hwframe_map(DRM_PRIME)` when renderer is in GL compatibility or latched CPU upload mode.
+    pub fn set_want_drm_prime(&mut self, want: bool) {
+        self.want_drm_prime = want;
     }
 
     fn pref_to_c_mode(pref: DecoderPreference) -> c_int {
@@ -374,6 +408,7 @@ impl VideoDecoder {
                 annexb_payload.as_ptr(),
                 annexb_payload.len(),
                 pts_us,
+                c_int::from(self.want_drm_prime),
                 &mut out_frame,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),

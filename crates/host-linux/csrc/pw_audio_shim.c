@@ -22,6 +22,10 @@ static void pl_pw_init_once_fn(void) {
     pw_init(NULL, NULL);
 }
 
+void pl_ensure_pw_init(void) {
+    pthread_once(&PL_PW_INIT_ONCE, pl_pw_init_once_fn);
+}
+
 typedef void (*PlAudioPcmCallback)(void *userdata, const float *samples, uint32_t sample_count);
 
 typedef struct PlPwAudioCap {
@@ -42,13 +46,28 @@ static void on_audio_process(void *userdata) {
         return;
     }
     struct spa_buffer *buf = b->buffer;
-    if (buf && buf->n_datas > 0 && buf->datas[0].data && buf->datas[0].chunk) {
+    if (buf && buf->n_datas > 0 && buf->datas[0].data && buf->datas[0].chunk && cap->cb) {
+        uint32_t maxsize = buf->datas[0].maxsize;
         uint32_t offset = buf->datas[0].chunk->offset;
         uint32_t size = buf->datas[0].chunk->size;
-        if (size >= sizeof(float) && cap->cb) {
-            const float *samples = (const float *)((const uint8_t *)buf->datas[0].data + offset);
+        if (offset <= maxsize && size <= (maxsize - offset) && size >= sizeof(float)) {
+            const uint8_t *raw = (const uint8_t *)buf->datas[0].data + offset;
             uint32_t n_floats = size / (uint32_t)sizeof(float);
-            cap->cb(cap->userdata, samples, n_floats);
+            if ((((uintptr_t)raw) & (sizeof(float) - 1U)) == 0U) {
+                cap->cb(cap->userdata, (const float *)raw, n_floats);
+            } else {
+                /* Unaligned SPA chunk: copy into aligned stack buffer to avoid UB */
+                float aligned[1024];
+                uint32_t rem = n_floats;
+                const uint8_t *src = raw;
+                while (rem > 0U) {
+                    uint32_t take = rem > 1024U ? 1024U : rem;
+                    memcpy(aligned, src, (size_t)take * sizeof(float));
+                    cap->cb(cap->userdata, aligned, take);
+                    src += (size_t)take * sizeof(float);
+                    rem -= take;
+                }
+            }
         }
     }
     pw_stream_queue_buffer(cap->stream, b);
@@ -82,12 +101,13 @@ PlPwAudioCap *pl_pw_audio_create(
     uint32_t sample_rate,
     uint32_t channels,
     uint32_t frame_duration_ms,
+    const char *target_object,
     PlAudioPcmCallback cb,
     void *userdata,
     char *err_buf,
     size_t err_cap
 ) {
-    pthread_once(&PL_PW_INIT_ONCE, pl_pw_init_once_fn);
+    pl_ensure_pw_init();
 
     PlPwAudioCap *cap = (PlPwAudioCap *)calloc(1, sizeof(PlPwAudioCap));
     if (!cap) {
@@ -132,17 +152,21 @@ PlPwAudioCap *pl_pw_audio_create(
     if (quantum < 128) quantum = 128;
     snprintf(latency_str, sizeof(latency_str), "%u/%u", quantum, sample_rate);
 
+    struct pw_properties *props = pw_properties_new(
+        PW_KEY_MEDIA_TYPE, "Audio",
+        PW_KEY_MEDIA_CATEGORY, "Capture",
+        PW_KEY_MEDIA_ROLE, "Game",
+        PW_KEY_STREAM_CAPTURE_SINK, "true",
+        PW_KEY_NODE_LATENCY, latency_str,
+        NULL
+    );
+    if (props && target_object && target_object[0] != '\0' && strcmp(target_object, "auto") != 0) {
+        pw_properties_set(props, PW_KEY_TARGET_OBJECT, target_object);
+    }
     cap->stream = pw_stream_new(
         cap->core,
         "prismlink-system-audio",
-        pw_properties_new(
-            PW_KEY_MEDIA_TYPE, "Audio",
-            PW_KEY_MEDIA_CATEGORY, "Capture",
-            PW_KEY_MEDIA_ROLE, "Game",
-            PW_KEY_STREAM_CAPTURE_SINK, "true",
-            PW_KEY_NODE_LATENCY, latency_str,
-            NULL
-        )
+        props
     );
     if (!cap->stream) {
         if (err_buf && err_cap > 0) {
@@ -303,7 +327,7 @@ PlPwVirtualMic *pl_pw_vmic_create(
     char *err_buf,
     size_t err_cap
 ) {
-    pthread_once(&PL_PW_INIT_ONCE, pl_pw_init_once_fn);
+    pl_ensure_pw_init();
 
     PlPwVirtualMic *vm = (PlPwVirtualMic *)calloc(1, sizeof(PlPwVirtualMic));
     if (!vm) {
@@ -458,6 +482,21 @@ void pl_pw_vmic_push_f32(PlPwVirtualMic *vm, const float *samples, uint32_t samp
         }
         vm->ring[vm->write_pos] = samples[i];
         vm->write_pos = next_w;
+    }
+    /* High-water latency trim (~30 ms cap, trim back to ~15 ms) to prevent clock-drift buildup */
+    uint32_t ch = vm->channels > 0U ? vm->channels : 1U;
+    uint32_t rate = vm->sample_rate > 0U ? vm->sample_rate : 48000U;
+    uint32_t high_water = (rate * 30U / 1000U) * ch;
+    uint32_t target_water = (rate * 15U / 1000U) * ch;
+    if (high_water < 960U * ch) high_water = 960U * ch;
+    if (high_water >= PL_VMIC_RING_CAP - 1U) high_water = PL_VMIC_RING_CAP / 2U;
+    if (target_water >= high_water) target_water = high_water / 2U;
+    uint32_t avail = (vm->write_pos + PL_VMIC_RING_CAP - vm->read_pos) % PL_VMIC_RING_CAP;
+    if (avail > high_water) {
+        uint32_t drop = avail - target_water;
+        /* Keep channel frame alignment when trimming */
+        drop -= (drop % ch);
+        vm->read_pos = (vm->read_pos + drop) % PL_VMIC_RING_CAP;
     }
 }
 

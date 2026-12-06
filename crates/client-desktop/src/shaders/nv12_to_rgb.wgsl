@@ -5,7 +5,7 @@ struct ColorUniform {
     full_range: u32,
     // 0 = SDR (BT.709), 1 = HDR10 PQ (ST.2084) with ACES Filmic Tone Mapping for SDR swapchains
     transfer_fn: u32,
-    // 0 = NV12 (8-bit 4:2:0), 1 = P010 (10-bit 4:2:0), 2 = YUV444P (3-plane 4:4:4)
+    // 0 = NV12 (8-bit 4:2:0), 1 = P010 (10-bit 4:2:0), 2 = YUV444P (3-plane 4:4:4), 3 = YUV420P (3-plane 4:2:0)
     pixel_layout: u32,
 };
 
@@ -73,8 +73,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var u_raw: f32;
     var v_raw: f32;
 
-    if (color_cfg.pixel_layout == 2u) {
-        // YUV 4:4:4 three full-resolution planes (zero chroma subsampling blur!)
+    if (color_cfg.pixel_layout == 2u || color_cfg.pixel_layout == 3u) {
+        // 3-plane YUV444P (full-res) or YUV420P (half-res hardware linear filtering — zero CPU interleave!)
         u_raw = textureSample(tex_uv, samp_linear, in.uv).r;
         v_raw = textureSample(tex_v, samp_linear, in.uv).r;
     } else {

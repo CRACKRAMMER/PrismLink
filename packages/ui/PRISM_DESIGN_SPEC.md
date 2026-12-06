@@ -1,4 +1,4 @@
-# Prism Family Design Specification (PrismLink × PrismRay Alignment)
+# Prism Family Design Specification (PrismLink Cross-Platform UI)
 
 **Version**: `1.0.0` · **Canonical Token File**: [`packages/ui/tokens.json`](./tokens.json) · **CSS Entry**: [`packages/ui/src/tokens.css`](./src/tokens.css) · **Native HUD Mapping**: [`crates/client-desktop/src/theme.rs`](../../crates/client-desktop/src/theme.rs)
 
@@ -6,12 +6,12 @@
 
 ## 1. Visual Identity & Cross-App Cohesion
 
-PrismLink and **PrismRay** (`../ProxyClient`) belong to the same **Prism Family** desktop suite (Linear / Raycast-inspired precision minimalism). Both apps share:
+PrismLink implements the **Prism Family** precision-minimalist design language across Desktop Launcher, Lite Web, Native `egui` HUD, and Android Compose:
 
 - **Obsidian Indigo Dark** (`#0d0e11` canvas, `#141519` surface, `#1c1e24` elevated, `#5e6ad2` Indigo primary)
 - **Crisp Slate Light** (`#f8f9fa` canvas, `#ffffff` surface, `#eef0f4` elevated, `#4f46e5` Indigo primary)
 - **System-First Defaults**: Both `theme` and `locale` default to `"system"`, tracking `prefers-color-scheme` and `navigator.language` live without FOUC while allowing instant manual overrides (`Dark` / `Light`, `简体中文` / `English`).
-- **Distinct Product Emblem (Independent from PrismRay)**: PrismLink uses its own **Interlocking Dual-Display Link** icon ([`PrismLinkLogo.tsx`](./src/components/PrismLinkLogo.tsx)) — two precision rounded viewport frames woven together (Remote Host in luminous cyan-sky `#38bdf8`, Local Client in crisp white-indigo `#ffffff → #5e6ad2`) around a shared optical relay node — keeping visual palette harmony without copying PrismRay's triangular prism mark.
+- **Original Product Emblem**: PrismLink uses its own **Interlocking Dual-Display Link** icon ([`PrismLinkLogo.tsx`](./src/components/PrismLinkLogo.tsx)) — two precision rounded viewport frames woven together (Remote Host in luminous cyan-sky `#38bdf8`, Local Client in crisp white-indigo `#ffffff → #5e6ad2`) around a shared optical relay node.
 
 ---
 
@@ -67,7 +67,7 @@ Linux WebKitGTK renders native `accent-color` checkboxes using oversized GTK the
 
 ## 5. Future Shared Package Extraction Path
 
-To publish a standalone `@prism/design-tokens` package consumed by both PrismRay and PrismLink:
+To publish a standalone `@prism/design-tokens` package consumed across Prism Family apps:
 1. Promote [`packages/ui/tokens.json`](./tokens.json) to the shared monorepo/npm package `@prism/design-tokens`.
-2. Generate both Tailwind v4 `@theme` blocks (for PrismRay) and pure CSS custom properties (`tokens.css` for PrismLink) plus Rust `const` palette structs (`theme.rs`) from `tokens.json` in a single build step.
-3. Share the `PrismLogoBase` squircle + faceted prism geometry while letting each product layer its signature refraction beam (PrismRay's split spectrum ray vs. PrismLink's bidirectional stream beam).
+2. Generate Tailwind/CSS custom properties (`tokens.css`) plus Rust `const` palette structs (`theme.rs`) and Kotlin Compose tokens (`Theme.kt`) from `tokens.json` in a single build step.
+3. Share the `PrismLogoBase` squircle geometry while rendering PrismLink's interlocking dual-display viewport frames and centered optical spark.

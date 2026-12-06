@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Back-right Remote Display frame (translucent cyan fill + open weave gap at left crossing) -->
+    <path
+        android:fillColor="#0EA5E9"
+        android:fillAlpha="0.16"
+        android:pathData="M49.5,33 H70.5 A5.5,5.5 0 0 1 76,38.5 V53.5 A5.5,5.5 0 0 1 70.5,59 H49.5 A5.5,5.5 0 0 1 44,53.5 V38.5 A5.5,5.5 0 0 1 49.5,33 Z" />
+    <path
+        android:pathData="M44,44.8 V38.5 Q44,33 49.5,33 H70.5 Q76,33 76,38.5 V53.5 Q76,59 70.5,59 H49.5 Q44,59 44,53.4"
+        android:strokeWidth="4.4"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- Front-left Local Display frame (translucent indigo fill + open weave gap at right crossing) -->
+    <path
+        android:fillColor="#5E6AD2"
+        android:fillAlpha="0.18"
+        android:pathData="M37.5,49 H58.5 A5.5,5.5 0 0 1 64,54.5 V69.5 A5.5,5.5 0 0 1 58.5,75 H37.5 A5.5,5.5 0 0 1 32,69.5 V54.5 A5.5,5.5 0 0 1 37.5,49 Z" />
+    <path
+        android:pathData="M64,63.2 V69.5 Q64,75 58.5,75 H37.5 Q32,75 32,69.5 V54.5 Q32,49 37.5,49 H58.5 Q64,49 64,54.6"
+        android:strokeWidth="4.4"
+        android:strokeColor="#C7D2FE"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- Centered 4-point optical link spark in shared viewport -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,51.0 C54.4,53.2 54.8,53.6 57.0,54.0 C54.8,54.4 54.4,54.8 54,57.0 C53.6,54.8 53.2,54.4 51.0,54.0 C53.2,53.6 53.6,53.2 54,51.0 Z" />
+</vector>

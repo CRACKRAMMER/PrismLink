@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -44,6 +44,14 @@ struct DirectUtf8Source {
     utf8_bytes: Bytes,
 }
 
+struct ClipReadJob {
+    read_fd: OwnedFd,
+    offer_id: u64,
+    mime: String,
+}
+
+type RecentHashRing = Arc<Mutex<VecDeque<([u8; 32], Instant)>>>;
+
 struct WaylandClipState {
     seat: Option<wl_seat::WlSeat>,
     manager: Option<ExtDataControlManagerV1>,
@@ -51,9 +59,8 @@ struct WaylandClipState {
     pending_offers: HashMap<u32, Vec<String>>,
     active_remote: Option<ActiveRemoteSource>,
     active_direct: Option<DirectUtf8Source>,
-    suppress_next_self_selection: bool,
-    local_cache: Arc<Mutex<HashMap<String, Bytes>>>,
-    local_changes_tx: broadcast::Sender<ClipboardOfferMeta>,
+    recent_remote_hashes: RecentHashRing,
+    read_job_tx: crossbeam_channel::Sender<ClipReadJob>,
     rt_handle: tokio::runtime::Handle,
     next_local_offer_id: u64,
 }
@@ -161,12 +168,6 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandClipState {
                 let oid = wayland_client::Proxy::id(&offer).protocol_id();
                 let mimes = state.pending_offers.remove(&oid).unwrap_or_default();
 
-                if state.suppress_next_self_selection {
-                    state.suppress_next_self_selection = false;
-                    offer.destroy();
-                    return;
-                }
-
                 // Choose primary MIME type to inspect for SHA-256 anti-loop hash & local cache
                 let preferred = pick_preferred_mime(&mimes);
                 let Some(mime) = preferred else {
@@ -174,7 +175,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandClipState {
                     return;
                 };
 
-                // Create non-blocking pipe and offload reading to background thread (NEVER block Wayland loop!)
+                // Create non-blocking pipe and queue onto the bounded persistent reader thread (M4).
                 let mut fds = [-1i32; 2];
                 if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0
                 {
@@ -191,46 +192,11 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandClipState {
 
                 let offer_id = state.next_local_offer_id;
                 state.next_local_offer_id = state.next_local_offer_id.wrapping_add(1).max(1);
-                let cache = state.local_cache.clone();
-                let tx = state.local_changes_tx.clone();
-                let all_mimes = mimes;
-
-                // Offload pipe read so slow source apps NEVER stall the Wayland event queue
-                let _ = thread::Builder::new()
-                    .name("prismlink-wl-clip-rd".into())
-                    .spawn(move || {
-                        if let Ok(bytes) = read_pipe_with_timeout(read_fd, LOCAL_READ_TIMEOUT)
-                            && !bytes.is_empty()
-                        {
-                            let digest = sha256_bytes(&bytes);
-                            let len = bytes.len() as u64;
-                            {
-                                let mut guard = cache.lock().unwrap();
-                                guard.insert(mime.clone(), bytes.clone());
-                                if mime == "text/plain;charset=utf-8" {
-                                    guard.insert("text/plain".into(), bytes);
-                                }
-                            }
-                            let mut formats = vec![ClipboardFormatMeta {
-                                mime_type: mime.clone(),
-                                byte_len: len,
-                            }];
-                            for m in all_mimes {
-                                if m != mime && (m.starts_with("text/") || m.starts_with("image/"))
-                                {
-                                    formats.push(ClipboardFormatMeta {
-                                        mime_type: m,
-                                        byte_len: 0,
-                                    });
-                                }
-                            }
-                            let _ = tx.send(ClipboardOfferMeta {
-                                offer_id,
-                                sha256_hash: digest,
-                                formats,
-                            });
-                        }
-                    });
+                let _ = state.read_job_tx.try_send(ClipReadJob {
+                    read_fd,
+                    offer_id,
+                    mime,
+                });
             }
             ext_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
                 let oid = wayland_client::Proxy::id(&offer).protocol_id();
@@ -532,6 +498,59 @@ fn run_wayland_clipboard_loop(
     let qh = queue.handle();
     let _registry = conn.display().get_registry(&qh, ());
 
+    let recent_remote_hashes: RecentHashRing = Arc::new(Mutex::new(VecDeque::with_capacity(16)));
+    let (read_job_tx, read_job_rx) = crossbeam_channel::bounded::<ClipReadJob>(4);
+    let cache_rd = local_cache;
+    let tx_rd = local_changes_tx;
+    let recent_rd = recent_remote_hashes.clone();
+    let _reader_thread = thread::Builder::new()
+        .name("prismlink-wl-clip-rd".into())
+        .spawn(move || {
+            while let Ok(mut job) = read_job_rx.recv() {
+                while let Ok(newer) = read_job_rx.try_recv() {
+                    job = newer;
+                }
+                if let Ok(bytes) = read_pipe_with_timeout(job.read_fd, LOCAL_READ_TIMEOUT)
+                    && !bytes.is_empty()
+                {
+                    let digest = sha256_bytes(&bytes);
+                    {
+                        let now = Instant::now();
+                        let mut recent = recent_rd.lock().unwrap();
+                        while recent.front().is_some_and(|(_, t)| {
+                            now.saturating_duration_since(*t) > Duration::from_secs(3)
+                        }) {
+                            recent.pop_front();
+                        }
+                        if recent.iter().any(|(h, _)| *h == digest) {
+                            continue;
+                        }
+                    }
+                    let len = bytes.len() as u64;
+                    let mut formats = vec![ClipboardFormatMeta {
+                        mime_type: job.mime.clone(),
+                        byte_len: len,
+                    }];
+                    {
+                        let mut guard = cache_rd.lock().unwrap();
+                        guard.insert(job.mime.clone(), bytes.clone());
+                        if job.mime == "text/plain;charset=utf-8" {
+                            guard.insert("text/plain".into(), bytes);
+                            formats.push(ClipboardFormatMeta {
+                                mime_type: "text/plain".into(),
+                                byte_len: len,
+                            });
+                        }
+                    }
+                    let _ = tx_rd.send(ClipboardOfferMeta {
+                        offer_id: job.offer_id,
+                        sha256_hash: digest,
+                        formats,
+                    });
+                }
+            }
+        });
+
     let mut state = WaylandClipState {
         seat: None,
         manager: None,
@@ -539,9 +558,8 @@ fn run_wayland_clipboard_loop(
         pending_offers: HashMap::new(),
         active_remote: None,
         active_direct: None,
-        suppress_next_self_selection: false,
-        local_cache,
-        local_changes_tx,
+        recent_remote_hashes,
+        read_job_tx,
         rt_handle,
         next_local_offer_id: 1,
     };
@@ -571,11 +589,17 @@ fn run_wayland_clipboard_loop(
                         if let Some(old) = state.active_direct.take() {
                             old.source.destroy();
                         }
+                        {
+                            let mut recent = state.recent_remote_hashes.lock().unwrap();
+                            if recent.len() >= 16 {
+                                recent.pop_front();
+                            }
+                            recent.push_back((offer.sha256_hash, Instant::now()));
+                        }
                         let src = mgr.create_data_source(&qh, ());
                         for fmt in &offer.formats {
                             src.offer(fmt.mime_type.clone());
                         }
-                        state.suppress_next_self_selection = true;
                         dev.set_selection(Some(&src));
                         state.active_remote = Some(ActiveRemoteSource {
                             source: src,
@@ -590,15 +614,22 @@ fn run_wayland_clipboard_loop(
                         if let Some(old) = state.active_direct.take() {
                             old.source.destroy();
                         }
+                        let utf8_bytes = Bytes::from(text.into_bytes());
+                        {
+                            let mut recent = state.recent_remote_hashes.lock().unwrap();
+                            if recent.len() >= 16 {
+                                recent.pop_front();
+                            }
+                            recent.push_back((sha256_bytes(&utf8_bytes), Instant::now()));
+                        }
                         let src = mgr.create_data_source(&qh, ());
                         src.offer("text/plain;charset=utf-8".into());
                         src.offer("UTF8_STRING".into());
                         src.offer("text/plain".into());
-                        state.suppress_next_self_selection = true;
                         dev.set_selection(Some(&src));
                         state.active_direct = Some(DirectUtf8Source {
                             source: src,
-                            utf8_bytes: Bytes::from(text.into_bytes()),
+                            utf8_bytes,
                         });
                         let _ = conn.flush();
                     }

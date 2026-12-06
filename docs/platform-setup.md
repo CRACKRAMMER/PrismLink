@@ -5,45 +5,59 @@
 ### KDE Plasma 6 (P1 Prompt-Free Native + Virtual Displays)
 Install the system `.desktop` file declaring KDE restricted interfaces so KWin grants prompt-free `zkde_screencast_unstable_v1` (including `stream_virtual_output_with_description`) and `org.kde.KWin.EIS.RemoteDesktop`:
 ```bash
-sudo install -Dm644 packaging/linux/org.prismlink.Host.desktop \
-  /usr/share/applications/org.prismlink.Host.desktop
+sudo ./packaging/linux/install-kde-host-desktop.sh /usr/bin/prismlink-host
 ```
-Ensure `Exec=` matches your installed `prismlink-host` path (`/usr/bin/prismlink-host` when installed via `PKGBUILD` / `.deb`).
+Ensure `Exec=` matches your installed `prismlink-host` path (`/usr/bin/prismlink-host` when installed via `PKGBUILD`, `.deb`, or `.rpm`).
 
-### GNOME Mutter (P2 Native) & XDG Portal Fallback (P4)
-- **GNOME**: Uses `org.gnome.Mutter.ScreenCast` (`RecordArea` to avoid `mutter#3903` Direct Scanout freeze) + `org.gnome.Mutter.RemoteDesktop` EIS.
-- **Portal Fallback**: Automatically saves and atomically rotates `persist_mode = 2` `restore_token` under `~/.config/prismlink/portal_restore_token` (0600 permissions).
+### GNOME Mutter (P2), wlroots (P3) & XDG Portal Fallback (P4)
+- **GNOME Mutter (P2)**: Uses `org.gnome.Mutter.ScreenCast` (`RecordArea` to avoid `mutter#3903` Direct Scanout freeze), `org.gnome.Mutter.RemoteDesktop` EIS, and native D-Bus session clipboard (`org.gnome.Mutter.RemoteDesktop.Session`).
+- **wlroots (P3 — Sway / Hyprland / River)**: Probes `ext_image_copy_capture_manager_v1` / `zwlr_screencopy_manager_v1`, `zwlr_virtual_pointer_manager_v1`, `zwp_virtual_keyboard_manager_v1`, and `ext_data_control_manager_v1`, with `wlopm` DPMS privacy support.
+- **XDG Portal Fallback (P4)**: Supports multi-monitor capture (`multiple = true`), D-Bus `org.freedesktop.portal.Clipboard`, and automatically saves & atomically rotates `persist_mode = 2` `restore_token` under `$XDG_STATE_HOME/prismlink/portal_restore_token` (default `~/.local/state/prismlink/portal_restore_token`, `0600` permissions).
 
-### Virtual Gamepads (`inputtino` `/dev/uinput` + `/dev/uhid`)
+### Virtual Gamepads & UDP Buffer Tuning
 ```bash
 sudo install -Dm644 packaging/linux/99-prismlink-uinput.rules /usr/lib/udev/rules.d/99-prismlink-uinput.rules
+sudo install -Dm644 packaging/linux/99-prismlink.conf /usr/lib/sysctl.d/99-prismlink.conf
 sudo udevadm control --reload-rules && sudo udevadm trigger
+sudo sysctl -p /usr/lib/sysctl.d/99-prismlink.conf
 sudo usermod -aG input "$USER"
 ```
 
 ### Virtual Microphone & Clipboard
 - **Virtual Mic**: Zero third-party drivers — PrismLink natively registers a PipeWire `Audio/Source/Virtual` node (`PrismLink Virtual Microphone`).
-- **Clipboard**: Uses Wayland `ext-data-control-v1` with non-blocking offloaded pipe transfer.
+- **Clipboard**: Uses Wayland `ext-data-control-v1` (KDE/wlroots) or D-Bus session clipboard (GNOME/Portal) with non-blocking offloaded transfer and SHA-256 anti-loop.
 
 ---
 
 ## 2. Windows Host
-- **Capture**: Zero-copy DXGI Desktop Duplication (primary) + Windows.Graphics.Capture fallback.
-- **Gamepads**: Install **ViGEmBus** for Xbox 360 / DualShock 4 virtual controllers with rumble.
-- **Virtual Microphone**: Install **VB-CABLE** (or Steam Streaming Microphone) to avoid kernel driver signing; PrismLink automatically detects and routes uplink voice to it.
+- **Capture & Hardware Encoding**: Zero-copy DXGI Desktop Duplication across multi-adapter/multi-output setups with D3D11 VideoProcessor BGRA→NV12 + Media Foundation low-latency HW MFT (NVENC / AMF / Intel QSV) and automatic fallback.
+- **Gamepads**: Install **ViGEmBus** (`ViGEmClient.dll` loaded dynamically) for Xbox 360 / DualShock 4 virtual controllers with rumble feedback.
+- **Virtual Microphone**: Install **VB-CABLE** (or Steam Streaming Microphone) to avoid kernel driver signing; PrismLink automatically detects and routes uplink voice to it via WASAPI Render.
 - **Virtual Displays**: Install **SudoVDA** or **Virtual-Display-Driver (IDD)**; PrismLink discovers the adapter via `EnumDisplayDevicesW` and switches modes via `ChangeDisplaySettingsExW`.
+- **Service Mode**: Run `prismlink-host --service` (registered by the MSI installer) for UAC & lock-screen desktop capture via `OpenInputDesktop`.
 
 ---
 
 ## 3. macOS Host
 - **TCC Permissions**: Grant **Screen Recording** and **Accessibility** to `PrismLink.app` in *System Settings → Privacy & Security*.
-- **Virtual Microphone (User-Space HAL)**: Copy `PrismLinkAudio.driver` built by `packaging/macos/build-dmg.sh` into `/Library/Audio/Plug-Ins/HAL/` and restart CoreAudio (`sudo killall coreaudiod`).
+- **Capture & Hardware Encoding**: Native `ScreenCaptureKit` (`IOSurface`/`CVPixelBuffer` + native system audio) → real-time `VideoToolbox` (`VTCompressionSession`, zero B-frame reordering, H.264/HEVC/AV1/HDR10).
+- **Virtual Microphone (User-Space CoreAudio HAL)**: Run `packaging/macos/install-hal-plugin.sh` (or copy `PrismLinkVirtualMic.driver` into `/Library/Audio/Plug-Ins/HAL/` and run `sudo killall coreaudiod`).
 - **Virtual Displays**: Uses native CoreGraphics `CGVirtualDisplay` (macOS 12.3+, zero kexts).
 
 ---
 
-## 4. Built-In Lite Web Client & Tailscale HTTPS
-Browser Pointer Lock, Async Clipboard API, and `getUserMedia` microphone require a **secure context** (`https://` or `localhost`). On Tailscale, provision a trusted cert in one command:
+## 4. Self-Hosted Zero-Knowledge NAT Traversal & Relay (`prismlink-relay`)
+For cross-network access without Tailscale, deploy the lightweight `prismlink-relay` binary (TCP + UDP `:48995`) using `packaging/relay/Dockerfile` or `packaging/relay/prismlink-relay.service`:
+```bash
+prismlink-relay --bind 0.0.0.0:48995 --relay-key "<strong-shared-secret>"
+```
+- **Strictly Zero-Knowledge**: All sessions negotiate TLS 1.3 mutual Ed25519 authentication + RFC 5705 EKM + AES-128-GCM end-to-end. The relay only coordinates STUN reflection / UDP hole-punching and forwards opaque ciphertext frames when P2P punching fails.
+- Configure `relay_server` and `relay_key` on Host (`/admin` → Network) and Client (Settings → Network or Android Dashboard).
+
+---
+
+## 5. Built-In Lite Web Client & Tailscale HTTPS
+Browser Pointer Lock, Async Clipboard API (`image/png` + text), and `getUserMedia` microphone require a **secure context** (`https://` or `localhost`). On Tailscale, provision a trusted cert in one command:
 ```bash
 tailscale cert my-host.tailnet-xxxx.ts.net
 prismlink-host --enable-web --issue-pin \
@@ -53,7 +67,7 @@ prismlink-host --enable-web --issue-pin \
 
 ---
 
-## 5. Driverless Local ASR Voice Typing (`PRISMLINK_ASR_CMD`)
+## 6. Driverless Local ASR Voice Typing (`PRISMLINK_ASR_CMD`)
 Configure any local speech-to-text CLI (e.g., `whisper.cpp`) on the desktop client without shell invocation:
 ```bash
 export PRISMLINK_ASR_CMD="whisper-cli -m /path/to/ggml-base.bin -f {wav} --no-timestamps"
@@ -63,22 +77,7 @@ Press `Ctrl+Alt+Shift+V` in-stream to open the floating Voice Typing panel. Temp
 
 ---
 
-## 6. Host System Tray, Local `/admin` Console & Desktop Launcher
-
-### Host System Tray & Local-Only `/admin` (`127.0.0.1:48992`)
-- `prismlink-host` starts a native system tray icon by default (KDE/GNOME StatusNotifierItem via `ksni`, Windows/macOS via `tray-icon`; disable with `--no-tray`) and binds a loopback-only management console at `http://127.0.0.1:48992/admin` (disable with `--no-admin`, change port with `--admin-port`).
-- Clicking **Open Admin Console** or **Show Pairing Code & QR** from the tray mints a 30-second single-use bootstrap token (`GET /admin?token=...`), sets an `HttpOnly; SameSite=Strict; Path=/admin` session cookie, and immediately redirects (`302`) to strip the token from the URL.
-- All `/admin/api/*` endpoints enforce `Host` validation (DNS rebinding guard), Cookie/Bearer auth, and `Origin` / `Sec-Fetch-Site` checks on write methods (`POST`/`PATCH`/`DELETE`). The external WebRTC port (`48991`) always returns `404` for `/admin*`.
-- Local CLI/Desktop Launcher automation reads the `0600` session token from `~/.local/state/prismlink/admin_session.json` and persists Host preferences atomically to `~/.config/prismlink/host.toml`.
-
-### Desktop Launcher (`prismlink-launcher`, Tauri v2) & Linux Wayland WebKitGTK Troubleshooting
-- The Tauri v2 Desktop Launcher (`apps/desktop-launcher`) renders the Obsidian Dark / Alabaster Light Host Dashboard, Pairing Wizard, and **This Device** Host Management tab, and spawns the pure native `prismlink-client --session-ipc` binary (SDL3 + wgpu/Vulkan) for zero-copy streaming.
-- Binary lookup order for `prismlink-client`: `PRISMLINK_CLIENT_BIN` → sibling binary in the same directory as `prismlink-launcher` → workspace `target/{release,debug}` → `PATH`.
-- **Standalone CLI mode remains 100% independent**: `./target/release/prismlink-client --connect <HOST_IP>:48989` works without Tauri or WebKitGTK.
-- **Linux Wayland / Hybrid-GPU / NVIDIA WebKitGTK Blank Window Fix**:
-  - If the Tauri Launcher window appears blank or fails to composite under Wayland with proprietary NVIDIA or hybrid GPU drivers, set:
-    ```bash
-    PRISMLINK_WEBKIT_COMPAT=1 prismlink-launcher
-    ```
-  - PrismLink automatically detects NVIDIA DRM/Vulkan environments (`__NV_PRIME_RENDER_OFFLOAD`, `/proc/driver/nvidia/version`, `GBM_BACKEND=nvidia-drm`, or `PRISMLINK_WEBKIT_COMPAT=1`) and applies `WEBKIT_DISABLE_DMABUF_RENDERER=1` at process entry before GTK/WebKit initialization.
-  - Note: this affects only the Launcher UI shell; the native `prismlink-client` streaming window always runs pure Vulkan/wgpu with full hardware DMA-BUF zero-copy.
+## 7. Host System Tray, Local `/admin` Console & Desktop Launcher
+- `prismlink-host` stores its Ed25519 identity and paired clients under `$XDG_DATA_HOME/prismlink/host` (Windows `%LOCALAPPDATA%\PrismLink\host`, macOS `~/Library/Application Support/PrismLink/host`), independent of current working directory.
+- Loopback-only management console binds at `http://127.0.0.1:48992/admin` with 30-second single-use bootstrap tokens, `HttpOnly; SameSite=Strict` cookies, DNS rebinding protection, and live per-session permissions / approval / chat controls.
+- **Linux Wayland / Hybrid-GPU / NVIDIA WebKitGTK Blank Window Fix**: Set `PRISMLINK_WEBKIT_COMPAT=1 prismlink-launcher` if WebKitGTK fails to composite under hybrid GPUs (the native `prismlink-client` streaming window always runs pure Vulkan/wgpu with full hardware DMA-BUF zero-copy).

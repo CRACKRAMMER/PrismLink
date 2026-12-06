@@ -127,7 +127,7 @@ impl DetRng {
     }
 }
 
-/// Strict MTU invariant + RS-FEC recovery + PLI self-healing across all 3 AGENTS.md Link Profiles:
+/// Strict MTU invariant + RS-FEC recovery + PLI self-healing across all 3 Link Profiles:
 /// - LAN Direct: EVERY encrypted UDP datagram strictly `<= 1420B`
 /// - Tailscale P2P: EVERY encrypted UDP datagram strictly `<= 1180B` (5% random + 3-pkt burst loss)
 /// - Tailscale DERP: EVERY encrypted UDP datagram strictly `<= 1150B` (15% loss + 60ms RTT + 4ms mouse + ABR downshift)
@@ -170,7 +170,7 @@ fn stress_all_three_link_profiles_strict_mtu_fec_recovery_and_abr() {
                         .is_some()
                 );
             }
-            LinkProfileKind::TailscaleP2p => {
+            LinkProfileKind::TailscaleP2p | LinkProfileKind::RelayP2p => {
                 assert!(
                     coalescer
                         .push(t0 + Duration::from_micros(1000), 1, 0)
@@ -182,7 +182,7 @@ fn stress_all_three_link_profiles_strict_mtu_fec_recovery_and_abr() {
                         .is_some()
                 );
             }
-            LinkProfileKind::TailscaleDerp => {
+            LinkProfileKind::TailscaleDerp | LinkProfileKind::RelayTunnel => {
                 assert!(
                     coalescer
                         .push(t0 + Duration::from_micros(3000), 1, 0)
@@ -233,8 +233,10 @@ fn stress_all_three_link_profiles_strict_mtu_fec_recovery_and_abr() {
 
             let fec_permille = match kind {
                 LinkProfileKind::LanDirect => 50,
-                LinkProfileKind::TailscaleP2p => 200,
-                LinkProfileKind::TailscaleDerp => 200,
+                LinkProfileKind::TailscaleP2p
+                | LinkProfileKind::RelayP2p
+                | LinkProfileKind::TailscaleDerp
+                | LinkProfileKind::RelayTunnel => 200,
             };
             let shards = VideoFrameFecEncoder::encode_frame(
                 frame_id,
@@ -300,13 +302,13 @@ fn stress_all_three_link_profiles_strict_mtu_fec_recovery_and_abr() {
                     "LAN 0% loss must recover 100% frames"
                 );
             }
-            LinkProfileKind::TailscaleP2p => {
+            LinkProfileKind::TailscaleP2p | LinkProfileKind::RelayP2p => {
                 assert!(
                     frames_recovered >= 165,
                     "Tailscale P2P 20% RS-FEC must recover >=92% frames under 5%+burst3 loss (got {frames_recovered}/180)"
                 );
             }
-            LinkProfileKind::TailscaleDerp => {
+            LinkProfileKind::TailscaleDerp | LinkProfileKind::RelayTunnel => {
                 assert!(
                     frames_recovered >= 100,
                     "DERP mode must keep streaming and trigger PLI recovery (got {frames_recovered}/180, pli={pli_triggers})"

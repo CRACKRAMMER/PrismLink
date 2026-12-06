@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 use prismlink_media_common::{EncodedPacket, StreamVideoConfig};
@@ -10,9 +10,11 @@ use tracing::{debug, error, info, warn};
 use crate::HostError;
 use crate::traits::{PipelineStep, VideoPipelineFactory};
 
-/// Bounded lock-free bridge capacity between the dedicated OS media thread and the network pacer.
-/// Kept intentionally tiny (4 frames) so backpressure never adds queuing latency.
-pub const MEDIA_BRIDGE_CAPACITY: usize = 4;
+/// Bounded lock-free bridge capacity between the dedicated OS media thread and the OS UDP pacer.
+/// Kept at 2 frames (single-stage, no second Tokio queue) to eliminate double-queue bufferbloat.
+pub const MEDIA_BRIDGE_CAPACITY: usize = 2;
+/// Minimum interval between PLI / eviction-triggered IDRs to prevent self-sustaining IDR storms.
+const IDR_COOLDOWN: Duration = Duration::from_millis(200);
 
 /// Control handle for a running dedicated OS video capture+encode thread.
 pub struct MediaThreadHandle {
@@ -50,6 +52,12 @@ impl MediaThreadHandle {
     }
 }
 
+impl Drop for MediaThreadHandle {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+    }
+}
+
 /// Spawn the dedicated synchronous OS media thread.
 ///
 /// The `VideoPipelineFactory` moves onto the new OS thread and constructs the thread-pinned (`!Send`)
@@ -59,6 +67,16 @@ impl MediaThreadHandle {
 pub fn spawn_video_media_thread(
     factory: Arc<dyn VideoPipelineFactory>,
     initial_config: StreamVideoConfig,
+) -> Result<(MediaThreadHandle, Receiver<EncodedPacket>), HostError> {
+    spawn_video_media_thread_for_stream(factory, initial_config, 0)
+}
+
+/// Spawn a dedicated synchronous OS media thread tagged with `stream_id` (`0` = primary display,
+/// `1..=3` = concurrent secondary display streams multiplexed over the same UDP session).
+pub fn spawn_video_media_thread_for_stream(
+    factory: Arc<dyn VideoPipelineFactory>,
+    initial_config: StreamVideoConfig,
+    stream_id: u8,
 ) -> Result<(MediaThreadHandle, Receiver<EncodedPacket>), HostError> {
     let (tx, rx) = crossbeam_channel::bounded::<EncodedPacket>(MEDIA_BRIDGE_CAPACITY);
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -73,21 +91,28 @@ pub fn spawn_video_media_thread(
     let rx_evict = rx.clone();
 
     let join = thread::Builder::new()
-        .name("prismlink-video-media".into())
+        .name(format!("prismlink-video-media-{stream_id}"))
         .spawn(move || -> Result<(), HostError> {
-            let mut pipeline = match factory.create_pipeline(initial_config) {
+            let mut pipeline = match factory
+                .create_pipeline_for_display(initial_config.display_id, initial_config)
+            {
                 Ok(p) => p,
                 Err(e) => {
-                    error!(error = %e, "dedicated OS video media thread failed to create pipeline");
+                    error!(stream_id, error = %e, "dedicated OS video media thread failed to create pipeline");
                     return Err(e);
                 }
             };
             info!(
+                stream_id,
                 backend = pipeline.backend_name(),
                 "started dedicated OS video media thread"
             );
 
             let step_timeout = Duration::from_millis(16);
+            let mut last_idr_emitted: Option<Instant> = None;
+            let mut last_pli_idr_emitted: Option<Instant> = None;
+            let mut eviction_idr_pending = false;
+            let mut urgent_idr = true; // First frame & topology/reconfig bypass cooldown
             while !stop_clone.load(Ordering::Acquire) {
                 let maybe_reconf = reconf_clone.lock().unwrap().take();
                 if let Some(new_cfg) = maybe_reconf {
@@ -95,6 +120,7 @@ pub fn spawn_video_media_thread(
                         warn!(error = %e, "failed to reconfigure live video pipeline");
                     } else {
                         idr_clone.store(true, Ordering::Release);
+                        urgent_idr = true;
                     }
                 }
                 let new_br = bitrate_clone.swap(0, Ordering::AcqRel);
@@ -104,7 +130,28 @@ pub fn spawn_video_media_thread(
                     warn!(error = %e, bitrate_kbps = new_br, "failed to update encoder bitrate");
                 }
 
-                let force_idr = idr_clone.swap(false, Ordering::AcqRel);
+                let explicit_idr_pending = idr_clone.load(Ordering::Acquire);
+                let pli_cooldown_ok =
+                    last_pli_idr_emitted.is_none_or(|t| t.elapsed() >= IDR_COOLDOWN);
+                let eviction_cooldown_ok =
+                    last_idr_emitted.is_none_or(|t| t.elapsed() >= IDR_COOLDOWN);
+                let mut triggered_by_pli = false;
+                let force_idr = if urgent_idr {
+                    idr_clone.store(false, Ordering::Release);
+                    eviction_idr_pending = false;
+                    urgent_idr = false;
+                    true
+                } else if explicit_idr_pending && pli_cooldown_ok {
+                    idr_clone.store(false, Ordering::Release);
+                    eviction_idr_pending = false;
+                    triggered_by_pli = true;
+                    true
+                } else if eviction_idr_pending && eviction_cooldown_ok {
+                    eviction_idr_pending = false;
+                    true
+                } else {
+                    false
+                };
                 let step_result = match pipeline.step(step_timeout, force_idr) {
                     Ok(s) => s,
                     Err(e) => {
@@ -113,17 +160,26 @@ pub fn spawn_video_media_thread(
                     }
                 };
                 match step_result {
-                    PipelineStep::Encoded(pkt) => {
+                    PipelineStep::Encoded(mut pkt) => {
+                        pkt.stream_id = stream_id;
+                        if pkt.is_idr {
+                            let now = Instant::now();
+                            last_idr_emitted = Some(now);
+                            if triggered_by_pli {
+                                last_pli_idr_emitted = Some(now);
+                            }
+                        }
                         if push_latest_packet(&tx, &rx_evict, pkt) {
-                            // An older encoded frame was evicted under backpressure: immediately
-                            // force an IDR so we never transmit P-frames referencing an evicted frame!
-                            idr_clone.store(true, Ordering::Release);
+                            // An older encoded frame was evicted under backpressure: schedule an IDR
+                            // subject to IDR_COOLDOWN so we never spiral into an IDR storm.
+                            eviction_idr_pending = true;
                         }
                     }
                     PipelineStep::Idle => {
                         // Preserve pending PLI/IDR request across static-screen idle timeouts!
                         if force_idr {
                             idr_clone.store(true, Ordering::Release);
+                            urgent_idr = true;
                         }
                     }
                     PipelineStep::TopologyChanged(disp) => {
@@ -134,10 +190,12 @@ pub fn spawn_video_media_thread(
                             "display topology changed; scheduling IDR"
                         );
                         idr_clone.store(true, Ordering::Release);
+                        urgent_idr = true;
                     }
                     PipelineStep::RecoverableReset => {
                         warn!("capture pipeline reported recoverable reset; requesting IDR");
                         idr_clone.store(true, Ordering::Release);
+                        urgent_idr = true;
                     }
                 }
             }

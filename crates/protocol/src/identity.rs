@@ -4,7 +4,7 @@ use std::str::FromStr;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::ProtocolError;
 
@@ -177,7 +177,7 @@ impl IdentityKeypair {
     }
 
     /// Encode this Ed25519 private key as RFC 8410 v1 PKCS#8 DER (48 bytes) for `rcgen` / `rustls`.
-    pub fn to_pkcs8_der(&self) -> Vec<u8> {
+    pub fn to_pkcs8_der(&self) -> Zeroizing<Vec<u8>> {
         // RFC 8410 Ed25519 PrivateKeyInfo prefix (16 bytes) + 32-byte raw seed = 48 bytes.
         const PKCS8_V1_ED25519_PREFIX: [u8; 16] = [
             0x30, 0x2e, // SEQUENCE (46 bytes)
@@ -187,11 +187,10 @@ impl IdentityKeypair {
             0x04, 0x22, // OCTET STRING (34 bytes)
             0x04, 0x20, // OCTET STRING (32 bytes) raw Ed25519 seed
         ];
-        let mut seed = self.seed_bytes();
-        let mut der = Vec::with_capacity(48);
+        let seed = Zeroizing::new(self.seed_bytes());
+        let mut der = Zeroizing::new(Vec::with_capacity(48));
         der.extend_from_slice(&PKCS8_V1_ED25519_PREFIX);
-        der.extend_from_slice(&seed);
-        seed.zeroize();
+        der.extend_from_slice(&*seed);
         der
     }
 }

@@ -1,0 +1,420 @@
+name: PrismLink Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    name: Validate release version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check tag against application manifests
+        if: github.ref_type == 'tag'
+        env:
+          RELEASE_VALIDATE_ONLY: "1"
+        run: python3 scripts/release.py
+      - id: meta
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+            VERSION="${TAG#v}"
+          else
+            VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p}' Cargo.toml | head -n 1)"
+            TAG="v${VERSION}"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  package-linux:
+    name: Package linux-x64
+    needs: [checks, version]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux build & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang protobuf-compiler cmake ninja-build dpkg-dev rpm curl ca-certificates \
+            libpipewire-0.3-dev libopus-dev libva-dev libvulkan-dev \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
+            libwayland-dev libxkbcommon-dev libdbus-1-dev \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libsdl3-dev || true
+          sudo curl -fsSL \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" \
+            -o /usr/local/bin/appimagetool
+          sudo chmod +x /usr/local/bin/appimagetool
+      - name: Build Linux desktop binaries and installers
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          PRISMLINK_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @prismlink/web build
+          pnpm --filter @prismlink/desktop-launcher build
+          cargo build --release --locked --bin prismlink-relay
+          cargo build --release --locked --manifest-path apps/desktop-launcher/src-tauri/Cargo.toml --bin prismlink
+          python3 scripts/build_local_release.py \
+            --targets linux-tarball,linux-deb,linux-rpm,linux-appimage \
+            --version "$PRISMLINK_VERSION" \
+            --skip-build \
+            --release-version \
+            --output-dir releases
+          python3 scripts/package_artifacts.py \
+            --platform linux-x64 \
+            --target x86_64-unknown-linux-gnu \
+            --source-dir releases
+      - id: upload_linux
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: prismlink-linux-x64-${{ github.sha }}-${{ github.run_attempt }}
+          path: artifacts/prismlink-linux-x64.*
+          if-no-files-found: error
+          retention-days: 14
+      - name: Wait before retrying Linux artifact upload
+        if: steps.upload_linux.outcome == 'failure'
+        run: sleep 15
+      - name: Retry Linux artifact upload
+        if: steps.upload_linux.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: prismlink-linux-x64-${{ github.sha }}-${{ github.run_attempt }}
+          path: artifacts/prismlink-linux-x64.*
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  package-windows:
+    name: Package windows-x64
+    needs: [checks, version]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install WiX Toolset v4
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 4.*
+          if (-not ($env:PATH -split ';' | Where-Object { $_ -like '*\.dotnet\tools*' })) {
+            "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+      - name: Build & package Windows MSI + ZIP (Authenticode if configured, else unsigned)
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not $env:WINDOWS_CERTIFICATE) {
+            Write-Host "WINDOWS_CERTIFICATE secret not configured; falling back to unsigned MSI/ZIP."
+          }
+          powershell -ExecutionPolicy Bypass -File packaging\windows\build-msi.ps1 `
+            -Version "${{ needs.version.outputs.version }}" `
+            -OutDir "${{ github.workspace }}\releases" `
+            -CanonicalNames
+          python scripts\package_artifacts.py `
+            --platform windows-x64 `
+            --target x86_64-pc-windows-msvc `
+            --source-dir releases
+      - id: upload_windows
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: prismlink-windows-x64-${{ github.sha }}-${{ github.run_attempt }}
+          path: artifacts/prismlink-windows-x64.*
+          if-no-files-found: error
+          retention-days: 14
+      - name: Wait before retrying Windows artifact upload
+        if: steps.upload_windows.outcome == 'failure'
+        run: sleep 15
+      - name: Retry Windows artifact upload
+        if: steps.upload_windows.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: prismlink-windows-x64-${{ github.sha }}-${{ github.run_attempt }}
+          path: artifacts/prismlink-windows-x64.*
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  package-macos:
+    name: Package macos-arm64
+    needs: [checks, version]
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install macOS dependencies
+        run: brew install opus ffmpeg pkg-config protobuf sdl3
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Configure macOS code signing (Developer ID if configured, else ad-hoc)
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY_SECRET: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ -n "$APPLE_CERTIFICATE" ] && [ -n "$APPLE_SIGNING_IDENTITY_SECRET" ]; then
+            echo "Importing Apple Developer ID certificate into temporary keychain"
+            KEYCHAIN_PATH="$RUNNER_TEMP/prismlink-signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -hex 16)"
+            CERT_PATH="$RUNNER_TEMP/prismlink-devid.p12"
+            printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain
+            rm -f "$CERT_PATH"
+            printf '%s\n' "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY_SECRET" >> "$GITHUB_ENV"
+            if [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ] && [ -n "$APPLE_TEAM_ID" ]; then
+              printf '%s\n' "APPLE_ID=$APPLE_ID" "APPLE_PASSWORD=$APPLE_PASSWORD" "APPLE_TEAM_ID=$APPLE_TEAM_ID" >> "$GITHUB_ENV"
+            fi
+          else
+            echo "APPLE_CERTIFICATE not configured; falling back to ad-hoc signing"
+            printf '%s\n' 'APPLE_SIGNING_IDENTITY=-' >> "$GITHUB_ENV"
+          fi
+      - name: Build & optional notarize macOS DMG
+        env:
+          PRISMLINK_VERSION: ${{ needs.version.outputs.version }}
+          PRISMLINK_OUT_DIR: ${{ github.workspace }}/releases
+          PRISMLINK_CANONICAL_NAMES: "1"
+        run: |
+          set -euo pipefail
+          ./packaging/macos/build-dmg.sh
+          DMG_FILE="${PRISMLINK_OUT_DIR}/prismlink-macos-arm64.dmg"
+          if [ "${APPLE_SIGNING_IDENTITY:-}" != "-" ] && [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+            echo "Submitting ${DMG_FILE} for Apple notarization..."
+            xcrun notarytool submit "$DMG_FILE" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_PASSWORD" \
+              --wait
+            xcrun stapler staple "$DMG_FILE"
+          fi
+          python3 scripts/package_artifacts.py \
+            --platform macos-arm64 \
+            --target aarch64-apple-darwin \
+            --source-dir releases
+      - name: Scrub temporary macOS signing keychain
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/prismlink-signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/prismlink-devid.p12"
+      - id: upload_macos
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: prismlink-macos-arm64-${{ github.sha }}-${{ github.run_attempt }}
+          path: artifacts/prismlink-macos-arm64.*
+          if-no-files-found: error
+          retention-days: 14
+      - name: Wait before retrying macOS artifact upload
+        if: steps.upload_macos.outcome == 'failure'
+        run: sleep 15
+      - name: Retry macOS artifact upload
+        if: steps.upload_macos.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: prismlink-macos-arm64-${{ github.sha }}-${{ github.run_attempt }}
+          path: artifacts/prismlink-macos-arm64.*
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  package-relay:
+    name: Package standalone prismlink-relay (linux x64 + arm64)
+    needs: [checks, version]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cross-compilation dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler gcc-aarch64-linux-gnu
+      - name: Build standalone relay archives
+        run: |
+          python3 scripts/build_relay.py --target x86_64-unknown-linux-gnu --platform linux-x64 --output-dir artifacts
+          python3 scripts/build_relay.py --target aarch64-unknown-linux-gnu --platform linux-arm64 --output-dir artifacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prismlink-relay-linux-x64-${{ github.sha }}-${{ github.run_attempt }}
+          path: artifacts/prismlink-relay-linux-x64.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prismlink-relay-linux-arm64-${{ github.sha }}-${{ github.run_attempt }}
+          path: artifacts/prismlink-relay-linux-arm64.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  package-android:
+    name: Package android-arm64
+    needs: [checks, version]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Enforce mandatory Android Release signing secrets
+        env:
+          B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PW: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PW: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=""
+          [ -z "$B64" ] && missing="$missing ANDROID_KEYSTORE_BASE64"
+          [ -z "$KS_PW" ] && missing="$missing ANDROID_KEYSTORE_PASSWORD"
+          [ -z "$ALIAS" ] && missing="$missing ANDROID_KEY_ALIAS"
+          [ -z "$KEY_PW" ] && missing="$missing ANDROID_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::Android release builds strictly require GitHub Actions signing secrets. Missing:${missing}"
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Android NDK 29 & SDK 36
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler cmake ninja-build
+          ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$ANDROID_SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK" >> "$GITHUB_ENV"
+          yes | "$ANDROID_SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "platforms;android-36" "build-tools;36.1.0" || true
+      - name: Build 16 KB aligned arm64 native libs, sign & verify Release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          KS_PATH="$RUNNER_TEMP/prismlink-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_PATH"
+          chmod 600 "$KS_PATH"
+          ./scripts/build-android.sh --abis arm64-v8a
+          export ANDROID_KEYSTORE_PATH="$KS_PATH"
+          (cd apps/android && ./gradlew testDebugUnitTest assembleRelease -PprismlinkVersionName="$VERSION" -PprismlinkAbis=arm64-v8a --no-daemon)
+          python3 scripts/package_artifacts.py --platform android-arm64 --target aarch64-linux-android
+          APKSIGNER="$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          "$APKSIGNER" verify --verbose artifacts/prismlink-android-arm64.apk
+      - name: Scrub temporary Android keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/prismlink-release.jks"
+      - id: upload_android
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: prismlink-android-arm64-${{ github.sha }}-${{ github.run_attempt }}
+          path: artifacts/prismlink-android-arm64.*
+          if-no-files-found: error
+          retention-days: 14
+      - name: Wait before retrying Android artifact upload
+        if: steps.upload_android.outcome == 'failure'
+        run: sleep 15
+      - name: Retry Android artifact upload
+        if: steps.upload_android.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: prismlink-android-arm64-${{ github.sha }}-${{ github.run_attempt }}
+          path: artifacts/prismlink-android-arm64.*
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  release:
+    name: Create draft prerelease
+    if: github.ref_type == 'tag'
+    needs: [package-linux, package-windows, package-macos, package-relay, package-android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Collect packages and create draft prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release.py

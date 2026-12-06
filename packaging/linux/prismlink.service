@@ -1,0 +1,14 @@
+[Unit]
+Description=PrismLink Low-Latency Remote Desktop Host
+After=graphical-session.target pipewire.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/prismlink host --enable-web
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=graphical-session.target

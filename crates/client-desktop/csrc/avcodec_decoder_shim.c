@@ -12,6 +12,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/buffer.h>
@@ -26,13 +29,16 @@
 #endif
 
 /* Pixel layouts matching WGSL Uniform `pixel_layout`:
- *   0 = NV12   (Y: R8Unorm,  UV: Rg8Unorm)
- *   1 = P010   (Y: R16Unorm, UV: Rg16Unorm)
- *   2 = YUV444P (Y: R8Unorm, U: R8Unorm, V: R8Unorm)
+ *   0 = NV12    (Y: R8Unorm,  UV: Rg8Unorm)
+ *   1 = P010    (Y: R16Unorm, UV: Rg16Unorm)
+ *   2 = YUV444P (Y: R8Unorm,  U: R8Unorm, V: R8Unorm — full res)
+ *   3 = YUV420P (Y: R8Unorm,  U: R8Unorm w/2xh/2, V: R8Unorm w/2xh/2 — zero CPU interleave!)
  */
 #define PL_PIX_NV12 0U
 #define PL_PIX_P010 1U
 #define PL_PIX_YUV444P 2U
+#define PL_PIX_YUV420P 3U
+#define PL_DEC_MAX_PACKET_BYTES (32U * 1024U * 1024U)
 
 /* Decoder backend selection matching Rust `DecoderPreference`:
  *   0 = Auto     (Linux: VA-API -> Vulkan Video -> SW; Win: D3D11VA -> Vulkan -> SW; macOS: VT -> SW)
@@ -192,6 +198,18 @@ static int pl_try_attach_hw_device(
     return 0;
 }
 
+static int pl_detect_slice_threads(void) {
+#if !defined(_WIN32)
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    int half = (n > 0) ? (int)(n / 2) : 4;
+#else
+    int half = 4;
+#endif
+    if (half < 2) half = 2;
+    if (half > 8) half = 8;
+    return half;
+}
+
 PlVideoDecoder *pl_dec_create(
     uint32_t codec_id,
     int backend_mode,
@@ -229,9 +247,11 @@ PlVideoDecoder *pl_dec_create(
     }
 
     /* Strict zero-frame-buffering low-latency discipline:
-     * Force AV_CODEC_FLAG_LOW_DELAY and thread_count = 1 (NEVER FF_THREAD_FRAME!). */
+     * Force AV_CODEC_FLAG_LOW_DELAY and NEVER FF_THREAD_FRAME! */
     dec->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
     dec->ctx->flags2 |= AV_CODEC_FLAG2_FAST;
+    /* Cap max decoded pixels before FFmpeg allocates multi-GB DPB surfaces (R2-H7). */
+    dec->ctx->max_pixels = 8192LL * 8192LL;
     dec->ctx->thread_count = 1;
     dec->ctx->thread_type = 0;
     dec->ctx->opaque = dec;
@@ -279,6 +299,13 @@ PlVideoDecoder *pl_dec_create(
         ok = pl_try_attach_hw_device(dec, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, AV_PIX_FMT_VIDEOTOOLBOX, "videotoolbox");
 #endif
         (void)ok;
+    }
+
+    /* Software decode: enable zero-frame-latency FF_THREAD_SLICE (4-6x faster 4K60 SW decode,
+     * still strictly 0-frame delay since FF_THREAD_FRAME is NEVER enabled). */
+    if (!dec->hw_enabled) {
+        dec->ctx->thread_count = pl_detect_slice_threads();
+        dec->ctx->thread_type = FF_THREAD_SLICE;
     }
 
     int ret = avcodec_open2(dec->ctx, codec, NULL);
@@ -332,6 +359,9 @@ static uint32_t pl_detect_pixel_layout(const AVFrame *f) {
     if (eff == AV_PIX_FMT_P010 || eff == AV_PIX_FMT_P010LE || eff == AV_PIX_FMT_YUV420P10LE) {
         return PL_PIX_P010;
     }
+    if (eff == AV_PIX_FMT_YUV420P || eff == AV_PIX_FMT_YUVJ420P) {
+        return PL_PIX_YUV420P;
+    }
     return PL_PIX_NV12;
 }
 
@@ -356,15 +386,17 @@ int pl_dec_decode_packet(
     const uint8_t *data,
     size_t len,
     int64_t pts_us,
+    int want_drm_prime,
     PlDecodedFrame **out_frame,
     char *err_buf,
     size_t err_cap
 ) {
-    if (!dec || !data || len == 0 || !out_frame) {
+    if (!dec || !data || len == 0 || len > PL_DEC_MAX_PACKET_BYTES || !out_frame) {
         pl_dec_set_err(err_buf, err_cap, "invalid decode arguments");
         return -1;
     }
     *out_frame = NULL;
+    (void)want_drm_prime;
 
     av_packet_unref(dec->pkt);
     int ret = av_new_packet(dec->pkt, (int)len);
@@ -376,26 +408,67 @@ int pl_dec_decode_packet(
     dec->pkt->pts = pts_us;
     dec->pkt->dts = pts_us;
 
+    AVFrame *latest = NULL;
     ret = avcodec_send_packet(dec->ctx, dec->pkt);
+    if (ret == AVERROR(EAGAIN)) {
+        for (;;) {
+            AVFrame *f = av_frame_alloc();
+            if (!f) {
+                if (latest) av_frame_free(&latest);
+                pl_dec_set_err(err_buf, err_cap, "av_frame_alloc failed");
+                return -1;
+            }
+            int rret = avcodec_receive_frame(dec->ctx, f);
+            if (rret == 0) {
+                if (latest) av_frame_free(&latest);
+                latest = f;
+                continue;
+            }
+            av_frame_free(&f);
+            if (rret == AVERROR(EAGAIN) || rret == AVERROR_EOF) {
+                break;
+            }
+            if (latest) av_frame_free(&latest);
+            pl_dec_set_av_err(err_buf, err_cap, "avcodec_receive_frame", rret);
+            return -1;
+        }
+        ret = avcodec_send_packet(dec->ctx, dec->pkt);
+    }
     if (ret < 0) {
+        if (latest) av_frame_free(&latest);
         pl_dec_set_av_err(err_buf, err_cap, "avcodec_send_packet", ret);
         return -1;
     }
 
-    AVFrame *raw = av_frame_alloc();
-    if (!raw) {
-        pl_dec_set_err(err_buf, err_cap, "av_frame_alloc failed");
+    for (;;) {
+        AVFrame *f = av_frame_alloc();
+        if (!f) {
+            if (latest) av_frame_free(&latest);
+            pl_dec_set_err(err_buf, err_cap, "av_frame_alloc failed");
+            return -1;
+        }
+        ret = avcodec_receive_frame(dec->ctx, f);
+        if (ret == 0) {
+            if (latest) av_frame_free(&latest);
+            latest = f;
+            continue;
+        }
+        av_frame_free(&f);
+        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
+            break;
+        }
+        if (latest) av_frame_free(&latest);
+        pl_dec_set_av_err(err_buf, err_cap, "avcodec_receive_frame", ret);
         return -1;
     }
 
-    ret = avcodec_receive_frame(dec->ctx, raw);
-    if (ret == AVERROR(EAGAIN)) {
-        av_frame_free(&raw);
+    if (!latest) {
         return 0;
     }
-    if (ret < 0) {
+    AVFrame *raw = latest;
+    if (raw->width < 2 || raw->height < 2 || raw->width > 16384 || raw->height > 16384) {
         av_frame_free(&raw);
-        pl_dec_set_av_err(err_buf, err_cap, "avcodec_receive_frame", ret);
+        pl_dec_set_err(err_buf, err_cap, "decoded frame has out-of-range dimensions");
         return -1;
     }
 
@@ -412,35 +485,40 @@ int pl_dec_decode_packet(
     pl_extract_color_metadata(raw, &df->color_matrix, &df->full_range, &df->transfer_fn);
 
 #if defined(__linux__)
-    if (raw->format == AV_PIX_FMT_VAAPI) {
+    if (want_drm_prime && raw->format == AV_PIX_FMT_VAAPI) {
         AVFrame *drm_f = av_frame_alloc();
         if (drm_f) {
             drm_f->format = AV_PIX_FMT_DRM_PRIME;
             if (av_hwframe_map(drm_f, raw, AV_HWFRAME_MAP_READ) == 0 && drm_f->data[0]) {
                 const AVDRMFrameDescriptor *desc = (const AVDRMFrameDescriptor *)drm_f->data[0];
-                df->drm_prime_frame = drm_f;
-                df->has_drm_prime = 1;
-                df->drm_info.width = df->width;
-                df->drm_info.height = df->height;
-                df->drm_info.num_objects = (uint32_t)(desc->nb_objects > 4 ? 4 : desc->nb_objects);
-                df->drm_info.num_layers = (uint32_t)(desc->nb_layers > 4 ? 4 : desc->nb_layers);
-                for (uint32_t i = 0; i < df->drm_info.num_objects; i++) {
-                    df->drm_info.object_fds[i] = desc->objects[i].fd;
-                    df->drm_info.object_modifiers[i] = desc->objects[i].format_modifier;
-                    df->drm_info.object_sizes[i] = (uint32_t)desc->objects[i].size;
-                }
-                for (uint32_t l = 0; l < df->drm_info.num_layers; l++) {
-                    df->drm_info.layer_formats[l] = desc->layers[l].format;
-                    uint32_t np = (uint32_t)(desc->layers[l].nb_planes > 4 ? 4 : desc->layers[l].nb_planes);
-                    df->drm_info.layer_num_planes[l] = np;
-                    for (uint32_t p = 0; p < np; p++) {
-                        df->drm_info.layer_object_idx[l][p] = (uint32_t)desc->layers[l].planes[p].object_index;
-                        df->drm_info.layer_offsets[l][p] = (uint32_t)desc->layers[l].planes[p].offset;
-                        df->drm_info.layer_pitches[l][p] = (uint32_t)desc->layers[l].planes[p].pitch;
+                if (desc->nb_objects > 0 && desc->nb_layers > 0) {
+                    df->drm_prime_frame = drm_f;
+                    df->has_drm_prime = 1;
+                    df->drm_info.width = df->width;
+                    df->drm_info.height = df->height;
+                    df->drm_info.num_objects = (uint32_t)(desc->nb_objects > 4 ? 4 : desc->nb_objects);
+                    df->drm_info.num_layers = (uint32_t)(desc->nb_layers > 4 ? 4 : desc->nb_layers);
+                    for (uint32_t i = 0; i < df->drm_info.num_objects; i++) {
+                        df->drm_info.object_fds[i] = desc->objects[i].fd;
+                        df->drm_info.object_modifiers[i] = desc->objects[i].format_modifier;
+                        df->drm_info.object_sizes[i] = (uint32_t)desc->objects[i].size;
                     }
-                }
-                if (df->drm_info.num_layers > 0) {
-                    df->drm_info.drm_fourcc = df->drm_info.layer_formats[0];
+                    for (uint32_t l = 0; l < df->drm_info.num_layers; l++) {
+                        df->drm_info.layer_formats[l] = desc->layers[l].format;
+                        int raw_np = desc->layers[l].nb_planes;
+                        uint32_t np = raw_np <= 0 ? 0U : (uint32_t)(raw_np > 4 ? 4 : raw_np);
+                        df->drm_info.layer_num_planes[l] = np;
+                        for (uint32_t p = 0; p < np; p++) {
+                            df->drm_info.layer_object_idx[l][p] = (uint32_t)desc->layers[l].planes[p].object_index;
+                            df->drm_info.layer_offsets[l][p] = (uint32_t)desc->layers[l].planes[p].offset;
+                            df->drm_info.layer_pitches[l][p] = (uint32_t)desc->layers[l].planes[p].pitch;
+                        }
+                    }
+                    if (df->drm_info.num_layers > 0) {
+                        df->drm_info.drm_fourcc = df->drm_info.layer_formats[0];
+                    }
+                } else {
+                    av_frame_free(&drm_f);
                 }
             } else {
                 av_frame_free(&drm_f);
@@ -453,43 +531,61 @@ int pl_dec_decode_packet(
     return 1;
 }
 
-static AVFrame *pl_pack_yuv420p_to_nv12(const AVFrame *src, uint32_t width, uint32_t height, char *err_buf, size_t err_cap) {
-    AVFrame *nv = av_frame_alloc();
-    if (!nv) {
-        pl_dec_set_err(err_buf, err_cap, "av_frame_alloc(nv12) failed");
-        return NULL;
+static int pl_fill_validated_planes(
+    const AVFrame *f,
+    uint32_t width,
+    uint32_t height,
+    uint32_t layout,
+    PlDecodedPlanesInfo *out,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!f || !out || width < 2U || height < 2U) {
+        pl_dec_set_err(err_buf, err_cap, "invalid decoded frame plane metadata");
+        return -1;
     }
-    nv->format = AV_PIX_FMT_NV12;
-    nv->width = (int)width;
-    nv->height = (int)height;
-    int ret = av_frame_get_buffer(nv, 32);
-    if (ret < 0) {
-        av_frame_free(&nv);
-        pl_dec_set_av_err(err_buf, err_cap, "av_frame_get_buffer(nv12)", ret);
-        return NULL;
+    if (!f->data[0] || !f->data[1] || f->linesize[0] <= 0 || f->linesize[1] <= 0) {
+        pl_dec_set_err(err_buf, err_cap, "decoded frame has NULL plane pointer or non-positive linesize");
+        return -1;
     }
-    for (uint32_t y = 0; y < height; y++) {
-        memcpy(
-            nv->data[0] + (size_t)y * (size_t)nv->linesize[0],
-            src->data[0] + (size_t)y * (size_t)src->linesize[0],
-            width
-        );
+    uint32_t min_s0 = (layout == PL_PIX_P010) ? (width * 2U) : width;
+    uint32_t min_s1 = (layout == PL_PIX_P010)
+        ? (width * 2U)
+        : ((layout == PL_PIX_YUV420P) ? (width / 2U) : width);
+    if ((uint32_t)f->linesize[0] < min_s0 || (uint32_t)f->linesize[1] < min_s1) {
+        pl_dec_set_err(err_buf, err_cap, "decoded frame linesize smaller than row width");
+        return -1;
     }
-    uint32_t ch = height / 2;
-    uint32_t cw = width / 2;
-    for (uint32_t y = 0; y < ch; y++) {
-        uint8_t *dst_uv = nv->data[1] + (size_t)y * (size_t)nv->linesize[1];
-        const uint8_t *su = src->data[1] + (size_t)y * (size_t)src->linesize[1];
-        const uint8_t *sv = src->data[2] + (size_t)y * (size_t)src->linesize[2];
-        for (uint32_t x = 0; x < cw; x++) {
-            dst_uv[x * 2] = su[x];
-            dst_uv[x * 2 + 1] = sv[x];
+    if (layout == PL_PIX_YUV444P || layout == PL_PIX_YUV420P) {
+        uint32_t min_s2 = (layout == PL_PIX_YUV420P) ? (width / 2U) : width;
+        if (!f->data[2] || f->linesize[2] <= 0 || (uint32_t)f->linesize[2] < min_s2) {
+            pl_dec_set_err(err_buf, err_cap, "decoded 3-plane frame missing valid plane 2");
+            return -1;
         }
     }
-    return nv;
+    out->width = width;
+    out->height = height;
+    out->pixel_layout = layout;
+    out->plane0_ptr = f->data[0];
+    out->plane0_stride = (uint32_t)f->linesize[0];
+    out->plane1_ptr = f->data[1];
+    out->plane1_stride = (uint32_t)f->linesize[1];
+    out->plane2_ptr = (layout == PL_PIX_YUV444P || layout == PL_PIX_YUV420P) ? f->data[2] : NULL;
+    out->plane2_stride = (layout == PL_PIX_YUV444P || layout == PL_PIX_YUV420P) ? (uint32_t)f->linesize[2] : 0U;
+    return 0;
 }
 
 static AVFrame *pl_pack_yuv420p10_to_p010(const AVFrame *src, uint32_t width, uint32_t height, char *err_buf, size_t err_cap) {
+    uint32_t ch = height / 2U;
+    uint32_t cw = width / 2U;
+    if (!src || !src->data[0] || !src->data[1] || !src->data[2] ||
+        width < 2 || height < 2 || width > 8192 || height > 8192 ||
+        src->linesize[0] < (int)(width * 2U) ||
+        src->linesize[1] < (int)(cw * 2U) ||
+        src->linesize[2] < (int)(cw * 2U)) {
+        pl_dec_set_err(err_buf, err_cap, "invalid source planes or linesize for P010 packing");
+        return NULL;
+    }
     AVFrame *p010 = av_frame_alloc();
     if (!p010) {
         pl_dec_set_err(err_buf, err_cap, "av_frame_alloc(p010) failed");
@@ -504,22 +600,33 @@ static AVFrame *pl_pack_yuv420p10_to_p010(const AVFrame *src, uint32_t width, ui
         pl_dec_set_av_err(err_buf, err_cap, "av_frame_get_buffer(p010)", ret);
         return NULL;
     }
+    if (p010->linesize[0] < (int)(width * 2U) || p010->linesize[1] < (int)(cw * 4U)) {
+        av_frame_free(&p010);
+        pl_dec_set_err(err_buf, err_cap, "invalid destination linesize for P010 packing");
+        return NULL;
+    }
     for (uint32_t y = 0; y < height; y++) {
-        uint16_t *dy = (uint16_t *)(p010->data[0] + (size_t)y * (size_t)p010->linesize[0]);
-        const uint16_t *sy = (const uint16_t *)(src->data[0] + (size_t)y * (size_t)src->linesize[0]);
+        uint8_t *dy_bytes = p010->data[0] + (size_t)y * (size_t)p010->linesize[0];
+        const uint8_t *sy_bytes = src->data[0] + (size_t)y * (size_t)src->linesize[0];
         for (uint32_t x = 0; x < width; x++) {
-            dy[x] = (uint16_t)(sy[x] << 6);
+            uint16_t sample = 0;
+            memcpy(&sample, sy_bytes + (size_t)x * 2U, sizeof(sample));
+            uint16_t shifted = (uint16_t)(sample << 6);
+            memcpy(dy_bytes + (size_t)x * 2U, &shifted, sizeof(shifted));
         }
     }
-    uint32_t ch = height / 2;
-    uint32_t cw = width / 2;
     for (uint32_t y = 0; y < ch; y++) {
-        uint16_t *duv = (uint16_t *)(p010->data[1] + (size_t)y * (size_t)p010->linesize[1]);
-        const uint16_t *su = (const uint16_t *)(src->data[1] + (size_t)y * (size_t)src->linesize[1]);
-        const uint16_t *sv = (const uint16_t *)(src->data[2] + (size_t)y * (size_t)src->linesize[2]);
+        uint8_t *duv_bytes = p010->data[1] + (size_t)y * (size_t)p010->linesize[1];
+        const uint8_t *su_bytes = src->data[1] + (size_t)y * (size_t)src->linesize[1];
+        const uint8_t *sv_bytes = src->data[2] + (size_t)y * (size_t)src->linesize[2];
         for (uint32_t x = 0; x < cw; x++) {
-            duv[x * 2] = (uint16_t)(su[x] << 6);
-            duv[x * 2 + 1] = (uint16_t)(sv[x] << 6);
+            uint16_t u = 0, v = 0;
+            memcpy(&u, su_bytes + (size_t)x * 2U, sizeof(u));
+            memcpy(&v, sv_bytes + (size_t)x * 2U, sizeof(v));
+            uint16_t u_s = (uint16_t)(u << 6);
+            uint16_t v_s = (uint16_t)(v << 6);
+            memcpy(duv_bytes + (size_t)x * 4U, &u_s, sizeof(u_s));
+            memcpy(duv_bytes + (size_t)x * 4U + 2U, &v_s, sizeof(v_s));
         }
     }
     return p010;
@@ -605,17 +712,14 @@ int pl_dec_frame_map_planes(
     if (!df->sw_mapped_frame) {
         if (src->format == AV_PIX_FMT_NV12 || src->format == AV_PIX_FMT_P010 ||
             src->format == AV_PIX_FMT_P010LE || src->format == AV_PIX_FMT_YUV444P ||
-            src->format == AV_PIX_FMT_YUVJ444P) {
-            out_planes->width = df->width;
-            out_planes->height = df->height;
-            out_planes->pixel_layout = df->pixel_layout;
-            out_planes->plane0_ptr = src->data[0];
-            out_planes->plane0_stride = (uint32_t)src->linesize[0];
-            out_planes->plane1_ptr = src->data[1];
-            out_planes->plane1_stride = (uint32_t)src->linesize[1];
-            out_planes->plane2_ptr = src->data[2];
-            out_planes->plane2_stride = (uint32_t)src->linesize[2];
-            return 0;
+            src->format == AV_PIX_FMT_YUVJ444P || src->format == AV_PIX_FMT_YUV420P ||
+            src->format == AV_PIX_FMT_YUVJ420P) {
+            uint32_t layout = df->pixel_layout;
+            if (src->format == AV_PIX_FMT_YUV420P || src->format == AV_PIX_FMT_YUVJ420P) {
+                layout = PL_PIX_YUV420P;
+                df->pixel_layout = layout;
+            }
+            return pl_fill_validated_planes(src, df->width, df->height, layout, out_planes, err_buf, err_cap);
         }
 
         if (src->hw_frames_ctx) {
@@ -647,13 +751,9 @@ int pl_dec_frame_map_planes(
                 df->pixel_layout = PL_PIX_YUV444P;
                 df->sw_mapped_frame = sw;
             } else if (sw->format == AV_PIX_FMT_YUV420P || sw->format == AV_PIX_FMT_YUVJ420P) {
-                AVFrame *nv = pl_pack_yuv420p_to_nv12(sw, df->width, df->height, err_buf, err_cap);
-                av_frame_free(&sw);
-                if (!nv) {
-                    return -1;
-                }
-                df->pixel_layout = PL_PIX_NV12;
-                df->sw_mapped_frame = nv;
+                /* Direct 3-plane YUV420P upload — ZERO CPU interleave copy! */
+                df->pixel_layout = PL_PIX_YUV420P;
+                df->sw_mapped_frame = sw;
             } else if (sw->format == AV_PIX_FMT_YUV420P10LE) {
                 AVFrame *p010 = pl_pack_yuv420p10_to_p010(sw, df->width, df->height, err_buf, err_cap);
                 av_frame_free(&sw);
@@ -668,13 +768,6 @@ int pl_dec_frame_map_planes(
                 pl_dec_set_err(err_buf, err_cap, "unsupported transferred hw pixel format %d", fmt_id);
                 return -1;
             }
-        } else if (src->format == AV_PIX_FMT_YUV420P || src->format == AV_PIX_FMT_YUVJ420P) {
-            AVFrame *nv = pl_pack_yuv420p_to_nv12(src, df->width, df->height, err_buf, err_cap);
-            if (!nv) {
-                return -1;
-            }
-            df->pixel_layout = PL_PIX_NV12;
-            df->sw_mapped_frame = nv;
         } else if (src->format == AV_PIX_FMT_YUV420P10LE) {
             AVFrame *p010 = pl_pack_yuv420p10_to_p010(src, df->width, df->height, err_buf, err_cap);
             if (!p010) {
@@ -688,16 +781,15 @@ int pl_dec_frame_map_planes(
         }
     }
 
-    out_planes->width = df->width;
-    out_planes->height = df->height;
-    out_planes->pixel_layout = df->pixel_layout;
-    out_planes->plane0_ptr = df->sw_mapped_frame->data[0];
-    out_planes->plane0_stride = (uint32_t)df->sw_mapped_frame->linesize[0];
-    out_planes->plane1_ptr = df->sw_mapped_frame->data[1];
-    out_planes->plane1_stride = (uint32_t)df->sw_mapped_frame->linesize[1];
-    out_planes->plane2_ptr = df->sw_mapped_frame->data[2];
-    out_planes->plane2_stride = (uint32_t)df->sw_mapped_frame->linesize[2];
-    return 0;
+    return pl_fill_validated_planes(
+        df->sw_mapped_frame,
+        df->width,
+        df->height,
+        df->pixel_layout,
+        out_planes,
+        err_buf,
+        err_cap
+    );
 }
 
 uint32_t pl_dec_frame_width(const PlDecodedFrame *df) { return df ? df->width : 0; }

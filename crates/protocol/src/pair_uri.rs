@@ -161,14 +161,24 @@ impl PairUriPayload {
                     host_id = Some(parse_compact_or_full_node_id(&decoded)?);
                 }
                 "name" => {
-                    if !decoded.trim().is_empty() {
-                        host_name = Some(decoded);
+                    let clean: String = decoded
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect::<String>()
+                        .trim()
+                        .chars()
+                        .take(64)
+                        .collect();
+                    if !clean.is_empty() {
+                        host_name = Some(clean);
                     }
                 }
                 "addrs" => {
                     for token in decoded.split(',').take(MAX_PAIR_URI_ADDRS) {
                         let cleaned = token.trim().trim_start_matches('[').trim_end_matches(']');
                         if let Ok(ip) = cleaned.parse::<IpAddr>()
+                            && !ip.is_unspecified()
+                            && !ip.is_multicast()
                             && !addrs.contains(&ip)
                         {
                             addrs.push(ip);
@@ -176,14 +186,22 @@ impl PairUriPayload {
                     }
                 }
                 "tcp" => {
-                    tcp_port = decoded
+                    let p = decoded
                         .parse::<u16>()
                         .map_err(|_| ProtocolError::InvalidPayload("invalid tcp port".into()))?;
+                    if p == 0 {
+                        return Err(ProtocolError::InvalidPayload("invalid tcp port 0".into()));
+                    }
+                    tcp_port = p;
                 }
                 "udp" => {
-                    udp_port = decoded
+                    let p = decoded
                         .parse::<u16>()
                         .map_err(|_| ProtocolError::InvalidPayload("invalid udp port".into()))?;
+                    if p == 0 {
+                        return Err(ProtocolError::InvalidPayload("invalid udp port 0".into()));
+                    }
+                    udp_port = p;
                 }
                 "pin" => {
                     let digits: String = decoded.chars().filter(|c| c.is_ascii_digit()).collect();

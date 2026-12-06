@@ -1,0 +1,25 @@
+[Unit]
+Description=PrismLink System Greeter Host (SDDM DRM/KMS + /dev/uinput + logind handover)
+Documentation=https://github.com/CRACKRAMMER/PrismLink/blob/main/docs/linux-sddm-unlock.md
+After=display-manager.service network-online.target systemd-logind.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/prismlink greeter --data-dir /var/lib/prismlink --no-admin --no-tray
+Restart=on-failure
+RestartSec=2
+SupplementaryGroups=video render input
+AmbientCapabilities=CAP_SYS_ADMIN
+CapabilityBoundingSet=CAP_SYS_ADMIN
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+StateDirectory=prismlink
+StateDirectoryMode=0750
+ReadWritePaths=/var/lib/prismlink
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=graphical.target

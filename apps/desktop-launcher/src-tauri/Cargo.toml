@@ -3,20 +3,27 @@ name = "prismlink-launcher"
 version = "0.1.0"
 edition = "2024"
 license = "MPL-2.0"
-description = "PrismLink Modern Desktop Launcher (Tauri v2 shell for native SDL3/wgpu zero-copy client)"
+default-run = "prismlink"
+description = "PrismLink Unified Desktop Application (GUI Workbench + Native Host Daemon + Zero-Copy SDL3/wgpu Streamer)"
+
+[[bin]]
+name = "prismlink"
+path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 prismlink-client-core = { path = "../../../crates/client-core" }
+prismlink-client-desktop = { path = "../../../crates/client-desktop" }
+prismlink-host-bin = { path = "../../../crates/host-bin" }
 prismlink-host-core = { path = "../../../crates/host-core" }
 prismlink-media-common = { path = "../../../crates/media-common" }
 prismlink-net = { path = "../../../crates/net" }
 prismlink-protocol = { path = "../../../crates/protocol" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri = { version = "2", features = ["image-png"] }
+tauri = { version = "2", features = ["image-png", "tray-icon"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

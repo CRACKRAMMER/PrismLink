@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PrismLink</string>
+    <string name="connect_action">连接</string>
+    <string name="scan_qr_action">扫码配对</string>
+    <string name="paste_pair_action">粘贴链接</string>
+    <string name="discover_lan_action">扫描局域网</string>
+    <string name="disconnect_action">断开</string>
+    <string name="approval_waiting">正在等待被控端操作者审批…</string>
+</resources>

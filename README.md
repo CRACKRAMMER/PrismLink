@@ -1,60 +1,104 @@
-# PrismLink (`prismlink`) v0.1.0
+# PrismLink (`prismlink`)
 
-**Cross-platform, competitive low-latency remote desktop & game streaming system** written in Rust.
+**Cross-platform, competitive low-latency remote desktop and game streaming system** written in Rust.
 
-PrismLink combines competitive ultra-low-latency streaming with modern remote office workflows across Linux (Wayland-first), Windows, macOS, Android, and Web:
+PrismLink combines ultra-low-latency GPU-zero-copy streaming with modern remote office workflows across **Linux (Wayland-first)**, **Windows**, **macOS**, **Android**, and **Web** — unified into a single desktop application and CLI (`prismlink`) plus an optional zero-knowledge relay (`prismlink-relay`).
 
-- **Zero-Copy GPU Pipelines**: Linux PipeWire `DMA-BUF` → VA-API / Vulkan Video / NVENC (with low-latency `libx264`/`libx265` software encoding fallback for headless/no-GPU hosts), Windows DXGI Desktop Duplication / WGC, macOS ScreenCaptureKit + VideoToolbox.
-- **Always-On End-to-End Encryption**: Ed25519 identity (`HostID`), TLS 1.3 mutual authentication + RFC 5705 EKM key derivation → AES-128-GCM encrypted UDP with 20B AAD, RFC 6479 64-bit replay window, and 64-bit `SessionID` path migration.
-- **3-Tier Link Profile Engine**: Happy Eyeballs automatic LAN Direct (`<= 1420B`, up to 150 Mbps / 1440p120 / 4K60) → Tailscale P2P (`<= 1180B` WireGuard MTU 1280 safe) → Tailscale DERP (`<= 1150B` emergency mode).
-- **Competitive FPS, HDR10 & Sharp Text**: H.264 / HEVC / AV1, 10-bit BT.2020 HDR10 PQ, honest `HW 4:4:4` vs `SW 4:4:4 (Sharp Text)` with static-frame downclocking, decoupled Video Decoder (`Auto` / `VA-API` / `Vulkan Video` / `Software`) & Render Backend (`Auto` / `Vulkan` / `Compatibility (GL)`), multi-channel Opus (2.0 / 5.1 / 7.1), multi-gamepad + rumble + 6-axis IMU.
-- **Profiles, Office & Dual-Mode Voice**: Built-in & user-saved custom streaming profiles with instant switching, anti-loop SHA-256 lazy-fetch bidirectional clipboard (`ext-data-control-v1` / Win32 Delayed Rendering / `NSPasteboard`), full-duplex virtual microphone (PipeWire `Audio/Source/Virtual` / VB-CABLE / CoreAudio `AudioServerPlugIn`) with client-side WebRTC AEC3, and driverless local ASR UTF-8 voice typing (`PRISMLINK_ASR_CMD`).
-- **Full Platform Reach**: Tauri v2 Desktop Launcher + pure native Desktop Client (SDL3 + wgpu/Vulkan + egui), Built-in Sans-I/O `str0m` WebRTC Gateway + embedded TypeScript/Vite Lite Web Client, Native Android Client (UniFFI + Jetpack Compose + `MediaCodec` `KEY_LOW_LATENCY` + Oboe/AAudio), and Dynamic Virtual Displays (KDE KWin / Windows IDD / macOS `CGVirtualDisplay`).
+---
 
-## Quick Start
+## Highlights
 
-### 1. Build (Linux / Windows / macOS)
+- **Unified All-in-One App (`prismlink`)**: One desktop binary serves as the Workbench GUI, Local Access & Host daemon (`prismlink host`), native streaming player (`prismlink stream`), and system tray controller.
+- **Zero-Copy GPU Pipelines**:
+  - **Linux**: PipeWire `DMA-BUF` → VA-API / Vulkan Video / NVENC (with low-latency `libx264`/`libx265` fallback), prompt-free KDE Plasma 6 / GNOME Mutter / wlroots / XDG Portal routing, and dynamic KDE KWin virtual displays.
+  - **Windows**: DXGI Desktop Duplication (primary) + WGC fallback → NVENC / AMF / QSV, Win32 `SendInput`, ViGEmBus, WASAPI Loopback, and IDD virtual display support.
+  - **macOS**: ScreenCaptureKit (`IOSurface` / `CVPixelBuffer`) → VideoToolbox, `CGEventPost`, CoreAudio `AudioServerPlugIn` virtual mic, and `CGVirtualDisplay` support.
+- **Always-On End-to-End Encryption & Per-Device Trust**:
+  - Ed25519 identity (`HostID`), TLS 1.3 mutual authentication + RFC 5705 EKM key derivation → AES-128-GCM encrypted UDP (20B AAD, RFC 6479 64-bit replay window, 64-bit `SessionID` path migration).
+  - Strictly **per-device** authorization for lock-screen / SDDM auto-unlock and connection approval bypass (mutual Host + Client opt-in per paired device).
+- **3-Tier Adaptive Link Profiles**: Happy Eyeballs automatic LAN Direct (`<= 1420B`, up to 150 Mbps / 1440p 120fps / 4K60) → Tailscale P2P (`<= 1180B` WireGuard MTU 1280 safe) → Tailscale DERP / self-hosted `prismlink-relay` (`<= 1150B`).
+- **Modern Remote Office & Media**:
+  - H.264 / HEVC / AV1, 10-bit BT.2020 HDR10, YUV 4:4:4 sharp text mode with static-frame downclocking, and multi-channel Opus (2.0 / 5.1 / 7.1).
+  - Loop-proof SHA-256 lazy-fetch bidirectional clipboard, resumable file transfer + remote file browser, full-duplex virtual microphone with WebRTC AEC3 echo cancellation, and local ASR voice typing (`PRISMLINK_ASR_CMD`).
+- **Native Mobile & Lite Web**:
+  - **Android** (`com.crackrammer.prismlink`): Rust `UniFFI` + Jetpack Compose + `MediaCodec` `KEY_LOW_LATENCY` + lock-free AAudio + dual-mode PC keyboard (System IME HID + built-in QWERTY) + per-host settings & auto-unlock.
+  - **Web Lite**: Built-in sans-I/O `str0m` WebRTC gateway with embedded TypeScript/Vite client.
+
+---
+
+## Installation
+
+### Arch Linux (Pacman Repository)
+Add the `[crackrammer]` repository to `/etc/pacman.conf`:
+```ini
+[crackrammer]
+SigLevel = Optional TrustAll
+Server = https://crackrammer.github.io/arch-repo/arch/$arch
+```
+Then install:
 ```bash
-# Build shared UI package, embedded Lite Web + Host /admin console, and Desktop Launcher frontend
+sudo pacman -Sy prismlink
+# Optional standalone relay server:
+sudo pacman -S prismlink-relay
+```
+
+### macOS (Homebrew Cask)
+```bash
+brew tap crackrammer/tap
+brew install --cask prismlink
+```
+
+### Windows / Linux (DEB, RPM, AppImage) / Android APK
+Download prebuilt installers and signed Android APKs from [GitHub Releases](https://github.com/CRACKRAMMER/PrismLink/releases).
+
+---
+
+## Building from Source
+
+### Prerequisites
+- Rust `1.88+`, Node.js `22+`, `pnpm 9+`, `protobuf-compiler`, `cmake`
+- Platform native libs (Linux: PipeWire, Opus, FFmpeg, Vulkan, VA-API, Wayland, WebKitGTK 4.1, SDL3; macOS: Homebrew `opus ffmpeg protobuf sdl3`; Android: SDK 36 + NDK 29 + JDK 21)
+
+### 1. Build Frontend & Unified Desktop Binary
+```bash
 pnpm install --frozen-lockfile
 pnpm --filter @prismlink/web build
 pnpm --filter @prismlink/desktop-launcher build
 
-# Build Release Host & Native Streaming Client (embeds apps/web/dist into prismlink-host)
-cargo build --release --bin prismlink-host --bin prismlink-client
+# Unified desktop binary (GUI Workbench + host daemon + native SDL3/Vulkan stream player)
+cargo build --release --locked --manifest-path apps/desktop-launcher/src-tauri/Cargo.toml --bin prismlink
 
-# Build Tauri v2 Desktop Launcher binary (optional; prismlink-client also runs standalone)
-cargo build --release --manifest-path apps/desktop-launcher/src-tauri/Cargo.toml
+# Optional standalone zero-knowledge relay binary
+cargo build --release --locked --bin prismlink-relay
 ```
 
-### 2. Run Host (Zero-CLI System Tray + Local `/admin` Console)
+### 2. Run
 ```bash
-# Starts native tray (KDE/GNOME SNI, Win/macOS tray-icon) + local-only http://127.0.0.1:48992/admin
-./target/release/prismlink-host --issue-pin --enable-web --web-port 48991
-```
-Right-click the tray icon to open the **Host Admin Console** (`http://127.0.0.1:48992/admin`), display the 6-digit PIN & `prismlink://pair` QR code, run environment diagnostics, toggle WebRTC / Virtual Display, or disconnect active sessions.
+# Launch the unified desktop app (Workbench, Local Access & Unified Settings Center)
+./apps/desktop-launcher/src-tauri/target/release/prismlink
 
-### 3. Run Desktop Launcher or Native Client
-```bash
-# Launch Desktop Launcher (Tauri v2 Dashboard, Profile Switcher, Pairing & "This Device" Host Management)
-./apps/desktop-launcher/src-tauri/target/release/prismlink-launcher
+# Or run headless/background host daemon directly
+./apps/desktop-launcher/src-tauri/target/release/prismlink host --issue-pin --enable-web --web-port 48991
 
-# Or run the pure native SDL3 + Vulkan/wgpu streaming client directly (no Tauri/WebKitGTK needed)
-./target/release/prismlink-client --connect <HOST_IP>:48989 --pin <6_DIGIT_PIN> --codec av1
+# Or connect directly from CLI using the native SDL3 + Vulkan player
+./apps/desktop-launcher/src-tauri/target/release/prismlink stream --connect <HOST_IP>:48989 --pin <6_DIGIT_PIN>
 ```
 
-### 4. Lite Web Client
-Open `http://<HOST_IP>:48991` (or `https://<host>.ts.net:48991` using `tailscale cert` for Pointer Lock, Clipboard API, and Microphone).
-
-### 5. Android Native Libraries & UniFFI Kotlin Bindings
+### 3. Build Android Native Libraries & APK
 ```bash
 ./scripts/build-android.sh
+(cd apps/android && ./gradlew assembleDebug)
 ```
 
-## Architecture & Documentation
-- [Protocol RFC v1](docs/protocol-rfc.md) — Wire format, TLS 1.3 EKM, AES-128-GCM, FEC-then-Encrypt, Link Profiles, and Channels
-- [Architecture Decision Record (ADR-0001)](docs/adr/0001-phase0-architecture.md) — Core 4-layer decoupling, zero-copy pipelines, and cross-platform compilation boundaries
-- [Platform Setup & Permissions Guide](docs/platform-setup.md) — KDE `.desktop`, GNOME/Portal, `/dev/uinput`, Windows ViGEm/VB-CABLE/IDD, macOS TCC/CoreAudio, Tailscale HTTPS, Local ASR, Host `/admin` Security & Linux Wayland Launcher Notes
-- [Linux KDE Plasma 6 Setup Guide](docs/linux-kde-setup.md) — Prompt-free KWin ScreenCast + EIS permission setup and UDP buffer sysctl tuning
-- [Prism UI Design Specification](packages/ui/PRISM_DESIGN_SPEC.md) — Shared design system tokens, light/dark themes, and component architecture
-- [Lite Web Client README](apps/web/README.md) & [Android Client README](apps/android/README.md)
+---
+
+## Documentation
+- [Protocol RFC v1](docs/protocol-rfc.md) — Wire format, TLS 1.3 EKM, AES-128-GCM, RS-FEC, Link Profiles, and Channels
+- [Architecture Decision Record (ADR-0001)](docs/adr/0001-phase0-architecture.md) — Core 4-layer decoupling and zero-copy boundaries
+- [Platform Setup & Permissions Guide](docs/platform-setup.md) — Linux Wayland, `/dev/uinput`, Windows ViGEm/VB-CABLE/IDD, macOS TCC/CoreAudio, Tailscale HTTPS, and Local ASR
+- [Linux KDE Plasma 6 Setup](docs/linux-kde-setup.md) & [SDDM Unattended Lock-Screen Unlock](docs/linux-sddm-unlock.md)
+- [CI, Release & Local Packaging Guide](docs/release-and-ci.md)
+- [Prism UI Design Specification](packages/ui/PRISM_DESIGN_SPEC.md)
+
+## License
+Licensed under the **Mozilla Public License 2.0** ([LICENSE](LICENSE)).

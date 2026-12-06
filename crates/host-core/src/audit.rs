@@ -1,9 +1,12 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use crate::identity_store::atomic_write_secret;
 
 const MAX_AUDIT_ENTRIES: usize = 200;
 
@@ -11,7 +14,7 @@ const MAX_AUDIT_ENTRIES: usize = 200;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditLogEntry {
     pub timestamp_unix: u64,
-    /// `"connected"` | `"disconnected"` | `"auth_rejected"` | `"port_rebound"` | `"hook_executed"` | `"file_transfer"` | `"power_action"`
+    /// `"connected"` | `"disconnected"` | `"auth_rejected"` | `"port_rebound"` | `"hook_executed"` | `"file_transfer"` | `"power_action"` | `"approval"`
     pub event: String,
     pub client_name: String,
     pub client_id: String,
@@ -23,7 +26,9 @@ pub struct AuditLogEntry {
 /// Thread-safe ring-capped connection & operations audit log persisted as newline-delimited JSON.
 pub struct AuditLogStore {
     path: PathBuf,
-    entries: Mutex<VecDeque<AuditLogEntry>>,
+    entries: std::sync::Arc<Mutex<VecDeque<AuditLogEntry>>>,
+    flush_scheduled: std::sync::Arc<AtomicBool>,
+    flush_dirty: std::sync::Arc<AtomicBool>,
 }
 
 impl AuditLogStore {
@@ -41,7 +46,9 @@ impl AuditLogStore {
         }
         Self {
             path,
-            entries: Mutex::new(entries),
+            entries: std::sync::Arc::new(Mutex::new(entries)),
+            flush_scheduled: std::sync::Arc::new(AtomicBool::new(false)),
+            flush_dirty: std::sync::Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -66,15 +73,44 @@ impl AuditLogStore {
             link_profile: link_profile.into(),
             detail: detail.into(),
         };
-        let snapshot: Vec<AuditLogEntry> = {
+        {
             let mut guard = self.entries.lock().unwrap();
             if guard.len() >= MAX_AUDIT_ENTRIES {
                 guard.pop_front();
             }
             guard.push_back(entry);
-            guard.iter().cloned().collect()
-        };
-        let _ = write_audit_snapshot(&self.path, &snapshot);
+        }
+        self.flush_dirty.store(true, Ordering::Release);
+        // Offload audit writes off Tokio workers & coalesce bursts with a dirty-bit loop so no tail entry is lost (L3).
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if !self.flush_scheduled.swap(true, Ordering::AcqRel) {
+                let path = self.path.clone();
+                let entries = self.entries.clone();
+                let scheduled = self.flush_scheduled.clone();
+                let dirty = self.flush_dirty.clone();
+                handle.spawn_blocking(move || {
+                    loop {
+                        dirty.store(false, Ordering::Release);
+                        let snapshot: Vec<AuditLogEntry> =
+                            entries.lock().unwrap().iter().cloned().collect();
+                        let _ = write_audit_snapshot(&path, &snapshot);
+                        if !dirty.load(Ordering::Acquire) {
+                            scheduled.store(false, Ordering::Release);
+                            if !dirty.swap(false, Ordering::AcqRel) {
+                                break;
+                            }
+                            if scheduled.swap(true, Ordering::AcqRel) {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        } else {
+            let snapshot: Vec<AuditLogEntry> =
+                self.entries.lock().unwrap().iter().cloned().collect();
+            let _ = write_audit_snapshot(&self.path, &snapshot);
+        }
     }
 
     /// Return entries newest-first for UI display.
@@ -85,9 +121,6 @@ impl AuditLogStore {
 }
 
 fn write_audit_snapshot(path: &Path, entries: &[AuditLogEntry]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let mut out = String::new();
     for entry in entries {
         if let Ok(line) = serde_json::to_string(entry) {
@@ -95,10 +128,7 @@ fn write_audit_snapshot(path: &Path, entries: &[AuditLogEntry]) -> std::io::Resu
             out.push('\n');
         }
     }
-    let tmp = path.with_extension("jsonl.tmp");
-    std::fs::write(&tmp, out)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    atomic_write_secret(path, out.as_bytes()).map_err(|e| std::io::Error::other(e.to_string()))
 }
 
 #[cfg(test)]

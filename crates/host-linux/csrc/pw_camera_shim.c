@@ -28,10 +28,7 @@
 #include <spa/param/video/format-utils.h>
 #include <spa/pod/builder.h>
 
-static pthread_once_t PL_PW_VCAM_INIT_ONCE = PTHREAD_ONCE_INIT;
-static void pl_pw_vcam_init_once_fn(void) {
-    pw_init(NULL, NULL);
-}
+extern void pl_ensure_pw_init(void);
 
 typedef struct PlPwVirtualCamera {
     struct pw_loop *loop;
@@ -186,7 +183,7 @@ PlPwVirtualCamera *pl_pw_vcam_create(
     char *err_buf,
     size_t err_cap
 ) {
-    pthread_once(&PL_PW_VCAM_INIT_ONCE, pl_pw_vcam_init_once_fn);
+    pl_ensure_pw_init();
 
     uint32_t w = (width >= 160U ? width : 1280U) & ~1U;
     uint32_t h = (height >= 120U ? height : 720U) & ~1U;
@@ -378,7 +375,9 @@ int pl_pw_vcam_push_i420(
     const uint8_t *u_plane,
     const uint8_t *v_plane
 ) {
-    if (!cam || !y_plane || !u_plane || !v_plane || src_w < 2U || src_h < 2U) {
+    if (!cam || !y_plane || !u_plane || !v_plane ||
+        src_w < 2U || src_h < 2U || src_w > 3840U || src_h > 2160U ||
+        (src_w & 1U) != 0U || (src_h & 1U) != 0U) {
         return -1;
     }
     pl_vcam_copy_i420_scaled(
@@ -403,10 +402,14 @@ int pl_pw_vcam_push_h264(
     size_t len,
     int64_t pts_us
 ) {
-    if (!cam || !data || len == 0) {
+    if (!cam || !data || len == 0 || len > (16U * 1024U * 1024U)) {
         return -1;
     }
-    if (!cam->h264_ctx) {
+    if (!cam->h264_ctx || !cam->h264_frame || !cam->h264_pkt) {
+        if (cam->h264_ctx) avcodec_free_context(&cam->h264_ctx);
+        if (cam->h264_frame) av_frame_free(&cam->h264_frame);
+        if (cam->h264_pkt) av_packet_free(&cam->h264_pkt);
+
         const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
         if (!codec) {
             return -1;
@@ -415,13 +418,20 @@ int pl_pw_vcam_push_h264(
         cam->h264_frame = av_frame_alloc();
         cam->h264_pkt = av_packet_alloc();
         if (!cam->h264_ctx || !cam->h264_frame || !cam->h264_pkt) {
+            if (cam->h264_ctx) avcodec_free_context(&cam->h264_ctx);
+            if (cam->h264_frame) av_frame_free(&cam->h264_frame);
+            if (cam->h264_pkt) av_packet_free(&cam->h264_pkt);
             return -1;
         }
         cam->h264_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
         cam->h264_ctx->thread_count = 2;
         cam->h264_ctx->thread_type = FF_THREAD_SLICE;
+        /* Cap max decoded pixels before FFmpeg allocates DPB reference buffers (R2-H7). */
+        cam->h264_ctx->max_pixels = 3840LL * 2160LL;
         if (avcodec_open2(cam->h264_ctx, codec, NULL) < 0) {
             avcodec_free_context(&cam->h264_ctx);
+            av_frame_free(&cam->h264_frame);
+            av_packet_free(&cam->h264_pkt);
             return -1;
         }
     }
@@ -439,7 +449,13 @@ int pl_pw_vcam_push_h264(
     int decoded = 0;
     while (avcodec_receive_frame(cam->h264_ctx, cam->h264_frame) == 0) {
         AVFrame *f = cam->h264_frame;
-        if ((f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P) && f->width >= 2 && f->height >= 2) {
+        if ((f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P) &&
+            f->width >= 2 && f->height >= 2 &&
+            f->width <= 3840 && f->height <= 2160 &&
+            f->data[0] != NULL && f->data[1] != NULL && f->data[2] != NULL &&
+            f->linesize[0] >= f->width &&
+            f->linesize[1] >= (f->width / 2) &&
+            f->linesize[2] >= (f->width / 2)) {
             pl_vcam_copy_i420_scaled(
                 cam,
                 f->data[0],

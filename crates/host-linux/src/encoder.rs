@@ -29,6 +29,7 @@ pub struct PlDmaBufDesc {
     pub data_type: u32,
     pub _pad: u32,
     pub cpu_ptr: *const u8,
+    pub cpu_ptrs: [*const u8; 4],
 }
 
 #[repr(C)]
@@ -107,6 +108,14 @@ unsafe extern "C" {
     fn pl_sw_enc_create_tuned(
         cfg: *const PlVaapiEncoderConfig,
         opts: *const PlSwEncoderOptions,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> *mut PlSwEncoderOpaque;
+
+    fn pl_nvenc_probe_codec(codec_id: u32) -> c_int;
+
+    fn pl_nvenc_enc_create(
+        cfg: *const PlVaapiEncoderConfig,
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> *mut PlSwEncoderOpaque;
@@ -647,6 +656,218 @@ impl Drop for SwFallbackEncoder {
     }
 }
 
+/// Runtime-probed NVIDIA NVENC hardware encoder (`h264_nvenc` / `hevc_nvenc`, ULL/zerolatency),
+/// strictly gated on `/dev/nvidia0` (zero compile-time CUDA dependency, zero overhead on AMD/Intel).
+pub struct NvencEncoder {
+    raw: *mut PlSwEncoderOpaque,
+    codec: VideoCodec,
+    backend_name: String,
+}
+
+impl NvencEncoder {
+    pub fn new(config: &StreamVideoConfig) -> Result<Self, HostError> {
+        let cfg = PlVaapiEncoderConfig {
+            width: config.width,
+            height: config.height,
+            fps: config.fps,
+            bitrate_kbps: config.target_bitrate_kbps,
+            codec_id: codec_to_id(config.codec),
+            full_range: 0,
+            hdr10: u32::from(config.color_space == ColorSpace::Bt2020Hdr10),
+            chroma_444: u32::from(config.chroma == ChromaSubsampling::Yuv444),
+            render_node: ptr::null(),
+        };
+        let mut err_buf = [0 as c_char; 512];
+        let raw = unsafe { pl_nvenc_enc_create(&cfg, err_buf.as_mut_ptr(), err_buf.len()) };
+        if raw.is_null() {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(HostError::Encoder(format!(
+                "NVENC hardware encoder init failed: {msg}"
+            )));
+        }
+        let backend_name = unsafe { CStr::from_ptr(pl_sw_enc_backend_name(raw)) }
+            .to_string_lossy()
+            .into_owned();
+        Ok(Self {
+            raw,
+            codec: config.codec,
+            backend_name,
+        })
+    }
+
+    pub fn encode_test_frame(
+        &mut self,
+        frame_id: u32,
+        capture_ts_us: u64,
+        force_idr: bool,
+    ) -> Result<Option<EncodedPacket>, HostError> {
+        let mut out_ptr: *const u8 = ptr::null();
+        let mut out_len: usize = 0;
+        let mut out_is_idr: c_int = 0;
+        let mut err_buf = [0 as c_char; 512];
+
+        let t0 = Instant::now();
+        let rc = unsafe {
+            pl_sw_enc_encode_test_frame(
+                self.raw,
+                frame_id,
+                capture_ts_us as i64,
+                c_int::from(force_idr),
+                &mut out_ptr,
+                &mut out_len,
+                &mut out_is_idr,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        let encode_duration_us = t0.elapsed().as_micros() as u32;
+        if rc < 0 {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(HostError::Encoder(msg));
+        }
+        if rc == 0 || out_ptr.is_null() || out_len == 0 {
+            return Ok(None);
+        }
+        let bytes = unsafe { slice::from_raw_parts(out_ptr, out_len) };
+        let is_idr = out_is_idr != 0;
+        Ok(Some(EncodedPacket {
+            stream_id: 0,
+            frame_id,
+            capture_ts_us,
+            capture_duration_us: 0,
+            convert_duration_us: 0,
+            encode_duration_us,
+            is_software_encoder: false,
+            codec: self.codec,
+            is_idr,
+            has_codec_config: is_idr,
+            payload: Bytes::copy_from_slice(bytes),
+        }))
+    }
+}
+
+impl LinuxGpuEncoder for NvencEncoder {
+    fn backend_label(&self) -> &'static str {
+        "nvenc-ffmpeg-ull"
+    }
+
+    fn render_node(&self) -> &str {
+        &self.backend_name
+    }
+
+    fn encode_dmabuf(
+        &mut self,
+        desc: &PlDmaBufDesc,
+        frame_id: u32,
+        capture_ts_us: u64,
+        force_idr: bool,
+    ) -> Result<Option<EncodedPacket>, HostError> {
+        let mut out_ptr: *const u8 = ptr::null();
+        let mut out_len: usize = 0;
+        let mut out_is_idr: c_int = 0;
+        let mut out_convert_us: u32 = 0;
+        let mut out_encode_us: u32 = 0;
+        let mut err_buf = [0 as c_char; 512];
+
+        let t0 = Instant::now();
+        let rc = unsafe {
+            pl_sw_enc_encode_frame(
+                self.raw,
+                desc as *const PlDmaBufDesc,
+                capture_ts_us as i64,
+                c_int::from(force_idr),
+                &mut out_ptr,
+                &mut out_len,
+                &mut out_is_idr,
+                &mut out_convert_us,
+                &mut out_encode_us,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        let total_us = t0.elapsed().as_micros() as u32;
+        if rc < 0 {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(HostError::Encoder(msg));
+        }
+        if rc == 0 || out_ptr.is_null() || out_len == 0 {
+            return Ok(None);
+        }
+        let bytes = unsafe { slice::from_raw_parts(out_ptr, out_len) };
+        let is_idr = out_is_idr != 0;
+        let encode_us = if out_encode_us > 0 {
+            out_encode_us
+        } else {
+            total_us.saturating_sub(out_convert_us)
+        };
+        Ok(Some(EncodedPacket {
+            stream_id: 0,
+            frame_id,
+            capture_ts_us,
+            capture_duration_us: 0,
+            convert_duration_us: out_convert_us,
+            encode_duration_us: encode_us,
+            is_software_encoder: false,
+            codec: self.codec,
+            is_idr,
+            has_codec_config: is_idr,
+            payload: Bytes::copy_from_slice(bytes),
+        }))
+    }
+
+    fn update_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), HostError> {
+        unsafe { pl_sw_enc_update_bitrate(self.raw, bitrate_kbps) };
+        Ok(())
+    }
+}
+
+impl Drop for NvencEncoder {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { pl_sw_enc_destroy(self.raw) };
+            self.raw = ptr::null_mut();
+        }
+    }
+}
+
+/// Probe runtime FFmpeg NVENC availability when `/dev/nvidia0` is present.
+pub fn probe_nvenc_capabilities() -> Vec<EncoderCapability> {
+    if !std::path::Path::new("/dev/nvidia0").exists() {
+        return Vec::new();
+    }
+    let mut caps = Vec::new();
+    for codec in [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264] {
+        if unsafe { pl_nvenc_probe_codec(codec_to_id(codec)) != 0 } {
+            let sw_444 = probe_sw_444_available(codec);
+            caps.push(EncoderCapability {
+                codec,
+                max_width: 3840,
+                max_height: 2160,
+                max_fps: 240,
+                supports_yuv444: codec != VideoCodec::Av1,
+                supports_sw_yuv444: sw_444,
+                supports_hdr10: matches!(codec, VideoCodec::Hevc | VideoCodec::Av1),
+                hardware_accelerated: true,
+                backend_label: format!(
+                    "nvenc({})",
+                    match codec {
+                        VideoCodec::Av1 => "av1_nvenc",
+                        VideoCodec::Hevc => "hevc_nvenc",
+                        VideoCodec::H264 => "h264_nvenc",
+                    }
+                ),
+            });
+        }
+    }
+    caps
+}
+
 pub fn probe_sw_capabilities() -> Vec<EncoderCapability> {
     let mut caps = Vec::new();
     // Prefer H.264 (libx264 ultrafast zerolatency) first on software-only VMs for lowest CPU load!
@@ -770,6 +991,7 @@ mod tests {
             data_type: 2,
             _pad: 0,
             cpu_ptr: buf.as_ptr(),
+            cpu_ptrs: [buf.as_ptr(), ptr::null(), ptr::null(), ptr::null()],
         };
         let p1 = enc
             .encode_dmabuf(&desc, 1, 0, true)
@@ -886,6 +1108,14 @@ mod tests {
                 .expect("AV1 IDR frame must emit immediately");
             assert!(pkt.is_idr);
             assert!(!pkt.payload.is_empty());
+        }
+    }
+
+    #[test]
+    fn nvenc_probe_returns_cleanly_without_panic() {
+        let caps = probe_nvenc_capabilities();
+        if !std::path::Path::new("/dev/nvidia0").exists() {
+            assert!(caps.is_empty());
         }
     }
 }

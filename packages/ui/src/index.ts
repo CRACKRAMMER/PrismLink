@@ -14,3 +14,4 @@ export * from "./components/FileTransferPanel";
 export * from "./components/HostOverrideDrawer";
 export * from "./components/ClientSettingsView";
 export * from "./components/HostAdminConsole";
+export * from "./components/UnifiedSettingsCenter";

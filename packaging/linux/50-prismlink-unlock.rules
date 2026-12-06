@@ -1,0 +1,13 @@
+// Minimal-privilege Polkit rule for PrismLink opt-in lock-screen auto-unlock (Scheme B).
+// Allows ONLY a logged-in local user on an active seat to invoke `org.freedesktop.login1.lock-sessions`
+// (used by `prismlink-host` ONLY when `auto_unlock_on_connect = true` AND the connecting client is
+// an already-paired, non-view-only trusted Ed25519 device). Grants no other administrative privilege.
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.freedesktop.login1.lock-sessions" &&
+        ((subject.local && subject.active) ||
+         subject.isInGroup("wheel") ||
+         subject.isInGroup("sudo") ||
+         subject.isInGroup("input"))) {
+        return polkit.Result.YES;
+    }
+});

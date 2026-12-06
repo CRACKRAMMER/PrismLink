@@ -1,8 +1,8 @@
 #![cfg(target_os = "windows")]
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::sync::{Arc, Mutex, Weak};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -10,72 +10,334 @@ use bytes::Bytes;
 use prismlink_host_core::{ClipboardBackend, ClipboardLazyFetcher, HostError};
 use prismlink_media_common::{ClipboardFormatMeta, ClipboardOfferMeta, sha256_bytes};
 use tokio::sync::broadcast;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+    GetClipboardOwner, OpenClipboard, RegisterClipboardFormatW, RemoveClipboardFormatListener,
+    SetClipboardData,
+};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
+    MSG, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, WM_APP,
+    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WNDCLASSW,
+};
+use windows::core::PCWSTR;
 
-/// Windows Win32 delayed-rendering clipboard (`AddClipboardFormatListener` + `SetClipboardData(fmt, NULL)`
-/// + `WM_RENDERFORMAT` / `WM_RENDERALLFORMATS` callback).
-///
-/// Architectural contract: remote MIME payloads are NEVER copied into the Win32 clipboard until a
-/// local Windows application actually pastes (triggering `WM_RENDERFORMAT`), invoking `ClipboardLazyFetcher`.
-pub struct Win32DelayedClipboard {
+const CF_UNICODETEXT_ID: u32 = 13;
+const WM_PRISMLINK_SET_REMOTE_OFFER: u32 = WM_APP + 1;
+
+struct SharedClipboardState {
     local_changes_tx: broadcast::Sender<ClipboardOfferMeta>,
-    local_cache: Arc<Mutex<HashMap<String, Bytes>>>,
-    active_remote: Arc<Mutex<Option<(ClipboardOfferMeta, Arc<dyn ClipboardLazyFetcher>)>>>,
+    local_cache: Mutex<HashMap<String, Bytes>>,
+    active_remote: Mutex<Option<(ClipboardOfferMeta, Arc<dyn ClipboardLazyFetcher>)>>,
+    rt_handle: Option<tokio::runtime::Handle>,
+    cf_png: u32,
+    next_offer_id: std::sync::atomic::AtomicU64,
 }
 
-impl Win32DelayedClipboard {
-    pub fn new() -> Self {
-        let (local_changes_tx, _) = broadcast::channel(32);
-        let local_cache = Arc::new(Mutex::new(HashMap::new()));
-        let active_remote = Arc::new(Mutex::new(None));
+static GLOBAL_CLIP_STATE: Mutex<Option<Weak<SharedClipboardState>>> = Mutex::new(None);
 
-        let tx_bg = local_changes_tx.clone();
-        let cache_bg = local_cache.clone();
-        let _ = thread::Builder::new()
-            .name("prismlink-win32-clip".into())
-            .spawn(move || {
-                info!("Windows Win32 delayed-rendering clipboard listener thread started");
-                let _ = (tx_bg, cache_bg);
-                // Message-only HWND (`HWND_MESSAGE`) pumps `WM_CLIPBOARDUPDATE` (AddClipboardFormatListener),
-                // `WM_RENDERFORMAT` (lazy fetch -> GlobalAlloc(GMEM_MOVEABLE)), and `WM_RENDERALLFORMATS`.
-                loop {
-                    thread::sleep(Duration::from_millis(250));
+unsafe extern "system" fn clip_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CLOSE {
+        unsafe {
+            let _ = RemoveClipboardFormatListener(hwnd);
+            let _ = DestroyWindow(hwnd);
+            PostQuitMessage(0);
+        }
+        return LRESULT(0);
+    }
+    let state_opt = GLOBAL_CLIP_STATE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(Weak::upgrade));
+    if let Some(st) = state_opt {
+        match msg {
+            WM_CLIPBOARDUPDATE => {
+                unsafe { capture_local_win32_clipboard(hwnd, &st) };
+                return LRESULT(0);
+            }
+            WM_PRISMLINK_SET_REMOTE_OFFER => {
+                unsafe { register_delayed_render_formats(hwnd, &st) };
+                return LRESULT(0);
+            }
+            WM_RENDERFORMAT => {
+                let fmt = wparam.0 as u32;
+                unsafe { handle_render_format(&st, fmt) };
+                return LRESULT(0);
+            }
+            WM_RENDERALLFORMATS => {
+                unsafe {
+                    if OpenClipboard(Some(hwnd)).is_ok() {
+                        handle_render_format(&st, CF_UNICODETEXT_ID);
+                        if st.cf_png != 0 {
+                            handle_render_format(&st, st.cf_png);
+                        }
+                        let _ = CloseClipboard();
+                    }
                 }
-            });
-
-        Self {
-            local_changes_tx,
-            local_cache,
-            active_remote,
+                return LRESULT(0);
+            }
+            _ => {}
         }
     }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
 
-    /// Helper invoked by `WM_RENDERFORMAT` to populate delayed-rendered bytes via `ClipboardLazyFetcher`.
-    pub async fn render_delayed_format(&self, mime_type: &str) -> Result<Bytes, HostError> {
-        let entry = self.active_remote.lock().unwrap().clone();
-        let Some((offer, fetcher)) = entry else {
-            return Err(HostError::Clipboard(
-                "no active remote clipboard offer for WM_RENDERFORMAT".into(),
-            ));
+unsafe fn register_delayed_render_formats(hwnd: HWND, st: &SharedClipboardState) {
+    let formats = {
+        let guard = st.active_remote.lock().unwrap();
+        let Some((offer, _)) = guard.as_ref() else {
+            return;
         };
-        fetcher.fetch_mime(offer.offer_id, mime_type).await
+        offer
+            .formats
+            .iter()
+            .map(|f| f.mime_type.clone())
+            .collect::<Vec<_>>()
+    };
+    if unsafe { OpenClipboard(Some(hwnd)) }.is_err() {
+        return;
     }
+    let _ = unsafe { EmptyClipboard() };
+    for mime in &formats {
+        if mime.starts_with("text/plain") {
+            let _ = unsafe { SetClipboardData(CF_UNICODETEXT_ID, None) };
+        } else if mime == "image/png" && st.cf_png != 0 {
+            let _ = unsafe { SetClipboardData(st.cf_png, None) };
+        }
+    }
+    let _ = unsafe { CloseClipboard() };
+    debug!(
+        count = formats.len(),
+        "Registered Win32 delayed-render clipboard formats"
+    );
+}
 
-    pub fn update_local_snapshot(&self, mime_type: String, payload: Bytes) {
+unsafe fn handle_render_format(st: &SharedClipboardState, fmt: u32) {
+    let mime = if fmt == CF_UNICODETEXT_ID {
+        "text/plain;charset=utf-8"
+    } else if st.cf_png != 0 && fmt == st.cf_png {
+        "image/png"
+    } else {
+        return;
+    };
+    let entry = st.active_remote.lock().unwrap().clone();
+    let (Some((offer, fetcher)), Some(rt)) = (entry, st.rt_handle.as_ref()) else {
+        return;
+    };
+    let Ok(Ok(bytes)) = rt.block_on(tokio::time::timeout(
+        Duration::from_secs(5),
+        fetcher.fetch_mime(offer.offer_id, mime),
+    )) else {
+        return;
+    };
+    if fmt == CF_UNICODETEXT_ID {
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return;
+        };
+        let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let byte_len = utf16.len() * 2;
+        if let Ok(hmem) = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) } {
+            let ptr = unsafe { GlobalLock(hmem) };
+            if ptr.is_null() {
+                let _ = unsafe { GlobalFree(Some(hmem)) };
+                return;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(utf16.as_ptr().cast::<u8>(), ptr.cast(), byte_len);
+                let _ = GlobalUnlock(hmem);
+                if SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(hmem.0))).is_err() {
+                    let _ = GlobalFree(Some(hmem));
+                }
+            }
+        }
+    } else if fmt == st.cf_png && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        if let Ok(hmem) = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) } {
+            let ptr = unsafe { GlobalLock(hmem) };
+            if ptr.is_null() {
+                let _ = unsafe { GlobalFree(Some(hmem)) };
+                return;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast(), bytes.len());
+                let _ = GlobalUnlock(hmem);
+                if SetClipboardData(st.cf_png, Some(HANDLE(hmem.0))).is_err() {
+                    let _ = GlobalFree(Some(hmem));
+                }
+            }
+        }
+    }
+}
+
+unsafe fn capture_local_win32_clipboard(hwnd: HWND, st: &SharedClipboardState) {
+    // Do NOT re-enter WM_RENDERFORMAT or echo our own delayed-render clipboard offers (`H7`).
+    if unsafe { GetClipboardOwner() }.is_ok_and(|owner| owner == hwnd) {
+        return;
+    }
+    if unsafe { OpenClipboard(Some(hwnd)) }.is_err() {
+        return;
+    }
+    let mut captured: Option<(String, Bytes)> = None;
+    if st.cf_png != 0
+        && let Ok(h) = unsafe { GetClipboardData(st.cf_png) }
+        && !h.is_invalid()
+    {
+        let hmem = windows::Win32::Foundation::HGLOBAL(h.0);
+        let sz = unsafe { GlobalSize(hmem) };
+        if sz >= 8 && sz <= 32 * 1024 * 1024 {
+            let ptr = unsafe { GlobalLock(hmem) };
+            if !ptr.is_null() {
+                let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), sz) };
+                if slice.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    captured = Some(("image/png".to_owned(), Bytes::copy_from_slice(slice)));
+                }
+                let _ = unsafe { GlobalUnlock(hmem) };
+            }
+        }
+    }
+    if captured.is_none()
+        && let Ok(h) = unsafe { GetClipboardData(CF_UNICODETEXT_ID) }
+        && !h.is_invalid()
+    {
+        let hmem = windows::Win32::Foundation::HGLOBAL(h.0);
+        let sz = unsafe { GlobalSize(hmem) };
+        if sz >= 2 && sz <= 32 * 1024 * 1024 {
+            let ptr = unsafe { GlobalLock(hmem) };
+            if !ptr.is_null() {
+                let units = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), sz / 2) };
+                let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+                if end > 0 {
+                    let text = String::from_utf16_lossy(&units[..end]);
+                    captured = Some((
+                        "text/plain;charset=utf-8".to_owned(),
+                        Bytes::from(text.into_bytes()),
+                    ));
+                }
+                let _ = unsafe { GlobalUnlock(hmem) };
+            }
+        }
+    }
+    let _ = unsafe { CloseClipboard() };
+
+    if let Some((mime_type, payload)) = captured {
         let hash = sha256_bytes(&payload);
         let len = payload.len() as u64;
-        self.local_cache
+        st.local_cache
             .lock()
             .unwrap()
             .insert(mime_type.clone(), payload);
-        let _ = self.local_changes_tx.send(ClipboardOfferMeta {
-            offer_id: 1,
+        let oid = st
+            .next_offer_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = st.local_changes_tx.send(ClipboardOfferMeta {
+            offer_id: oid,
             sha256_hash: hash,
             formats: vec![ClipboardFormatMeta {
                 mime_type,
                 byte_len: len,
             }],
         });
+    }
+}
+
+/// Windows Win32 delayed-rendering clipboard (`HWND_MESSAGE` + `AddClipboardFormatListener` +
+/// `SetClipboardData(fmt, NULL)` + `WM_RENDERFORMAT` lazy fetch for UTF-8 text & PNG images).
+pub struct Win32DelayedClipboard {
+    state: Arc<SharedClipboardState>,
+    hwnd_raw: Arc<std::sync::atomic::AtomicIsize>,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Win32DelayedClipboard {
+    pub fn new() -> Self {
+        let (local_changes_tx, _) = broadcast::channel(32);
+        let png_name: Vec<u16> = "PNG\0".encode_utf16().collect();
+        let cf_png = unsafe { RegisterClipboardFormatW(PCWSTR(png_name.as_ptr())) };
+        let state = Arc::new(SharedClipboardState {
+            local_changes_tx,
+            local_cache: Mutex::new(HashMap::new()),
+            active_remote: Mutex::new(None),
+            rt_handle: tokio::runtime::Handle::try_current().ok(),
+            cf_png,
+            next_offer_id: std::sync::atomic::AtomicU64::new(1),
+        });
+        *GLOBAL_CLIP_STATE.lock().unwrap() = Some(Arc::downgrade(&state));
+        let hwnd_raw = Arc::new(std::sync::atomic::AtomicIsize::new(0));
+        let hwnd_bg = hwnd_raw.clone();
+
+        let join = thread::Builder::new()
+            .name("prismlink-win32-clip".into())
+            .spawn(move || unsafe {
+                let cls_name: Vec<u16> = "PrismLinkClipMsgWnd\0".encode_utf16().collect();
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(clip_wnd_proc),
+                    lpszClassName: PCWSTR(cls_name.as_ptr()),
+                    ..Default::default()
+                };
+                RegisterClassW(&wc);
+                if let Ok(hwnd) = CreateWindowExW(
+                    Default::default(),
+                    PCWSTR(cls_name.as_ptr()),
+                    PCWSTR::null(),
+                    Default::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                ) {
+                    hwnd_bg.store(hwnd.0 as isize, std::sync::atomic::Ordering::Release);
+                    let _ = AddClipboardFormatListener(hwnd);
+                    info!("Windows Win32 HWND_MESSAGE delayed-rendering clipboard active");
+                    let mut msg = MSG::default();
+                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    hwnd_bg.store(0, std::sync::atomic::Ordering::Release);
+                } else {
+                    warn!("CreateWindowExW(HWND_MESSAGE) failed for Win32 clipboard");
+                }
+            })
+            .ok();
+
+        Self {
+            state,
+            hwnd_raw,
+            join: Mutex::new(join),
+        }
+    }
+}
+
+impl Drop for Win32DelayedClipboard {
+    fn drop(&mut self) {
+        let raw = self.hwnd_raw.swap(0, std::sync::atomic::Ordering::AcqRel);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut std::ffi::c_void);
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        if let Ok(mut g) = GLOBAL_CLIP_STATE.lock() {
+            *g = None;
+        }
+        if let Ok(mut j) = self.join.lock()
+            && let Some(handle) = j.take()
+        {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -92,29 +354,38 @@ impl ClipboardBackend for Win32DelayedClipboard {
         offer: ClipboardOfferMeta,
         fetcher: Arc<dyn ClipboardLazyFetcher>,
     ) -> Result<(), HostError> {
-        *self.active_remote.lock().unwrap() = Some((offer.clone(), fetcher));
-        // Registers `SetClipboardData(CF_UNICODETEXT / CF_PNG, NULL)` for zero-byte delayed rendering.
+        *self.state.active_remote.lock().unwrap() = Some((offer.clone(), fetcher));
+        let raw = self.hwnd_raw.load(std::sync::atomic::Ordering::Acquire);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut std::ffi::c_void);
+            unsafe {
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_PRISMLINK_SET_REMOTE_OFFER,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
         info!(
             offer_id = offer.offer_id,
             formats = offer.formats.len(),
-            "Registered Win32 delayed-rendering clipboard offer (SetClipboardData NULL)"
+            "Posted Win32 delayed-rendering clipboard offer"
         );
         Ok(())
     }
 
     async fn read_local_mime(&self, mime_type: &str) -> Result<Bytes, HostError> {
-        self.local_cache
+        self.state
+            .local_cache
             .lock()
             .unwrap()
             .get(mime_type)
             .cloned()
-            .ok_or_else(|| {
-                warn!(%mime_type, "requested MIME missing from Win32 clipboard cache");
-                HostError::Clipboard(format!("MIME '{mime_type}' unavailable"))
-            })
+            .ok_or_else(|| HostError::Clipboard(format!("MIME '{mime_type}' unavailable")))
     }
 
     fn subscribe_local_changes(&self) -> broadcast::Receiver<ClipboardOfferMeta> {
-        self.local_changes_tx.subscribe()
+        self.state.local_changes_tx.subscribe()
     }
 }

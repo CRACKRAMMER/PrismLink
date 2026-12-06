@@ -152,6 +152,8 @@ pub struct VulkanDmaBufImporter {
     enabled: bool,
     latched_probe: Option<(ProbeKey, bool)>,
     active_zero_copy: bool,
+    cached_ext_fd: Option<ash::khr::external_memory_fd::Device>,
+    cached_mem_props: Option<vk::PhysicalDeviceMemoryProperties>,
 }
 
 impl VulkanDmaBufImporter {
@@ -160,7 +162,16 @@ impl VulkanDmaBufImporter {
             enabled: dmabuf_ext_enabled,
             latched_probe: None,
             active_zero_copy: false,
+            cached_ext_fd: None,
+            cached_mem_props: None,
         }
+    }
+
+    pub fn wants_drm_prime(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        !matches!(self.latched_probe, Some((_, false)))
     }
 
     #[cfg(test)]
@@ -176,8 +187,9 @@ impl VulkanDmaBufImporter {
     ///
     /// - Queries `VkDrmFormatModifierPropertiesListEXT` ONCE per `(width, height, layout, fourcc, modifier)`
     ///   and latches the result so incompatible tiled/compressed modifiers NEVER cause per-frame retries or log spam.
+    /// - Caches `VK_KHR_external_memory_fd` device dispatch table and `VkPhysicalDeviceMemoryProperties`.
     /// - Strictly `dup()`s each DMA-BUF `fd` before handing ownership to `VkImportMemoryFdInfoKHR`.
-    /// - Returns `Ok(Some(ImportedZeroCopyPlanes))` on zero-copy hit, or `Ok(None)` when the caller
+    /// - Returns `Some(ImportedZeroCopyPlanes)` on zero-copy hit, or `None` when the caller
     ///   should use the latched Multi-Plane Upload fallback.
     pub fn try_import(
         &mut self,
@@ -191,8 +203,8 @@ impl VulkanDmaBufImporter {
         }
 
         let layout = frame.pixel_layout();
-        if layout == PixelLayout::Yuv444p {
-            // 4:4:4 frames come from SW decode without VA-API DRM_PRIME surfaces.
+        if matches!(layout, PixelLayout::Yuv444p | PixelLayout::Yuv420p) {
+            // 3-plane frames come from SW decode without VA-API DRM_PRIME surfaces.
             self.active_zero_copy = false;
             return None;
         }
@@ -226,7 +238,7 @@ impl VulkanDmaBufImporter {
                 vk::Format::R16G16_UNORM,
                 wgpu::TextureFormat::Rg16Unorm,
             ),
-            PixelLayout::Yuv444p => return None,
+            PixelLayout::Yuv444p | PixelLayout::Yuv420p => return None,
         };
 
         // Single-probe + latch: if we already probed this exact descriptor shape, honor the latch!
@@ -272,9 +284,34 @@ impl VulkanDmaBufImporter {
             );
         }
 
+        // Populate per-device cached Vulkan dispatch table & memory properties once
+        if self.cached_ext_fd.is_none() || self.cached_mem_props.is_none() {
+            unsafe {
+                if let Some(hal_dev) = device.as_hal::<wgpu_hal::api::Vulkan>() {
+                    let raw_instance = hal_dev.shared_instance().raw_instance();
+                    let phys_dev = hal_dev.raw_physical_device();
+                    let raw_device = hal_dev.raw_device();
+                    self.cached_ext_fd = Some(ash::khr::external_memory_fd::Device::new(
+                        raw_instance,
+                        raw_device,
+                    ));
+                    self.cached_mem_props =
+                        Some(raw_instance.get_physical_device_memory_properties(phys_dev));
+                }
+            }
+        }
+        let (Some(ext_fd_loader), Some(mem_props)) =
+            (self.cached_ext_fd.as_ref(), self.cached_mem_props.as_ref())
+        else {
+            self.active_zero_copy = false;
+            return None;
+        };
+
         let imported = match (
             import_plane_texture(
                 device,
+                ext_fd_loader,
+                mem_props,
                 plane_y,
                 drm.width,
                 drm.height,
@@ -284,6 +321,8 @@ impl VulkanDmaBufImporter {
             ),
             import_plane_texture(
                 device,
+                ext_fd_loader,
+                mem_props,
                 plane_uv,
                 drm.width / 2,
                 drm.height / 2,
@@ -472,8 +511,11 @@ unsafe fn check_single_format_modifier(
         .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn import_plane_texture(
     device: &wgpu::Device,
+    ext_fd_loader: &ash::khr::external_memory_fd::Device,
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
     plane: ExtractedPlane,
     width: u32,
     height: u32,
@@ -496,6 +538,8 @@ fn import_plane_texture(
     let res = unsafe {
         import_plane_texture_with_owned_fd(
             device,
+            ext_fd_loader,
+            mem_props,
             dup_fd,
             plane,
             width,
@@ -519,6 +563,8 @@ fn import_plane_texture(
 #[allow(clippy::too_many_arguments)]
 unsafe fn import_plane_texture_with_owned_fd(
     device: &wgpu::Device,
+    ext_fd_loader: &ash::khr::external_memory_fd::Device,
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
     dup_fd: i32,
     plane: ExtractedPlane,
     width: u32,
@@ -530,8 +576,6 @@ unsafe fn import_plane_texture_with_owned_fd(
     let Some(hal_dev) = (unsafe { device.as_hal::<wgpu_hal::api::Vulkan>() }) else {
         return Err(("wgpu device is not Vulkan".into(), true));
     };
-    let raw_instance = hal_dev.shared_instance().raw_instance();
-    let phys_dev = hal_dev.raw_physical_device();
     let raw_device = hal_dev.raw_device();
 
     // 1. Create external VkImage with explicit DRM format modifier & plane layout
@@ -578,7 +622,6 @@ unsafe fn import_plane_texture_with_owned_fd(
         raw_device.get_image_memory_requirements2(&req_info, &mut mem_req2);
     }
 
-    let ext_fd_loader = ash::khr::external_memory_fd::Device::new(raw_instance, raw_device);
     let mut fd_props = vk::MemoryFdPropertiesKHR::default();
     if let Err(e) = unsafe {
         ext_fd_loader.get_memory_fd_properties(
@@ -592,7 +635,7 @@ unsafe fn import_plane_texture_with_owned_fd(
     }
 
     let type_bits = mem_req2.memory_requirements.memory_type_bits & fd_props.memory_type_bits;
-    let mem_type_idx = find_memory_type_index(raw_instance, phys_dev, type_bits);
+    let mem_type_idx = find_memory_type_index(mem_props, type_bits);
     let Some(mem_type_idx) = mem_type_idx else {
         unsafe { raw_device.destroy_image(vk_image, None) };
         return Err((
@@ -691,11 +734,9 @@ unsafe fn import_plane_texture_with_owned_fd(
 }
 
 fn find_memory_type_index(
-    raw_instance: &ash::Instance,
-    phys_dev: vk::PhysicalDevice,
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
     type_bits: u32,
 ) -> Option<u32> {
-    let mem_props = unsafe { raw_instance.get_physical_device_memory_properties(phys_dev) };
     // Prefer DEVICE_LOCAL first for zero-copy VRAM sampling; fall back to any compatible bit.
     for pass in 0..2 {
         for (i, mem_ty) in mem_props.memory_types_as_slice().iter().enumerate() {

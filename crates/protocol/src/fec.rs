@@ -47,6 +47,26 @@ impl VideoFecShard {
         }
         Ok(Self { header, payload })
     }
+
+    /// Zero-copy header + payload slice parse *after* AES-128-GCM verification.
+    pub fn decode_inner_parts(bytes: &[u8]) -> Result<(VideoInnerHeader, &[u8]), ProtocolError> {
+        let header = VideoInnerHeader::decode(bytes)?;
+        if header.channel_id != ChannelId::VideoDown {
+            return Err(ProtocolError::InvalidPayload(format!(
+                "expected VideoDown channel, got {:?}",
+                header.channel_id
+            )));
+        }
+        let payload = &bytes[VIDEO_INNER_HEADER_LEN..];
+        if payload.len() != usize::from(header.payload_len) {
+            return Err(ProtocolError::InvalidPayload(format!(
+                "video shard payload_len mismatch: header={}, actual={}",
+                header.payload_len,
+                payload.len()
+            )));
+        }
+        Ok((header, payload))
+    }
 }
 
 /// Compute parity shard count `M` from `K` data shards and `fec_ratio_permille` (e.g., 100 = 10%).
@@ -58,12 +78,24 @@ pub fn compute_parity_shards(data_shards: usize, fec_ratio_permille: u16) -> usi
     raw.clamp(1, 255usize.saturating_sub(data_shards))
 }
 
-/// Chunked GF(2^8) RS-FEC encoder for video frames (strictly runs on plaintext *before* AEAD).
-pub struct VideoFrameFecEncoder;
+/// Reusable stateful RS-FEC encoder that persists its `ReedSolomonEncoder` SIMD workspace and
+/// padded block slab across frames, eliminating per-frame / per-shard heap churn on the TX hot path.
+#[derive(Default)]
+pub struct StatefulFecEncoder {
+    rs: Option<ReedSolomonEncoder>,
+    block_buf: Vec<u8>,
+}
 
-impl VideoFrameFecEncoder {
+impl StatefulFecEncoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Encode a compressed frame into balanced RS-FEC sub-blocks and emit each `(VideoInnerHeader, &[u8])`
+    /// shard directly into `emit` without per-shard `Vec<u8>` allocations.
     #[allow(clippy::too_many_arguments)]
-    pub fn encode_frame(
+    pub fn encode_frame_with_sink<F>(
+        &mut self,
         frame_id: u32,
         timestamp_us: u64,
         stream_id: u8,
@@ -72,7 +104,11 @@ impl VideoFrameFecEncoder {
         frame_payload: &[u8],
         profile: &LinkProfile,
         fec_ratio_permille: u16,
-    ) -> Result<Vec<VideoFecShard>, ProtocolError> {
+        mut emit: F,
+    ) -> Result<usize, ProtocolError>
+    where
+        F: FnMut(VideoInnerHeader, &[u8]) -> Result<(), ProtocolError>,
+    {
         if frame_payload.is_empty() {
             return Err(ProtocolError::InvalidPayload(
                 "cannot encode empty video frame".into(),
@@ -92,22 +128,27 @@ impl VideoFrameFecEncoder {
                 "video frame requires {num_blocks} FEC sub-blocks, exceeding u8::MAX"
             )));
         }
-        // Balance payload evenly across sub-blocks so large 4K IDR frames never end with a
-        // tiny fragile tail block having too few parity shards.
-        let balanced_chunk_len = frame_payload.len().div_ceil(num_blocks);
-        let chunks: Vec<&[u8]> = frame_payload.chunks(balanced_chunk_len).collect();
-        let block_count = chunks.len() as u8;
-        let mut out_shards = Vec::new();
 
-        for (block_idx, chunk) in chunks.iter().enumerate() {
+        let balanced_chunk_len = frame_payload.len().div_ceil(num_blocks);
+        let block_count = frame_payload.chunks(balanced_chunk_len).len() as u8;
+        let mut emitted = 0usize;
+
+        for (block_idx, chunk) in frame_payload.chunks(balanced_chunk_len).enumerate() {
             let total_with_prefix = BLOCK_LEN_PREFIX_BYTES + chunk.len();
             let k = total_with_prefix.div_ceil(shard_size);
             let m = compute_parity_shards(k, fec_ratio_permille);
+            let block_bytes = k * shard_size;
 
-            // Build K equal-sized padded data shards with 4B length prefix in shard 0.
-            let mut block_buf = vec![0u8; k * shard_size];
-            block_buf[0..4].copy_from_slice(&(chunk.len() as u32).to_be_bytes());
-            block_buf[4..4 + chunk.len()].copy_from_slice(chunk);
+            // Reuse flat block slab across frames; zero only the trailing padding tail.
+            if self.block_buf.len() < block_bytes {
+                self.block_buf.resize(block_bytes, 0);
+            }
+            let slab = &mut self.block_buf[..block_bytes];
+            slab[0..4].copy_from_slice(&(chunk.len() as u32).to_be_bytes());
+            slab[4..4 + chunk.len()].copy_from_slice(chunk);
+            if total_with_prefix < block_bytes {
+                slab[total_with_prefix..block_bytes].fill(0);
+            }
 
             let mut base_flags = 0u8;
             if is_idr {
@@ -116,20 +157,15 @@ impl VideoFrameFecEncoder {
             if has_codec_config && block_idx == 0 {
                 base_flags |= video_flags::HAS_CODEC_CONFIG;
             }
+            let is_last_block = block_idx + 1 == usize::from(block_count);
 
-            let data_shards: Vec<Vec<u8>> = block_buf
-                .chunks_exact(shard_size)
-                .map(|s| s.to_vec())
-                .collect();
-
-            for (idx, shard) in data_shards.iter().enumerate() {
+            for (idx, shard_slice) in slab.chunks_exact(shard_size).enumerate() {
                 let mut flags = base_flags;
-                let is_last_block = block_idx + 1 == chunks.len();
                 if is_last_block && m == 0 && idx + 1 == k {
                     flags |= video_flags::FRAME_END;
                 }
-                out_shards.push(VideoFecShard {
-                    header: VideoInnerHeader {
+                emit(
+                    VideoInnerHeader {
                         channel_id: ChannelId::VideoDown,
                         media_flags: flags,
                         stream_id,
@@ -143,16 +179,27 @@ impl VideoFrameFecEncoder {
                         payload_len: shard_size as u16,
                         reserved: 0,
                     },
-                    payload: shard.clone(),
-                });
+                    shard_slice,
+                )?;
+                emitted += 1;
             }
 
             if m > 0 {
-                let mut encoder = ReedSolomonEncoder::new(k, m, shard_size)
-                    .map_err(|e| ProtocolError::FecError(e.to_string()))?;
-                for shard in &data_shards {
+                let encoder = match &mut self.rs {
+                    Some(existing) => {
+                        existing
+                            .reset(k, m, shard_size)
+                            .map_err(|e| ProtocolError::FecError(e.to_string()))?;
+                        existing
+                    }
+                    None => self.rs.insert(
+                        ReedSolomonEncoder::new(k, m, shard_size)
+                            .map_err(|e| ProtocolError::FecError(e.to_string()))?,
+                    ),
+                };
+                for shard_slice in slab.chunks_exact(shard_size) {
                     encoder
-                        .add_original_shard(shard)
+                        .add_original_shard(shard_slice)
                         .map_err(|e| ProtocolError::FecError(e.to_string()))?;
                 }
                 let encoded = encoder
@@ -160,12 +207,11 @@ impl VideoFrameFecEncoder {
                     .map_err(|e| ProtocolError::FecError(e.to_string()))?;
                 for (p_idx, parity) in encoded.recovery_iter().enumerate() {
                     let mut flags = base_flags | video_flags::IS_PARITY;
-                    let is_last_block = block_idx + 1 == chunks.len();
                     if is_last_block && p_idx + 1 == m {
                         flags |= video_flags::FRAME_END;
                     }
-                    out_shards.push(VideoFecShard {
-                        header: VideoInnerHeader {
+                    emit(
+                        VideoInnerHeader {
                             channel_id: ChannelId::VideoDown,
                             media_flags: flags,
                             stream_id,
@@ -179,13 +225,78 @@ impl VideoFrameFecEncoder {
                             payload_len: shard_size as u16,
                             reserved: 0,
                         },
-                        payload: parity.to_vec(),
-                    });
+                        parity,
+                    )?;
+                    emitted += 1;
                 }
             }
         }
 
-        Ok(out_shards)
+        Ok(emitted)
+    }
+
+    /// Convenience helper collecting shards into a `Vec<VideoFecShard>` while still reusing SIMD workspaces.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_frame_vec(
+        &mut self,
+        frame_id: u32,
+        timestamp_us: u64,
+        stream_id: u8,
+        is_idr: bool,
+        has_codec_config: bool,
+        frame_payload: &[u8],
+        profile: &LinkProfile,
+        fec_ratio_permille: u16,
+    ) -> Result<Vec<VideoFecShard>, ProtocolError> {
+        let est = (frame_payload.len() / profile.video_shard_bytes.max(1)) + 8;
+        let mut out = Vec::with_capacity(est);
+        self.encode_frame_with_sink(
+            frame_id,
+            timestamp_us,
+            stream_id,
+            is_idr,
+            has_codec_config,
+            frame_payload,
+            profile,
+            fec_ratio_permille,
+            |header, payload| {
+                out.push(VideoFecShard {
+                    header,
+                    payload: payload.to_vec(),
+                });
+                Ok(())
+            },
+        )?;
+        Ok(out)
+    }
+}
+
+/// Stateless convenience wrapper for chunked GF(2^8) RS-FEC video encoding.
+pub struct VideoFrameFecEncoder;
+
+impl VideoFrameFecEncoder {
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_frame(
+        frame_id: u32,
+        timestamp_us: u64,
+        stream_id: u8,
+        is_idr: bool,
+        has_codec_config: bool,
+        frame_payload: &[u8],
+        profile: &LinkProfile,
+        fec_ratio_permille: u16,
+    ) -> Result<Vec<VideoFecShard>, ProtocolError> {
+        let mut enc = StatefulFecEncoder::new();
+        enc.encode_frame_vec(
+            frame_id,
+            timestamp_us,
+            stream_id,
+            is_idr,
+            has_codec_config,
+            frame_payload,
+            profile,
+            fec_ratio_permille,
+        )
     }
 }
 
@@ -226,7 +337,12 @@ impl SubBlockState {
         }
     }
 
-    fn insert(&mut self, shard_idx: usize, data: Vec<u8>) -> Result<bool, ProtocolError> {
+    fn insert(
+        &mut self,
+        shard_idx: usize,
+        data: &[u8],
+        rs_decoder_slot: &mut Option<ReedSolomonDecoder>,
+    ) -> Result<bool, ProtocolError> {
         if self.completed.is_some() {
             return Ok(true);
         }
@@ -240,7 +356,7 @@ impl SubBlockState {
 
         if shard_idx < self.k {
             if self.original[shard_idx].is_none() {
-                self.original[shard_idx] = Some(data);
+                self.original[shard_idx] = Some(data.to_vec());
                 self.received_original += 1;
             }
         } else {
@@ -252,7 +368,7 @@ impl SubBlockState {
                 )));
             }
             if self.recovery[p_idx].is_none() {
-                self.recovery[p_idx] = Some(data);
+                self.recovery[p_idx] = Some(data.to_vec());
                 self.received_recovery += 1;
             }
         }
@@ -264,8 +380,18 @@ impl SubBlockState {
         }
 
         if self.received_original + self.received_recovery >= self.k && self.m > 0 {
-            let mut decoder = ReedSolomonDecoder::new(self.k, self.m, self.shard_size)
-                .map_err(|e| ProtocolError::FecError(e.to_string()))?;
+            let decoder = match rs_decoder_slot {
+                Some(existing) => {
+                    existing
+                        .reset(self.k, self.m, self.shard_size)
+                        .map_err(|e| ProtocolError::FecError(e.to_string()))?;
+                    existing
+                }
+                None => rs_decoder_slot.insert(
+                    ReedSolomonDecoder::new(self.k, self.m, self.shard_size)
+                        .map_err(|e| ProtocolError::FecError(e.to_string()))?,
+                ),
+            };
             for (idx, shard) in self.original.iter().enumerate() {
                 if let Some(bytes) = shard {
                     decoder
@@ -300,26 +426,57 @@ impl SubBlockState {
     }
 
     fn extract_unpadded(&self, shards: &[Option<Vec<u8>>]) -> Result<Vec<u8>, ProtocolError> {
-        let mut concat = Vec::with_capacity(self.k * self.shard_size);
-        for shard in shards {
-            let bytes = shard
-                .as_ref()
-                .ok_or_else(|| ProtocolError::FecError("missing shard after recovery".into()))?;
-            concat.extend_from_slice(bytes);
-        }
-        if concat.len() < BLOCK_LEN_PREFIX_BYTES {
+        let total_cap = self
+            .k
+            .checked_mul(self.shard_size)
+            .ok_or_else(|| ProtocolError::FecError("sub-block size overflow".into()))?;
+        if total_cap < BLOCK_LEN_PREFIX_BYTES {
             return Err(ProtocolError::FecError(
                 "sub-block shorter than 4B length prefix".into(),
             ));
         }
-        let unpadded_len = u32::from_be_bytes(concat[0..4].try_into().unwrap()) as usize;
-        if BLOCK_LEN_PREFIX_BYTES + unpadded_len > concat.len() {
+
+        let first = shards[0]
+            .as_ref()
+            .ok_or_else(|| ProtocolError::FecError("missing shard 0 after recovery".into()))?;
+        if first.len() < BLOCK_LEN_PREFIX_BYTES {
+            return Err(ProtocolError::FecError(
+                "shard 0 shorter than 4B length prefix".into(),
+            ));
+        }
+        let unpadded_len = u32::from_be_bytes(first[0..4].try_into().unwrap()) as usize;
+        let max_avail = total_cap - BLOCK_LEN_PREFIX_BYTES;
+        // Overflow-safe check on both 32-bit and 64-bit targets (fixes M-5).
+        if unpadded_len > max_avail {
             return Err(ProtocolError::FecError(format!(
-                "corrupted sub-block length prefix {unpadded_len} > available {}",
-                concat.len() - BLOCK_LEN_PREFIX_BYTES
+                "corrupted sub-block length prefix {unpadded_len} > available {max_avail}"
             )));
         }
-        Ok(concat[BLOCK_LEN_PREFIX_BYTES..BLOCK_LEN_PREFIX_BYTES + unpadded_len].to_vec())
+
+        let mut out = Vec::with_capacity(unpadded_len);
+        let mut remaining = unpadded_len;
+        for (idx, shard) in shards.iter().enumerate() {
+            if remaining == 0 {
+                break;
+            }
+            let bytes = shard
+                .as_ref()
+                .ok_or_else(|| ProtocolError::FecError("missing shard after recovery".into()))?;
+            let slice = if idx == 0 {
+                &bytes[BLOCK_LEN_PREFIX_BYTES..]
+            } else {
+                &bytes[..]
+            };
+            let take = remaining.min(slice.len());
+            out.extend_from_slice(&slice[..take]);
+            remaining -= take;
+        }
+        if remaining != 0 {
+            return Err(ProtocolError::FecError(
+                "truncated sub-block shard data".into(),
+            ));
+        }
+        Ok(out)
     }
 }
 
@@ -333,13 +490,15 @@ struct FrameAssemblyState {
     completed_blocks: usize,
 }
 
-/// Stateful per-stream video RS-FEC reassembler.
+/// Stateful per-stream video RS-FEC reassembler with reusable SIMD `ReedSolomonDecoder`.
 ///
 /// Caller MUST only feed shards that have already passed anti-replay + AES-128-GCM verification.
 pub struct VideoFrameFecDecoder {
     max_active_frames: usize,
     last_completed_frame_id: Option<u32>,
     active_frames: BTreeMap<u32, FrameAssemblyState>,
+    rs_decoder: Option<ReedSolomonDecoder>,
+    dropped_incomplete_frames: u64,
 }
 
 impl VideoFrameFecDecoder {
@@ -348,7 +507,14 @@ impl VideoFrameFecDecoder {
             max_active_frames: max_active_frames.max(2),
             last_completed_frame_id: None,
             active_frames: BTreeMap::new(),
+            rs_decoder: None,
+            dropped_incomplete_frames: 0,
         }
+    }
+
+    /// Take and reset count of incomplete frames evicted/dropped since last check (for ABR telemetry).
+    pub fn take_dropped_incomplete_frames(&mut self) -> u64 {
+        std::mem::take(&mut self.dropped_incomplete_frames)
     }
 
     /// Ingest an authenticated `VideoFecShard`. Returns `Ok(Some(frame))` once all FEC sub-blocks complete.
@@ -356,7 +522,15 @@ impl VideoFrameFecDecoder {
         &mut self,
         shard: VideoFecShard,
     ) -> Result<Option<ReassembledVideoFrame>, ProtocolError> {
-        let h = shard.header;
+        self.ingest_verified_parts(shard.header, &shard.payload)
+    }
+
+    /// Zero-copy shard ingestion from a decoded `(VideoInnerHeader, &[u8])` slice.
+    pub fn ingest_verified_parts(
+        &mut self,
+        h: VideoInnerHeader,
+        payload: &[u8],
+    ) -> Result<Option<ReassembledVideoFrame>, ProtocolError> {
         if h.fec_block_count == 0 || h.data_shards == 0 || h.fec_block_idx >= h.fec_block_count {
             return Err(ProtocolError::FecError(
                 "invalid FEC header metadata".into(),
@@ -374,7 +548,7 @@ impl VideoFrameFecDecoder {
         let block_idx = usize::from(h.fec_block_idx);
         let k = usize::from(h.data_shards);
         let m = usize::from(h.parity_shards);
-        let shard_size = shard.payload.len();
+        let shard_size = payload.len();
 
         let entry = self
             .active_frames
@@ -407,14 +581,19 @@ impl VideoFrameFecDecoder {
             ));
         }
 
-        let now_done = block.insert(usize::from(h.shard_idx), shard.payload)?;
+        let now_done = block.insert(usize::from(h.shard_idx), payload, &mut self.rs_decoder)?;
         if !was_done && now_done {
             entry.completed_blocks += 1;
         }
 
         if entry.completed_blocks == entry.block_count {
             let state = self.active_frames.remove(&h.frame_id).unwrap();
-            let mut full_payload = Vec::new();
+            let total_bytes: usize = state
+                .blocks
+                .iter()
+                .filter_map(|b| b.as_ref()?.completed.as_ref().map(|(bytes, _)| bytes.len()))
+                .sum();
+            let mut full_payload = Vec::with_capacity(total_bytes);
             let mut recovered_total = 0usize;
             for b in state.blocks {
                 let (bytes, rec) = b.and_then(|sb| sb.completed).ok_or_else(|| {
@@ -425,7 +604,9 @@ impl VideoFrameFecDecoder {
             }
             self.last_completed_frame_id = Some(h.frame_id);
             // Evict any older incomplete frames — never stall on expired video frames!
+            let before = self.active_frames.len();
             self.active_frames.retain(|&id, _| id > h.frame_id);
+            self.dropped_incomplete_frames += (before - self.active_frames.len()) as u64;
 
             return Ok(Some(ReassembledVideoFrame {
                 frame_id: h.frame_id,
@@ -442,6 +623,7 @@ impl VideoFrameFecDecoder {
         while self.active_frames.len() > self.max_active_frames {
             if let Some(&oldest_id) = self.active_frames.keys().next() {
                 self.active_frames.remove(&oldest_id);
+                self.dropped_incomplete_frames += 1;
             }
         }
 

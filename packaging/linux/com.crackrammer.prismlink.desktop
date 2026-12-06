@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=PrismLink
+Comment=Unified ultra-low-latency remote desktop and game streaming
+Exec=/usr/bin/prismlink
+Icon=com.crackrammer.prismlink
+Categories=Network;RemoteAccess;
+StartupWMClass=com.crackrammer.prismlink
+X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1,org_kde_kwin_fake_input
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.EIS.RemoteDesktop

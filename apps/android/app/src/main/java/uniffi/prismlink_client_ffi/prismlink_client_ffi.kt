@@ -675,23 +675,83 @@ internal object IntegrityCheckingUniffiLib {
     }
 
     internal fun ensureInitialized() = Unit
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_active_virtual_display_id(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_apps(
+    ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_attach_gamepad(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_cancel_connect(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_cancel_file_transfer(
     ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_client_fingerprint(
     ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_connect_candidates(
+    ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_connect_lan(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_connect_with_config(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_connected_host_id(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_connected_host_name(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_create_virtual_display(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_destroy_virtual_display(
     ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_disconnect(
     ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_discover_lan_hosts(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_displays(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_file_browser_delete(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_file_browser_download(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_file_browser_list(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_file_browser_mkdir(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_is_disconnected(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_pending_approval(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_poll_annotation(
+    ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_poll_audio_pcm(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_poll_chat(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_poll_file_browser_response(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_poll_file_transfer_event(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_poll_haptics(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_poll_remote_clipboard_text(
     ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_poll_video_frame(
     ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_privacy_status(
+    ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_push_mic_pcm(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_reconfigure_stream(
     ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_request_idr(
     ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_respond_incoming_file_offer(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_send_absolute_mouse(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_send_annotation(
+    ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_send_asr_text(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_send_chat(
     ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_send_clipboard_text(
     ): Int
@@ -703,15 +763,35 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_send_relative_mouse(
     ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_send_remote_power(
+    ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_send_scroll(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_send_special_key(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_session_permissions(
     ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_set_aec_delay_ms(
     ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_set_aec_enabled(
     ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_set_file_save_dir(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_set_host_audio_mute(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_set_privacy_mode(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_switch_display(
+    ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_telemetry_snapshot(
     ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_upload_file(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_wake_host_wol(
+    ): Int
     external fun uniffi_prismlink_client_ffi_checksum_constructor_prismlinkandroidclient_new(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_constructor_prismlinkandroidclient_new_with_storage_dir(
     ): Int
     external fun ffi_prismlink_client_ffi_uniffi_contract_version(
     ): Int
@@ -739,24 +819,86 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_prismlink_client_ffi_fn_constructor_prismlinkandroidclient_new(uniffi_out_err: UniffiRustCallStatus, 
     ): Long
+    external fun uniffi_prismlink_client_ffi_fn_constructor_prismlinkandroidclient_new_with_storage_dir(`storageDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Long
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_active_virtual_display_id(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_apps(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_attach_gamepad(`ptr`: Long,`slot`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_cancel_connect(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_cancel_file_transfer(`ptr`: Long,`transferId`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_client_fingerprint(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_connect_lan(`ptr`: Long,`hostTcpAddr`: RustBuffer.ByValue,`udpPort`: Short,`pin`: RustBuffer.ByValue,`codec`: RustBuffer.ByValue,`width`: Int,`height`: Int,`fps`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_connect_candidates(`ptr`: Long,`candidateTcpAddrs`: RustBuffer.ByValue,`udpPort`: Short,`pin`: RustBuffer.ByValue,`expectedHostId`: RustBuffer.ByValue,`unattendedPassword`: RustBuffer.ByValue,`relayServer`: RustBuffer.ByValue,`relayKey`: RustBuffer.ByValue,`codec`: RustBuffer.ByValue,`width`: Int,`height`: Int,`fps`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_connect_lan(`ptr`: Long,`hostTcpAddr`: RustBuffer.ByValue,`udpPort`: Short,`pin`: RustBuffer.ByValue,`expectedHostId`: RustBuffer.ByValue,`unattendedPassword`: RustBuffer.ByValue,`codec`: RustBuffer.ByValue,`width`: Int,`height`: Int,`fps`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_connect_with_config(`ptr`: Long,`config`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_connected_host_id(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_connected_host_name(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_create_virtual_display(`ptr`: Long,`width`: Int,`height`: Int,`fps`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_destroy_virtual_display(`ptr`: Long,`displayId`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_disconnect(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_discover_lan_hosts(`ptr`: Long,`timeoutMs`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_displays(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_file_browser_delete(`ptr`: Long,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Long
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_file_browser_download(`ptr`: Long,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Long
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_file_browser_list(`ptr`: Long,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Long
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_file_browser_mkdir(`ptr`: Long,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Long
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_is_disconnected(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_pending_approval(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_poll_annotation(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_poll_audio_pcm(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_poll_chat(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_poll_file_browser_response(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_poll_file_transfer_event(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_poll_haptics(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_poll_remote_clipboard_text(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_poll_video_frame(`ptr`: Long,`timeoutMs`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_push_mic_pcm(`ptr`: Long,`mono48k`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_privacy_status(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_push_mic_pcm(`ptr`: Long,`mono48kF32Le`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_reconfigure_stream(`ptr`: Long,`width`: Int,`height`: Int,`fps`: Int,`bitrateKbps`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_request_idr(`ptr`: Long,`reason`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_respond_incoming_file_offer(`ptr`: Long,`transferId`: Long,`accept`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_send_absolute_mouse(`ptr`: Long,`normX`: Float,`normY`: Float,`displayId`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_send_annotation(`ptr`: Long,`ev`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_send_asr_text(`ptr`: Long,`text`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_send_chat(`ptr`: Long,`text`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_send_clipboard_text(`ptr`: Long,`text`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_send_gamepad_state(`ptr`: Long,`slot`: Byte,`buttons`: Int,`lx`: Short,`ly`: Short,`rx`: Short,`ry`: Short,`lt`: Short,`rt`: Short,uniffi_out_err: UniffiRustCallStatus, 
@@ -767,14 +909,32 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_send_relative_mouse(`ptr`: Long,`dx`: Short,`dy`: Short,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_send_remote_power(`ptr`: Long,`action`: RustBuffer.ByValue,`dryRun`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_send_scroll(`ptr`: Long,`dx`: Short,`dy`: Short,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_send_special_key(`ptr`: Long,`action`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_session_permissions(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_set_aec_delay_ms(`ptr`: Long,`delayMs`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_set_aec_enabled(`ptr`: Long,`enabled`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_set_file_save_dir(`ptr`: Long,`dir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_set_host_audio_mute(`ptr`: Long,`muted`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_set_privacy_mode(`ptr`: Long,`blackScreen`: Byte,`lockPhysicalInput`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_switch_display(`ptr`: Long,`displayId`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_telemetry_snapshot(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_upload_file(`ptr`: Long,`localPath`: RustBuffer.ByValue,`remoteDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Long
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_wake_host_wol(`ptr`: Long,`macColonHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     external fun ffi_prismlink_client_ffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun ffi_prismlink_client_ffi_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -894,31 +1054,121 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 }
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_active_virtual_display_id() and 0xFFFF) != 62202) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_apps() and 0xFFFF) != 6109) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_attach_gamepad() and 0xFFFF) != 60653) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_cancel_connect() and 0xFFFF) != 59813) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_cancel_file_transfer() and 0xFFFF) != 3481) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_client_fingerprint() and 0xFFFF) != 53410) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_connect_lan() and 0xFFFF) != 5614) {
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_connect_candidates() and 0xFFFF) != 29874) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_connect_lan() and 0xFFFF) != 65240) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_connect_with_config() and 0xFFFF) != 57310) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_connected_host_id() and 0xFFFF) != 51365) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_connected_host_name() and 0xFFFF) != 27550) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_create_virtual_display() and 0xFFFF) != 25373) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_destroy_virtual_display() and 0xFFFF) != 56377) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_disconnect() and 0xFFFF) != 64908) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_discover_lan_hosts() and 0xFFFF) != 21039) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_displays() and 0xFFFF) != 24852) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_file_browser_delete() and 0xFFFF) != 27598) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_file_browser_download() and 0xFFFF) != 54731) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_file_browser_list() and 0xFFFF) != 53301) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_file_browser_mkdir() and 0xFFFF) != 58804) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_is_disconnected() and 0xFFFF) != 40762) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_pending_approval() and 0xFFFF) != 57870) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_poll_annotation() and 0xFFFF) != 54750) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_poll_audio_pcm() and 0xFFFF) != 23395) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_poll_chat() and 0xFFFF) != 54277) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_poll_file_browser_response() and 0xFFFF) != 44971) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_poll_file_transfer_event() and 0xFFFF) != 56734) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_poll_haptics() and 0xFFFF) != 2041) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_poll_remote_clipboard_text() and 0xFFFF) != 37223) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_poll_video_frame() and 0xFFFF) != 27438) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_push_mic_pcm() and 0xFFFF) != 13400) {
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_privacy_status() and 0xFFFF) != 40826) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_push_mic_pcm() and 0xFFFF) != 39556) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_reconfigure_stream() and 0xFFFF) != 20907) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_request_idr() and 0xFFFF) != 40563) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_respond_incoming_file_offer() and 0xFFFF) != 6840) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_send_absolute_mouse() and 0xFFFF) != 10595) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_send_annotation() and 0xFFFF) != 7532) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_send_asr_text() and 0xFFFF) != 54344) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_send_chat() and 0xFFFF) != 25437) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_send_clipboard_text() and 0xFFFF) != 1741) {
@@ -936,7 +1186,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_send_relative_mouse() and 0xFFFF) != 28560) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_send_remote_power() and 0xFFFF) != 1044) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_send_scroll() and 0xFFFF) != 18277) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_send_special_key() and 0xFFFF) != 28786) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_session_permissions() and 0xFFFF) != 60254) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_set_aec_delay_ms() and 0xFFFF) != 19663) {
@@ -945,10 +1204,31 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_set_aec_enabled() and 0xFFFF) != 53605) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_set_file_save_dir() and 0xFFFF) != 54757) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_set_host_audio_mute() and 0xFFFF) != 9305) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_set_privacy_mode() and 0xFFFF) != 55592) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_switch_display() and 0xFFFF) != 44727) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_telemetry_snapshot() and 0xFFFF) != 1852) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_upload_file() and 0xFFFF) != 54411) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_wake_host_wol() and 0xFFFF) != 15663) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_prismlink_client_ffi_checksum_constructor_prismlinkandroidclient_new() and 0xFFFF) != 53590) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_constructor_prismlinkandroidclient_new_with_storage_dir() and 0xFFFF) != 49281) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -1474,23 +1754,103 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
 
 public interface PrismLinkAndroidClientInterface {
     
+    fun `activeVirtualDisplayId`(): kotlin.UInt?
+    
+    fun `apps`(): List<AndroidHostApp>
+    
     fun `attachGamepad`(`slot`: kotlin.UByte)
+    
+    fun `cancelConnect`()
+    
+    fun `cancelFileTransfer`(`transferId`: kotlin.ULong)
     
     fun `clientFingerprint`(): kotlin.String
     
-    fun `connectLan`(`hostTcpAddr`: kotlin.String, `udpPort`: kotlin.UShort, `pin`: kotlin.String?, `codec`: kotlin.String, `width`: kotlin.UInt, `height`: kotlin.UInt, `fps`: kotlin.UInt): kotlin.String
+    /**
+     * Connect using Happy Eyeballs across multiple candidate TCP endpoints (LAN / Tailscale)
+     * plus optional `prismlink-relay` fallback. Preserves whitespace in `unattended_password`.
+     */
+    fun `connectCandidates`(`candidateTcpAddrs`: List<kotlin.String>, `udpPort`: kotlin.UShort, `pin`: kotlin.String?, `expectedHostId`: kotlin.String?, `unattendedPassword`: kotlin.String?, `relayServer`: kotlin.String?, `relayKey`: kotlin.String?, `codec`: kotlin.String, `width`: kotlin.UInt, `height`: kotlin.UInt, `fps`: kotlin.UInt): kotlin.String
+    
+    fun `connectLan`(`hostTcpAddr`: kotlin.String, `udpPort`: kotlin.UShort, `pin`: kotlin.String?, `expectedHostId`: kotlin.String?, `unattendedPassword`: kotlin.String?, `codec`: kotlin.String, `width`: kotlin.UInt, `height`: kotlin.UInt, `fps`: kotlin.UInt): kotlin.String
+    
+    /**
+     * Connect using full typed stream parameters (honors explicit codec, bitrate, 4:4:4, HDR10,
+     * host speaker mute, and surround audio layout).
+     */
+    fun `connectWithConfig`(`config`: AndroidConnectConfig): kotlin.String
+    
+    /**
+     * Return the cryptographically verified Ed25519 `NodeId` of the active connected Host (H-3).
+     */
+    fun `connectedHostId`(): kotlin.String?
+    
+    /**
+     * Return the active connected Host's advertised display name.
+     */
+    fun `connectedHostName`(): kotlin.String?
+    
+    fun `createVirtualDisplay`(`width`: kotlin.UInt, `height`: kotlin.UInt, `fps`: kotlin.UInt)
+    
+    fun `destroyVirtualDisplay`(`displayId`: kotlin.UInt)
     
     fun `disconnect`()
     
+    /**
+     * Discover PrismLink Hosts on the local LAN via mDNS (`_prismlink._tcp.local.`).
+     */
+    fun `discoverLanHosts`(`timeoutMs`: kotlin.UInt): List<AndroidDiscoveredHost>
+    
+    fun `displays`(): List<AndroidDisplayInfo>
+    
+    fun `fileBrowserDelete`(`path`: kotlin.String): kotlin.ULong
+    
+    fun `fileBrowserDownload`(`path`: kotlin.String): kotlin.ULong
+    
+    fun `fileBrowserList`(`path`: kotlin.String): kotlin.ULong
+    
+    fun `fileBrowserMkdir`(`path`: kotlin.String): kotlin.ULong
+    
+    fun `isDisconnected`(): kotlin.Boolean
+    
+    fun `pendingApproval`(): AndroidPendingApproval?
+    
+    fun `pollAnnotation`(): AndroidAnnotationEvent?
+    
     fun `pollAudioPcm`(): AndroidAudioFrame?
+    
+    fun `pollChat`(): AndroidChatMessage?
+    
+    fun `pollFileBrowserResponse`(): AndroidFileBrowserResponse?
+    
+    fun `pollFileTransferEvent`(): AndroidFileTransferEvent?
+    
+    fun `pollHaptics`(): AndroidHapticsEvent?
+    
+    /**
+     * Pop the next UTF-8 clipboard payload pulled lazily from the Host.
+     */
+    fun `pollRemoteClipboardText`(): kotlin.String?
     
     fun `pollVideoFrame`(`timeoutMs`: kotlin.UInt): AndroidVideoFrame?
     
-    fun `pushMicPcm`(`mono48k`: List<kotlin.Float>)
+    fun `privacyStatus`(): AndroidPrivacyStatus
+    
+    fun `pushMicPcm`(`mono48kF32Le`: kotlin.ByteArray)
+    
+    fun `reconfigureStream`(`width`: kotlin.UInt, `height`: kotlin.UInt, `fps`: kotlin.UInt, `bitrateKbps`: kotlin.UInt)
     
     fun `requestIdr`(`reason`: kotlin.String)
     
+    fun `respondIncomingFileOffer`(`transferId`: kotlin.ULong, `accept`: kotlin.Boolean)
+    
+    fun `sendAbsoluteMouse`(`normX`: kotlin.Float, `normY`: kotlin.Float, `displayId`: kotlin.UByte)
+    
+    fun `sendAnnotation`(`ev`: AndroidAnnotationEvent)
+    
     fun `sendAsrText`(`text`: kotlin.String)
+    
+    fun `sendChat`(`text`: kotlin.String): AndroidChatMessage?
     
     fun `sendClipboardText`(`text`: kotlin.String)
     
@@ -1502,13 +1862,34 @@ public interface PrismLinkAndroidClientInterface {
     
     fun `sendRelativeMouse`(`dx`: kotlin.Short, `dy`: kotlin.Short)
     
+    fun `sendRemotePower`(`action`: kotlin.String, `dryRun`: kotlin.Boolean)
+    
     fun `sendScroll`(`dx`: kotlin.Short, `dy`: kotlin.Short)
+    
+    fun `sendSpecialKey`(`action`: kotlin.String)
+    
+    fun `sessionPermissions`(): AndroidSessionPermissions
     
     fun `setAecDelayMs`(`delayMs`: kotlin.Int)
     
     fun `setAecEnabled`(`enabled`: kotlin.Boolean)
     
+    fun `setFileSaveDir`(`dir`: kotlin.String)
+    
+    fun `setHostAudioMute`(`muted`: kotlin.Boolean)
+    
+    fun `setPrivacyMode`(`blackScreen`: kotlin.Boolean, `lockPhysicalInput`: kotlin.Boolean)
+    
+    fun `switchDisplay`(`displayId`: kotlin.UInt)
+    
     fun `telemetrySnapshot`(): AndroidTelemetrySnapshot?
+    
+    fun `uploadFile`(`localPath`: kotlin.String, `remoteDir`: kotlin.String): kotlin.ULong
+    
+    /**
+     * Send a Layer-2 Wake-on-LAN magic packet to wake a sleeping Host.
+     */
+    fun `wakeHostWol`(`macColonHex`: kotlin.String)
     
     companion object
 }
@@ -1622,6 +2003,32 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
         }
     }
 
+    override fun `activeVirtualDisplayId`(): kotlin.UInt? {
+            return FfiConverterOptionalUInt.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_active_virtual_display_id(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `apps`(): List<AndroidHostApp> {
+            return FfiConverterSequenceTypeAndroidHostApp.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_apps(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
     override fun `attachGamepad`(`slot`: kotlin.UByte)
         = 
     callWithHandle {
@@ -1630,6 +2037,31 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
         it,
         
         FfiConverterUByte.lower(`slot`),_status)
+}
+    }
+    
+    
+
+    override fun `cancelConnect`()
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_cancel_connect(
+        it,
+        _status)
+}
+    }
+    
+    
+
+    override fun `cancelFileTransfer`(`transferId`: kotlin.ULong)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_cancel_file_transfer(
+        it,
+        
+        FfiConverterULong.lower(`transferId`),_status)
 }
     }
     
@@ -1649,7 +2081,36 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
     
 
     
-    @Throws(PrismLinkFfiException::class)override fun `connectLan`(`hostTcpAddr`: kotlin.String, `udpPort`: kotlin.UShort, `pin`: kotlin.String?, `codec`: kotlin.String, `width`: kotlin.UInt, `height`: kotlin.UInt, `fps`: kotlin.UInt): kotlin.String {
+    /**
+     * Connect using Happy Eyeballs across multiple candidate TCP endpoints (LAN / Tailscale)
+     * plus optional `prismlink-relay` fallback. Preserves whitespace in `unattended_password`.
+     */
+    @Throws(PrismLinkFfiException::class)override fun `connectCandidates`(`candidateTcpAddrs`: List<kotlin.String>, `udpPort`: kotlin.UShort, `pin`: kotlin.String?, `expectedHostId`: kotlin.String?, `unattendedPassword`: kotlin.String?, `relayServer`: kotlin.String?, `relayKey`: kotlin.String?, `codec`: kotlin.String, `width`: kotlin.UInt, `height`: kotlin.UInt, `fps`: kotlin.UInt): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(PrismLinkFfiException) { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_connect_candidates(
+        it,
+        
+        FfiConverterSequenceString.lower(`candidateTcpAddrs`),
+        FfiConverterUShort.lower(`udpPort`),
+        FfiConverterOptionalString.lower(`pin`),
+        FfiConverterOptionalString.lower(`expectedHostId`),
+        FfiConverterOptionalString.lower(`unattendedPassword`),
+        FfiConverterOptionalString.lower(`relayServer`),
+        FfiConverterOptionalString.lower(`relayKey`),
+        FfiConverterString.lower(`codec`),
+        FfiConverterUInt.lower(`width`),
+        FfiConverterUInt.lower(`height`),
+        FfiConverterUInt.lower(`fps`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(PrismLinkFfiException::class)override fun `connectLan`(`hostTcpAddr`: kotlin.String, `udpPort`: kotlin.UShort, `pin`: kotlin.String?, `expectedHostId`: kotlin.String?, `unattendedPassword`: kotlin.String?, `codec`: kotlin.String, `width`: kotlin.UInt, `height`: kotlin.UInt, `fps`: kotlin.UInt): kotlin.String {
             return FfiConverterString.lift(
     callWithHandle {
     uniffiRustCallWithError(PrismLinkFfiException) { _status ->
@@ -1659,6 +2120,8 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
         FfiConverterString.lower(`hostTcpAddr`),
         FfiConverterUShort.lower(`udpPort`),
         FfiConverterOptionalString.lower(`pin`),
+        FfiConverterOptionalString.lower(`expectedHostId`),
+        FfiConverterOptionalString.lower(`unattendedPassword`),
         FfiConverterString.lower(`codec`),
         FfiConverterUInt.lower(`width`),
         FfiConverterUInt.lower(`height`),
@@ -1667,6 +2130,85 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
     }
     )
     }
+    
+
+    
+    /**
+     * Connect using full typed stream parameters (honors explicit codec, bitrate, 4:4:4, HDR10,
+     * host speaker mute, and surround audio layout).
+     */
+    @Throws(PrismLinkFfiException::class)override fun `connectWithConfig`(`config`: AndroidConnectConfig): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(PrismLinkFfiException) { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_connect_with_config(
+        it,
+        
+        FfiConverterTypeAndroidConnectConfig.lower(`config`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Return the cryptographically verified Ed25519 `NodeId` of the active connected Host (H-3).
+     */override fun `connectedHostId`(): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_connected_host_id(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Return the active connected Host's advertised display name.
+     */override fun `connectedHostName`(): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_connected_host_name(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `createVirtualDisplay`(`width`: kotlin.UInt, `height`: kotlin.UInt, `fps`: kotlin.UInt)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_create_virtual_display(
+        it,
+        
+        FfiConverterUInt.lower(`width`),
+        FfiConverterUInt.lower(`height`),
+        FfiConverterUInt.lower(`fps`),_status)
+}
+    }
+    
+    
+
+    override fun `destroyVirtualDisplay`(`displayId`: kotlin.UInt)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_destroy_virtual_display(
+        it,
+        
+        FfiConverterUInt.lower(`displayId`),_status)
+}
+    }
+    
     
 
     override fun `disconnect`()
@@ -1681,11 +2223,204 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
     
     
 
+    
+    /**
+     * Discover PrismLink Hosts on the local LAN via mDNS (`_prismlink._tcp.local.`).
+     */override fun `discoverLanHosts`(`timeoutMs`: kotlin.UInt): List<AndroidDiscoveredHost> {
+            return FfiConverterSequenceTypeAndroidDiscoveredHost.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_discover_lan_hosts(
+        it,
+        
+        FfiConverterUInt.lower(`timeoutMs`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `displays`(): List<AndroidDisplayInfo> {
+            return FfiConverterSequenceTypeAndroidDisplayInfo.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_displays(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `fileBrowserDelete`(`path`: kotlin.String): kotlin.ULong {
+            return FfiConverterULong.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_file_browser_delete(
+        it,
+        
+        FfiConverterString.lower(`path`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `fileBrowserDownload`(`path`: kotlin.String): kotlin.ULong {
+            return FfiConverterULong.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_file_browser_download(
+        it,
+        
+        FfiConverterString.lower(`path`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `fileBrowserList`(`path`: kotlin.String): kotlin.ULong {
+            return FfiConverterULong.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_file_browser_list(
+        it,
+        
+        FfiConverterString.lower(`path`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `fileBrowserMkdir`(`path`: kotlin.String): kotlin.ULong {
+            return FfiConverterULong.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_file_browser_mkdir(
+        it,
+        
+        FfiConverterString.lower(`path`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `isDisconnected`(): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_is_disconnected(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `pendingApproval`(): AndroidPendingApproval? {
+            return FfiConverterOptionalTypeAndroidPendingApproval.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_pending_approval(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `pollAnnotation`(): AndroidAnnotationEvent? {
+            return FfiConverterOptionalTypeAndroidAnnotationEvent.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_poll_annotation(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
     override fun `pollAudioPcm`(): AndroidAudioFrame? {
             return FfiConverterOptionalTypeAndroidAudioFrame.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_poll_audio_pcm(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `pollChat`(): AndroidChatMessage? {
+            return FfiConverterOptionalTypeAndroidChatMessage.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_poll_chat(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `pollFileBrowserResponse`(): AndroidFileBrowserResponse? {
+            return FfiConverterOptionalTypeAndroidFileBrowserResponse.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_poll_file_browser_response(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `pollFileTransferEvent`(): AndroidFileTransferEvent? {
+            return FfiConverterOptionalTypeAndroidFileTransferEvent.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_poll_file_transfer_event(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `pollHaptics`(): AndroidHapticsEvent? {
+            return FfiConverterOptionalTypeAndroidHapticsEvent.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_poll_haptics(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Pop the next UTF-8 clipboard payload pulled lazily from the Host.
+     */override fun `pollRemoteClipboardText`(): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_poll_remote_clipboard_text(
         it,
         _status)
 }
@@ -1708,14 +2443,43 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
     }
     
 
-    override fun `pushMicPcm`(`mono48k`: List<kotlin.Float>)
+    override fun `privacyStatus`(): AndroidPrivacyStatus {
+            return FfiConverterTypeAndroidPrivacyStatus.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_privacy_status(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `pushMicPcm`(`mono48kF32Le`: kotlin.ByteArray)
         = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_push_mic_pcm(
         it,
         
-        FfiConverterSequenceFloat.lower(`mono48k`),_status)
+        FfiConverterByteArray.lower(`mono48kF32Le`),_status)
+}
+    }
+    
+    
+
+    override fun `reconfigureStream`(`width`: kotlin.UInt, `height`: kotlin.UInt, `fps`: kotlin.UInt, `bitrateKbps`: kotlin.UInt)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_reconfigure_stream(
+        it,
+        
+        FfiConverterUInt.lower(`width`),
+        FfiConverterUInt.lower(`height`),
+        FfiConverterUInt.lower(`fps`),
+        FfiConverterUInt.lower(`bitrateKbps`),_status)
 }
     }
     
@@ -1734,6 +2498,48 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
     
     
 
+    override fun `respondIncomingFileOffer`(`transferId`: kotlin.ULong, `accept`: kotlin.Boolean)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_respond_incoming_file_offer(
+        it,
+        
+        FfiConverterULong.lower(`transferId`),
+        FfiConverterBoolean.lower(`accept`),_status)
+}
+    }
+    
+    
+
+    override fun `sendAbsoluteMouse`(`normX`: kotlin.Float, `normY`: kotlin.Float, `displayId`: kotlin.UByte)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_send_absolute_mouse(
+        it,
+        
+        FfiConverterFloat.lower(`normX`),
+        FfiConverterFloat.lower(`normY`),
+        FfiConverterUByte.lower(`displayId`),_status)
+}
+    }
+    
+    
+
+    override fun `sendAnnotation`(`ev`: AndroidAnnotationEvent)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_send_annotation(
+        it,
+        
+        FfiConverterTypeAndroidAnnotationEvent.lower(`ev`),_status)
+}
+    }
+    
+    
+
     override fun `sendAsrText`(`text`: kotlin.String)
         = 
     callWithHandle {
@@ -1745,6 +2551,20 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
 }
     }
     
+    
+
+    override fun `sendChat`(`text`: kotlin.String): AndroidChatMessage? {
+            return FfiConverterOptionalTypeAndroidChatMessage.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_send_chat(
+        it,
+        
+        FfiConverterString.lower(`text`),_status)
+}
+    }
+    )
+    }
     
 
     override fun `sendClipboardText`(`text`: kotlin.String)
@@ -1822,6 +2642,20 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
     
     
 
+    override fun `sendRemotePower`(`action`: kotlin.String, `dryRun`: kotlin.Boolean)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_send_remote_power(
+        it,
+        
+        FfiConverterString.lower(`action`),
+        FfiConverterBoolean.lower(`dryRun`),_status)
+}
+    }
+    
+    
+
     override fun `sendScroll`(`dx`: kotlin.Short, `dy`: kotlin.Short)
         = 
     callWithHandle {
@@ -1834,6 +2668,32 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
 }
     }
     
+    
+
+    override fun `sendSpecialKey`(`action`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_send_special_key(
+        it,
+        
+        FfiConverterString.lower(`action`),_status)
+}
+    }
+    
+    
+
+    override fun `sessionPermissions`(): AndroidSessionPermissions {
+            return FfiConverterTypeAndroidSessionPermissions.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_session_permissions(
+        it,
+        _status)
+}
+    }
+    )
+    }
     
 
     override fun `setAecDelayMs`(`delayMs`: kotlin.Int)
@@ -1862,6 +2722,59 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
     
     
 
+    override fun `setFileSaveDir`(`dir`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_set_file_save_dir(
+        it,
+        
+        FfiConverterString.lower(`dir`),_status)
+}
+    }
+    
+    
+
+    override fun `setHostAudioMute`(`muted`: kotlin.Boolean)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_set_host_audio_mute(
+        it,
+        
+        FfiConverterBoolean.lower(`muted`),_status)
+}
+    }
+    
+    
+
+    override fun `setPrivacyMode`(`blackScreen`: kotlin.Boolean, `lockPhysicalInput`: kotlin.Boolean)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_set_privacy_mode(
+        it,
+        
+        FfiConverterBoolean.lower(`blackScreen`),
+        FfiConverterBoolean.lower(`lockPhysicalInput`),_status)
+}
+    }
+    
+    
+
+    override fun `switchDisplay`(`displayId`: kotlin.UInt)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_switch_display(
+        it,
+        
+        FfiConverterUInt.lower(`displayId`),_status)
+}
+    }
+    
+    
+
     override fun `telemetrySnapshot`(): AndroidTelemetrySnapshot? {
             return FfiConverterOptionalTypeAndroidTelemetrySnapshot.lift(
     callWithHandle {
@@ -1875,17 +2788,62 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
     }
     
 
+    override fun `uploadFile`(`localPath`: kotlin.String, `remoteDir`: kotlin.String): kotlin.ULong {
+            return FfiConverterULong.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_upload_file(
+        it,
+        
+        FfiConverterString.lower(`localPath`),
+        FfiConverterString.lower(`remoteDir`),_status)
+}
+    }
+    )
+    }
     
 
-    
-
-
-    
     
     /**
-     * @suppress
+     * Send a Layer-2 Wake-on-LAN magic packet to wake a sleeping Host.
      */
-    companion object
+    @Throws(PrismLinkFfiException::class)override fun `wakeHostWol`(`macColonHex`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(PrismLinkFfiException) { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_wake_host_wol(
+        it,
+        
+        FfiConverterString.lower(`macColonHex`),_status)
+}
+    }
+    
+    
+
+    
+
+    
+
+
+    
+    companion object {
+        
+    /**
+     * Construct client with persistent `0600` Ed25519 identity stored inside Android `filesDir`.
+     */ fun `newWithStorageDir`(`storageDir`: kotlin.String): PrismLinkAndroidClient {
+            return FfiConverterTypePrismLinkAndroidClient.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_constructor_prismlinkandroidclient_new_with_storage_dir(
+    
+        
+        FfiConverterString.lower(`storageDir`),_status)
+}
+    )
+    }
+    
+
+        
+    }
     
 }
 
@@ -1915,12 +2873,113 @@ public object FfiConverterTypePrismLinkAndroidClient: FfiConverter<PrismLinkAndr
 
 
 
+data class AndroidAnnotationEvent (
+    var `strokeId`: kotlin.ULong
+    , 
+    var `action`: kotlin.String
+    , 
+    var `displayId`: kotlin.UInt
+    , 
+    var `colorArgb`: kotlin.UInt
+    , 
+    var `strokeWidth`: kotlin.Float
+    , 
+    var `points`: List<AndroidAnnotationPoint>
+    , 
+    var `fromHost`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidAnnotationEvent: FfiConverterRustBuffer<AndroidAnnotationEvent> {
+    override fun read(buf: ByteBuffer): AndroidAnnotationEvent {
+        return AndroidAnnotationEvent(
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterFloat.read(buf),
+            FfiConverterSequenceTypeAndroidAnnotationPoint.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidAnnotationEvent) = (
+            FfiConverterULong.allocationSize(value.`strokeId`) +
+            FfiConverterString.allocationSize(value.`action`) +
+            FfiConverterUInt.allocationSize(value.`displayId`) +
+            FfiConverterUInt.allocationSize(value.`colorArgb`) +
+            FfiConverterFloat.allocationSize(value.`strokeWidth`) +
+            FfiConverterSequenceTypeAndroidAnnotationPoint.allocationSize(value.`points`) +
+            FfiConverterBoolean.allocationSize(value.`fromHost`)
+    )
+
+    override fun write(value: AndroidAnnotationEvent, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`strokeId`, buf)
+            FfiConverterString.write(value.`action`, buf)
+            FfiConverterUInt.write(value.`displayId`, buf)
+            FfiConverterUInt.write(value.`colorArgb`, buf)
+            FfiConverterFloat.write(value.`strokeWidth`, buf)
+            FfiConverterSequenceTypeAndroidAnnotationPoint.write(value.`points`, buf)
+            FfiConverterBoolean.write(value.`fromHost`, buf)
+    }
+}
+
+
+
+data class AndroidAnnotationPoint (
+    var `x`: kotlin.Float
+    , 
+    var `y`: kotlin.Float
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidAnnotationPoint: FfiConverterRustBuffer<AndroidAnnotationPoint> {
+    override fun read(buf: ByteBuffer): AndroidAnnotationPoint {
+        return AndroidAnnotationPoint(
+            FfiConverterFloat.read(buf),
+            FfiConverterFloat.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidAnnotationPoint) = (
+            FfiConverterFloat.allocationSize(value.`x`) +
+            FfiConverterFloat.allocationSize(value.`y`)
+    )
+
+    override fun write(value: AndroidAnnotationPoint, buf: ByteBuffer) {
+            FfiConverterFloat.write(value.`x`, buf)
+            FfiConverterFloat.write(value.`y`, buf)
+    }
+}
+
+
+
 data class AndroidAudioFrame (
     var `sampleRateHz`: kotlin.UInt
     , 
     var `channels`: kotlin.UShort
     , 
-    var `samples`: List<kotlin.Float>
+    var `pcmF32Le`: kotlin.ByteArray
     
 ){
     
@@ -1939,20 +2998,730 @@ public object FfiConverterTypeAndroidAudioFrame: FfiConverterRustBuffer<AndroidA
         return AndroidAudioFrame(
             FfiConverterUInt.read(buf),
             FfiConverterUShort.read(buf),
-            FfiConverterSequenceFloat.read(buf),
+            FfiConverterByteArray.read(buf),
         )
     }
 
     override fun allocationSize(value: AndroidAudioFrame) = (
             FfiConverterUInt.allocationSize(value.`sampleRateHz`) +
             FfiConverterUShort.allocationSize(value.`channels`) +
-            FfiConverterSequenceFloat.allocationSize(value.`samples`)
+            FfiConverterByteArray.allocationSize(value.`pcmF32Le`)
     )
 
     override fun write(value: AndroidAudioFrame, buf: ByteBuffer) {
             FfiConverterUInt.write(value.`sampleRateHz`, buf)
             FfiConverterUShort.write(value.`channels`, buf)
-            FfiConverterSequenceFloat.write(value.`samples`, buf)
+            FfiConverterByteArray.write(value.`pcmF32Le`, buf)
+    }
+}
+
+
+
+data class AndroidChatMessage (
+    var `messageId`: kotlin.ULong
+    , 
+    var `senderName`: kotlin.String
+    , 
+    var `fromHost`: kotlin.Boolean
+    , 
+    var `text`: kotlin.String
+    , 
+    var `timestampUnix`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidChatMessage: FfiConverterRustBuffer<AndroidChatMessage> {
+    override fun read(buf: ByteBuffer): AndroidChatMessage {
+        return AndroidChatMessage(
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidChatMessage) = (
+            FfiConverterULong.allocationSize(value.`messageId`) +
+            FfiConverterString.allocationSize(value.`senderName`) +
+            FfiConverterBoolean.allocationSize(value.`fromHost`) +
+            FfiConverterString.allocationSize(value.`text`) +
+            FfiConverterULong.allocationSize(value.`timestampUnix`)
+    )
+
+    override fun write(value: AndroidChatMessage, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`messageId`, buf)
+            FfiConverterString.write(value.`senderName`, buf)
+            FfiConverterBoolean.write(value.`fromHost`, buf)
+            FfiConverterString.write(value.`text`, buf)
+            FfiConverterULong.write(value.`timestampUnix`, buf)
+    }
+}
+
+
+
+data class AndroidConnectConfig (
+    var `candidateTcpAddrs`: List<kotlin.String>
+    , 
+    var `udpPort`: kotlin.UShort
+    , 
+    var `pin`: kotlin.String?
+    , 
+    var `expectedHostId`: kotlin.String?
+    , 
+    var `unattendedPassword`: kotlin.String?
+    , 
+    var `relayServer`: kotlin.String?
+    , 
+    var `relayKey`: kotlin.String?
+    , 
+    /**
+     * `"auto"` (negotiate best), `"h264"`, `"hevc"`, or `"av1"`.
+     */
+    var `codec`: kotlin.String
+    , 
+    var `width`: kotlin.UInt
+    , 
+    var `height`: kotlin.UInt
+    , 
+    var `fps`: kotlin.UInt
+    , 
+    /**
+     * Target bitrate in kbps (`0` = automatic preset/link-profile bitrate).
+     */
+    var `bitrateKbps`: kotlin.UInt
+    , 
+    var `chroma444`: kotlin.Boolean
+    , 
+    var `hdr10`: kotlin.Boolean
+    , 
+    var `muteHostSpeakers`: kotlin.Boolean
+    , 
+    var `requestAutoUnlock`: kotlin.Boolean
+    , 
+    /**
+     * `"2.0"`, `"5.1"`, or `"7.1"`.
+     */
+    var `audioLayout`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidConnectConfig: FfiConverterRustBuffer<AndroidConnectConfig> {
+    override fun read(buf: ByteBuffer): AndroidConnectConfig {
+        return AndroidConnectConfig(
+            FfiConverterSequenceString.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidConnectConfig) = (
+            FfiConverterSequenceString.allocationSize(value.`candidateTcpAddrs`) +
+            FfiConverterUShort.allocationSize(value.`udpPort`) +
+            FfiConverterOptionalString.allocationSize(value.`pin`) +
+            FfiConverterOptionalString.allocationSize(value.`expectedHostId`) +
+            FfiConverterOptionalString.allocationSize(value.`unattendedPassword`) +
+            FfiConverterOptionalString.allocationSize(value.`relayServer`) +
+            FfiConverterOptionalString.allocationSize(value.`relayKey`) +
+            FfiConverterString.allocationSize(value.`codec`) +
+            FfiConverterUInt.allocationSize(value.`width`) +
+            FfiConverterUInt.allocationSize(value.`height`) +
+            FfiConverterUInt.allocationSize(value.`fps`) +
+            FfiConverterUInt.allocationSize(value.`bitrateKbps`) +
+            FfiConverterBoolean.allocationSize(value.`chroma444`) +
+            FfiConverterBoolean.allocationSize(value.`hdr10`) +
+            FfiConverterBoolean.allocationSize(value.`muteHostSpeakers`) +
+            FfiConverterBoolean.allocationSize(value.`requestAutoUnlock`) +
+            FfiConverterString.allocationSize(value.`audioLayout`)
+    )
+
+    override fun write(value: AndroidConnectConfig, buf: ByteBuffer) {
+            FfiConverterSequenceString.write(value.`candidateTcpAddrs`, buf)
+            FfiConverterUShort.write(value.`udpPort`, buf)
+            FfiConverterOptionalString.write(value.`pin`, buf)
+            FfiConverterOptionalString.write(value.`expectedHostId`, buf)
+            FfiConverterOptionalString.write(value.`unattendedPassword`, buf)
+            FfiConverterOptionalString.write(value.`relayServer`, buf)
+            FfiConverterOptionalString.write(value.`relayKey`, buf)
+            FfiConverterString.write(value.`codec`, buf)
+            FfiConverterUInt.write(value.`width`, buf)
+            FfiConverterUInt.write(value.`height`, buf)
+            FfiConverterUInt.write(value.`fps`, buf)
+            FfiConverterUInt.write(value.`bitrateKbps`, buf)
+            FfiConverterBoolean.write(value.`chroma444`, buf)
+            FfiConverterBoolean.write(value.`hdr10`, buf)
+            FfiConverterBoolean.write(value.`muteHostSpeakers`, buf)
+            FfiConverterBoolean.write(value.`requestAutoUnlock`, buf)
+            FfiConverterString.write(value.`audioLayout`, buf)
+    }
+}
+
+
+
+data class AndroidDiscoveredHost (
+    var `hostId`: kotlin.String
+    , 
+    var `displayName`: kotlin.String
+    , 
+    var `primaryTcpAddr`: kotlin.String
+    , 
+    var `udpPort`: kotlin.UShort
+    , 
+    var `wolMac`: kotlin.String?
+    , 
+    var `linkBadge`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidDiscoveredHost: FfiConverterRustBuffer<AndroidDiscoveredHost> {
+    override fun read(buf: ByteBuffer): AndroidDiscoveredHost {
+        return AndroidDiscoveredHost(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidDiscoveredHost) = (
+            FfiConverterString.allocationSize(value.`hostId`) +
+            FfiConverterString.allocationSize(value.`displayName`) +
+            FfiConverterString.allocationSize(value.`primaryTcpAddr`) +
+            FfiConverterUShort.allocationSize(value.`udpPort`) +
+            FfiConverterOptionalString.allocationSize(value.`wolMac`) +
+            FfiConverterString.allocationSize(value.`linkBadge`)
+    )
+
+    override fun write(value: AndroidDiscoveredHost, buf: ByteBuffer) {
+            FfiConverterString.write(value.`hostId`, buf)
+            FfiConverterString.write(value.`displayName`, buf)
+            FfiConverterString.write(value.`primaryTcpAddr`, buf)
+            FfiConverterUShort.write(value.`udpPort`, buf)
+            FfiConverterOptionalString.write(value.`wolMac`, buf)
+            FfiConverterString.write(value.`linkBadge`, buf)
+    }
+}
+
+
+
+data class AndroidDisplayInfo (
+    var `displayId`: kotlin.UInt
+    , 
+    var `name`: kotlin.String
+    , 
+    var `width`: kotlin.UInt
+    , 
+    var `height`: kotlin.UInt
+    , 
+    var `refreshMhz`: kotlin.UInt
+    , 
+    var `primary`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidDisplayInfo: FfiConverterRustBuffer<AndroidDisplayInfo> {
+    override fun read(buf: ByteBuffer): AndroidDisplayInfo {
+        return AndroidDisplayInfo(
+            FfiConverterUInt.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidDisplayInfo) = (
+            FfiConverterUInt.allocationSize(value.`displayId`) +
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterUInt.allocationSize(value.`width`) +
+            FfiConverterUInt.allocationSize(value.`height`) +
+            FfiConverterUInt.allocationSize(value.`refreshMhz`) +
+            FfiConverterBoolean.allocationSize(value.`primary`)
+    )
+
+    override fun write(value: AndroidDisplayInfo, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`displayId`, buf)
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterUInt.write(value.`width`, buf)
+            FfiConverterUInt.write(value.`height`, buf)
+            FfiConverterUInt.write(value.`refreshMhz`, buf)
+            FfiConverterBoolean.write(value.`primary`, buf)
+    }
+}
+
+
+
+data class AndroidFileBrowserResponse (
+    var `requestId`: kotlin.ULong
+    , 
+    var `op`: kotlin.String
+    , 
+    var `ok`: kotlin.Boolean
+    , 
+    var `currentPath`: kotlin.String
+    , 
+    var `rootLabel`: kotlin.String
+    , 
+    var `error`: kotlin.String
+    , 
+    var `entries`: List<AndroidFileEntry>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidFileBrowserResponse: FfiConverterRustBuffer<AndroidFileBrowserResponse> {
+    override fun read(buf: ByteBuffer): AndroidFileBrowserResponse {
+        return AndroidFileBrowserResponse(
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceTypeAndroidFileEntry.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidFileBrowserResponse) = (
+            FfiConverterULong.allocationSize(value.`requestId`) +
+            FfiConverterString.allocationSize(value.`op`) +
+            FfiConverterBoolean.allocationSize(value.`ok`) +
+            FfiConverterString.allocationSize(value.`currentPath`) +
+            FfiConverterString.allocationSize(value.`rootLabel`) +
+            FfiConverterString.allocationSize(value.`error`) +
+            FfiConverterSequenceTypeAndroidFileEntry.allocationSize(value.`entries`)
+    )
+
+    override fun write(value: AndroidFileBrowserResponse, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`requestId`, buf)
+            FfiConverterString.write(value.`op`, buf)
+            FfiConverterBoolean.write(value.`ok`, buf)
+            FfiConverterString.write(value.`currentPath`, buf)
+            FfiConverterString.write(value.`rootLabel`, buf)
+            FfiConverterString.write(value.`error`, buf)
+            FfiConverterSequenceTypeAndroidFileEntry.write(value.`entries`, buf)
+    }
+}
+
+
+
+data class AndroidFileEntry (
+    var `name`: kotlin.String
+    , 
+    var `relPath`: kotlin.String
+    , 
+    var `isDir`: kotlin.Boolean
+    , 
+    var `sizeBytes`: kotlin.ULong
+    , 
+    var `modifiedUnixSecs`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidFileEntry: FfiConverterRustBuffer<AndroidFileEntry> {
+    override fun read(buf: ByteBuffer): AndroidFileEntry {
+        return AndroidFileEntry(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidFileEntry) = (
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`relPath`) +
+            FfiConverterBoolean.allocationSize(value.`isDir`) +
+            FfiConverterULong.allocationSize(value.`sizeBytes`) +
+            FfiConverterULong.allocationSize(value.`modifiedUnixSecs`)
+    )
+
+    override fun write(value: AndroidFileEntry, buf: ByteBuffer) {
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`relPath`, buf)
+            FfiConverterBoolean.write(value.`isDir`, buf)
+            FfiConverterULong.write(value.`sizeBytes`, buf)
+            FfiConverterULong.write(value.`modifiedUnixSecs`, buf)
+    }
+}
+
+
+
+data class AndroidFileTransferEvent (
+    var `transferId`: kotlin.ULong
+    , 
+    var `direction`: kotlin.String
+    , 
+    var `filename`: kotlin.String
+    , 
+    var `bytesTransferred`: kotlin.ULong
+    , 
+    var `totalBytes`: kotlin.ULong
+    , 
+    var `status`: kotlin.String
+    , 
+    var `detail`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidFileTransferEvent: FfiConverterRustBuffer<AndroidFileTransferEvent> {
+    override fun read(buf: ByteBuffer): AndroidFileTransferEvent {
+        return AndroidFileTransferEvent(
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidFileTransferEvent) = (
+            FfiConverterULong.allocationSize(value.`transferId`) +
+            FfiConverterString.allocationSize(value.`direction`) +
+            FfiConverterString.allocationSize(value.`filename`) +
+            FfiConverterULong.allocationSize(value.`bytesTransferred`) +
+            FfiConverterULong.allocationSize(value.`totalBytes`) +
+            FfiConverterString.allocationSize(value.`status`) +
+            FfiConverterString.allocationSize(value.`detail`)
+    )
+
+    override fun write(value: AndroidFileTransferEvent, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`transferId`, buf)
+            FfiConverterString.write(value.`direction`, buf)
+            FfiConverterString.write(value.`filename`, buf)
+            FfiConverterULong.write(value.`bytesTransferred`, buf)
+            FfiConverterULong.write(value.`totalBytes`, buf)
+            FfiConverterString.write(value.`status`, buf)
+            FfiConverterString.write(value.`detail`, buf)
+    }
+}
+
+
+
+data class AndroidHapticsEvent (
+    var `slot`: kotlin.UByte
+    , 
+    var `lowFreqMotor`: kotlin.UShort
+    , 
+    var `highFreqMotor`: kotlin.UShort
+    , 
+    var `leftTriggerMotor`: kotlin.UShort
+    , 
+    var `rightTriggerMotor`: kotlin.UShort
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidHapticsEvent: FfiConverterRustBuffer<AndroidHapticsEvent> {
+    override fun read(buf: ByteBuffer): AndroidHapticsEvent {
+        return AndroidHapticsEvent(
+            FfiConverterUByte.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterUShort.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidHapticsEvent) = (
+            FfiConverterUByte.allocationSize(value.`slot`) +
+            FfiConverterUShort.allocationSize(value.`lowFreqMotor`) +
+            FfiConverterUShort.allocationSize(value.`highFreqMotor`) +
+            FfiConverterUShort.allocationSize(value.`leftTriggerMotor`) +
+            FfiConverterUShort.allocationSize(value.`rightTriggerMotor`)
+    )
+
+    override fun write(value: AndroidHapticsEvent, buf: ByteBuffer) {
+            FfiConverterUByte.write(value.`slot`, buf)
+            FfiConverterUShort.write(value.`lowFreqMotor`, buf)
+            FfiConverterUShort.write(value.`highFreqMotor`, buf)
+            FfiConverterUShort.write(value.`leftTriggerMotor`, buf)
+            FfiConverterUShort.write(value.`rightTriggerMotor`, buf)
+    }
+}
+
+
+
+data class AndroidHostApp (
+    var `id`: kotlin.String
+    , 
+    var `name`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidHostApp: FfiConverterRustBuffer<AndroidHostApp> {
+    override fun read(buf: ByteBuffer): AndroidHostApp {
+        return AndroidHostApp(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidHostApp) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`name`)
+    )
+
+    override fun write(value: AndroidHostApp, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`name`, buf)
+    }
+}
+
+
+
+data class AndroidPendingApproval (
+    var `hostName`: kotlin.String
+    , 
+    var `detail`: kotlin.String
+    , 
+    var `timeoutSecs`: kotlin.UInt
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidPendingApproval: FfiConverterRustBuffer<AndroidPendingApproval> {
+    override fun read(buf: ByteBuffer): AndroidPendingApproval {
+        return AndroidPendingApproval(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidPendingApproval) = (
+            FfiConverterString.allocationSize(value.`hostName`) +
+            FfiConverterString.allocationSize(value.`detail`) +
+            FfiConverterUInt.allocationSize(value.`timeoutSecs`)
+    )
+
+    override fun write(value: AndroidPendingApproval, buf: ByteBuffer) {
+            FfiConverterString.write(value.`hostName`, buf)
+            FfiConverterString.write(value.`detail`, buf)
+            FfiConverterUInt.write(value.`timeoutSecs`, buf)
+    }
+}
+
+
+
+data class AndroidPrivacyStatus (
+    var `blackScreen`: kotlin.Boolean
+    , 
+    var `lockPhysicalInput`: kotlin.Boolean
+    , 
+    var `supported`: kotlin.Boolean
+    , 
+    var `detail`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidPrivacyStatus: FfiConverterRustBuffer<AndroidPrivacyStatus> {
+    override fun read(buf: ByteBuffer): AndroidPrivacyStatus {
+        return AndroidPrivacyStatus(
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidPrivacyStatus) = (
+            FfiConverterBoolean.allocationSize(value.`blackScreen`) +
+            FfiConverterBoolean.allocationSize(value.`lockPhysicalInput`) +
+            FfiConverterBoolean.allocationSize(value.`supported`) +
+            FfiConverterString.allocationSize(value.`detail`)
+    )
+
+    override fun write(value: AndroidPrivacyStatus, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`blackScreen`, buf)
+            FfiConverterBoolean.write(value.`lockPhysicalInput`, buf)
+            FfiConverterBoolean.write(value.`supported`, buf)
+            FfiConverterString.write(value.`detail`, buf)
+    }
+}
+
+
+
+data class AndroidSessionPermissions (
+    var `allowKeyboardMouse`: kotlin.Boolean
+    , 
+    var `allowGamepad`: kotlin.Boolean
+    , 
+    var `allowClipboard`: kotlin.Boolean
+    , 
+    var `allowFileTransfer`: kotlin.Boolean
+    , 
+    var `allowRemotePower`: kotlin.Boolean
+    , 
+    var `viewOnly`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidSessionPermissions: FfiConverterRustBuffer<AndroidSessionPermissions> {
+    override fun read(buf: ByteBuffer): AndroidSessionPermissions {
+        return AndroidSessionPermissions(
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidSessionPermissions) = (
+            FfiConverterBoolean.allocationSize(value.`allowKeyboardMouse`) +
+            FfiConverterBoolean.allocationSize(value.`allowGamepad`) +
+            FfiConverterBoolean.allocationSize(value.`allowClipboard`) +
+            FfiConverterBoolean.allocationSize(value.`allowFileTransfer`) +
+            FfiConverterBoolean.allocationSize(value.`allowRemotePower`) +
+            FfiConverterBoolean.allocationSize(value.`viewOnly`)
+    )
+
+    override fun write(value: AndroidSessionPermissions, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`allowKeyboardMouse`, buf)
+            FfiConverterBoolean.write(value.`allowGamepad`, buf)
+            FfiConverterBoolean.write(value.`allowClipboard`, buf)
+            FfiConverterBoolean.write(value.`allowFileTransfer`, buf)
+            FfiConverterBoolean.write(value.`allowRemotePower`, buf)
+            FfiConverterBoolean.write(value.`viewOnly`, buf)
     }
 }
 
@@ -2035,6 +3804,10 @@ data class AndroidVideoFrame (
     , 
     var `codec`: kotlin.String
     , 
+    var `width`: kotlin.UInt
+    , 
+    var `height`: kotlin.UInt
+    , 
     var `payload`: kotlin.ByteArray
     
 ){
@@ -2056,6 +3829,8 @@ public object FfiConverterTypeAndroidVideoFrame: FfiConverterRustBuffer<AndroidV
             FfiConverterULong.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
             FfiConverterByteArray.read(buf),
         )
     }
@@ -2065,6 +3840,8 @@ public object FfiConverterTypeAndroidVideoFrame: FfiConverterRustBuffer<AndroidV
             FfiConverterULong.allocationSize(value.`timestampUs`) +
             FfiConverterBoolean.allocationSize(value.`isIdr`) +
             FfiConverterString.allocationSize(value.`codec`) +
+            FfiConverterUInt.allocationSize(value.`width`) +
+            FfiConverterUInt.allocationSize(value.`height`) +
             FfiConverterByteArray.allocationSize(value.`payload`)
     )
 
@@ -2073,6 +3850,8 @@ public object FfiConverterTypeAndroidVideoFrame: FfiConverterRustBuffer<AndroidV
             FfiConverterULong.write(value.`timestampUs`, buf)
             FfiConverterBoolean.write(value.`isIdr`, buf)
             FfiConverterString.write(value.`codec`, buf)
+            FfiConverterUInt.write(value.`width`, buf)
+            FfiConverterUInt.write(value.`height`, buf)
             FfiConverterByteArray.write(value.`payload`, buf)
     }
 }
@@ -2087,10 +3866,20 @@ sealed class PrismLinkFfiException: kotlin.Exception() {
         
         val `hostName`: kotlin.String, 
         
-        val `fingerprint`: kotlin.String
+        val `fingerprint`: kotlin.String, 
+        
+        val `unattendedPasswordAccepted`: kotlin.Boolean
         ) : PrismLinkFfiException() {
         override val message
-            get() = "hostName=${ `hostName` }, fingerprint=${ `fingerprint` }"
+            get() = "hostName=${ `hostName` }, fingerprint=${ `fingerprint` }, unattendedPasswordAccepted=${ `unattendedPasswordAccepted` }"
+    }
+    
+    class ApprovalDenied(
+        
+        val `reason`: kotlin.String
+        ) : PrismLinkFfiException() {
+        override val message
+            get() = "reason=${ `reason` }"
     }
     
     class ConnectionFailed(
@@ -2131,11 +3920,15 @@ public object FfiConverterTypePrismLinkFfiError : FfiConverterRustBuffer<PrismLi
             1 -> PrismLinkFfiException.PinRequired(
                 FfiConverterString.read(buf),
                 FfiConverterString.read(buf),
+                FfiConverterBoolean.read(buf),
                 )
-            2 -> PrismLinkFfiException.ConnectionFailed(
+            2 -> PrismLinkFfiException.ApprovalDenied(
                 FfiConverterString.read(buf),
                 )
-            3 -> PrismLinkFfiException.InvalidAddress(
+            3 -> PrismLinkFfiException.ConnectionFailed(
+                FfiConverterString.read(buf),
+                )
+            4 -> PrismLinkFfiException.InvalidAddress(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
@@ -2149,6 +3942,12 @@ public object FfiConverterTypePrismLinkFfiError : FfiConverterRustBuffer<PrismLi
                 4UL
                 + FfiConverterString.allocationSize(value.`hostName`)
                 + FfiConverterString.allocationSize(value.`fingerprint`)
+                + FfiConverterBoolean.allocationSize(value.`unattendedPasswordAccepted`)
+            )
+            is PrismLinkFfiException.ApprovalDenied -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`reason`)
             )
             is PrismLinkFfiException.ConnectionFailed -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
@@ -2169,21 +3968,59 @@ public object FfiConverterTypePrismLinkFfiError : FfiConverterRustBuffer<PrismLi
                 buf.putInt(1)
                 FfiConverterString.write(value.`hostName`, buf)
                 FfiConverterString.write(value.`fingerprint`, buf)
+                FfiConverterBoolean.write(value.`unattendedPasswordAccepted`, buf)
                 Unit
             }
-            is PrismLinkFfiException.ConnectionFailed -> {
+            is PrismLinkFfiException.ApprovalDenied -> {
                 buf.putInt(2)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is PrismLinkFfiException.InvalidAddress -> {
+            is PrismLinkFfiException.ConnectionFailed -> {
                 buf.putInt(3)
+                FfiConverterString.write(value.`reason`, buf)
+                Unit
+            }
+            is PrismLinkFfiException.InvalidAddress -> {
+                buf.putInt(4)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
     }
 
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalUInt: FfiConverterRustBuffer<kotlin.UInt?> {
+    override fun read(buf: ByteBuffer): kotlin.UInt? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterUInt.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.UInt?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterUInt.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.UInt?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterUInt.write(value, buf)
+        }
+    }
 }
 
 
@@ -2224,6 +4061,38 @@ public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?>
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeAndroidAnnotationEvent: FfiConverterRustBuffer<AndroidAnnotationEvent?> {
+    override fun read(buf: ByteBuffer): AndroidAnnotationEvent? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeAndroidAnnotationEvent.read(buf)
+    }
+
+    override fun allocationSize(value: AndroidAnnotationEvent?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeAndroidAnnotationEvent.allocationSize(value)
+        }
+    }
+
+    override fun write(value: AndroidAnnotationEvent?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeAndroidAnnotationEvent.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeAndroidAudioFrame: FfiConverterRustBuffer<AndroidAudioFrame?> {
     override fun read(buf: ByteBuffer): AndroidAudioFrame? {
         if (buf.get().toInt() == 0) {
@@ -2246,6 +4115,166 @@ public object FfiConverterOptionalTypeAndroidAudioFrame: FfiConverterRustBuffer<
         } else {
             buf.put(1)
             FfiConverterTypeAndroidAudioFrame.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeAndroidChatMessage: FfiConverterRustBuffer<AndroidChatMessage?> {
+    override fun read(buf: ByteBuffer): AndroidChatMessage? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeAndroidChatMessage.read(buf)
+    }
+
+    override fun allocationSize(value: AndroidChatMessage?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeAndroidChatMessage.allocationSize(value)
+        }
+    }
+
+    override fun write(value: AndroidChatMessage?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeAndroidChatMessage.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeAndroidFileBrowserResponse: FfiConverterRustBuffer<AndroidFileBrowserResponse?> {
+    override fun read(buf: ByteBuffer): AndroidFileBrowserResponse? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeAndroidFileBrowserResponse.read(buf)
+    }
+
+    override fun allocationSize(value: AndroidFileBrowserResponse?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeAndroidFileBrowserResponse.allocationSize(value)
+        }
+    }
+
+    override fun write(value: AndroidFileBrowserResponse?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeAndroidFileBrowserResponse.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeAndroidFileTransferEvent: FfiConverterRustBuffer<AndroidFileTransferEvent?> {
+    override fun read(buf: ByteBuffer): AndroidFileTransferEvent? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeAndroidFileTransferEvent.read(buf)
+    }
+
+    override fun allocationSize(value: AndroidFileTransferEvent?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeAndroidFileTransferEvent.allocationSize(value)
+        }
+    }
+
+    override fun write(value: AndroidFileTransferEvent?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeAndroidFileTransferEvent.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeAndroidHapticsEvent: FfiConverterRustBuffer<AndroidHapticsEvent?> {
+    override fun read(buf: ByteBuffer): AndroidHapticsEvent? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeAndroidHapticsEvent.read(buf)
+    }
+
+    override fun allocationSize(value: AndroidHapticsEvent?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeAndroidHapticsEvent.allocationSize(value)
+        }
+    }
+
+    override fun write(value: AndroidHapticsEvent?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeAndroidHapticsEvent.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeAndroidPendingApproval: FfiConverterRustBuffer<AndroidPendingApproval?> {
+    override fun read(buf: ByteBuffer): AndroidPendingApproval? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeAndroidPendingApproval.read(buf)
+    }
+
+    override fun allocationSize(value: AndroidPendingApproval?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeAndroidPendingApproval.allocationSize(value)
+        }
+    }
+
+    override fun write(value: AndroidPendingApproval?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeAndroidPendingApproval.write(value, buf)
         }
     }
 }
@@ -2320,24 +4349,164 @@ public object FfiConverterOptionalTypeAndroidVideoFrame: FfiConverterRustBuffer<
 /**
  * @suppress
  */
-public object FfiConverterSequenceFloat: FfiConverterRustBuffer<List<kotlin.Float>> {
-    override fun read(buf: ByteBuffer): List<kotlin.Float> {
+public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.String>> {
+    override fun read(buf: ByteBuffer): List<kotlin.String> {
         val len = buf.getInt()
-        return List<kotlin.Float>(len) {
-            FfiConverterFloat.read(buf)
+        return List<kotlin.String>(len) {
+            FfiConverterString.read(buf)
         }
     }
 
-    override fun allocationSize(value: List<kotlin.Float>): ULong {
+    override fun allocationSize(value: List<kotlin.String>): ULong {
         val sizeForLength = 4UL
-        val sizeForItems = value.map { FfiConverterFloat.allocationSize(it) }.sum()
+        val sizeForItems = value.map { FfiConverterString.allocationSize(it) }.sum()
         return sizeForLength + sizeForItems
     }
 
-    override fun write(value: List<kotlin.Float>, buf: ByteBuffer) {
+    override fun write(value: List<kotlin.String>, buf: ByteBuffer) {
         buf.putInt(value.size)
         value.iterator().forEach {
-            FfiConverterFloat.write(it, buf)
+            FfiConverterString.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeAndroidAnnotationPoint: FfiConverterRustBuffer<List<AndroidAnnotationPoint>> {
+    override fun read(buf: ByteBuffer): List<AndroidAnnotationPoint> {
+        val len = buf.getInt()
+        return List<AndroidAnnotationPoint>(len) {
+            FfiConverterTypeAndroidAnnotationPoint.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<AndroidAnnotationPoint>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeAndroidAnnotationPoint.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<AndroidAnnotationPoint>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeAndroidAnnotationPoint.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeAndroidDiscoveredHost: FfiConverterRustBuffer<List<AndroidDiscoveredHost>> {
+    override fun read(buf: ByteBuffer): List<AndroidDiscoveredHost> {
+        val len = buf.getInt()
+        return List<AndroidDiscoveredHost>(len) {
+            FfiConverterTypeAndroidDiscoveredHost.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<AndroidDiscoveredHost>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeAndroidDiscoveredHost.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<AndroidDiscoveredHost>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeAndroidDiscoveredHost.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeAndroidDisplayInfo: FfiConverterRustBuffer<List<AndroidDisplayInfo>> {
+    override fun read(buf: ByteBuffer): List<AndroidDisplayInfo> {
+        val len = buf.getInt()
+        return List<AndroidDisplayInfo>(len) {
+            FfiConverterTypeAndroidDisplayInfo.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<AndroidDisplayInfo>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeAndroidDisplayInfo.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<AndroidDisplayInfo>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeAndroidDisplayInfo.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeAndroidFileEntry: FfiConverterRustBuffer<List<AndroidFileEntry>> {
+    override fun read(buf: ByteBuffer): List<AndroidFileEntry> {
+        val len = buf.getInt()
+        return List<AndroidFileEntry>(len) {
+            FfiConverterTypeAndroidFileEntry.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<AndroidFileEntry>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeAndroidFileEntry.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<AndroidFileEntry>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeAndroidFileEntry.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeAndroidHostApp: FfiConverterRustBuffer<List<AndroidHostApp>> {
+    override fun read(buf: ByteBuffer): List<AndroidHostApp> {
+        val len = buf.getInt()
+        return List<AndroidHostApp>(len) {
+            FfiConverterTypeAndroidHostApp.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<AndroidHostApp>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeAndroidHostApp.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<AndroidHostApp>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeAndroidHostApp.write(it, buf)
         }
     }
 }

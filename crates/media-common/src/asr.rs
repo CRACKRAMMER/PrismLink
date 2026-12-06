@@ -257,22 +257,91 @@ impl LocalAsrEngine for SubprocessLocalAsrEngine {
             resolved_args.push(wav_str);
         }
 
-        let output = Command::new(&self.program)
+        let mut child = Command::new(&self.program)
             .args(&resolved_args)
-            .output()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .map_err(|e| format!("failed to launch local ASR '{}': {e}", self.program))?;
-        // `temp_wav` drops automatically at end of scope (including on error above/below!)
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        // Drain stdout & stderr concurrently on bounded reader threads (max 256 KiB each)
+        // so verbose ASR binaries can never deadlock on the 64 KiB OS pipe buffer (R2-L2).
+        const MAX_PIPE_BYTES: u64 = 256 * 1024;
+        let stdout_handle = child.stdout.take().map(|out| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = std::io::Read::read_to_end(
+                    &mut std::io::Read::take(out, MAX_PIPE_BYTES),
+                    &mut buf,
+                );
+                buf
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|err| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = std::io::Read::read_to_end(
+                    &mut std::io::Read::take(err, MAX_PIPE_BYTES),
+                    &mut buf,
+                );
+                buf
+            })
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(h) = stdout_handle {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = stderr_handle {
+                            let _ = h.join();
+                        }
+                        return Err(format!(
+                            "local ASR '{}' timed out after 30s and was terminated",
+                            self.program
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(format!("local ASR '{}' wait failed: {e}", self.program));
+                }
+            }
+        };
+
+        let stdout_buf = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_buf = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        // `temp_wav` drops automatically at end of scope (including on timeout/error above!)
+
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_buf);
             return Err(format!(
                 "local ASR '{}' exited with {}: {}",
                 self.program,
-                output.status,
+                status,
                 stderr.trim()
             ));
         }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        Ok(String::from_utf8_lossy(&stdout_buf).trim().to_owned())
     }
 }
 

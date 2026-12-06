@@ -2,6 +2,26 @@ use std::process::Command;
 
 use prismlink_client_core::{ClientSettings, default_client_settings_path};
 use serde::Serialize;
+use tauri::Manager;
+
+pub fn apply_window_display_mode(app: &tauri::AppHandle, mode: &str) {
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "fullscreen" => {
+            let _ = win.set_fullscreen(true);
+        }
+        "maximized" => {
+            let _ = win.set_fullscreen(false);
+            let _ = win.maximize();
+        }
+        _ => {
+            let _ = win.set_fullscreen(false);
+            let _ = win.unmaximize();
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LocalAudioDevicesDto {
@@ -23,9 +43,13 @@ pub fn get_client_settings() -> Result<ClientSettings, String> {
 }
 
 #[tauri::command]
-pub fn save_client_settings(settings: ClientSettings) -> Result<ClientSettings, String> {
+pub fn save_client_settings(
+    app: tauri::AppHandle,
+    settings: ClientSettings,
+) -> Result<ClientSettings, String> {
     let path = default_client_settings_path();
     settings.save_atomic(&path).map_err(|e| e.to_string())?;
+    apply_window_display_mode(&app, &settings.ui.gui_display_mode);
     Ok(settings)
 }
 
@@ -37,18 +61,23 @@ pub fn export_client_settings() -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn import_client_settings(raw: String) -> Result<ClientSettings, String> {
+pub fn import_client_settings(
+    app: tauri::AppHandle,
+    raw: String,
+) -> Result<ClientSettings, String> {
     let parsed = ClientSettings::import_json(&raw).map_err(|e| e.to_string())?;
     let path = default_client_settings_path();
     parsed.save_atomic(&path).map_err(|e| e.to_string())?;
+    apply_window_display_mode(&app, &parsed.ui.gui_display_mode);
     Ok(parsed)
 }
 
 #[tauri::command]
-pub fn reset_client_settings() -> Result<ClientSettings, String> {
+pub fn reset_client_settings(app: tauri::AppHandle) -> Result<ClientSettings, String> {
     let def = ClientSettings::default();
     let path = default_client_settings_path();
     def.save_atomic(&path).map_err(|e| e.to_string())?;
+    apply_window_display_mode(&app, &def.ui.gui_display_mode);
     Ok(def)
 }
 
@@ -58,7 +87,12 @@ pub fn list_local_audio_devices() -> LocalAudioDevicesDto {
     let mut inputs = Vec::new();
     #[cfg(target_os = "linux")]
     {
-        if let Ok(out) = Command::new("pactl")
+        let pactl_bin = if std::path::Path::new("/usr/bin/pactl").exists() {
+            "/usr/bin/pactl"
+        } else {
+            "pactl"
+        };
+        if let Ok(out) = Command::new(pactl_bin)
             .args(["list", "short", "sinks"])
             .output()
             && out.status.success()
@@ -71,7 +105,7 @@ pub fn list_local_audio_devices() -> LocalAudioDevicesDto {
                 }
             }
         }
-        if let Ok(out) = Command::new("pactl")
+        if let Ok(out) = Command::new(pactl_bin)
             .args(["list", "short", "sources"])
             .output()
             && out.status.success()

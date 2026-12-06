@@ -1,6 +1,6 @@
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,26 @@ use reis::ei;
 use reis::event::{Device, DeviceCapability, EiEvent, EiEventConverter};
 use tracing::{debug, info, warn};
 
+use crate::clipboard_dbus::DbusSessionClipboardBackend;
 use crate::clipboard_wayland::WaylandClipboardBackend;
+
+/// Clipboard helper trait allowing EIS UTF-8/CJK paste injection on both `ext-data-control-v1`
+/// and D-Bus / `wl-copy` fallback sessions.
+pub trait DirectPasteClipboard: Send + Sync {
+    fn set_direct_utf8_for_paste(&self, text: String);
+}
+
+impl DirectPasteClipboard for WaylandClipboardBackend {
+    fn set_direct_utf8_for_paste(&self, text: String) {
+        WaylandClipboardBackend::set_direct_utf8_for_paste(self, text);
+    }
+}
+
+impl DirectPasteClipboard for DbusSessionClipboardBackend {
+    fn set_direct_utf8_for_paste(&self, text: String) {
+        DbusSessionClipboardBackend::set_direct_utf8_for_paste(self, text);
+    }
+}
 
 /// Linux input-event-codes button constants.
 const BTN_LEFT: u32 = 0x110;
@@ -26,6 +45,10 @@ enum EisCmd {
     MouseBtn(u32, bool),
     MouseScroll(f32, f32),
     Key(u32, bool),
+    PasteUtf8 {
+        clip: Arc<dyn DirectPasteClipboard>,
+        text: String,
+    },
 }
 
 struct EisState {
@@ -274,100 +297,161 @@ impl EisState {
         }
     }
 
-    fn handle_cmd(&mut self, cmd: EisCmd) {
+    fn handle_cmd_batch(&mut self, first: EisCmd, rx: &crossbeam_channel::Receiver<EisCmd>) {
         self.pump_pending();
-        match cmd {
-            EisCmd::MouseRel(dx, dy) => {
-                self.last_pointer_abs = false;
-                if let Some(dev) = self.pointer_rel_dev.clone()
-                    && let Some(ptr) = dev.interface::<ei::Pointer>()
-                {
-                    self.ensure_emulating(&dev);
-                    ptr.motion_relative(dx, dy);
-                    let ts = self.now_us();
-                    dev.device().frame(self.serial, ts);
-                    self.flush();
-                }
+        let mut batch = Vec::with_capacity(16);
+        batch.push(first);
+        while batch.len() < 32 {
+            match rx.try_recv() {
+                Ok(cmd) => batch.push(cmd),
+                Err(_) => break,
             }
-            EisCmd::MouseAbs(norm_x, norm_y, display_id) => {
-                let nx = norm_x.clamp(0.0, 1.0);
-                let ny = norm_y.clamp(0.0, 1.0);
-                if let Some(dev) = self.pointer_abs_dev.clone()
-                    && let Some(abs) = dev.interface::<ei::PointerAbsolute>()
-                {
-                    self.last_pointer_abs = true;
-                    self.last_abs_norm = Some((nx, ny));
-                    self.ensure_emulating(&dev);
-                    let (px, py) = self.map_norm_to_abs_region(&dev, nx, ny, display_id);
-                    abs.motion_absolute(px, py);
-                    let ts = self.now_us();
-                    dev.device().frame(self.serial, ts);
-                    self.flush();
-                } else if let Some(dev) = self.pointer_rel_dev.clone()
-                    && let Some(ptr) = dev.interface::<ei::Pointer>()
-                {
-                    // Fallback for compositors without PointerAbsolute: synthesize relative delta
-                    if let Some((prev_x, prev_y)) = self.last_abs_norm {
-                        let dx = (nx - prev_x) * self.fallback_width.max(1) as f32;
-                        let dy = (ny - prev_y) * self.fallback_height.max(1) as f32;
-                        if dx.abs() > 0.01 || dy.abs() > 0.01 {
-                            self.ensure_emulating(&dev);
-                            ptr.motion_relative(dx, dy);
-                            let ts = self.now_us();
-                            dev.device().frame(self.serial, ts);
-                            self.flush();
+        }
+
+        // Coalesce adjacent MouseRel deltas into a single motion_relative to reduce EIS syscalls.
+        let mut coalesced: Vec<EisCmd> = Vec::with_capacity(batch.len());
+        for cmd in batch {
+            match (coalesced.last_mut(), cmd) {
+                (Some(EisCmd::MouseRel(ax, ay)), EisCmd::MouseRel(dx, dy)) => {
+                    *ax += dx;
+                    *ay += dy;
+                }
+                (_, other) => coalesced.push(other),
+            }
+        }
+
+        let mut touched_devs: Vec<Device> = Vec::with_capacity(4);
+        let mark_touched = |touched: &mut Vec<Device>, dev: &Device| {
+            if !touched.iter().any(|d| d == dev) {
+                touched.push(dev.clone());
+            }
+        };
+
+        for cmd in coalesced {
+            match cmd {
+                EisCmd::MouseRel(dx, dy) => {
+                    self.last_pointer_abs = false;
+                    if let Some(dev) = self.pointer_rel_dev.clone()
+                        && let Some(ptr) = dev.interface::<ei::Pointer>()
+                    {
+                        self.ensure_emulating(&dev);
+                        ptr.motion_relative(dx, dy);
+                        mark_touched(&mut touched_devs, &dev);
+                    }
+                }
+                EisCmd::MouseAbs(norm_x, norm_y, display_id) => {
+                    let nx = norm_x.clamp(0.0, 1.0);
+                    let ny = norm_y.clamp(0.0, 1.0);
+                    if let Some(dev) = self.pointer_abs_dev.clone()
+                        && let Some(abs) = dev.interface::<ei::PointerAbsolute>()
+                    {
+                        self.last_pointer_abs = true;
+                        self.last_abs_norm = Some((nx, ny));
+                        self.ensure_emulating(&dev);
+                        let (px, py) = self.map_norm_to_abs_region(&dev, nx, ny, display_id);
+                        abs.motion_absolute(px, py);
+                        mark_touched(&mut touched_devs, &dev);
+                    } else if let Some(dev) = self.pointer_rel_dev.clone()
+                        && let Some(ptr) = dev.interface::<ei::Pointer>()
+                    {
+                        if let Some((prev_x, prev_y)) = self.last_abs_norm {
+                            let dx = (nx - prev_x) * self.fallback_width.max(1) as f32;
+                            let dy = (ny - prev_y) * self.fallback_height.max(1) as f32;
+                            if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                                self.ensure_emulating(&dev);
+                                ptr.motion_relative(dx, dy);
+                                mark_touched(&mut touched_devs, &dev);
+                            }
+                        }
+                        self.last_abs_norm = Some((nx, ny));
+                    }
+                }
+                EisCmd::MouseBtn(code, pressed) => {
+                    if !touched_devs.is_empty() {
+                        let ts = self.now_us();
+                        for tdev in touched_devs.drain(..) {
+                            tdev.device().frame(self.serial, ts);
                         }
                     }
-                    self.last_abs_norm = Some((nx, ny));
+                    if let Some(dev) = self.pick_button_device()
+                        && let Some(btn) = dev.interface::<ei::Button>()
+                    {
+                        self.ensure_emulating(&dev);
+                        let state = if pressed {
+                            ei::button::ButtonState::Press
+                        } else {
+                            ei::button::ButtonState::Released
+                        };
+                        btn.button(code, state);
+                        let ts = self.now_us();
+                        dev.device().frame(self.serial, ts);
+                    }
                 }
-            }
-            EisCmd::MouseBtn(code, pressed) => {
-                if let Some(dev) = self.pick_button_device()
-                    && let Some(btn) = dev.interface::<ei::Button>()
-                {
-                    self.ensure_emulating(&dev);
-                    let state = if pressed {
-                        ei::button::ButtonState::Press
-                    } else {
-                        ei::button::ButtonState::Released
-                    };
-                    btn.button(code, state);
-                    let ts = self.now_us();
-                    dev.device().frame(self.serial, ts);
-                    self.flush();
+                EisCmd::MouseScroll(dx, dy) => {
+                    if let Some(dev) = self.pick_scroll_device()
+                        && let Some(scroll) = dev.interface::<ei::Scroll>()
+                    {
+                        self.ensure_emulating(&dev);
+                        scroll.scroll(dx * 15.0, -dy * 15.0);
+                        mark_touched(&mut touched_devs, &dev);
+                    }
                 }
-            }
-            EisCmd::MouseScroll(dx, dy) => {
-                if let Some(dev) = self.pick_scroll_device()
-                    && let Some(scroll) = dev.interface::<ei::Scroll>()
-                {
-                    self.ensure_emulating(&dev);
-                    scroll.scroll(dx * 15.0, -dy * 15.0);
-                    let ts = self.now_us();
-                    dev.device().frame(self.serial, ts);
-                    self.flush();
+                EisCmd::Key(evdev_code, pressed) => {
+                    if let Some(dev) = self.keyboard_dev.clone()
+                        && let Some(kbd) = dev.interface::<ei::Keyboard>()
+                    {
+                        self.ensure_emulating(&dev);
+                        let state = if pressed {
+                            ei::keyboard::KeyState::Press
+                        } else {
+                            ei::keyboard::KeyState::Released
+                        };
+                        kbd.key(evdev_code, state);
+                        let ts = self.now_us();
+                        dev.device().frame(self.serial, ts);
+                    } else if !self.warned_missing_kbd {
+                        self.warned_missing_kbd = true;
+                        warn!("EIS keyboard device unavailable; key event dropped");
+                    }
                 }
-            }
-            EisCmd::Key(evdev_code, pressed) => {
-                if let Some(dev) = self.keyboard_dev.clone()
-                    && let Some(kbd) = dev.interface::<ei::Keyboard>()
-                {
-                    self.ensure_emulating(&dev);
-                    let state = if pressed {
-                        ei::keyboard::KeyState::Press
-                    } else {
-                        ei::keyboard::KeyState::Released
-                    };
-                    kbd.key(evdev_code, state);
+                EisCmd::PasteUtf8 { clip, text } => {
+                    // Flush any prior events, set clipboard on this dedicated OS thread, sleep 25ms
+                    // (off Tokio workers!), then inject Ctrl+V.
                     let ts = self.now_us();
-                    dev.device().frame(self.serial, ts);
+                    for dev in touched_devs.drain(..) {
+                        dev.device().frame(self.serial, ts);
+                    }
                     self.flush();
-                } else if !self.warned_missing_kbd {
-                    self.warned_missing_kbd = true;
-                    warn!("EIS keyboard device unavailable; key event dropped");
+                    clip.set_direct_utf8_for_paste(text);
+                    thread::sleep(Duration::from_millis(25));
+                    if let Some(dev) = self.keyboard_dev.clone()
+                        && let Some(kbd) = dev.interface::<ei::Keyboard>()
+                    {
+                        const KEY_LEFTCTRL: u32 = 29;
+                        const KEY_V: u32 = 47;
+                        self.ensure_emulating(&dev);
+                        for (code, st) in [
+                            (KEY_LEFTCTRL, ei::keyboard::KeyState::Press),
+                            (KEY_V, ei::keyboard::KeyState::Press),
+                            (KEY_V, ei::keyboard::KeyState::Released),
+                            (KEY_LEFTCTRL, ei::keyboard::KeyState::Released),
+                        ] {
+                            kbd.key(code, st);
+                            let t = self.now_us();
+                            dev.device().frame(self.serial, t);
+                        }
+                    }
                 }
             }
         }
+
+        if !touched_devs.is_empty() {
+            let ts = self.now_us();
+            for dev in touched_devs {
+                dev.device().frame(self.serial, ts);
+            }
+        }
+        self.flush();
     }
 }
 
@@ -377,13 +461,17 @@ impl EisState {
 /// Owns a dedicated OS thread pinning `!Send` `EiEventConverter`, fed via lock-free `crossbeam_channel`.
 pub struct EisInputInjector {
     tx: Sender<EisCmd>,
-    clipboard_helper: Option<Arc<WaylandClipboardBackend>>,
+    clipboard_helper: RwLock<Option<Arc<dyn DirectPasteClipboard>>>,
 }
 
 impl EisInputInjector {
-    pub fn with_clipboard_helper(mut self, clip: Arc<WaylandClipboardBackend>) -> Self {
-        self.clipboard_helper = Some(clip);
+    pub fn with_clipboard_helper(self, clip: Arc<dyn DirectPasteClipboard>) -> Self {
+        *self.clipboard_helper.write().unwrap() = Some(clip);
         self
+    }
+
+    pub fn set_clipboard_helper(&self, clip: Arc<dyn DirectPasteClipboard>) {
+        *self.clipboard_helper.write().unwrap() = Some(clip);
     }
 
     pub fn from_eis_fd(eis_fd: OwnedFd) -> Result<Self, HostError> {
@@ -467,7 +555,7 @@ impl EisInputInjector {
                         let _ = init_tx.send(Ok(()));
                         loop {
                             match rx.recv_timeout(Duration::from_millis(50)) {
-                                Ok(cmd) => state.handle_cmd(cmd),
+                                Ok(cmd) => state.handle_cmd_batch(cmd, &rx),
                                 Err(RecvTimeoutError::Timeout) => state.pump_pending(),
                                 Err(RecvTimeoutError::Disconnected) => break,
                             }
@@ -486,7 +574,7 @@ impl EisInputInjector {
 
         Ok(Self {
             tx,
-            clipboard_helper: None,
+            clipboard_helper: RwLock::new(None),
         })
     }
 }
@@ -537,44 +625,62 @@ impl InputInjector for EisInputInjector {
         if text.is_empty() {
             return Ok(());
         }
-        // Pure printable ASCII -> type directly via EIS keyboard without touching clipboard
-        if text.chars().all(|c| ascii_to_evdev(c).is_some()) {
+        // Strictly cap length & never block Tokio workers on synchronous `tx.send()` (R2-H10).
+        const MAX_INJECT_BYTES: usize = 4096;
+        let bounded = if text.len() > MAX_INJECT_BYTES {
+            let mut end = MAX_INJECT_BYTES;
+            while !text.is_char_boundary(end) && end > 0 {
+                end -= 1;
+            }
+            &text[..end]
+        } else {
+            text
+        };
+        // Short pure printable ASCII -> type directly via EIS keyboard without touching clipboard;
+        // longer strings or Unicode/CJK route through clipboard paste to avoid overflowing key queue.
+        if bounded.len() <= 200 && bounded.chars().all(|c| ascii_to_evdev(c).is_some()) {
             const KEY_LEFTSHIFT: u32 = 42;
-            for ch in text.chars() {
+            let mut shift_down = false;
+            for ch in bounded.chars() {
                 if let Some((code, shift)) = ascii_to_evdev(ch) {
-                    if shift {
-                        let _ = self.tx.send(EisCmd::Key(KEY_LEFTSHIFT, true));
+                    if shift && !shift_down {
+                        if self.tx.try_send(EisCmd::Key(KEY_LEFTSHIFT, true)).is_err() {
+                            break;
+                        }
+                        shift_down = true;
+                    } else if !shift && shift_down {
+                        let _ = self.tx.try_send(EisCmd::Key(KEY_LEFTSHIFT, false));
+                        shift_down = false;
                     }
-                    let _ = self.tx.send(EisCmd::Key(code, true));
-                    let _ = self.tx.send(EisCmd::Key(code, false));
-                    if shift {
-                        let _ = self.tx.send(EisCmd::Key(KEY_LEFTSHIFT, false));
+                    if self.tx.try_send(EisCmd::Key(code, true)).is_err() {
+                        break;
                     }
+                    let _ = self.tx.try_send(EisCmd::Key(code, false));
                 }
+            }
+            if shift_down {
+                let _ = self.tx.try_send(EisCmd::Key(KEY_LEFTSHIFT, false));
             }
             return Ok(());
         }
-        // Multi-byte Unicode / CJK / Emoji -> anti-loop Wayland clipboard write + Ctrl+V paste
-        if let Some(clip) = &self.clipboard_helper {
-            clip.set_direct_utf8_for_paste(text.to_owned());
-            thread::sleep(Duration::from_millis(25));
-            const KEY_LEFTCTRL: u32 = 29;
-            const KEY_V: u32 = 47;
-            let _ = self.tx.send(EisCmd::Key(KEY_LEFTCTRL, true));
-            let _ = self.tx.send(EisCmd::Key(KEY_V, true));
-            let _ = self.tx.send(EisCmd::Key(KEY_V, false));
-            let _ = self.tx.send(EisCmd::Key(KEY_LEFTCTRL, false));
+        // Multi-byte Unicode / CJK / Emoji / long strings -> anti-loop Wayland clipboard write + Ctrl+V paste
+        // Dispatched onto the dedicated EIS OS thread so Tokio workers never block.
+        if let Some(clip) = self.clipboard_helper.read().unwrap().clone() {
+            let _ = self.tx.try_send(EisCmd::PasteUtf8 {
+                clip,
+                text: bounded.to_owned(),
+            });
             return Ok(());
         }
         warn!(
-            len = text.len(),
-            "UTF-8 non-ASCII ASR text injection requires Wayland ext-data-control clipboard"
+            len = bounded.len(),
+            "UTF-8/long ASR text injection requires Wayland ext-data-control clipboard"
         );
         Ok(())
     }
 }
 
-fn ascii_to_evdev(c: char) -> Option<(u32, bool)> {
+pub(crate) fn ascii_to_evdev(c: char) -> Option<(u32, bool)> {
     let pair = match c {
         'a' => (30, false),
         'b' => (48, false),

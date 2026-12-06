@@ -75,6 +75,110 @@ pub fn bind_tuned_udp_socket(
     ))
 }
 
+/// Enable Don't-Fragment (DF) on a UDP socket so Path MTU probes accurately detect constrained MTUs
+/// instead of being silently fragmented by intermediate IPv4 routers.
+pub fn set_udp_dont_fragment(sock: &Socket, is_v4: bool) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = sock.as_raw_fd();
+        if is_v4 {
+            let val: libc::c_int = libc::IP_PMTUDISC_DO;
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IP,
+                    libc::IP_MTU_DISCOVER,
+                    (&val as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        } else {
+            let val: libc::c_int = libc::IPV6_PMTUDISC_DO;
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_MTU_DISCOVER,
+                    (&val as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (sock, is_v4);
+    }
+}
+
+/// Clone an independent `std::net::UdpSocket` handle referencing the same underlying bound
+/// kernel socket (without mutating its non-blocking flag so Tokio's reactor stays unaffected).
+pub fn clone_std_udp_socket(sock: &UdpSocket) -> std::io::Result<std::net::UdpSocket> {
+    let cloned = socket2::SockRef::from(sock).try_clone()?;
+    Ok(cloned.into())
+}
+
+/// Send up to 32 UDP datagrams to `peer` in a single kernel transition via `sendmmsg` on Linux,
+/// falling back to standard `send_to` loops on other platforms.
+pub fn send_udp_batch_std(
+    sock: &std::net::UdpSocket,
+    peer: SocketAddr,
+    packets: &[&[u8]],
+) -> std::io::Result<usize> {
+    if packets.is_empty() {
+        return Ok(0);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        const MAX_BATCH: usize = 32;
+        let sock_addr: socket2::SockAddr = peer.into();
+        let fd = sock.as_raw_fd();
+        let mut total_sent = 0usize;
+
+        for chunk in packets.chunks(MAX_BATCH) {
+            let mut iovecs: [libc::iovec; MAX_BATCH] = unsafe { std::mem::zeroed() };
+            let mut hdrs: [libc::mmsghdr; MAX_BATCH] = unsafe { std::mem::zeroed() };
+
+            for (idx, pkt) in chunk.iter().enumerate() {
+                iovecs[idx] = libc::iovec {
+                    iov_base: pkt.as_ptr() as *mut libc::c_void,
+                    iov_len: pkt.len(),
+                };
+                hdrs[idx].msg_hdr.msg_name = sock_addr.as_ptr() as *mut libc::c_void;
+                hdrs[idx].msg_hdr.msg_namelen = sock_addr.len();
+                hdrs[idx].msg_hdr.msg_iov = &mut iovecs[idx] as *mut libc::iovec;
+                hdrs[idx].msg_hdr.msg_iovlen = 1;
+            }
+
+            let rc =
+                unsafe { libc::sendmmsg(fd, hdrs.as_mut_ptr(), chunk.len() as libc::c_uint, 0) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if total_sent > 0 {
+                    return Ok(total_sent);
+                }
+                return Err(err);
+            }
+            total_sent += rc as usize;
+            if (rc as usize) < chunk.len() {
+                break;
+            }
+        }
+        Ok(total_sent)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut sent = 0usize;
+        for pkt in packets {
+            sock.send_to(pkt, peer)?;
+            sent += 1;
+        }
+        Ok(sent)
+    }
+}
+
 /// Build a standard 102-byte Layer-2 Wake-on-LAN Magic Packet (`6x 0xFF` + `16x MAC`).
 pub fn build_wol_magic_packet(mac: [u8; 6]) -> [u8; 102] {
     let mut pkt = [0u8; 102];

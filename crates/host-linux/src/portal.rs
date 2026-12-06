@@ -1,20 +1,23 @@
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use prismlink_host_core::{HostError, atomic_write_secret};
+use prismlink_media_common::DisplayInfo;
 use tracing::{debug, info, warn};
 use zbus::MatchRule;
 use zbus::message::Type as MessageType;
 use zbus::zvariant::{OwnedFd as ZbusOwnedFd, OwnedObjectPath, OwnedValue, Value};
 
 use crate::WaylandSessionBackend;
-use crate::session::AcquiredWaylandSession;
+use crate::session::{AcquiredWaylandSession, DisplayNodeOpener};
 
 const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const RD_IFACE: &str = "org.freedesktop.portal.RemoteDesktop";
 const SC_IFACE: &str = "org.freedesktop.portal.ScreenCast";
+const CLIP_IFACE: &str = "org.freedesktop.portal.Clipboard";
 const REQ_IFACE: &str = "org.freedesktop.portal.Request";
 const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
 
@@ -49,19 +52,18 @@ fn clear_restore_token() {
 struct PortalSessionGuard {
     conn: zbus::Connection,
     session_handle: OwnedObjectPath,
+    rt_handle: tokio::runtime::Handle,
 }
 
 impl Drop for PortalSessionGuard {
     fn drop(&mut self) {
         let conn = self.conn.clone();
         let path = self.session_handle.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _ = conn
-                    .call_method(Some(PORTAL_BUS), path, Some(SESSION_IFACE), "Close", &())
-                    .await;
-            });
-        }
+        self.rt_handle.spawn(async move {
+            let _ = conn
+                .call_method(Some(PORTAL_BUS), path, Some(SESSION_IFACE), "Close", &())
+                .await;
+        });
     }
 }
 
@@ -157,7 +159,7 @@ async fn try_portal_once(restore_token: Option<&str>) -> Result<AcquiredWaylandS
     let mut src_opts: HashMap<&str, Value<'_>> = HashMap::new();
     src_opts.insert("handle_token", Value::from(src_token.as_str()));
     src_opts.insert("types", Value::from(1u32)); // MONITOR
-    src_opts.insert("multiple", Value::from(false));
+    src_opts.insert("multiple", Value::from(true));
     src_opts.insert("cursor_mode", Value::from(2u32)); // Embedded
     let _ = call_portal_request(
         &conn,
@@ -168,6 +170,18 @@ async fn try_portal_once(restore_token: Option<&str>) -> Result<AcquiredWaylandS
         &(&session_handle, src_opts),
     )
     .await?;
+
+    // Step 3b: Request Portal Clipboard BEFORE RemoteDesktop.Start() (required by xdg-desktop-portal spec).
+    let clip_opts: HashMap<&str, Value<'_>> = HashMap::new();
+    let _ = conn
+        .call_method(
+            Some(PORTAL_BUS),
+            PORTAL_PATH,
+            Some(CLIP_IFACE),
+            "RequestClipboard",
+            &(&session_handle, clip_opts),
+        )
+        .await;
 
     // Step 4: Single RemoteDesktop.Start returning BOTH streams and rotated restore_token!
     let start_token = format!("pl_start_{run_nonce}");
@@ -196,8 +210,35 @@ async fn try_portal_once(restore_token: Option<&str>) -> Result<AcquiredWaylandS
         }
     }
 
-    // Extract PipeWire node_id and dimensions from `streams: a(ua{sv})`
-    let (node_id, width, height) = parse_portal_streams(&start_results)?;
+    // Extract PipeWire node_id(s) and dimensions from `streams: a(ua{sv})`
+    let parsed_streams = parse_portal_streams_all(&start_results)?;
+    let (node_id, width, height) = parsed_streams[0];
+    let displays: Vec<DisplayInfo> = parsed_streams
+        .iter()
+        .enumerate()
+        .map(|(idx, &(nid, w, h))| DisplayInfo {
+            display_id: idx as u32,
+            name: format!("Portal-Display-{} (pw:{nid})", idx + 1),
+            width: w,
+            height: h,
+            refresh_mhz: 60_000,
+            primary: idx == 0,
+            hdr_capable: false,
+            virtual_display: false,
+        })
+        .collect();
+    let extra_nodes: Arc<Vec<u32>> = Arc::new(parsed_streams.iter().map(|s| s.0).collect());
+    let display_node_opener: Option<DisplayNodeOpener> = if extra_nodes.len() > 1 {
+        let nodes = extra_nodes.clone();
+        Some(Arc::new(move |display_id: u32| {
+            let nid = *nodes.get(display_id as usize).ok_or_else(|| {
+                HostError::Capture(format!("Portal display_id {display_id} out of range"))
+            })?;
+            Ok((None, nid, Box::new(()) as Box<dyn Send>))
+        }))
+    } else {
+        None
+    };
 
     // Step 5: OpenPipeWireRemote + ConnectToEIS on the single active session
     let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
@@ -237,6 +278,7 @@ async fn try_portal_once(restore_token: Option<&str>) -> Result<AcquiredWaylandS
         pipewire_node_id = node_id,
         width,
         height,
+        display_count = displays.len(),
         "Acquired unified P4 XDG Desktop Portal ScreenCast + RemoteDesktop EIS session"
     );
 
@@ -246,10 +288,14 @@ async fn try_portal_once(restore_token: Option<&str>) -> Result<AcquiredWaylandS
         pipewire_node_id: node_id,
         width,
         height,
+        displays,
+        display_node_opener,
         eis_fd,
+        clipboard_session_path: Some(session_handle.clone()),
         _guard: Box::new(PortalSessionGuard {
             conn,
             session_handle,
+            rt_handle: tokio::runtime::Handle::current(),
         }),
     })
 }
@@ -302,9 +348,9 @@ async fn call_portal_request<B: serde::Serialize + zbus::zvariant::DynamicType>(
     )))
 }
 
-fn parse_portal_streams(
+fn parse_portal_streams_all(
     results: &HashMap<String, OwnedValue>,
-) -> Result<(u32, u32, u32), HostError> {
+) -> Result<Vec<(u32, u32, u32)>, HostError> {
     let streams_val = results
         .get("streams")
         .ok_or_else(|| HostError::Capture("Portal Start response missing `streams`".into()))?;
@@ -312,26 +358,37 @@ fn parse_portal_streams(
         .clone()
         .try_into()
         .map_err(|e| HostError::Capture(format!("failed to decode Portal streams: {e}")))?;
-    let (node_id, props) = streams
+    if streams.is_empty() {
+        return Err(HostError::Capture(
+            "Portal Start returned empty streams list".into(),
+        ));
+    }
+    Ok(streams
         .into_iter()
-        .next()
-        .ok_or_else(|| HostError::Capture("Portal Start returned empty streams list".into()))?;
-
-    let (width, height) = props
-        .get("size")
-        .and_then(|v| {
-            <(i32, i32)>::try_from(v.clone())
-                .ok()
-                .map(|(w, h)| (w.max(320) as u32, h.max(240) as u32))
-                .or_else(|| {
-                    <(u32, u32)>::try_from(v.clone())
+        .map(|(node_id, props)| {
+            let (width, height) = props
+                .get("size")
+                .and_then(|v| {
+                    <(i32, i32)>::try_from(v.clone())
                         .ok()
-                        .map(|(w, h)| (w.max(320), h.max(240)))
+                        .map(|(w, h)| (w.max(320) as u32, h.max(240) as u32))
+                        .or_else(|| {
+                            <(u32, u32)>::try_from(v.clone())
+                                .ok()
+                                .map(|(w, h)| (w.max(320), h.max(240)))
+                        })
                 })
+                .unwrap_or((2560, 1440));
+            (node_id, width, height)
         })
-        .unwrap_or((2560, 1440));
+        .collect())
+}
 
-    Ok((node_id, width, height))
+#[cfg(test)]
+fn parse_portal_streams(
+    results: &HashMap<String, OwnedValue>,
+) -> Result<(u32, u32, u32), HostError> {
+    Ok(parse_portal_streams_all(results)?[0])
 }
 
 #[cfg(test)]

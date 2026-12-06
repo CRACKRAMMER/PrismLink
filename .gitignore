@@ -1,5 +1,11 @@
 # Rust / Cargo build outputs
 /target
+/releases/
+release-downloads/
+release-assets/
+arch-work/
+arch-out/
+release-meta/
 Cargo.lock.bak
 **/*.rs.bk
 
@@ -41,6 +47,8 @@ apps/android/app/src/main/jniLibs/**/*.so
 *.pfx
 *.jks
 *.keystore
+keystore/
+keystore.properties
 host_identity.key
 client_identity.key
 authorized_clients.toml
@@ -55,25 +63,9 @@ host.toml
 *.secrets
 secrets/
 
-# Local agent instructions, debugging, troubleshooting & process docs (keep only usage & architecture docs in Git)
-AGENTS.md
-CLAUDE.md
-docs-debug/
-docs/*debug*
-docs/*troubleshoot*
-docs/*incident*
-docs/*postmortem*
-docs/*investigation*
-*debug*.md
-*troubleshoot*.md
-DEBUG*.md
-TROUBLESHOOT*.md
-walkthrough.md
-implementation_plan.md
-task.md
-scratch/
-artifacts/
-*_screenshots/
+# Python cache & bytecode
+__pycache__/
+*.py[cod]
 
 # Logs, traces, profiling & raw media captures
 *.log

@@ -7,7 +7,7 @@
     <key>CFBundleExecutable</key>
     <string>PrismLinkVirtualMic</string>
     <key>CFBundleIdentifier</key>
-    <string>org.prismlink.driver.VirtualMic</string>
+    <string>com.crackrammer.prismlink.driver.VirtualMic</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>

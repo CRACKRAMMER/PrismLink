@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use prismlink_client_core::{ClientSettings, default_client_settings_path};
@@ -11,6 +13,8 @@ use tracing::{info, warn};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchSessionParams {
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub target: String,
     #[serde(default)]
     pub candidate_addrs: Vec<String>,
@@ -19,11 +23,25 @@ pub struct LaunchSessionParams {
     pub host_name: Option<String>,
     pub preset: String,
     pub pin: Option<String>,
+    #[serde(default)]
+    pub unattended_password: Option<String>,
+    #[serde(default)]
+    pub app_id: Option<String>,
     pub theme: String,
     pub locale: String,
     pub hud_mode: String,
     #[serde(default)]
+    pub keep_launcher_open: bool,
+    #[serde(default)]
     pub settings: Option<ClientSettings>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LauncherActiveSessionInfo {
+    pub session_id: String,
+    pub host_name: String,
+    pub target: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -37,6 +55,8 @@ enum WireIpcCommand<'a> {
         host_name: Option<&'a str>,
         preset: &'a str,
         pin: Option<&'a str>,
+        unattended_password: Option<&'a str>,
+        app_id: Option<&'a str>,
         theme: &'a str,
         locale: &'a str,
         hud_mode: &'a str,
@@ -44,6 +64,9 @@ enum WireIpcCommand<'a> {
     },
     SubmitPin {
         pin: &'a str,
+    },
+    SubmitUnattendedPassword {
+        password: &'a str,
     },
     SendFile {
         path: &'a str,
@@ -59,29 +82,70 @@ enum WireIpcCommand<'a> {
 }
 
 struct ActiveChild {
+    host_name: String,
+    target: String,
     child: Child,
     stdin: ChildStdin,
 }
 
+/// Concurrent multi-session native client manager keyed by unique `session_id` (fixes R2-M2 PID race
+/// and enables simultaneous connections to multiple Hosts from Desktop Launcher).
 #[derive(Default)]
 pub struct SessionIpcState {
-    active: Arc<Mutex<Option<ActiveChild>>>,
+    sessions: Arc<Mutex<HashMap<String, ActiveChild>>>,
+    last_session_id: Arc<Mutex<Option<String>>>,
+    next_seq: AtomicU64,
 }
 
 impl SessionIpcState {
-    fn write_cmd(&self, cmd: &WireIpcCommand<'_>) -> Result<(), String> {
-        let mut guard = self.active.lock().unwrap();
-        let Some(active) = guard.as_mut() else {
-            return Err("No active native client session".into());
-        };
+    fn resolve_target_id(&self, session_id: Option<&str>) -> Option<String> {
+        if let Some(id) = session_id
+            && !id.trim().is_empty()
+        {
+            return Some(id.to_owned());
+        }
+        self.last_session_id.lock().unwrap().clone()
+    }
+
+    fn write_cmd(&self, session_id: Option<&str>, cmd: &WireIpcCommand<'_>) -> Result<(), String> {
+        let target_id = self
+            .resolve_target_id(session_id)
+            .ok_or_else(|| "No active native client session".to_owned())?;
+        let mut guard = self.sessions.lock().unwrap();
+        let active = guard
+            .get_mut(&target_id)
+            .ok_or_else(|| format!("Active native client session '{target_id}' not found"))?;
         let line = serde_json::to_string(cmd).map_err(|e| e.to_string())?;
         writeln!(active.stdin, "{line}").map_err(|e| e.to_string())?;
         active.stdin.flush().map_err(|e| e.to_string())
     }
 
-    pub fn kill_active(&self) {
-        let mut guard = self.active.lock().unwrap();
-        if let Some(mut active) = guard.take() {
+    pub fn kill_session(&self, session_id: Option<&str>) {
+        let Some(target_id) = self.resolve_target_id(session_id) else {
+            return;
+        };
+        let removed = self.sessions.lock().unwrap().remove(&target_id);
+        if let Some(mut active) = removed {
+            if let Ok(line) = serde_json::to_string(&WireIpcCommand::Disconnect) {
+                let _ = writeln!(active.stdin, "{line}");
+                let _ = active.stdin.flush();
+            }
+            let _ = active.child.kill();
+            let _ = active.child.wait();
+        }
+        let mut last = self.last_session_id.lock().unwrap();
+        if last.as_deref() == Some(target_id.as_str()) {
+            *last = self.sessions.lock().unwrap().keys().next().cloned();
+        }
+    }
+
+    pub fn kill_all(&self) {
+        let drained: Vec<ActiveChild> = {
+            let mut guard = self.sessions.lock().unwrap();
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        *self.last_session_id.lock().unwrap() = None;
+        for mut active in drained {
             if let Ok(line) = serde_json::to_string(&WireIpcCommand::Disconnect) {
                 let _ = writeln!(active.stdin, "{line}");
                 let _ = active.stdin.flush();
@@ -90,64 +154,54 @@ impl SessionIpcState {
             let _ = active.child.wait();
         }
     }
+
+    pub fn list_active(&self) -> Vec<LauncherActiveSessionInfo> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(sid, c)| LauncherActiveSessionInfo {
+                session_id: sid.clone(),
+                host_name: c.host_name.clone(),
+                target: c.target.clone(),
+            })
+            .collect()
+    }
 }
 
-fn resolve_workspace_binary_from_dir(
-    start_dir: &std::path::Path,
-    bin_name: &str,
-) -> Option<PathBuf> {
-    let sibling = start_dir.join(bin_name);
-    if sibling.is_file() {
-        return Some(sibling);
-    }
-    // Workspace dev layout: `<repo>/apps/desktop-launcher/src-tauri/target/release/prismlink-launcher`
-    // is 6 levels below `<repo>/`, so walk up to 8 ancestors to find `<repo>/target/{release,debug}/`.
-    for anc in start_dir.ancestors().take(8) {
-        let rel = anc.join("target").join("release").join(bin_name);
-        if rel.is_file() {
-            return Some(rel);
-        }
-        let dbg = anc.join("target").join("debug").join(bin_name);
-        if dbg.is_file() {
-            return Some(dbg);
-        }
-    }
-    None
-}
-
-/// Resolve `prismlink-client` binary in strict priority order:
-/// 1. `PRISMLINK_CLIENT_BIN` environment variable
-/// 2. Sibling binary next to the current launcher executable (or workspace `target/{release,debug}`)
-/// 3. Current working directory `target/{release,debug}` (dev convenience)
-/// 4. `PATH` lookup (`prismlink-client` / `prismlink-client.exe`)
-pub fn resolve_client_binary() -> PathBuf {
-    if let Ok(env_path) = std::env::var("PRISMLINK_CLIENT_BIN") {
+/// Resolve the streaming child command `(executable, pre_args)`:
+/// 1. `PRISMLINK_STREAM_BIN` or legacy `PRISMLINK_CLIENT_BIN` override (developer testing)
+/// 2. Unified single-binary self-re-exec: `current_exe() stream`
+/// 3. `PATH` fallback (`prismlink stream`)
+pub fn resolve_stream_command() -> (PathBuf, Vec<&'static str>) {
+    if let Ok(env_path) =
+        std::env::var("PRISMLINK_STREAM_BIN").or_else(|_| std::env::var("PRISMLINK_CLIENT_BIN"))
+    {
         let trimmed = env_path.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+            let p = PathBuf::from(trimmed);
+            let is_legacy = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().contains("prismlink-client"));
+            return if is_legacy {
+                (p, Vec::new())
+            } else {
+                (p, vec!["stream"])
+            };
         }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        return (exe, vec!["stream"]);
     }
 
     let bin_name = if cfg!(target_os = "windows") {
-        "prismlink-client.exe"
+        "prismlink.exe"
     } else {
-        "prismlink-client"
+        "prismlink"
     };
-
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-        && let Some(found) = resolve_workspace_binary_from_dir(dir, bin_name)
-    {
-        return found;
-    }
-
-    if let Ok(cwd) = std::env::current_dir()
-        && let Some(found) = resolve_workspace_binary_from_dir(&cwd, bin_name)
-    {
-        return found;
-    }
-
-    PathBuf::from(bin_name)
+    (PathBuf::from(bin_name), vec!["stream"])
 }
 
 #[tauri::command]
@@ -155,36 +209,46 @@ pub fn start_session(
     app: AppHandle,
     state: State<'_, SessionIpcState>,
     params: LaunchSessionParams,
-) -> Result<(), String> {
-    state.kill_active();
+) -> Result<String, String> {
+    let seq = state.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let session_id = params
+        .session_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("sess-{seq}"));
 
-    let bin_path = resolve_client_binary();
-    info!(client_bin = %bin_path.display(), target = %params.target, "Spawning native prismlink-client --session-ipc");
+    let (bin_path, pre_args) = resolve_stream_command();
+    info!(
+        session_id = %session_id,
+        stream_bin = %bin_path.display(),
+        target = %params.target,
+        "Spawning isolated native prismlink stream --session-ipc"
+    );
 
-    // Resolve full persisted ClientSettings + per-Host overrides if available
     let base_settings = params.settings.clone().unwrap_or_else(|| {
         ClientSettings::load_from_path(&default_client_settings_path()).unwrap_or_default()
     });
     let resolved_settings = base_settings.resolved_for_host(params.host_id.as_deref());
 
-    let mut child = Command::new(&bin_path)
-        .arg("--session-ipc")
+    let mut cmd = Command::new(&bin_path);
+    cmd.args(&pre_args).arg("--session-ipc");
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|e| format!("client_bin_spawn_failed ({}): {e}", bin_path.display()))?;
+        .map_err(|e| format!("stream_bin_spawn_failed ({}): {e}", bin_path.display()))?;
 
     let mut stdin = child
         .stdin
         .take()
-        .ok_or_else(|| "failed to open prismlink-client stdin".to_owned())?;
+        .ok_or_else(|| "failed to open prismlink stream stdin".to_owned())?;
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| "failed to open prismlink-client stdout".to_owned())?;
+        .ok_or_else(|| "failed to open prismlink stream stdout".to_owned())?;
 
-    // Send Connect command over stdin JSON-Lines (PIN never appears in CLI args / process table!)
+    // Send Connect command over stdin JSON-Lines (PIN & password never appear in CLI args!)
     let connect_cmd = WireIpcCommand::Connect {
         target: &params.target,
         candidate_addrs: &params.candidate_addrs,
@@ -193,6 +257,8 @@ pub fn start_session(
         host_name: params.host_name.as_deref(),
         preset: &params.preset,
         pin: params.pin.as_deref(),
+        unattended_password: params.unattended_password.as_deref(),
+        app_id: params.app_id.as_deref(),
         theme: &params.theme,
         locale: &params.locale,
         hud_mode: &params.hud_mode,
@@ -202,11 +268,28 @@ pub fn start_session(
     writeln!(stdin, "{line}").map_err(|e| e.to_string())?;
     stdin.flush().map_err(|e| e.to_string())?;
 
-    *state.active.lock().unwrap() = Some(ActiveChild { child, stdin });
+    let host_label = params
+        .host_name
+        .clone()
+        .unwrap_or_else(|| params.target.clone());
+    state.sessions.lock().unwrap().insert(
+        session_id.clone(),
+        ActiveChild {
+            host_name: host_label,
+            target: params.target.clone(),
+            child,
+            stdin,
+        },
+    );
+    *state.last_session_id.lock().unwrap() = Some(session_id.clone());
 
-    let active_arc = state.active.clone();
+    let sessions_arc = state.sessions.clone();
+    let last_id_arc = state.last_session_id.clone();
+    let sid_reader = session_id.clone();
+    let keep_open = params.keep_launcher_open;
+
     std::thread::Builder::new()
-        .name("prismlink-launcher-ipc-reader".into())
+        .name(format!("prismlink-ipc-{sid_reader}"))
         .spawn(move || {
             let reader = BufReader::new(stdout);
             for line_res in reader.lines() {
@@ -216,15 +299,22 @@ pub fn start_session(
                     continue;
                 }
                 match serde_json::from_str::<serde_json::Value>(trimmed) {
-                    Ok(val) => {
+                    Ok(mut val) => {
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert(
+                                "session_id".to_owned(),
+                                serde_json::Value::String(sid_reader.clone()),
+                            );
+                        }
                         let ev_type = val.get("ev").and_then(|v| v.as_str()).unwrap_or("");
-                        if ev_type == "handshake_accepted" {
-                            // Wayland-safe transition: hide/minimize launcher immediately once handshake succeeds
-                            // so native SDL3/wgpu stream window maps cleanly to the foreground.
-                            if let Some(win) = app.get_webview_window("main") {
-                                let _ = win.hide();
-                            }
+                        if ev_type == "handshake_accepted"
+                            && !keep_open
+                            && sessions_arc.lock().unwrap().len() <= 1
+                            && let Some(win) = app.get_webview_window("main")
+                        {
+                            let _ = win.hide();
                         } else if ev_type == "disconnected"
+                            && sessions_arc.lock().unwrap().len() <= 1
                             && let Some(win) = app.get_webview_window("main")
                         {
                             let _ = win.show();
@@ -239,55 +329,113 @@ pub fn start_session(
                 }
             }
 
-            // Reap child & restore Launcher window on process exit
-            if let Some(mut active) = active_arc.lock().unwrap().take() {
-                let _ = active.child.wait();
-            }
-            if let Some(win) = app.get_webview_window("main") {
+            // Reap ONLY this exact session_id entry so concurrent/newer sessions are never touched (R2-M2).
+            let remaining = {
+                let mut guard = sessions_arc.lock().unwrap();
+                if let Some(mut active) = guard.remove(&sid_reader) {
+                    let _ = active.child.wait();
+                }
+                let mut last = last_id_arc.lock().unwrap();
+                if last.as_deref() == Some(sid_reader.as_str()) {
+                    *last = guard.keys().next().cloned();
+                }
+                guard.len()
+            };
+            if remaining == 0
+                && let Some(win) = app.get_webview_window("main")
+            {
                 let _ = win.show();
                 let _ = win.unminimize();
                 let _ = win.set_focus();
             }
             let _ = app.emit(
                 "prismlink://session-event",
-                serde_json::json!({ "ev": "disconnected", "reason": "process_exited" }),
+                serde_json::json!({
+                    "ev": "disconnected",
+                    "session_id": sid_reader,
+                    "reason": "process_exited",
+                }),
             );
         })
         .map_err(|e| e.to_string())?;
 
-    Ok(())
+    Ok(session_id)
 }
 
 #[tauri::command]
-pub fn submit_session_pin(state: State<'_, SessionIpcState>, pin: String) -> Result<(), String> {
-    state.write_cmd(&WireIpcCommand::SubmitPin { pin: &pin })
+pub fn list_active_sessions(state: State<'_, SessionIpcState>) -> Vec<LauncherActiveSessionInfo> {
+    state.list_active()
 }
 
 #[tauri::command]
-pub fn send_session_file(state: State<'_, SessionIpcState>, path: String) -> Result<(), String> {
-    state.write_cmd(&WireIpcCommand::SendFile { path: &path })
+pub fn submit_session_pin(
+    state: State<'_, SessionIpcState>,
+    pin: String,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    state.write_cmd(
+        session_id.as_deref(),
+        &WireIpcCommand::SubmitPin { pin: &pin },
+    )
+}
+
+#[tauri::command]
+pub fn submit_session_password(
+    state: State<'_, SessionIpcState>,
+    password: String,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    state.write_cmd(
+        session_id.as_deref(),
+        &WireIpcCommand::SubmitUnattendedPassword {
+            password: &password,
+        },
+    )
+}
+
+#[tauri::command]
+pub fn send_session_file(
+    state: State<'_, SessionIpcState>,
+    path: String,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    state.write_cmd(
+        session_id.as_deref(),
+        &WireIpcCommand::SendFile { path: &path },
+    )
 }
 
 #[tauri::command]
 pub fn cancel_session_file(
     state: State<'_, SessionIpcState>,
     transfer_id: u64,
+    session_id: Option<String>,
 ) -> Result<(), String> {
-    state.write_cmd(&WireIpcCommand::CancelFile { transfer_id })
+    state.write_cmd(
+        session_id.as_deref(),
+        &WireIpcCommand::CancelFile { transfer_id },
+    )
 }
 
 #[tauri::command]
 pub fn toggle_session_camera(
     state: State<'_, SessionIpcState>,
     enabled: bool,
+    session_id: Option<String>,
 ) -> Result<(), String> {
-    state.write_cmd(&WireIpcCommand::ToggleCamera { enabled })
+    state.write_cmd(
+        session_id.as_deref(),
+        &WireIpcCommand::ToggleCamera { enabled },
+    )
 }
 
 #[tauri::command]
-pub fn cancel_session(state: State<'_, SessionIpcState>) -> Result<(), String> {
-    let _ = state.write_cmd(&WireIpcCommand::Cancel);
-    state.kill_active();
+pub fn cancel_session(
+    state: State<'_, SessionIpcState>,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    let _ = state.write_cmd(session_id.as_deref(), &WireIpcCommand::Cancel);
+    state.kill_session(session_id.as_deref());
     Ok(())
 }
 
@@ -296,24 +444,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_workspace_binary_finds_root_target_from_nested_tauri_release_dir() {
-        let root =
-            std::env::temp_dir().join(format!("prismlink-resolve-bin-test-{}", std::process::id()));
-        let nested_launcher_dir = root
-            .join("apps")
-            .join("desktop-launcher")
-            .join("src-tauri")
-            .join("target")
-            .join("release");
-        let root_target_release = root.join("target").join("release");
-        std::fs::create_dir_all(&nested_launcher_dir).unwrap();
-        std::fs::create_dir_all(&root_target_release).unwrap();
-        let fake_client = root_target_release.join("prismlink-client");
-        std::fs::write(&fake_client, b"#!/bin/sh\n").unwrap();
-
-        let found = resolve_workspace_binary_from_dir(&nested_launcher_dir, "prismlink-client");
-        assert_eq!(found.as_deref(), Some(fake_client.as_path()));
-
-        let _ = std::fs::remove_dir_all(&root);
+    fn resolve_stream_command_uses_self_reexec_stream_subcommand() {
+        let (exe, args) = resolve_stream_command();
+        assert!(!exe.as_os_str().is_empty());
+        assert_eq!(args, vec!["stream"]);
     }
 }

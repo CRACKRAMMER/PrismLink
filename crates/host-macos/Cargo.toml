@@ -14,8 +14,12 @@ bytes.workspace = true
 core-foundation = "0.10"
 core-graphics = "0.24"
 crossbeam-channel.workspace = true
+libc = "0.2"
 prismlink-media-common.workspace = true
 prismlink-protocol.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tray-icon = "0.26"
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"

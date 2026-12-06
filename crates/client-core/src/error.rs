@@ -13,6 +13,9 @@ pub enum ClientError {
     #[error("authentication rejected: {0}")]
     AuthRejected(String),
 
+    #[error("host operator denied connection approval: {0}")]
+    ApprovalDenied(String),
+
     #[error("host requires 6-digit pairing PIN")]
     PinRequired,
 

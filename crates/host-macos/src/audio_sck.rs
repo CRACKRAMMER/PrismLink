@@ -1,25 +1,44 @@
+use std::ffi::c_void;
 use std::fs::OpenOptions;
-use std::io::{Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::ptr;
+use std::slice;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 
+use core_graphics::display::CGDisplay;
 use crossbeam_channel::{Receiver, Sender};
 use prismlink_host_core::{AudioBackend, AudioStreamHandle, HostError, VirtualMicStatus};
 use prismlink_media_common::{AudioCaptureConfig, AudioPcmFrame, VirtualMicConfig};
 use tracing::{info, warn};
 
+use crate::keymap::{COREAUDIO_SHM_MAGIC, COREAUDIO_SHM_RING_FRAMES, COREAUDIO_SHM_TOTAL_BYTES};
+use crate::pipeline_sck_vt::{pl_sck_vt_create, pl_sck_vt_destroy};
+
 const COREAUDIO_HAL_DRIVER_PATH: &str = "/Library/Audio/Plug-Ins/HAL/PrismLinkVirtualMic.driver";
-const COREAUDIO_SHM_PATH: &str = "/tmp/prismlink-vmic.shm";
-const SHM_RING_FRAMES: usize = 8192;
+const COREAUDIO_HAL_BIN_PATH: &str =
+    "/Library/Audio/Plug-Ins/HAL/PrismLinkVirtualMic.driver/Contents/MacOS/PrismLinkVirtualMic";
+const COREAUDIO_SHM_DIR: &str = "/Library/Application Support/PrismLink";
+const COREAUDIO_SHM_PATH: &str = "/Library/Application Support/PrismLink/vmic.shm";
+
+#[repr(C)]
+struct PlVmicShmLayout {
+    magic: u32,
+    sample_rate: u32,
+    write_idx: AtomicU32,
+    read_idx: AtomicU32,
+    samples: [f32; COREAUDIO_SHM_RING_FRAMES],
+}
 
 struct MacAudioHandle {
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
-impl AudioStreamHandle for MacAudioHandle {
-    fn stop(mut self: Box<Self>) {
+impl MacAudioHandle {
+    fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(j) = self.join.take() {
             let _ = j.join();
@@ -27,19 +46,112 @@ impl AudioStreamHandle for MacAudioHandle {
     }
 }
 
+impl AudioStreamHandle for MacAudioHandle {
+    fn stop(mut self: Box<Self>) {
+        self.stop_inner();
+    }
+}
+
+impl Drop for MacAudioHandle {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+struct SckAudioCbCtx {
+    tx: Sender<AudioPcmFrame>,
+    ts_48k: AtomicU32,
+}
+
+unsafe extern "C" fn on_sck_audio_pcm(
+    userdata: *mut c_void,
+    interleaved_pcm: *const f32,
+    sample_count: u32,
+    sample_rate: u32,
+    channels: u16,
+) {
+    if userdata.is_null() || interleaved_pcm.is_null() || sample_count == 0 {
+        return;
+    }
+    let ctx = unsafe { &*(userdata as *const SckAudioCbCtx) };
+    let samples = unsafe { slice::from_raw_parts(interleaved_pcm, sample_count as usize) }.to_vec();
+    let ch = channels.max(1);
+    let frames = sample_count / u32::from(ch);
+    let ts = ctx.ts_48k.fetch_add(frames, Ordering::Relaxed);
+    let _ = ctx.tx.try_send(AudioPcmFrame {
+        timestamp_48k: ts,
+        sample_rate_hz: sample_rate.max(48_000),
+        channels: ch,
+        samples,
+    });
+}
+
 /// macOS ScreenCaptureKit native system audio capture (zero third-party drivers) +
-/// CoreAudio user-space `AudioServerPlugIn` virtual microphone (BlackHole-style zero-kext SHM ring).
+/// lock-free `mmap` CoreAudio user-space `AudioServerPlugIn` virtual microphone ring.
 pub struct MacOsSckAudioBackend;
 
 impl AudioBackend for MacOsSckAudioBackend {
     fn start_system_capture(
         &self,
-        _config: AudioCaptureConfig,
-        _pcm_tx: Sender<AudioPcmFrame>,
+        config: AudioCaptureConfig,
+        pcm_tx: Sender<AudioPcmFrame>,
     ) -> Result<Box<dyn AudioStreamHandle>, HostError> {
-        Err(HostError::Unsupported(
-            "ScreenCaptureKit native audio ObjC callback runs on macOS test rig".into(),
-        ))
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let (init_tx, init_rx) = crossbeam_channel::bounded::<Result<(), String>>(1);
+
+        let join = thread::Builder::new()
+            .name("prismlink-macos-sck-audio".into())
+            .spawn(move || {
+                let mut cb_ctx = Box::new(SckAudioCbCtx {
+                    tx: pcm_tx,
+                    ts_48k: AtomicU32::new(0),
+                });
+                let main_id = CGDisplay::main().id;
+                let raw = unsafe {
+                    pl_sck_vt_create(
+                        main_id,
+                        160,
+                        90,
+                        10,
+                        500,
+                        1,
+                        0,
+                        None,
+                        ptr::null_mut(),
+                        Some(on_sck_audio_pcm),
+                        (&mut *cb_ctx as *mut SckAudioCbCtx).cast::<c_void>(),
+                    )
+                };
+                if raw.is_null() {
+                    let _ = init_tx.send(Err(
+                        "ScreenCaptureKit native audio capture init failed (check Screen Recording permission)".into(),
+                    ));
+                    return;
+                }
+                let _ = init_tx.send(Ok(()));
+                info!(
+                    layout = ?config.layout,
+                    sample_rate = config.sample_rate_hz,
+                    "macOS ScreenCaptureKit native system audio capture active"
+                );
+                while !stop_bg.load(Ordering::Acquire) {
+                    thread::sleep(std::time::Duration::from_millis(20));
+                }
+                unsafe { pl_sck_vt_destroy(raw) };
+            })
+            .map_err(HostError::Io)?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Box::new(MacAudioHandle {
+                stop,
+                join: Some(join),
+            })),
+            Ok(Err(msg)) => Err(HostError::Audio(msg)),
+            Err(_) => Err(HostError::Audio(
+                "ScreenCaptureKit audio thread exited prematurely".into(),
+            )),
+        }
     }
 
     fn start_virtual_mic(
@@ -53,45 +165,77 @@ impl AudioBackend for MacOsSckAudioBackend {
         let join = thread::Builder::new()
             .name("prismlink-macos-vmic".into())
             .spawn(move || {
-                let mut shm = match OpenOptions::new()
+                use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+                let _ = std::fs::create_dir_all(COREAUDIO_SHM_DIR);
+                let _ = std::fs::set_permissions(
+                    COREAUDIO_SHM_DIR,
+                    std::fs::Permissions::from_mode(0o755),
+                );
+                let shm_res = OpenOptions::new()
                     .read(true)
                     .write(true)
                     .create(true)
                     .truncate(false)
+                    .mode(0o644)
+                    .custom_flags(libc::O_NOFOLLOW)
                     .open(COREAUDIO_SHM_PATH)
-                {
+                    .and_then(|f| {
+                        let meta = f.metadata()?;
+                        if !meta.file_type().is_file() || meta.nlink() > 1 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "refusing non-regular or hardlinked SHM file",
+                            ));
+                        }
+                        // Ensure `_coreaudiod` (uid 202) can open SHM `O_RDONLY` regardless of umask (H11).
+                        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o644));
+                        f.set_len(COREAUDIO_SHM_TOTAL_BYTES as u64)?;
+                        Ok(f)
+                    });
+                let shm_file = match shm_res {
                     Ok(f) => f,
                     Err(e) => {
-                        warn!(error = %e, "Failed to open CoreAudio AudioServerPlugIn SHM ring");
+                        warn!(error = %e, path = COREAUDIO_SHM_PATH, "Failed to open CoreAudio AudioServerPlugIn SHM ring");
                         return;
                     }
                 };
-                // Header: [magic: u32, sample_rate: u32, write_idx: u32, read_idx: u32] + f32 ring
-                let total_bytes = 16 + SHM_RING_FRAMES * 4;
-                let _ = shm.set_len(total_bytes as u64);
-                let mut hdr = [0u8; 16];
-                hdr[0..4].copy_from_slice(&0x504C_564Du32.to_le_bytes()); // "PLVM"
-                hdr[4..8].copy_from_slice(&config.sample_rate_hz.to_le_bytes());
-                let _ = shm.seek(SeekFrom::Start(0));
-                let _ = shm.write_all(&hdr);
+
+                let ptr = unsafe {
+                    libc::mmap(
+                        ptr::null_mut(),
+                        COREAUDIO_SHM_TOTAL_BYTES,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED,
+                        shm_file.as_raw_fd(),
+                        0,
+                    )
+                };
+                if ptr == libc::MAP_FAILED || ptr.is_null() {
+                    warn!("mmap failed for CoreAudio AudioServerPlugIn SHM ring");
+                    return;
+                }
+                let layout = unsafe { &mut *(ptr as *mut PlVmicShmLayout) };
+                layout.magic = COREAUDIO_SHM_MAGIC;
+                layout.sample_rate = config.sample_rate_hz;
+                let mut write_idx = layout.write_idx.load(Ordering::Acquire);
 
                 info!(
                     shm = COREAUDIO_SHM_PATH,
                     rate = config.sample_rate_hz,
-                    "macOS CoreAudio AudioServerPlugIn virtual mic SHM writer active"
+                    "macOS CoreAudio AudioServerPlugIn atomic mmap SHM writer active"
                 );
-                let mut write_idx: u32 = 0;
                 while !stop_bg.load(Ordering::Acquire) {
                     if let Ok(frame) = pcm_rx.recv_timeout(std::time::Duration::from_millis(20)) {
                         for &sample in &frame.samples {
-                            let pos = 16 + ((write_idx as usize % SHM_RING_FRAMES) * 4);
-                            let _ = shm.seek(SeekFrom::Start(pos as u64));
-                            let _ = shm.write_all(&sample.to_le_bytes());
+                            layout.samples[(write_idx as usize) % COREAUDIO_SHM_RING_FRAMES] =
+                                sample;
                             write_idx = write_idx.wrapping_add(1);
                         }
-                        let _ = shm.seek(SeekFrom::Start(8));
-                        let _ = shm.write_all(&write_idx.to_le_bytes());
+                        layout.write_idx.store(write_idx, Ordering::Release);
                     }
+                }
+                unsafe {
+                    libc::munmap(ptr, COREAUDIO_SHM_TOTAL_BYTES);
                 }
             })
             .map_err(HostError::Io)?;
@@ -103,9 +247,13 @@ impl AudioBackend for MacOsSckAudioBackend {
     }
 
     fn check_virtual_mic_readiness(&self) -> VirtualMicStatus {
-        if std::path::Path::new(COREAUDIO_HAL_DRIVER_PATH).exists() {
+        if Path::new(COREAUDIO_HAL_BIN_PATH).is_file() {
             VirtualMicStatus::Ready {
                 device_name: "PrismLink Virtual Microphone (CoreAudio AudioServerPlugIn)".into(),
+            }
+        } else if Path::new(COREAUDIO_HAL_DRIVER_PATH).exists() {
+            VirtualMicStatus::MissingDriver {
+                guidance: "PrismLinkVirtualMic.driver bundle exists but Contents/MacOS/PrismLinkVirtualMic binary is missing; re-run install-hal-plugin.sh".into(),
             }
         } else {
             VirtualMicStatus::MissingDriver {

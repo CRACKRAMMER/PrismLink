@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use prismlink_host_core::{AdminSessionStateFile, default_admin_session_path};
@@ -9,9 +10,35 @@ use tauri::State;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+#[cfg(target_os = "linux")]
+const SYSTEMD_USER_UNIT: &str = "prismlink.service";
+#[cfg(target_os = "linux")]
+const LEGACY_SYSTEMD_USER_UNIT: &str = "prismlink-host.service";
+
 #[derive(Default)]
 pub struct LocalHostManager {
     spawned_child: Mutex<Option<Child>>,
+    running_flag: Arc<AtomicBool>,
+}
+
+impl LocalHostManager {
+    pub fn is_host_running(&self) -> bool {
+        self.running_flag.load(Ordering::Acquire)
+    }
+
+    pub fn set_host_running(&self, running: bool) {
+        self.running_flag.store(running, Ordering::Release);
+    }
+
+    /// Gracefully terminate a GUI-spawned child `prismlink host` when the user explicitly selects
+    /// "Quit PrismLink" from the unified tray (leaves `systemd --user` services untouched).
+    pub fn shutdown_managed_child(&self) {
+        if let Some(mut child) = self.spawned_child.lock().unwrap().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            self.running_flag.store(false, Ordering::Release);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -22,79 +49,254 @@ pub struct LocalHostServiceStatus {
     pub managed_by: String, // "systemd-user" | "child-process" | "external" | "stopped"
 }
 
-fn has_systemd_user_unit() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        Command::new("systemctl")
-            .args(["--user", "cat", "prismlink-host.service"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
+#[cfg(target_os = "linux")]
+fn systemctl_bin() -> &'static str {
+    if std::path::Path::new("/usr/bin/systemctl").exists() {
+        "/usr/bin/systemctl"
+    } else if std::path::Path::new("/bin/systemctl").exists() {
+        "/bin/systemctl"
+    } else {
+        "systemctl"
     }
 }
 
-fn is_systemd_user_active() -> bool {
+#[cfg(target_os = "linux")]
+fn has_systemd_unit(unit: &str) -> bool {
+    Command::new(systemctl_bin())
+        .args(["--user", "cat", unit])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "linux")]
+fn is_systemd_unit_active(unit: &str) -> bool {
+    Command::new(systemctl_bin())
+        .args(["--user", "is-active", "--quiet", unit])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn active_systemd_unit_name() -> Option<&'static str> {
     #[cfg(target_os = "linux")]
     {
-        Command::new("systemctl")
-            .args(["--user", "is-active", "--quiet", "prismlink-host.service"])
-            .status()
-            .is_ok_and(|s| s.success())
+        if is_systemd_unit_active(SYSTEMD_USER_UNIT) {
+            Some(SYSTEMD_USER_UNIT)
+        } else if is_systemd_unit_active(LEGACY_SYSTEMD_USER_UNIT) {
+            Some(LEGACY_SYSTEMD_USER_UNIT)
+        } else {
+            None
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        false
+        None
     }
 }
 
-fn resolve_host_binary() -> PathBuf {
+fn available_systemd_unit_name() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        if has_systemd_unit(SYSTEMD_USER_UNIT) {
+            Some(SYSTEMD_USER_UNIT)
+        } else if has_systemd_unit(LEGACY_SYSTEMD_USER_UNIT) {
+            Some(LEGACY_SYSTEMD_USER_UNIT)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Resolve unified `prismlink host` command `(executable, pre_args)`.
+/// Uses `std::env::current_exe()` self-re-exec by default so single-binary deployments
+/// (Arch/RPM/DEB/AppImage/MSI/DMG) never depend on a second executable.
+pub fn resolve_host_command() -> (PathBuf, Vec<&'static str>) {
     if let Ok(env_path) = std::env::var("PRISMLINK_HOST_BIN") {
         let trimmed = env_path.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+            let p = PathBuf::from(trimmed);
+            let is_legacy = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().contains("prismlink-host"));
+            return if is_legacy {
+                (p, Vec::new())
+            } else {
+                (p, vec!["host"])
+            };
         }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        return (exe, vec!["host"]);
     }
     let bin_name = if cfg!(target_os = "windows") {
-        "prismlink-host.exe"
+        "prismlink.exe"
     } else {
-        "prismlink-host"
+        "prismlink"
     };
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
+    (PathBuf::from(bin_name), vec!["host"])
+}
+
+/// Strictly validate local `/admin/api/*` proxy paths against CRLF injection,
+/// request smuggling, control characters, and dot-segment path traversal (C-1/H-3).
+pub(crate) fn validate_admin_api_path(path: &str) -> Result<(), String> {
+    if !path.starts_with("/admin/api/") {
+        return Err("Only /admin/api/* routes may be proxied".into());
+    }
+    if path.len() > 1024 {
+        return Err("Admin API path exceeds maximum length".into());
+    }
+    if path.contains("..") || path.contains("//") || path.contains('\\') || path.contains('#') {
+        return Err("Invalid path traversal or duplicate slash in admin API path".into());
+    }
+    for b in path.bytes() {
+        let allowed = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'/' | b'-'
+                    | b'_'
+                    | b'.'
+                    | b'~'
+                    | b'?'
+                    | b'&'
+                    | b'='
+                    | b'%'
+                    | b':'
+                    | b'@'
+                    | b'+'
+                    | b','
+                    | b';'
+            );
+        if !allowed {
+            return Err("Disallowed character in admin API path".into());
+        }
+    }
+    // Reject percent-encoded CR/LF, dot, or slash/backslash traversal attempts.
+    let lower = path.to_ascii_lowercase();
+    for forbidden in ["%0d", "%0a", "%00", "%2e", "%2f", "%5c"] {
+        if lower.contains(forbidden) {
+            return Err("Disallowed percent-encoded sequence in admin API path".into());
+        }
+    }
+    Ok(())
+}
+
+const MAX_LOCAL_ADMIN_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Verify the PID recorded in `admin_session.json` is alive and owned by the current user
+/// before transmitting our local Bearer token (defends against stale-port token leak; R2-M1).
+fn verify_local_host_pid(pid: u32) -> Result<(), String> {
+    if pid == 0 {
+        return Err("Invalid PID in admin_session.json".into());
+    }
+    #[cfg(target_os = "linux")]
     {
-        let sibling = dir.join(bin_name);
-        if sibling.is_file() {
-            return sibling;
+        let parse_euid = |path: &str| -> Option<u32> {
+            let content = std::fs::read_to_string(path).ok()?;
+            for line in content.lines() {
+                if let Some(rest) = line.strip_prefix("Uid:") {
+                    let mut cols = rest.split_whitespace();
+                    let _real = cols.next()?;
+                    let effective = cols.next()?;
+                    return effective.parse::<u32>().ok();
+                }
+            }
+            None
+        };
+        let self_euid = parse_euid("/proc/self/status")
+            .ok_or_else(|| "Unable to determine current user UID".to_owned())?;
+        let target_euid = parse_euid(&format!("/proc/{pid}/status")).ok_or_else(|| {
+            format!("Local PrismLink Host process (pid {pid}) is no longer running")
+        })?;
+        if target_euid != self_euid {
+            return Err(format!(
+                "Refusing to send admin token to pid {pid} owned by UID {target_euid} (expected {self_euid})"
+            ));
         }
-        for anc in dir.ancestors().take(8) {
-            let rel = anc.join("target").join("release").join(bin_name);
-            if rel.is_file() {
-                return rel;
-            }
-            let dbg = anc.join("target").join("debug").join(bin_name);
-            if dbg.is_file() {
-                return dbg;
-            }
+        // Verify executable basename matches `prismlink` (unified binary or legacy `prismlink-host`)
+        // so a reused PID owned by the same user cannot capture the loopback Bearer token (L-4).
+        let exe_ok = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .and_then(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.trim_end_matches(" (deleted)").to_ascii_lowercase())
+            })
+            .or_else(|| {
+                std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .ok()
+                    .map(|s| s.trim().to_ascii_lowercase())
+            })
+            .is_some_and(|name| name.contains("prismlink"));
+        if !exe_ok {
+            return Err(format!(
+                "Refusing to send admin token to pid {pid}: executable is not prismlink"
+            ));
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        for anc in cwd.ancestors().take(4) {
-            let rel = anc.join("target").join("release").join(bin_name);
-            if rel.is_file() {
-                return rel;
-            }
-            let dbg = anc.join("target").join("debug").join(bin_name);
-            if dbg.is_file() {
-                return dbg;
-            }
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("/bin/ps")
+            .args(["-o", "uid=,comm=", "-p", &pid.to_string()])
+            .output()
+            .map_err(|e| format!("Failed verifying local Host PID {pid}: {e}"))?;
+        let raw_line = String::from_utf8_lossy(&out.stdout);
+        let mut parts = raw_line.trim().splitn(2, char::is_whitespace);
+        let target_uid = parts
+            .next()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .ok_or_else(|| {
+                format!("Local PrismLink Host process (pid {pid}) is no longer running")
+            })?;
+        let comm = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        let id_out = Command::new("/usr/bin/id")
+            .arg("-u")
+            .output()
+            .map_err(|e| format!("Failed reading current UID: {e}"))?;
+        let self_uid = String::from_utf8_lossy(&id_out.stdout)
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| "Unable to determine current UID".to_owned())?;
+        if target_uid != self_uid {
+            return Err(format!(
+                "Refusing to send admin token to pid {pid} owned by UID {target_uid} (expected {self_uid})"
+            ));
+        }
+        if !comm.contains("prismlink") {
+            return Err(format!(
+                "Refusing to send admin token to pid {pid}: executable '{comm}' is not prismlink"
+            ));
         }
     }
-    PathBuf::from(bin_name)
+    #[cfg(target_os = "windows")]
+    {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let tasklist = PathBuf::from(&sys_root)
+            .join("System32")
+            .join("tasklist.exe");
+        let bin = if tasklist.exists() {
+            tasklist
+        } else {
+            PathBuf::from("tasklist.exe")
+        };
+        let out = Command::new(bin)
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+            .map_err(|e| format!("Failed verifying local Host PID {pid}: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        let needle = format!("\"{pid}\"");
+        if !text.contains(&needle) || !text.contains("prismlink") {
+            return Err(format!(
+                "Local PrismLink Host process (pid {pid}) is no longer running"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Pure Rust loopback proxy to `127.0.0.1:<port>/admin/api/*` using the `0600` local Bearer token.
@@ -104,9 +306,11 @@ async fn proxy_admin_http(
     path: &str,
     body: Option<&str>,
 ) -> Result<serde_json::Value, String> {
+    validate_admin_api_path(path)?;
     let session_path = default_admin_session_path();
     let session = AdminSessionStateFile::read_from(&session_path)
         .map_err(|_| "Local PrismLink Host is not running or /admin is disabled".to_owned())?;
+    verify_local_host_pid(session.pid)?;
 
     let addr = format!("127.0.0.1:{}", session.port);
     let mut stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr))
@@ -133,10 +337,18 @@ async fn proxy_admin_http(
     stream.flush().await.map_err(|e| e.to_string())?;
 
     let mut resp_bytes = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut resp_bytes))
-        .await
-        .map_err(|_| "Timed out reading local Host /admin response".to_owned())?
-        .map_err(|e| e.to_string())?;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        (&mut stream)
+            .take(MAX_LOCAL_ADMIN_RESPONSE_BYTES + 1)
+            .read_to_end(&mut resp_bytes),
+    )
+    .await
+    .map_err(|_| "Timed out reading local Host /admin response".to_owned())?
+    .map_err(|e| e.to_string())?;
+    if resp_bytes.len() as u64 > MAX_LOCAL_ADMIN_RESPONSE_BYTES {
+        return Err("Local Host /admin response exceeded 4 MiB safety limit".to_owned());
+    }
 
     let text = String::from_utf8_lossy(&resp_bytes);
     let (head, resp_body) = text
@@ -154,9 +366,8 @@ async fn proxy_admin_http(
     serde_json::from_str(resp_body).map_err(|e| format!("Invalid JSON from /admin: {e}"))
 }
 
-#[tauri::command]
-pub async fn local_host_status(
-    mgr: State<'_, LocalHostManager>,
+pub async fn query_local_host_status(
+    mgr: &LocalHostManager,
 ) -> Result<LocalHostServiceStatus, String> {
     let session_path = default_admin_session_path();
     let session = AdminSessionStateFile::read_from(&session_path).ok();
@@ -170,12 +381,37 @@ pub async fn local_host_status(
     } else {
         false
     };
+    mgr.set_host_running(probe_ok);
 
+    let systemd_active = if probe_ok {
+        tokio::task::spawn_blocking(active_systemd_unit_name)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    } else {
+        false
+    };
+
+    let has_live_child = {
+        let mut guard = mgr.spawned_child.lock().unwrap();
+        if let Some(child) = guard.as_mut() {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    *guard = None;
+                    false
+                }
+                _ => true,
+            }
+        } else {
+            false
+        }
+    };
     let managed_by = if !probe_ok {
         "stopped"
-    } else if is_systemd_user_active() {
+    } else if systemd_active {
         "systemd-user"
-    } else if mgr.spawned_child.lock().unwrap().is_some() {
+    } else if has_live_child {
         "child-process"
     } else {
         "external"
@@ -192,57 +428,178 @@ pub async fn local_host_status(
     })
 }
 
-#[tauri::command]
-pub async fn start_local_host(
-    mgr: State<'_, LocalHostManager>,
+pub async fn start_local_host_inner(
+    mgr: &LocalHostManager,
 ) -> Result<LocalHostServiceStatus, String> {
-    // Guardrail #6: On Linux, prefer `systemd --user` (`prismlink-host.service`) first;
-    // fall back to spawning a managed child process only if no user unit exists.
-    if has_systemd_user_unit() {
-        let status = Command::new("systemctl")
-            .args(["--user", "start", "prismlink-host.service"])
-            .status()
-            .map_err(|e| format!("systemctl --user start failed: {e}"))?;
+    // Already running? Fast return without respawning.
+    let current = query_local_host_status(mgr).await?;
+    if current.running {
+        return Ok(current);
+    }
+
+    // Prefer `systemd --user` (`prismlink.service`) when installed on Linux;
+    // otherwise self-re-exec `prismlink host --enable-web --no-tray` as a managed child.
+    let unit = tokio::task::spawn_blocking(available_systemd_unit_name)
+        .await
+        .ok()
+        .flatten();
+    if let Some(unit_name) = unit {
+        let status = tokio::task::spawn_blocking(move || {
+            #[cfg(target_os = "linux")]
+            let bin = systemctl_bin();
+            #[cfg(not(target_os = "linux"))]
+            let bin = "systemctl";
+            Command::new(bin)
+                .args(["--user", "start", unit_name])
+                .status()
+        })
+        .await
+        .map_err(|e| format!("systemctl task failed: {e}"))?
+        .map_err(|e| format!("systemctl --user start failed: {e}"))?;
         if !status.success() {
-            return Err("systemctl --user start prismlink-host.service failed".into());
+            return Err(format!("systemctl --user start {unit_name} failed"));
         }
     } else {
-        let bin = resolve_host_binary();
-        let child = Command::new(&bin)
+        let prev_child = mgr.spawned_child.lock().unwrap().take();
+        if let Some(mut old) = prev_child {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = old.kill();
+                let _ = old.wait();
+            })
+            .await;
+        }
+        let (bin, pre_args) = resolve_host_command();
+        let data_dir = prismlink_host_core::default_host_data_dir();
+        let mut cmd = Command::new(&bin);
+        cmd.args(&pre_args)
+            .arg("--enable-web")
+            .arg("--data-dir")
+            .arg(&data_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        #[cfg(not(target_os = "linux"))]
+        cmd.arg("--no-tray");
+        let child = cmd
             .spawn()
-            .map_err(|e| format!("Failed to launch prismlink-host ({}): {e}", bin.display()))?;
+            .map_err(|e| format!("Failed to launch prismlink host ({}): {e}", bin.display()))?;
         *mgr.spawned_child.lock().unwrap() = Some(child);
     }
 
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(150)).await;
-        let st = local_host_status(mgr.clone()).await?;
+        let st = query_local_host_status(mgr).await?;
         if st.running {
             return Ok(st);
         }
     }
-    local_host_status(mgr).await
+    query_local_host_status(mgr).await
+}
+
+pub async fn stop_local_host_inner(
+    mgr: &LocalHostManager,
+) -> Result<LocalHostServiceStatus, String> {
+    let active_unit = tokio::task::spawn_blocking(active_systemd_unit_name)
+        .await
+        .ok()
+        .flatten();
+    if let Some(unit_name) = active_unit {
+        let _ = tokio::task::spawn_blocking(move || {
+            #[cfg(target_os = "linux")]
+            let bin = systemctl_bin();
+            #[cfg(not(target_os = "linux"))]
+            let bin = "systemctl";
+            Command::new(bin)
+                .args(["--user", "stop", unit_name])
+                .status()
+        })
+        .await;
+    } else {
+        let _ = proxy_admin_http("POST", "/admin/api/shutdown", Some("{}")).await;
+        let maybe_child = mgr.spawned_child.lock().unwrap().take();
+        if let Some(mut child) = maybe_child {
+            let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    query_local_host_status(mgr).await
+}
+
+#[tauri::command]
+pub async fn local_host_status(
+    mgr: State<'_, LocalHostManager>,
+) -> Result<LocalHostServiceStatus, String> {
+    query_local_host_status(mgr.inner()).await
+}
+
+#[tauri::command]
+pub async fn start_local_host(
+    mgr: State<'_, LocalHostManager>,
+) -> Result<LocalHostServiceStatus, String> {
+    start_local_host_inner(mgr.inner()).await
 }
 
 #[tauri::command]
 pub async fn stop_local_host(
     mgr: State<'_, LocalHostManager>,
 ) -> Result<LocalHostServiceStatus, String> {
-    if is_systemd_user_active() {
-        let _ = Command::new("systemctl")
-            .args(["--user", "stop", "prismlink-host.service"])
-            .status();
-    } else {
-        let _ = proxy_admin_http("POST", "/admin/api/shutdown", Some("{}")).await;
-        if let Some(mut child) = mgr.spawned_child.lock().unwrap().take() {
-            let _ = child.wait();
-        }
+    stop_local_host_inner(mgr.inner()).await
+}
+
+#[tauri::command]
+pub async fn get_host_autostart() -> Result<bool, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let enabled = tokio::task::spawn_blocking(|| {
+            let unit = available_systemd_unit_name().unwrap_or(SYSTEMD_USER_UNIT);
+            Command::new(systemctl_bin())
+                .args(["--user", "is-enabled", "--quiet", unit])
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+        .await
+        .unwrap_or(false);
+        Ok(enabled)
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    local_host_status(mgr).await
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub async fn set_host_autostart(enabled: bool) -> Result<bool, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let unit = tokio::task::spawn_blocking(available_systemd_unit_name)
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                "systemd user unit prismlink.service is not installed on this system".to_owned()
+            })?;
+        let action = if enabled { "enable" } else { "disable" };
+        let ok = tokio::task::spawn_blocking(move || {
+            Command::new(systemctl_bin())
+                .args(["--user", action, unit])
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+        .await
+        .unwrap_or(false);
+        if !ok {
+            return Err(format!("systemctl --user {action} {unit} failed"));
+        }
+        Ok(enabled)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = enabled;
+        Err(
+            "System service autostart toggle is currently supported via Linux systemd user units"
+                .to_owned(),
+        )
+    }
 }
 
 #[tauri::command]
@@ -251,12 +608,43 @@ pub async fn local_admin_request(
     path: String,
     body: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    if !path.starts_with("/admin/api/") {
-        return Err("Only /admin/api/* routes may be proxied".into());
-    }
+    validate_admin_api_path(&path)?;
     let m = method.to_ascii_uppercase();
     if !matches!(m.as_str(), "GET" | "POST" | "PATCH" | "DELETE") {
         return Err(format!("Unsupported HTTP method: {m}"));
     }
     proxy_admin_http(&m, &path, body.as_deref()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_host_command, validate_admin_api_path};
+
+    #[test]
+    fn resolve_host_command_defaults_to_self_reexec_host_subcommand() {
+        let (exe, args) = resolve_host_command();
+        assert!(!exe.as_os_str().is_empty());
+        assert_eq!(args, vec!["host"]);
+    }
+
+    #[test]
+    fn tauri_local_admin_request_rejects_crlf_and_traversal() {
+        assert!(validate_admin_api_path("/admin/api/overview").is_ok());
+        assert!(validate_admin_api_path("/admin/api/settings").is_ok());
+        assert!(validate_admin_api_path("/admin/api/devices/abc_123-def").is_ok());
+        assert!(validate_admin_api_path("/admin/api/audit?limit=50&offset=0").is_ok());
+
+        // Reject CRLF / HTTP request smuggling
+        assert!(validate_admin_api_path("/admin/api/overview HTTP/1.1\r\nX-Injected: 1").is_err());
+        assert!(validate_admin_api_path("/admin/api/overview\r\n").is_err());
+        assert!(validate_admin_api_path("/admin/api/overview\n").is_err());
+        assert!(validate_admin_api_path("/admin/api/overview%0d%0aHost:evil").is_err());
+
+        // Reject path traversal & outside /admin/api/
+        assert!(validate_admin_api_path("/admin/api/../shutdown").is_err());
+        assert!(validate_admin_api_path("/admin/api/%2e%2e/shutdown").is_err());
+        assert!(validate_admin_api_path("/admin/api//overview").is_err());
+        assert!(validate_admin_api_path("/admin/index.html").is_err());
+        assert!(validate_admin_api_path("/api/status").is_err());
+    }
 }

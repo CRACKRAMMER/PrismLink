@@ -33,6 +33,7 @@ import type {
   CursorMode,
   DecoderPreference,
   DisplayWindowMode,
+  FileReceiveMode,
   HudDisplayMode,
   HudPosition,
   LocalAudioDevicesDto,
@@ -86,12 +87,13 @@ function SwitchRow({
 }) {
   return (
     <label
+      className="pl-switch-row"
       style={{
         display: "flex",
         alignItems: "center",
         justifyContent: "space-between",
         gap: "14px",
-        padding: "6px 0",
+        padding: "7px 0",
         cursor: disabled ? "not-allowed" : "pointer",
         opacity: disabled ? 0.55 : 1,
       }}
@@ -106,7 +108,8 @@ function SwitchRow({
       </div>
       <input
         type="checkbox"
-        className="pl-check"
+        role="switch"
+        className="pl-switch"
         checked={checked}
         disabled={disabled}
         onChange={(ev) => onChange(ev.target.checked)}
@@ -169,7 +172,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
   onChange,
   audioDevices,
   cameras,
-  micLevelDbfs = -54,
+  micLevelDbfs,
   initialTab = "video",
   onExportJson,
   onImportJson,
@@ -181,6 +184,32 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [widthDraft, setWidthDraft] = useState(String(settings.video.width));
+  const [heightDraft, setHeightDraft] = useState(String(settings.video.height));
+  const [clipMaxMbDraft, setClipMaxMbDraft] = useState(String(settings.clipboard.max_item_mb));
+  const [reconnAttemptsDraft, setReconnAttemptsDraft] = useState(
+    String(settings.session.reconnect_max_attempts),
+  );
+  const [reconnIntervalDraft, setReconnIntervalDraft] = useState(
+    String(settings.session.reconnect_interval_secs),
+  );
+
+  React.useEffect(() => {
+    setWidthDraft(String(settings.video.width));
+  }, [settings.video.width]);
+  React.useEffect(() => {
+    setHeightDraft(String(settings.video.height));
+  }, [settings.video.height]);
+  React.useEffect(() => {
+    setClipMaxMbDraft(String(settings.clipboard.max_item_mb));
+  }, [settings.clipboard.max_item_mb]);
+  React.useEffect(() => {
+    setReconnAttemptsDraft(String(settings.session.reconnect_max_attempts));
+  }, [settings.session.reconnect_max_attempts]);
+  React.useEffect(() => {
+    setReconnIntervalDraft(String(settings.session.reconnect_interval_secs));
+  }, [settings.session.reconnect_interval_secs]);
 
   const tabs: Array<{ id: ClientSettingsTab; label: string; Icon: React.FC<{ size?: number }> }> = [
     { id: "video", label: zh ? "视频与显示" : "Video", Icon: Monitor },
@@ -200,10 +229,19 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
   const ft = settings.file_transfer;
   const sess = settings.session;
   const ui = settings.ui;
+  const notif = settings.notifications ?? {
+    enabled: true,
+    notify_chat: true,
+    notify_file_transfer: true,
+    notify_disconnect: true,
+  };
 
   const maxBitrateMbps = v.unlock_bitrate_limit ? 200 : 150;
   const bitrateMbps = Math.min(maxBitrateMbps, Math.max(1, Math.round(v.bitrate_kbps / 1000)));
-  const micMeterPct = Math.max(0, Math.min(100, ((micLevelDbfs + 60) / 60) * 100));
+  const micMeterPct =
+    typeof micLevelDbfs === "number"
+      ? Math.max(0, Math.min(100, ((micLevelDbfs + 60) / 60) * 100))
+      : 0;
   const vadTickPct = Math.max(0, Math.min(100, ((a.vad_threshold_db + 60) / 60) * 100));
 
   const patchVideo = (p: Partial<ClientSettings["video"]>) =>
@@ -220,6 +258,8 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
     onChange({ ...settings, file_transfer: { ...ft, ...p } });
   const patchSession = (p: Partial<ClientSettings["session"]>) =>
     onChange({ ...settings, session: { ...sess, ...p } });
+  const patchNotifications = (p: Partial<NonNullable<ClientSettings["notifications"]>>) =>
+    onChange({ ...settings, notifications: { ...notif, ...p } });
   const patchUi = (p: Partial<ClientSettings["ui"]>) =>
     onChange({ ...settings, ui: { ...ui, ...p } });
 
@@ -229,10 +269,20 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
   };
 
   return (
-    <div style={{ display: "grid", gap: "18px", maxInlineSize: "980px", marginInline: "auto" }}>
+    <div
+      className="pl-view-enter"
+      style={{
+        display: "grid",
+        gridTemplateColumns: "minmax(0, 1fr)",
+        gap: "18px",
+        inlineSize: "100%",
+        maxInlineSize: "980px",
+        marginInline: "auto",
+      }}
+    >
       <header style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
         <div>
-          <h1 style={{ margin: 0, fontSize: "20px", fontWeight: 650, letterSpacing: "-0.02em" }}>
+          <h1 style={{ margin: 0, fontSize: "20px", fontWeight: 700, letterSpacing: "-0.025em" }}>
             {zh ? "客户端设置中心" : "Client Settings"}
           </h1>
           <p style={{ margin: "3px 0 0", fontSize: "12.5px", color: "var(--text-secondary)" }}>
@@ -252,7 +302,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                 background: "var(--status-lan-soft)",
                 color: "var(--status-lan)",
                 fontSize: "12px",
-                fontWeight: 550,
+                fontWeight: 600,
               }}
             >
               {statusMsg}
@@ -261,8 +311,8 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
         </div>
       </header>
 
-      {/* Single-row scrollable WAI-ARIA tablist (no aria-controls per tabs guidance) */}
-      <div className="pl-tablist" role="tablist" aria-label={zh ? "客户端设置分类" : "Client settings sections"}>
+      {/* Single-row scrollable WAI-ARIA sticky tablist */}
+      <div className="pl-tablist pl-tablist-sticky" role="tablist" aria-label={zh ? "客户端设置分类" : "Client settings sections"}>
         {tabs.map(({ id, label, Icon }) => (
           <button
             key={id}
@@ -341,8 +391,20 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                     min={640}
                     max={7680}
                     step={2}
-                    value={v.width}
-                    onChange={(ev) => patchVideo({ width: Math.max(640, Math.min(7680, Number(ev.target.value) || 1920)) })}
+                    value={widthDraft}
+                    onChange={(ev) => {
+                      const raw = ev.target.value;
+                      setWidthDraft(raw);
+                      const n = Number(raw);
+                      if (raw.trim() !== "" && Number.isFinite(n) && n >= 640 && n <= 7680) {
+                        patchVideo({ width: Math.round(n) });
+                      }
+                    }}
+                    onBlur={() => {
+                      const clamped = Math.max(640, Math.min(7680, Math.round(Number(widthDraft) || 1920)));
+                      setWidthDraft(String(clamped));
+                      patchVideo({ width: clamped });
+                    }}
                   />
                 </label>
                 <label style={{ display: "grid", gap: "6px" }}>
@@ -353,8 +415,20 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                     min={480}
                     max={4320}
                     step={2}
-                    value={v.height}
-                    onChange={(ev) => patchVideo({ height: Math.max(480, Math.min(4320, Number(ev.target.value) || 1080)) })}
+                    value={heightDraft}
+                    onChange={(ev) => {
+                      const raw = ev.target.value;
+                      setHeightDraft(raw);
+                      const n = Number(raw);
+                      if (raw.trim() !== "" && Number.isFinite(n) && n >= 480 && n <= 4320) {
+                        patchVideo({ height: Math.round(n) });
+                      }
+                    }}
+                    onBlur={() => {
+                      const clamped = Math.max(480, Math.min(4320, Math.round(Number(heightDraft) || 1080)));
+                      setHeightDraft(String(clamped));
+                      patchVideo({ height: clamped });
+                    }}
                   />
                 </label>
               </div>
@@ -599,8 +673,8 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   onChange={(ev) => patchAudio({ channel_layout: ev.target.value })}
                 >
                   <option value="2.0">{zh ? "立体声 2.0" : "Stereo 2.0"}</option>
-                  <option value="5.1">5.1 Surround</option>
-                  <option value="7.1">7.1 Surround</option>
+                  <option value="5.1">{zh ? "5.1 环绕声" : "5.1 Surround"}</option>
+                  <option value="7.1">{zh ? "7.1 环绕声" : "7.1 Surround"}</option>
                 </select>
               </label>
             </div>
@@ -675,41 +749,47 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12px", color: "var(--text-secondary)" }}>
                 <span>{zh ? "实时麦克风电平表" : "Live Mic Input Level"}</span>
                 <span className="font-mono">
-                  {micLevelDbfs.toFixed(1)} dBFS · VAD {a.vad_threshold_db} dB
+                  {typeof micLevelDbfs === "number"
+                    ? `${micLevelDbfs.toFixed(1)} dBFS · VAD ${a.vad_threshold_db} dB`
+                    : zh
+                      ? `串流激活后实时显示 · VAD ${a.vad_threshold_db} dB`
+                      : `Live during stream · VAD ${a.vad_threshold_db} dB`}
                 </span>
               </div>
-              <div
-                style={{
-                  position: "relative",
-                  blockSize: "10px",
-                  borderRadius: "999px",
-                  background: "var(--bg-input)",
-                  border: "1px solid var(--border-subtle)",
-                  overflow: "hidden",
-                }}
-              >
+              {typeof micLevelDbfs === "number" && (
                 <div
                   style={{
-                    blockSize: "100%",
-                    inlineSize: `${micMeterPct}%`,
-                    background:
-                      micLevelDbfs >= a.vad_threshold_db
-                        ? "var(--status-lan)"
-                        : "var(--accent-primary)",
-                    transition: "inline-size 120ms linear",
+                    position: "relative",
+                    blockSize: "10px",
+                    borderRadius: "999px",
+                    background: "var(--bg-input)",
+                    border: "1px solid var(--border-subtle)",
+                    overflow: "hidden",
                   }}
-                />
-                <span
-                  aria-hidden="true"
-                  style={{
-                    position: "absolute",
-                    insetBlock: 0,
-                    insetInlineStart: `${vadTickPct}%`,
-                    inlineSize: "2px",
-                    background: "var(--status-derp)",
-                  }}
-                />
-              </div>
+                >
+                  <div
+                    style={{
+                      blockSize: "100%",
+                      inlineSize: `${micMeterPct}%`,
+                      background:
+                        micLevelDbfs >= a.vad_threshold_db
+                          ? "var(--status-lan)"
+                          : "var(--accent-primary)",
+                      transition: "inline-size 120ms linear",
+                    }}
+                  />
+                  <span
+                    aria-hidden="true"
+                    style={{
+                      position: "absolute",
+                      insetBlock: 0,
+                      insetInlineStart: `${vadTickPct}%`,
+                      inlineSize: "2px",
+                      background: "var(--status-derp)",
+                    }}
+                  />
+                </div>
+              )}
             </div>
 
             {a.input_mode === "vad" && (
@@ -998,8 +1078,20 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   className="pl-input font-mono"
                   min={1}
                   max={256}
-                  value={clip.max_item_mb}
-                  onChange={(ev) => patchClipboard({ max_item_mb: Math.max(1, Number(ev.target.value) || 16) })}
+                  value={clipMaxMbDraft}
+                  onChange={(ev) => {
+                    const raw = ev.target.value;
+                    setClipMaxMbDraft(raw);
+                    const n = Number(raw);
+                    if (raw.trim() !== "" && Number.isFinite(n) && n >= 1 && n <= 256) {
+                      patchClipboard({ max_item_mb: Math.round(n) });
+                    }
+                  }}
+                  onBlur={() => {
+                    const clamped = Math.max(1, Math.min(256, Math.round(Number(clipMaxMbDraft) || 16)));
+                    setClipMaxMbDraft(String(clamped));
+                    patchClipboard({ max_item_mb: clamped });
+                  }}
                 />
               </label>
             </div>
@@ -1019,6 +1111,26 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
               checked={ft.enabled}
               onChange={(val) => patchFileTransfer({ enabled: val })}
             />
+
+            <label style={{ display: "grid", gap: "6px" }}>
+              <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
+                {zh ? "被控端推送文件接收策略" : "Incoming File Receive Policy"}
+              </span>
+              <select
+                className="pl-select"
+                value={ft.receive_mode ?? "prompt"}
+                onChange={(ev) =>
+                  patchFileTransfer({ receive_mode: ev.target.value as FileReceiveMode })
+                }
+              >
+                <option value="prompt">
+                  {zh ? "弹窗确认后再保存（推荐）" : "Prompt Before Saving (Recommended)"}
+                </option>
+                <option value="auto_save">
+                  {zh ? "自动保存到默认目录" : "Auto-Save to Default Directory"}
+                </option>
+              </select>
+            </label>
 
             <label style={{ display: "grid", gap: "6px" }}>
               <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "接收文件默认保存目录" : "Default Download Directory"}</span>
@@ -1176,6 +1288,16 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
               onChange={(val) => patchSession({ keep_awake: val })}
             />
             <SwitchRow
+              label={zh ? "开启本机被控时关闭窗口最小化到托盘" : "Minimize to System Tray on Close While Host Is Active"}
+              checked={ui.minimize_to_tray_on_close ?? true}
+              onChange={(val) => patchUi({ minimize_to_tray_on_close: val })}
+              hint={
+                zh
+                  ? "保持后台可被远程连接；关闭本机被控时关窗直接退出。"
+                  : "Keeps incoming remote control active in the tray; closes immediately when remote control is off."
+              }
+            />
+            <SwitchRow
               label={zh ? "仅观看模式" : "View-Only Mode"}
               hint={zh ? "默认阻止向远端发送键鼠与手柄输入" : "Blocks keyboard, mouse and gamepad input by default"}
               checked={sess.view_only}
@@ -1186,11 +1308,60 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
               checked={sess.auto_reconnect}
               onChange={(val) => patchSession({ auto_reconnect: val })}
             />
-            <SwitchRow
-              label={zh ? "为串流自动优化游戏分辨率与刷新率" : "Optimize Game Settings for Streaming"}
-              checked={sess.optimize_game_settings}
-              onChange={(val) => patchSession({ optimize_game_settings: val })}
-            />
+            {sess.auto_reconnect && (
+              <div className="pl-grid-2" style={{ paddingInlineStart: "4px" }}>
+                <label style={{ display: "grid", gap: "6px" }}>
+                  <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
+                    {zh ? "最大自动重连次数" : "Max Reconnect Attempts"}
+                  </span>
+                  <input
+                    type="number"
+                    className="pl-input font-mono"
+                    min={1}
+                    max={20}
+                    value={reconnAttemptsDraft}
+                    onChange={(ev) => {
+                      const raw = ev.target.value;
+                      setReconnAttemptsDraft(raw);
+                      const n = Number(raw);
+                      if (raw.trim() !== "" && Number.isFinite(n) && n >= 1 && n <= 20) {
+                        patchSession({ reconnect_max_attempts: Math.round(n) });
+                      }
+                    }}
+                    onBlur={() => {
+                      const clamped = Math.max(1, Math.min(20, Math.round(Number(reconnAttemptsDraft) || 5)));
+                      setReconnAttemptsDraft(String(clamped));
+                      patchSession({ reconnect_max_attempts: clamped });
+                    }}
+                  />
+                </label>
+                <label style={{ display: "grid", gap: "6px" }}>
+                  <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
+                    {zh ? "初始重试间隔（秒）" : "Initial Retry Interval (s)"}
+                  </span>
+                  <input
+                    type="number"
+                    className="pl-input font-mono"
+                    min={1}
+                    max={30}
+                    value={reconnIntervalDraft}
+                    onChange={(ev) => {
+                      const raw = ev.target.value;
+                      setReconnIntervalDraft(raw);
+                      const n = Number(raw);
+                      if (raw.trim() !== "" && Number.isFinite(n) && n >= 1 && n <= 30) {
+                        patchSession({ reconnect_interval_secs: Math.round(n) });
+                      }
+                    }}
+                    onBlur={() => {
+                      const clamped = Math.max(1, Math.min(30, Math.round(Number(reconnIntervalDraft) || 3)));
+                      setReconnIntervalDraft(String(clamped));
+                      patchSession({ reconnect_interval_secs: clamped });
+                    }}
+                  />
+                </label>
+              </div>
+            )}
             <SwitchRow
               label={zh ? "结束串流后通知被控端退出当前应用" : "Quit App on Host PC After Ending Stream"}
               checked={sess.quit_app_on_disconnect}
@@ -1213,10 +1384,86 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
               onChange={(val) => patchUi({ auto_discover_lan: val })}
             />
             <SwitchRow
-              label={zh ? "自动探测被防火墙阻断的连接与端口" : "Automatically Detect Blocked Connections"}
-              checked={ui.auto_detect_blocked}
-              onChange={(val) => patchUi({ auto_detect_blocked: val })}
+              label={zh ? "在远程设备列表中显示本机（单机调试）" : "Show This Machine in Remote Hosts List (Debug)"}
+              hint={
+                zh
+                  ? "默认隐藏本机以防回环误连；开启后可在远程设备列表看到本机并用于单机自测。"
+                  : "Hidden by default to prevent loopback accidents; enable only for single-machine debugging."
+              }
+              checked={ui.show_self_in_host_list ?? false}
+              onChange={(val) => patchUi({ show_self_in_host_list: val })}
             />
+            <div
+              style={{
+                display: "grid",
+                gap: "8px",
+                paddingBlockStart: "10px",
+                borderBlockStart: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div style={{ fontSize: "12.5px", fontWeight: 620, color: "var(--text-secondary)" }}>
+                {zh ? "客户端系统与串流内通知" : "Client Notifications"}
+              </div>
+              <SwitchRow
+                label={zh ? "启用客户端通知提醒" : "Enable Client Notifications"}
+                hint={
+                  zh
+                    ? "控制串流画面悬浮提示与系统原生通知弹窗的总开关。"
+                    : "Master toggle for in-stream toast banners and native OS notifications."
+                }
+                checked={notif.enabled}
+                onChange={(val) => patchNotifications({ enabled: val })}
+              />
+              {notif.enabled && (
+                <div style={{ display: "grid", gap: "6px", paddingInlineStart: "12px" }}>
+                  <SwitchRow
+                    label={zh ? "收到对端聊天消息时提醒" : "Notify on Incoming Chat Messages"}
+                    hint={zh ? "仅在聊天面板未打开时提醒" : "Alerts when the chat panel is closed"}
+                    checked={notif.notify_chat}
+                    onChange={(val) => patchNotifications({ notify_chat: val })}
+                  />
+                  <SwitchRow
+                    label={zh ? "文件传输完成时提醒" : "Notify on File Transfer Complete"}
+                    checked={notif.notify_file_transfer}
+                    onChange={(val) => patchNotifications({ notify_file_transfer: val })}
+                  />
+                  <SwitchRow
+                    label={zh ? "串流意外断线时提醒" : "Notify on Unexpected Disconnect"}
+                    checked={notif.notify_disconnect}
+                    onChange={(val) => patchNotifications({ notify_disconnect: val })}
+                  />
+                </div>
+              )}
+            </div>
+            <div
+              className="pl-grid-2"
+              style={{ paddingBlockStart: "10px", borderBlockStart: "1px solid var(--border-subtle)" }}
+            >
+              <label style={{ display: "grid", gap: "6px" }}>
+                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
+                  {zh ? "自建中继 / 打洞服务器 (可选)" : "Self-Hosted Relay Server (Optional)"}
+                </span>
+                <input
+                  type="text"
+                  className="pl-input font-mono"
+                  placeholder="relay.example.com:48995"
+                  value={sess.relay_server ?? ""}
+                  onChange={(ev) => patchSession({ relay_server: ev.target.value.trim() || null })}
+                />
+              </label>
+              <label style={{ display: "grid", gap: "6px" }}>
+                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
+                  {zh ? "中继鉴权密钥 (可选)" : "Relay Auth Key (Optional)"}
+                </span>
+                <input
+                  type="password"
+                  className="pl-input font-mono"
+                  placeholder={zh ? "HMAC 共享密钥" : "HMAC shared key"}
+                  value={sess.relay_key ?? ""}
+                  onChange={(ev) => patchSession({ relay_key: ev.target.value.trim() || null })}
+                />
+              </label>
+            </div>
           </section>
 
           <section className="pl-section">

@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use async_trait::async_trait;
 use bytes::Bytes;
 use prismlink_protocol::{
-    ChannelId, LinkProfile, OuterHeader, TcpMuxFrame, UdpCipherSession, UdpPacketType, outer_flags,
+    ChannelId, LinkProfile, OuterHeader, ProtocolError, TcpMuxFrame, UdpCipherSession,
+    UdpPacketType, UdpRxCipher, UdpTxCipher, outer_flags,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
@@ -66,9 +67,23 @@ pub async fn write_tcp_mux_frame<W: AsyncWrite + Unpin>(
 pub async fn read_tcp_mux_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<TcpMuxFrame, NetError> {
+    read_tcp_mux_frame_limited(reader, TcpMuxFrame::MAX_PAYLOAD_LEN).await
+}
+
+/// Read a single length-prefixed `TcpMuxFrame` enforcing a caller-supplied maximum payload length
+/// (e.g., 64 KiB before client authentication succeeds to prevent pre-auth OOM DoS).
+pub async fn read_tcp_mux_frame_limited<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_payload_len: usize,
+) -> Result<TcpMuxFrame, NetError> {
     let mut hdr = [0u8; TcpMuxFrame::HEADER_LEN];
     reader.read_exact(&mut hdr).await?;
     let (channel, flags, len) = TcpMuxFrame::decode_header(&hdr)?;
+    if len > max_payload_len {
+        return Err(NetError::Protocol(ProtocolError::InvalidPayload(format!(
+            "TCP mux frame payload {len} exceeds max allowed {max_payload_len}"
+        ))));
+    }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).await?;
     Ok(TcpMuxFrame {
@@ -80,12 +95,15 @@ pub async fn read_tcp_mux_frame<R: AsyncRead + Unpin>(
 
 /// Native ultra-low-latency transport pairing:
 /// - TLS 1.3 TCP stream (`ControlSignaling`, `Clipboard`, `VirtualDisplay`)
-/// - Encrypted UDP data plane (`Aes128Gcm`, 20B AAD, RFC 6479 64-bit replay window, `SessionID` migration)
+/// - Encrypted UDP data plane (`Aes128Gcm`, 20B AAD, 1024-bit replay window, split TX/RX ciphers)
 pub struct NativeTransport<S> {
     tcp_writer: AsyncMutex<tokio::io::WriteHalf<S>>,
     udp_socket: Arc<UdpSocket>,
     peer_udp_addr: RwLock<SocketAddr>,
-    cipher: Mutex<UdpCipherSession>,
+    pending_migration: Mutex<Option<(SocketAddr, [u8; 8], std::time::Instant)>>,
+    last_challenge_sent: Mutex<Option<std::time::Instant>>,
+    tx_cipher: Mutex<UdpTxCipher>,
+    rx_cipher: Mutex<UdpRxCipher>,
     profile: RwLock<LinkProfile>,
     session_id: u64,
 }
@@ -99,12 +117,16 @@ impl<S: AsyncRead + AsyncWrite + Send + Sync + 'static> NativeTransport<S> {
         profile: LinkProfile,
     ) -> (Self, tokio::io::ReadHalf<S>) {
         let session_id = cipher.session_id();
+        let (tx_cipher, rx_cipher) = cipher.split();
         let (read_half, write_half) = tokio::io::split(tls_stream);
         let transport = Self {
             tcp_writer: AsyncMutex::new(write_half),
             udp_socket,
             peer_udp_addr: RwLock::new(initial_peer_udp),
-            cipher: Mutex::new(cipher),
+            pending_migration: Mutex::new(None),
+            last_challenge_sent: Mutex::new(None),
+            tx_cipher: Mutex::new(tx_cipher),
+            rx_cipher: Mutex::new(rx_cipher),
             profile: RwLock::new(profile),
             session_id,
         };
@@ -119,30 +141,86 @@ impl<S: AsyncRead + AsyncWrite + Send + Sync + 'static> NativeTransport<S> {
         &self.udp_socket
     }
 
-    /// Receive, authenticate, and decrypt the next UDP datagram.
-    /// Transparently migrates the active peer `SocketAddr` when a valid packet with matching
-    /// `SessionID` arrives from a new source IP:Port (connection migration without session drop).
-    pub async fn recv_udp_datagram(
+    /// Receive, authenticate, and decrypt the next UDP datagram using a caller-supplied scratch buffer.
+    pub async fn recv_udp_datagram_into(
         &self,
-    ) -> Result<(OuterHeader, Bytes, Option<SocketAddr>), NetError> {
-        let mut buf = vec![0u8; 2048];
-        let (n, from) = self.udp_socket.recv_from(&mut buf).await?;
+        recv_buf: &mut [u8],
+        plaintext_out: &mut Vec<u8>,
+    ) -> Result<(OuterHeader, Option<SocketAddr>), NetError> {
+        let (n, from) = self.udp_socket.recv_from(recv_buf).await?;
 
-        let (outer, plaintext) = {
-            let mut cipher = self.cipher.lock().unwrap();
-            cipher.open_packet(&buf[..n])?
+        let outer = {
+            let mut rx = self.rx_cipher.lock().unwrap();
+            rx.open_packet_into(&recv_buf[..n], plaintext_out)?
         };
 
-        // Authenticated packet with our SessionID: update remote UDP endpoint if peer migrated!
+        // Validate UDP address migration via QUIC-style PathChallenge/PathResponse before
+        // switching `peer_udp_addr` so spoofed source addresses cannot hijack egress (R2-M6).
         let mut migrated_from = None;
-        {
-            let mut peer = self.peer_udp_addr.write().unwrap();
-            if *peer != from {
-                migrated_from = Some(*peer);
-                *peer = from;
+        if *self.peer_udp_addr.read().unwrap() != from {
+            if outer.pkt_type == UdpPacketType::PathResponse && plaintext_out.len() == 8 {
+                let verified = {
+                    let mut pm = self.pending_migration.lock().unwrap();
+                    if let Some((cand, tok, issued_at)) = *pm
+                        && cand == from
+                        && issued_at.elapsed() <= std::time::Duration::from_secs(2)
+                        && plaintext_out.as_slice() == tok.as_slice()
+                    {
+                        *pm = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if verified {
+                    let mut peer = self.peer_udp_addr.write().unwrap();
+                    if *peer != from {
+                        migrated_from = Some(*peer);
+                        *peer = from;
+                    }
+                }
+            } else {
+                let should_challenge = {
+                    let mut last = self.last_challenge_sent.lock().unwrap();
+                    if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500)) {
+                        *last = Some(std::time::Instant::now());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_challenge {
+                    let mut token = [0u8; 8];
+                    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut token);
+                    *self.pending_migration.lock().unwrap() =
+                        Some((from, token, std::time::Instant::now()));
+                    let wire_ch = {
+                        let mut tx = self.tx_cipher.lock().unwrap();
+                        tx.seal_packet(
+                            UdpPacketType::PathChallenge,
+                            outer_flags::PATH_MIGRATION,
+                            &token,
+                        )
+                    };
+                    if let Ok((_, pkt)) = wire_ch {
+                        let _ = self.udp_socket.send_to(&pkt, from).await;
+                    }
+                }
             }
         }
 
+        Ok((outer, migrated_from))
+    }
+
+    /// Receive, authenticate, and decrypt the next UDP datagram.
+    pub async fn recv_udp_datagram(
+        &self,
+    ) -> Result<(OuterHeader, Bytes, Option<SocketAddr>), NetError> {
+        let mut buf = [0u8; 2048];
+        let mut plaintext = Vec::with_capacity(1500);
+        let (outer, migrated_from) = self
+            .recv_udp_datagram_into(&mut buf, &mut plaintext)
+            .await?;
         Ok((outer, Bytes::from(plaintext), migrated_from))
     }
 
@@ -180,8 +258,8 @@ impl<S: AsyncRead + AsyncWrite + Send + Sync + 'static> Transport for NativeTran
         plaintext_inner: &[u8],
     ) -> Result<u64, NetError> {
         let (seq, wire) = {
-            let mut cipher = self.cipher.lock().unwrap();
-            cipher.seal_packet(pkt_type, flags, plaintext_inner)?
+            let mut tx = self.tx_cipher.lock().unwrap();
+            tx.seal_packet(pkt_type, flags, plaintext_inner)?
         };
         let peer = self.current_peer_udp_addr();
         self.udp_socket.send_to(&wire, peer).await?;
@@ -190,8 +268,8 @@ impl<S: AsyncRead + AsyncWrite + Send + Sync + 'static> Transport for NativeTran
 
     fn update_link_profile(&self, profile: LinkProfile) {
         {
-            let mut cipher = self.cipher.lock().unwrap();
-            cipher.update_link_profile(&profile);
+            let mut tx = self.tx_cipher.lock().unwrap();
+            tx.update_link_profile(&profile);
         }
         *self.profile.write().unwrap() = profile;
     }

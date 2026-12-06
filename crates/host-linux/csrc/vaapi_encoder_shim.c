@@ -39,6 +39,7 @@ typedef struct PlDmaBufDesc {
     uint32_t data_type; /* 0 = DmaBuf, 1 = MemFd, 2 = MemPtr */
     uint32_t _pad;
     const uint8_t *cpu_ptr;
+    const uint8_t *cpu_ptrs[4];
 } PlDmaBufDesc;
 
 typedef struct PlVaapiEncoderConfig {
@@ -470,7 +471,7 @@ PlVaapiEncoder *pl_vaapi_enc_create(
     char *err_buf,
     size_t err_cap
 ) {
-    if (!cfg || cfg->width == 0 || cfg->height == 0 || cfg->fps == 0) {
+    if (!cfg || cfg->width < 2 || cfg->height < 2 || cfg->width > 8192 || cfg->height > 8192 || cfg->fps == 0 || cfg->fps > 360) {
         pl_set_err(err_buf, err_cap, "invalid encoder dimensions or fps");
         return NULL;
     }
@@ -565,7 +566,15 @@ PlVaapiEncoder *pl_vaapi_enc_create(
     }
     AVHWFramesContext *frames_ctx = (AVHWFramesContext *)enc->hw_frames_ref->data;
     frames_ctx->format = AV_PIX_FMT_VAAPI;
-    frames_ctx->sw_format = enc->hdr10 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
+    if (enc->chroma_444) {
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 30, 100)
+        frames_ctx->sw_format = enc->hdr10 ? AV_PIX_FMT_P010 : AV_PIX_FMT_VUYX;
+#else
+        frames_ctx->sw_format = enc->hdr10 ? AV_PIX_FMT_P010 : AV_PIX_FMT_0RGB;
+#endif
+    } else {
+        frames_ctx->sw_format = enc->hdr10 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
+    }
     frames_ctx->width = (int)cfg->width;
     frames_ctx->height = (int)cfg->height;
     frames_ctx->initial_pool_size = PL_VAAPI_POOL_SIZE;
@@ -613,56 +622,69 @@ PlVaapiEncoder *pl_vaapi_enc_create(
         }
     }
 
-    enc->codec_ctx->width = (int)cfg->width;
-    enc->codec_ctx->height = (int)cfg->height;
-    enc->codec_ctx->time_base = (AVRational){1, 1000000};
-    enc->codec_ctx->framerate = (AVRational){(int)cfg->fps, 1};
-    enc->codec_ctx->pix_fmt = AV_PIX_FMT_VAAPI;
-    enc->codec_ctx->hw_frames_ctx = av_buffer_ref(enc->hw_frames_ref);
-
-    /* Ultra-low-latency streaming discipline: NO B-frames, LOW_DELAY, compact HRD, inline SPS/PPS */
-    enc->codec_ctx->max_b_frames = 0;
-    enc->codec_ctx->gop_size = (int)(cfg->fps * 5);
-    enc->codec_ctx->bit_rate = bitrate_bps;
-    enc->codec_ctx->rc_max_rate = bitrate_bps;
-    enc->codec_ctx->rc_buffer_size = (int)hrd_buf;
-    enc->codec_ctx->rc_initial_buffer_occupancy = (int)((hrd_buf * 3) / 4);
-    enc->codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
-    /* Explicitly clear GLOBAL_HEADER so every IDR carries inline Annex-B SPS/PPS(/VPS). */
-    enc->codec_ctx->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
-
-    /* Explicit VUI color metadata matching VideoProc and Client WGSL Uniforms:
-     * SDR = BT.709, HDR10 = BT.2020 + SMPTE2084 (PQ) */
-    if (enc->hdr10) {
-        enc->codec_ctx->color_primaries = AVCOL_PRI_BT2020;
-        enc->codec_ctx->color_trc = AVCOL_TRC_SMPTE2084;
-        enc->codec_ctx->colorspace = AVCOL_SPC_BT2020_NCL;
-        if (cfg->codec_id == 2) {
-            enc->codec_ctx->profile = AV_PROFILE_HEVC_MAIN_10;
-        }
-    } else {
-        enc->codec_ctx->color_primaries = AVCOL_PRI_BT709;
-        enc->codec_ctx->color_trc = AVCOL_TRC_BT709;
-        enc->codec_ctx->colorspace = AVCOL_SPC_BT709;
-    }
-    enc->codec_ctx->color_range = cfg->full_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
-
-    (void)av_opt_set(enc->codec_ctx->priv_data, "async_depth", "1", 0);
-    /* AMD VCN 4.0 av1_vaapi CBR filler has a firmware hang on low-entropy/flat desktop frames;
-     * VBR with rc_max_rate = bitrate_bps enforces strict link ceiling with zero GPU stalls. */
     const char *rc_mode_str = (cfg->codec_id == 3) ? "VBR" : "CBR";
-    (void)av_opt_set(enc->codec_ctx->priv_data, "rc_mode", rc_mode_str, 0);
-
-    ret = avcodec_open2(enc->codec_ctx, codec, NULL);
-    if (ret < 0) {
-        /* Retry without explicit CBR option if a particular Mesa/Intel driver rejects CBR */
-        (void)av_opt_set(enc->codec_ctx->priv_data, "rc_mode", "auto", 0);
-        ret = avcodec_open2(enc->codec_ctx, codec, NULL);
-        if (ret < 0) {
-            pl_set_av_err(err_buf, err_cap, "avcodec_open2(vaapi)", ret);
-            pl_vaapi_enc_destroy(enc);
-            return NULL;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (!enc->codec_ctx) {
+            enc->codec_ctx = avcodec_alloc_context3(codec);
+            if (!enc->codec_ctx) {
+                pl_set_err(err_buf, err_cap, "avcodec_alloc_context3 failed");
+                pl_vaapi_enc_destroy(enc);
+                return NULL;
+            }
         }
+        enc->codec_ctx->width = (int)cfg->width;
+        enc->codec_ctx->height = (int)cfg->height;
+        enc->codec_ctx->time_base = (AVRational){1, 1000000};
+        enc->codec_ctx->framerate = (AVRational){(int)cfg->fps, 1};
+        enc->codec_ctx->pix_fmt = AV_PIX_FMT_VAAPI;
+        enc->codec_ctx->hw_frames_ctx = av_buffer_ref(enc->hw_frames_ref);
+
+        /* Ultra-low-latency streaming discipline: NO B-frames, LOW_DELAY, compact HRD, inline SPS/PPS */
+        enc->codec_ctx->max_b_frames = 0;
+        enc->codec_ctx->gop_size = (int)(cfg->fps * 5);
+        enc->codec_ctx->bit_rate = bitrate_bps;
+        enc->codec_ctx->rc_max_rate = bitrate_bps;
+        enc->codec_ctx->rc_buffer_size = (int)hrd_buf;
+        enc->codec_ctx->rc_initial_buffer_occupancy = (int)((hrd_buf * 3) / 4);
+        enc->codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        /* Explicitly clear GLOBAL_HEADER so every IDR carries inline Annex-B SPS/PPS(/VPS). */
+        enc->codec_ctx->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
+
+        /* Explicit VUI color metadata matching VideoProc and Client WGSL Uniforms:
+         * SDR = BT.709, HDR10 = BT.2020 + SMPTE2084 (PQ) */
+        if (enc->hdr10) {
+            enc->codec_ctx->color_primaries = AVCOL_PRI_BT2020;
+            enc->codec_ctx->color_trc = AVCOL_TRC_SMPTE2084;
+            enc->codec_ctx->colorspace = AVCOL_SPC_BT2020_NCL;
+            if (cfg->codec_id == 2) {
+                enc->codec_ctx->profile = AV_PROFILE_HEVC_MAIN_10;
+            }
+        } else {
+            enc->codec_ctx->color_primaries = AVCOL_PRI_BT709;
+            enc->codec_ctx->color_trc = AVCOL_TRC_BT709;
+            enc->codec_ctx->colorspace = AVCOL_SPC_BT709;
+        }
+        enc->codec_ctx->color_range = cfg->full_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+
+        (void)av_opt_set(enc->codec_ctx->priv_data, "async_depth", "1", 0);
+        (void)av_opt_set(
+            enc->codec_ctx->priv_data,
+            "rc_mode",
+            (attempt == 0) ? rc_mode_str : "auto",
+            0
+        );
+
+        ret = avcodec_open2(enc->codec_ctx, codec, NULL);
+        if (ret >= 0) {
+            break;
+        }
+        /* Reallocate a clean AVCodecContext before fallback retry (avoid FFmpeg UB on failed open). */
+        avcodec_free_context(&enc->codec_ctx);
+    }
+    if (ret < 0) {
+        pl_set_av_err(err_buf, err_cap, "avcodec_open2(vaapi)", ret);
+        pl_vaapi_enc_destroy(enc);
+        return NULL;
     }
 
     enc->work_frame = av_frame_alloc();

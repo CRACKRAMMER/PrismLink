@@ -12,6 +12,7 @@ members = [
     "crates/client-core",
     "crates/client-desktop",
     "crates/client-ffi",
+    "crates/relay",
 ]
 exclude = ["apps/desktop-launcher/src-tauri"]
 
@@ -49,6 +50,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 # Protocol, Protobuf, Crypto & RS-FEC
 aes-gcm = "0.10"
+argon2 = "0.5"
 blake3 = "1"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 prost = "0.13"

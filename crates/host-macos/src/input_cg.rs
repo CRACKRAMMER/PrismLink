@@ -7,6 +7,8 @@ use core_graphics::geometry::CGPoint;
 use prismlink_host_core::{HostError, InputInjector};
 use prismlink_media_common::MouseButton;
 
+use crate::keymap::hid_usage_to_macos_vk;
+
 /// macOS `CGEventPost` input injector supporting true relative mouse deltas
 /// (`kCGMouseEventDeltaX` / `kCGMouseEventDeltaY`), USB HID -> macOS Virtual KeyCodes,
 /// and Unicode ASR text injection.
@@ -20,9 +22,11 @@ impl MacOsInputInjector {
     }
 
     fn current_cursor_pos() -> CGPoint {
-        CGEvent::new(CGEventSource::new(CGEventSourceStateID::CombinedSessionState).unwrap())
+        CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
+            .ok()
+            .and_then(|src| CGEvent::new(src).ok())
             .map(|ev| ev.location())
-            .unwrap_or_else(|_| CGPoint::new(0.0, 0.0))
+            .unwrap_or_else(|| CGPoint::new(0.0, 0.0))
     }
 }
 
@@ -43,11 +47,19 @@ impl InputInjector for MacOsInputInjector {
         &self,
         norm_x: f32,
         norm_y: f32,
-        _display_id: u32,
+        display_id: u32,
     ) -> Result<(), HostError> {
         let src = Self::source()?;
-        let main = CGDisplay::main();
-        let bounds = main.bounds();
+        let disp = if display_id != 0
+            && CGDisplay::active_displays()
+                .ok()
+                .is_some_and(|list| list.contains(&display_id))
+        {
+            CGDisplay::new(display_id)
+        } else {
+            CGDisplay::main()
+        };
+        let bounds = disp.bounds();
         let pt = CGPoint::new(
             bounds.origin.x + bounds.size.width * f64::from(norm_x.clamp(0.0, 1.0)),
             bounds.origin.y + bounds.size.height * f64::from(norm_y.clamp(0.0, 1.0)),
@@ -61,16 +73,35 @@ impl InputInjector for MacOsInputInjector {
     fn mouse_button(&self, button: MouseButton, pressed: bool) -> Result<(), HostError> {
         let src = Self::source()?;
         let pos = Self::current_cursor_pos();
-        let (ev_type, cg_btn) = match (button, pressed) {
-            (MouseButton::Left, true) => (CGEventType::LeftMouseDown, CGMouseButton::Left),
-            (MouseButton::Left, false) => (CGEventType::LeftMouseUp, CGMouseButton::Left),
-            (MouseButton::Right, true) => (CGEventType::RightMouseDown, CGMouseButton::Right),
-            (MouseButton::Right, false) => (CGEventType::RightMouseUp, CGMouseButton::Right),
-            (_, true) => (CGEventType::OtherMouseDown, CGMouseButton::Center),
-            (_, false) => (CGEventType::OtherMouseUp, CGMouseButton::Center),
+        let (ev_type, cg_btn, other_num) = match (button, pressed) {
+            (MouseButton::Left, true) => (CGEventType::LeftMouseDown, CGMouseButton::Left, None),
+            (MouseButton::Left, false) => (CGEventType::LeftMouseUp, CGMouseButton::Left, None),
+            (MouseButton::Right, true) => (CGEventType::RightMouseDown, CGMouseButton::Right, None),
+            (MouseButton::Right, false) => (CGEventType::RightMouseUp, CGMouseButton::Right, None),
+            (MouseButton::Middle, true) => {
+                (CGEventType::OtherMouseDown, CGMouseButton::Center, Some(2))
+            }
+            (MouseButton::Middle, false) => {
+                (CGEventType::OtherMouseUp, CGMouseButton::Center, Some(2))
+            }
+            (MouseButton::SideBack, true) => {
+                (CGEventType::OtherMouseDown, CGMouseButton::Center, Some(3))
+            }
+            (MouseButton::SideBack, false) => {
+                (CGEventType::OtherMouseUp, CGMouseButton::Center, Some(3))
+            }
+            (MouseButton::SideForward, true) => {
+                (CGEventType::OtherMouseDown, CGMouseButton::Center, Some(4))
+            }
+            (MouseButton::SideForward, false) => {
+                (CGEventType::OtherMouseUp, CGMouseButton::Center, Some(4))
+            }
         };
         let ev = CGEvent::new_mouse_event(src, ev_type, pos, cg_btn)
             .map_err(|_| HostError::Input("CGEvent::new_mouse_event failed".into()))?;
+        if let Some(btn_num) = other_num {
+            ev.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, btn_num);
+        }
         ev.post(CGEventTapLocation::HID);
         Ok(())
     }
@@ -102,57 +133,43 @@ impl InputInjector for MacOsInputInjector {
     }
 
     fn inject_utf8_text(&self, text: &str) -> Result<(), HostError> {
-        let src = Self::source()?;
-        let ev = CGEvent::new_keyboard_event(src, 0, true)
-            .map_err(|_| HostError::Input("CGEvent::new_keyboard_event failed".into()))?;
-        ev.set_string(text);
-        ev.post(CGEventTapLocation::HID);
+        if text.is_empty() {
+            return Ok(());
+        }
+        // CoreGraphics `CGEventKeyboardSetUnicodeString` truncates beyond 20 UTF-16 code units,
+        // and requires paired key-down + key-up events so focused macOS apps never see stuck keys.
+        let mut chunk = String::new();
+        let mut utf16_len = 0usize;
+        for ch in text.chars() {
+            let need = ch.len_utf16();
+            if utf16_len + need > 16 && !chunk.is_empty() {
+                Self::post_unicode_chunk(&chunk)?;
+                chunk.clear();
+                utf16_len = 0;
+            }
+            chunk.push(ch);
+            utf16_len += need;
+        }
+        if !chunk.is_empty() {
+            Self::post_unicode_chunk(&chunk)?;
+        }
         Ok(())
     }
 }
 
-/// USB HID Usage Page 0x07 -> macOS Carbon/HIToolbox Virtual KeyCode mapping.
-fn hid_usage_to_macos_vk(hid: u16) -> Option<u16> {
-    match hid {
-        0x04 => Some(0x00), // A
-        0x05 => Some(0x0B), // B
-        0x06 => Some(0x08), // C
-        0x07 => Some(0x02), // D
-        0x08 => Some(0x0E), // E
-        0x09 => Some(0x03), // F
-        0x0A => Some(0x05), // G
-        0x0B => Some(0x04), // H
-        0x0C => Some(0x22), // I
-        0x0D => Some(0x26), // J
-        0x0E => Some(0x28), // K
-        0x0F => Some(0x25), // L
-        0x10 => Some(0x2E), // M
-        0x11 => Some(0x2D), // N
-        0x12 => Some(0x1F), // O
-        0x13 => Some(0x23), // P
-        0x14 => Some(0x0C), // Q
-        0x15 => Some(0x0F), // R
-        0x16 => Some(0x01), // S
-        0x17 => Some(0x11), // T
-        0x18 => Some(0x20), // U
-        0x19 => Some(0x09), // V
-        0x1A => Some(0x0D), // W
-        0x1B => Some(0x07), // X
-        0x1C => Some(0x10), // Y
-        0x1D => Some(0x06), // Z
-        0x28 => Some(0x24), // Return
-        0x29 => Some(0x35), // Escape
-        0x2A => Some(0x33), // Delete/Backspace
-        0x2B => Some(0x30), // Tab
-        0x2C => Some(0x31), // Space
-        0x4F => Some(0x7C), // RightArrow
-        0x50 => Some(0x7B), // LeftArrow
-        0x51 => Some(0x7D), // DownArrow
-        0x52 => Some(0x7E), // UpArrow
-        0xE0 => Some(0x3B), // LCtrl
-        0xE1 => Some(0x38), // LShift
-        0xE2 => Some(0x3A), // LOption
-        0xE3 => Some(0x37), // LCommand
-        _ => None,
+impl MacOsInputInjector {
+    fn post_unicode_chunk(chunk: &str) -> Result<(), HostError> {
+        let src_down = Self::source()?;
+        let down = CGEvent::new_keyboard_event(src_down, 0, true)
+            .map_err(|_| HostError::Input("CGEvent::new_keyboard_event(down) failed".into()))?;
+        down.set_string(chunk);
+        down.post(CGEventTapLocation::HID);
+
+        let src_up = Self::source()?;
+        let up = CGEvent::new_keyboard_event(src_up, 0, false)
+            .map_err(|_| HostError::Input("CGEvent::new_keyboard_event(up) failed".into()))?;
+        up.set_string(chunk);
+        up.post(CGEventTapLocation::HID);
+        Ok(())
     }
 }

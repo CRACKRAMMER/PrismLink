@@ -74,6 +74,15 @@ pub fn negotiate_capabilities(
         supports_remote_power: client.supports_remote_power && host.supports_remote_power,
         supports_host_speaker_mute: client.supports_host_speaker_mute
             && host.supports_host_speaker_mute,
+        supports_multi_stream: client.supports_multi_stream && host.supports_multi_stream,
+        supports_file_browser: client.supports_file_browser && host.supports_file_browser,
+        supports_privacy_mode: client.supports_privacy_mode && host.supports_privacy_mode,
+        supports_unattended_password: client.supports_unattended_password
+            && host.supports_unattended_password,
+        supports_chat: client.supports_chat && host.supports_chat,
+        supports_whiteboard: client.supports_whiteboard && host.supports_whiteboard,
+        supports_session_resume: client.supports_session_resume && host.supports_session_resume,
+        supports_relay_roaming: client.supports_relay_roaming && host.supports_relay_roaming,
     };
 
     Ok((max_v, effective))

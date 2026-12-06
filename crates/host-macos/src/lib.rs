@@ -1,6 +1,8 @@
 #[cfg(not(target_os = "macos"))]
 use prismlink_host_core::{HostConfig, HostError};
 
+pub mod keymap;
+
 #[cfg(target_os = "macos")]
 pub mod audio_sck;
 #[cfg(target_os = "macos")]
@@ -9,6 +11,8 @@ pub mod clipboard_macos;
 pub mod input_cg;
 #[cfg(target_os = "macos")]
 pub mod pipeline_sck_vt;
+#[cfg(target_os = "macos")]
+pub mod privacy_macos;
 #[cfg(target_os = "macos")]
 pub mod tcc;
 #[cfg(target_os = "macos")]
@@ -35,7 +39,7 @@ pub mod macos_impl {
     use crate::tcc::collect_tcc_health_checks;
     use crate::virtual_display_cg::MacOsCgVirtualDisplayBackend;
 
-    /// Graceful degradation for virtual gamepads on macOS (DriverKit entitlement barrier noted in AGENTS.md).
+    /// Graceful degradation for virtual gamepads on macOS (requires signed DriverKit entitlement).
     #[derive(Debug, Default)]
     pub struct MacOsUnsupportedGamepadInjector;
 
@@ -72,10 +76,18 @@ pub mod macos_impl {
 
     pub fn collect_health_checks() -> Vec<PlatformHealthItem> {
         let mut checks = collect_tcc_health_checks();
+        let hal_ready = std::path::Path::new(
+            "/Library/Audio/Plug-Ins/HAL/PrismLinkVirtualMic.driver/Contents/MacOS/PrismLinkVirtualMic",
+        )
+        .is_file();
         checks.push(PlatformHealthItem {
             component: "macos-coreaudio-plugin".into(),
-            ok: true,
-            detail: "CoreAudio AudioServerPlugIn virtual mic reserved (Phase 3)".into(),
+            ok: hal_ready,
+            detail: if hal_ready {
+                "CoreAudio AudioServerPlugIn virtual mic ready (/Library/Audio/Plug-Ins/HAL/PrismLinkVirtualMic.driver)".into()
+            } else {
+                "PrismLinkVirtualMic.driver not installed (install HAL plugin for virtual mic or use driverless ASR voice typing)".into()
+            },
         });
         checks
     }
@@ -114,6 +126,7 @@ pub mod macos_impl {
                 .with_gamepad(Arc::new(MacOsUnsupportedGamepadInjector))
                 .with_clipboard(Arc::new(MacOsPasteboardClipboard::new()))
                 .with_virtual_display(Arc::new(MacOsCgVirtualDisplayBackend::new()))
+                .with_privacy_backend(Arc::new(crate::privacy_macos::MacOsPrivacyGuard::new()))
                 .with_health_checks(checks);
             server.start().await
         })?;
@@ -127,6 +140,85 @@ pub mod macos_impl {
         );
 
         let admin = running.admin_handle();
+        admin.set_event_notifier(Some(Arc::new(|ev, ui_lang| {
+            let is_zh = ui_lang.to_ascii_lowercase().starts_with("zh");
+            let (title, body): (String, String) = match ev {
+                prismlink_host_core::HostEventNotification::ClientConnected {
+                    client_name,
+                    peer_addr,
+                    link_profile,
+                } => {
+                    if is_zh {
+                        (
+                            "PrismLink · 设备已连接".to_owned(),
+                            format!("{client_name} ({peer_addr} · {link_profile}) 已接入本机"),
+                        )
+                    } else {
+                        (
+                            "PrismLink · Device Connected".to_owned(),
+                            format!("{client_name} ({peer_addr} · {link_profile}) connected"),
+                        )
+                    }
+                }
+                prismlink_host_core::HostEventNotification::ClientDisconnected {
+                    client_name,
+                    reason,
+                } => {
+                    if is_zh {
+                        (
+                            "PrismLink · 设备已断开".to_owned(),
+                            format!("{client_name} 已断开连接 ({reason})"),
+                        )
+                    } else {
+                        (
+                            "PrismLink · Device Disconnected".to_owned(),
+                            format!("{client_name} disconnected ({reason})"),
+                        )
+                    }
+                }
+                prismlink_host_core::HostEventNotification::ChatMessage { sender_name, text } => {
+                    let preview: String = text.chars().take(160).collect();
+                    if is_zh {
+                        (format!("PrismLink · 来自 {sender_name} 的消息"), preview)
+                    } else {
+                        (format!("PrismLink · Message from {sender_name}"), preview)
+                    }
+                }
+                prismlink_host_core::HostEventNotification::FileReceived {
+                    sender_name,
+                    file_name,
+                    size_bytes,
+                } => {
+                    if is_zh {
+                        (
+                            "PrismLink · 已接收文件".to_owned(),
+                            format!("{sender_name} 发送了 {file_name} ({size_bytes} B)"),
+                        )
+                    } else {
+                        (
+                            "PrismLink · File Received".to_owned(),
+                            format!("{sender_name} sent {file_name} ({size_bytes} B)"),
+                        )
+                    }
+                }
+            };
+            let esc = |s: &str| {
+                s.replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace(['\r', '\n'], " ")
+            };
+            let script = format!(
+                "display notification \"{}\" with title \"{}\"",
+                esc(&body),
+                esc(&title)
+            );
+            let _ = std::process::Command::new("/usr/bin/osascript")
+                .args(["-e", &script])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        })));
         let rt_handle = rt.handle().clone();
         let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
@@ -139,19 +231,26 @@ pub mod macos_impl {
             });
         }
 
+        let stop_c = stop_flag.clone();
+        let admin_c = admin.clone();
+        rt.spawn(async move {
+            admin_c.wait_for_shutdown_request().await;
+            stop_c.store(true, std::sync::atomic::Ordering::Release);
+        });
+
         if enable_tray && let Ok(mut tray) = crate::tray::MacOsTray::create(&host_name, web_enabled)
         {
-            // Drive macOS menu bar tray events directly on the AppKit main thread.
+            // Drive macOS menu bar tray events & AppKit NSRunLoop directly on the main thread.
             while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                unsafe { crate::clipboard_macos::pl_macos_pump_runloop_once(0.015) };
                 tray.poll_events(&admin, &rt_handle);
             }
         } else {
-            rt.block_on(async {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = running.wait_for_shutdown_request() => {}
-                }
-            });
+            // Keep main thread pumping NSRunLoop in headless/no-tray mode so NSPasteboard
+            // `dispatch_sync(dispatch_get_main_queue(), ...)` never deadlocks (`H10`).
+            while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                unsafe { crate::clipboard_macos::pl_macos_pump_runloop_once(0.05) };
+            }
         }
 
         rt.block_on(running.shutdown());

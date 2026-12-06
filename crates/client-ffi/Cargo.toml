@@ -22,7 +22,14 @@ bindgen-cli = ["uniffi/cli"]
 bytes.workspace = true
 prismlink-client-core.workspace = true
 prismlink-media-common.workspace = true
+prismlink-net.workspace = true
 prismlink-protocol.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 uniffi = { version = "0.32", default-features = false }
+
+[dev-dependencies]
+prismlink-host-core.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

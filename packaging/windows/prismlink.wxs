@@ -1,8 +1,11 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <?ifndef ProductVersion?>
+  <?define ProductVersion = "0.1.0.0" ?>
+  <?endif?>
   <Package
     Name="PrismLink"
     Manufacturer="PrismLink Contributors"
-    Version="0.1.0.0"
+    Version="$(var.ProductVersion)"
     UpgradeCode="8A64E8E2-31D4-47F4-9A25-5B9079B10A01"
     Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer version of PrismLink is already installed." />
@@ -10,18 +13,48 @@
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="PrismLink">
-        <Component Id="HostBinary" Guid="A93F6F41-E46E-498D-9D1C-41008568E001">
-          <File Id="PrismLinkHostExe" Source="..\..\target\release\prismlink-host.exe" KeyPath="yes" />
+        <Component Id="UnifiedBinary" Guid="A93F6F41-E46E-498D-9D1C-41008568E001">
+          <File Id="PrismLinkExe" Source="..\..\apps\desktop-launcher\src-tauri\target\release\prismlink.exe" KeyPath="yes" />
+          <ServiceInstall
+            Id="PrismLinkHostService"
+            Name="PrismLinkHost"
+            DisplayName="PrismLink Remote Desktop Host"
+            Description="Low-latency encrypted remote desktop and game streaming host"
+            Start="demand"
+            Type="ownProcess"
+            ErrorControl="normal"
+            Arguments="host --enable-web --no-tray" />
+          <ServiceControl
+            Id="ControlPrismLinkHostService"
+            Name="PrismLinkHost"
+            Stop="both"
+            Remove="uninstall"
+            Wait="yes" />
         </Component>
-        <Component Id="ClientBinary" Guid="A93F6F41-E46E-498D-9D1C-41008568E002">
-          <File Id="PrismLinkClientExe" Source="..\..\target\release\prismlink-client.exe" KeyPath="yes" />
+        <Component Id="RelayBinary" Guid="A93F6F41-E46E-498D-9D1C-41008568E003">
+          <File Id="PrismLinkRelayExe" Source="..\..\target\release\prismlink-relay.exe" KeyPath="yes" />
         </Component>
       </Directory>
     </StandardDirectory>
 
-    <Feature Id="MainFeature" Title="PrismLink Host &amp; Client" Level="1">
-      <ComponentRef Id="HostBinary" />
-      <ComponentRef Id="ClientBinary" />
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="PrismLinkMenuFolder" Name="PrismLink">
+        <Component Id="StartMenuShortcuts" Guid="A93F6F41-E46E-498D-9D1C-41008568E004">
+          <Shortcut
+            Id="PrismLinkShortcut"
+            Name="PrismLink"
+            Target="[INSTALLFOLDER]prismlink.exe"
+            WorkingDirectory="INSTALLFOLDER" />
+          <RemoveFolder Id="CleanMenuFolder" On="uninstall" />
+          <RegistryValue Root="HKCU" Key="Software\PrismLink" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="PrismLink Unified App &amp; Relay" Level="1">
+      <ComponentRef Id="UnifiedBinary" />
+      <ComponentRef Id="RelayBinary" />
+      <ComponentRef Id="StartMenuShortcuts" />
     </Feature>
   </Package>
 </Wix>

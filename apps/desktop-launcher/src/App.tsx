@@ -1,18 +1,34 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Headphones,
+  AlertTriangle,
+  ArrowUpDown,
+  Check,
+  Copy,
+  Globe,
+  KeyRound,
+  Layers,
+  LayoutGrid,
+  List,
   Monitor,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
   Play,
   Plus,
+  QrCode,
   RefreshCw,
   Search,
   Server,
   Settings,
+  ShieldCheck,
+  SlidersHorizontal,
   Square,
+  Star,
+  Sun,
+  SunMoon,
   X,
 } from "lucide-react";
 import {
-  ClientSettingsView,
   ErrorGuideCard,
   HostAdminConsole,
   HostCard,
@@ -20,6 +36,8 @@ import {
   PinSixBox,
   PrismLinkLogo,
   ProfileDropdown,
+  QrPairingPanel,
+  UnifiedSettingsCenter,
   defaultClientSettings,
   formatShortVideoBadge,
   hasUrlLocaleOverride,
@@ -27,9 +45,9 @@ import {
   parsePairUri,
   translateErrorToGuide,
   usePrismUi,
+  type AdminOverviewResponse,
   type AdminTab,
   type ClientSettings,
-  type ClientSettingsTab,
   type HostOverrideSettings,
   type HudDisplayMode,
   type HumanErrorGuide,
@@ -37,57 +55,80 @@ import {
   type LocalCameraDto,
   type LocaleMode,
   type ParsedPairUri,
+  type PinStatusSnapshot,
   type ScenePresetId,
   type ThemeMode,
   type UnifiedHostCardDto,
+  type UnifiedSettingsCategory,
 } from "@prismlink/ui";
 import {
+  type LauncherActiveSessionInfo,
   type LocalHostServiceStatus,
   cancelNativeSession,
   createLocalHostAdminAdapter,
   exportClientSettings,
   getClientSettings,
+  getHostAutostart,
   getLocalHostStatus,
   importClientSettings,
   launchNativeSession,
+  listActiveSessions,
   listDiscoveredHosts,
   listLocalAudioDevices,
   listLocalCameras,
   listenSessionEvents,
+  listenTrayActions,
   removeKnownHost,
   resetClientSettings,
   saveClientSettings,
+  setHostAutostart as setHostAutostartService,
   startLocalHostService,
   stopLocalHostService,
+  submitSessionPassword,
   submitSessionPin,
   updateKnownHost,
   wakeHostByMac,
 } from "./tauriBridge";
 
-type NavPage = "hosts" | "this_device" | "audio_input" | "settings";
+type NavPage = "hosts" | "this_device" | "settings";
+type HostSortMode = "smart" | "name" | "rtt" | "recent";
+type HostViewMode = "grid" | "list";
 
-function resolveInitialNav(): { page: NavPage; settingsTab: ClientSettingsTab; adminTab?: AdminTab } {
+function mapLegacySettingsCategory(raw: string): UnifiedSettingsCategory {
+  if (raw === "video" || raw === "display") return "display";
+  if (raw === "audio" || raw === "camera") return "audio";
+  if (raw === "input" || raw === "hotkeys") return "input";
+  if (raw === "collab") return "collab";
+  if (raw === "network" || raw === "security") return "network";
+  return "general";
+}
+
+function resolveInitialNav(): {
+  page: NavPage;
+  settingsCategory: UnifiedSettingsCategory;
+  adminTab?: AdminTab;
+} {
   if (typeof window === "undefined") {
-    return { page: "hosts", settingsTab: "video" };
+    return { page: "hosts", settingsCategory: "general" };
   }
   const h = window.location.hash.replace("#", "");
-  if (h === "this_device") return { page: "this_device", settingsTab: "video" };
+  if (h === "this_device") return { page: "this_device", settingsCategory: "general" };
   if (h.startsWith("admin=")) {
     return {
       page: "this_device",
-      settingsTab: "video",
+      settingsCategory: "general",
       adminTab: h.slice("admin=".length) as AdminTab,
     };
   }
-  if (h === "audio_input") return { page: "audio_input", settingsTab: "audio" };
-  if (h === "settings") return { page: "settings", settingsTab: "video" };
+  if (h === "audio_input") return { page: "settings", settingsCategory: "audio" };
+  if (h === "settings") return { page: "settings", settingsCategory: "general" };
   if (h.startsWith("settings=")) {
     return {
       page: "settings",
-      settingsTab: h.slice("settings=".length) as ClientSettingsTab,
+      settingsCategory: mapLegacySettingsCategory(h.slice("settings=".length)),
     };
   }
-  return { page: "hosts", settingsTab: "video" };
+  return { page: "hosts", settingsCategory: "general" };
 }
 
 function hasAnyOverride(ov?: HostOverrideSettings): boolean {
@@ -95,16 +136,72 @@ function hasAnyOverride(ov?: HostOverrideSettings): boolean {
   return Object.values(ov).some((v) => v !== null && v !== undefined);
 }
 
+/** IPv6-safe parser for `host:port`, `[ipv6]:port`, bare IPv6, or bare IPv4/hostname. */
+function parseHostAndPort(
+  raw: string,
+  defaultPort = 48989,
+): { host: string; port: number; formatted: string } | null {
+  const s = raw.trim();
+  if (!s) return null;
+  if (s.startsWith("[")) {
+    const closeIdx = s.indexOf("]");
+    if (closeIdx <= 1) return null;
+    const host = s.slice(1, closeIdx);
+    const rest = s.slice(closeIdx + 1);
+    if (rest.startsWith(":")) {
+      const p = Number(rest.slice(1));
+      const port = Number.isInteger(p) && p >= 1 && p <= 65535 ? p : defaultPort;
+      return { host, port, formatted: `[${host}]:${port}` };
+    }
+    return { host, port: defaultPort, formatted: `[${host}]:${defaultPort}` };
+  }
+  const firstColon = s.indexOf(":");
+  const lastColon = s.lastIndexOf(":");
+  if (firstColon !== -1 && firstColon !== lastColon) {
+    return { host: s, port: defaultPort, formatted: `[${s}]:${defaultPort}` };
+  }
+  if (lastColon > 0) {
+    const host = s.slice(0, lastColon);
+    const p = Number(s.slice(lastColon + 1));
+    const port = Number.isInteger(p) && p >= 1 && p <= 65535 ? p : defaultPort;
+    return { host, port, formatted: `${host}:${port}` };
+  }
+  return { host: s, port: defaultPort, formatted: `${s}:${defaultPort}` };
+}
+
+function readLocalPref(key: string, fallback: string): string {
+  if (typeof window === "undefined") return fallback;
+  try {
+    return window.localStorage.getItem(key) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 export const App: React.FC = () => {
-  const { locale, resolvedTheme, setThemeMode, setLocaleMode, t } = usePrismUi();
+  const { locale, localeMode, resolvedTheme, themeMode, setThemeMode, setLocaleMode, t } = usePrismUi();
 
   const initialNav = useMemo(resolveInitialNav, []);
   const [page, setPage] = useState<NavPage>(initialNav.page);
-  const [settingsTab, setSettingsTab] = useState<ClientSettingsTab>(initialNav.settingsTab);
+  const [settingsCategory, setSettingsCategory] = useState<UnifiedSettingsCategory>(
+    initialNav.settingsCategory,
+  );
   const [adminInitialTab] = useState<AdminTab | undefined>(initialNav.adminTab);
 
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
+    () => readLocalPref("prismlink-sidebar-collapsed", "0") === "1",
+  );
+  const [viewMode, setViewMode] = useState<HostViewMode>(() => {
+    const saved = readLocalPref("prismlink-hosts-view", "grid");
+    return saved === "list" ? "list" : "grid";
+  });
+  const [sortMode, setSortMode] = useState<HostSortMode>("smart");
+  const [dismissedConfigWarn, setDismissedConfigWarn] = useState(false);
+
   const [hosts, setHosts] = useState<UnifiedHostCardDto[]>([]);
+  const [refreshingHosts, setRefreshingHosts] = useState(false);
   const [search, setSearch] = useState("");
+  const [hostFilter, setHostFilter] = useState<"all" | "favorites" | "recent" | string>("all");
   const [clientSettings, setClientSettings] = useState<ClientSettings>(defaultClientSettings);
   const [audioDevices, setAudioDevices] = useState<LocalAudioDevicesDto>({ outputs: [], inputs: [] });
   const [cameras, setCameras] = useState<LocalCameraDto[]>([]);
@@ -118,30 +215,80 @@ export const App: React.FC = () => {
     managedBy: "stopped",
   });
   const [hostActionBusy, setHostActionBusy] = useState(false);
+  const [hostOverview, setHostOverview] = useState<AdminOverviewResponse | null>(null);
+  const [hostPin, setHostPin] = useState<PinStatusSnapshot | null>(null);
+  const [hostPinBusy, setHostPinBusy] = useState(false);
+  const [hostAutostart, setHostAutostart] = useState(false);
+  const [hostAutostartBusy, setHostAutostartBusy] = useState(false);
+  const [copiedBannerField, setCopiedBannerField] = useState<"id" | "pin" | null>(null);
 
   const pinDialogRef = useRef<HTMLDialogElement | null>(null);
   const quickPairDialogRef = useRef<HTMLDialogElement | null>(null);
+  const hostQrDialogRef = useRef<HTMLDialogElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const mainScrollRef = useRef<HTMLElement | null>(null);
+  const pageRef = useRef<NavPage>(page);
+  const lastHostsJsonRef = useRef("");
+  const lastLocalHostJsonRef = useRef("");
+  const autoDiscoverLanRef = useRef(clientSettings.ui.auto_discover_lan);
+  autoDiscoverLanRef.current = clientSettings.ui.auto_discover_lan;
+  useEffect(() => {
+    pageRef.current = page;
+    mainScrollRef.current?.scrollTo({ top: 0 });
+  }, [page]);
 
   const [pinChallenge, setPinChallenge] = useState<{
+    sessionId?: string;
     hostName: string;
     fingerprint: string;
+    unattendedPasswordAccepted?: boolean;
     error: string | null;
   } | null>(null);
+  const [pinAuthMode, setPinAuthMode] = useState<"pin" | "password">("pin");
   const [pinValue, setPinValue] = useState("");
+  const [passwordValue, setPasswordValue] = useState("");
   const [pinBusy, setPinBusy] = useState(false);
+  const [pendingApproval, setPendingApproval] = useState<{
+    sessionId?: string;
+    hostName: string;
+  } | null>(null);
+  const [activeSessions, setActiveSessions] = useState<LauncherActiveSessionInfo[]>([]);
+  const [keepLauncherOpen, setKeepLauncherOpen] = useState(false);
 
   const [quickInput, setQuickInput] = useState("");
   const [quickUdpPort, setQuickUdpPort] = useState("48990");
   const [quickPin, setQuickPin] = useState("");
+  const [quickPassword, setQuickPassword] = useState("");
   const [quickParsed, setQuickParsed] = useState<ParsedPairUri | null>(null);
 
   const adminAdapter = useMemo(() => createLocalHostAdminAdapter(), []);
 
   const persistClientSettings = useCallback((next: ClientSettings) => {
     setClientSettings(next);
+    setDismissedConfigWarn(false);
     void saveClientSettings(next).catch(() => {});
   }, []);
+
+  const toggleSidebar = () => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("prismlink-sidebar-collapsed", next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const changeViewMode = (mode: HostViewMode) => {
+    setViewMode(mode);
+    try {
+      window.localStorage.setItem("prismlink-hosts-view", mode);
+    } catch {
+      // ignore
+    }
+  };
 
   const activeProfile = useMemo(
     () => (clientSettings.profiles ?? []).find((p) => p.id === clientSettings.active_profile_id) ?? null,
@@ -150,27 +297,106 @@ export const App: React.FC = () => {
   const activePresetFallback: ScenePresetId =
     clientSettings.video.chroma === "yuv444" ? "sharp_office" : "fps_competitive";
 
-  const refreshHosts = useCallback(async () => {
+  const showSelfInHostListRef = useRef<boolean>(false);
+  showSelfInHostListRef.current = clientSettings.ui.show_self_in_host_list ?? false;
+
+  const refreshHosts = useCallback(
+    async (overrideMdns?: boolean, overrideIncludeSelf?: boolean) => {
+      setRefreshingHosts(true);
+      try {
+        const enableMdns = overrideMdns ?? autoDiscoverLanRef.current;
+        const includeSelf = overrideIncludeSelf ?? showSelfInHostListRef.current;
+        const items = await listDiscoveredHosts(enableMdns, includeSelf);
+        const sig = JSON.stringify(items);
+        if (sig !== lastHostsJsonRef.current) {
+          lastHostsJsonRef.current = sig;
+          setHosts(items);
+        }
+      } catch (err) {
+        setErrorGuide(translateErrorToGuide(String(err), locale));
+      } finally {
+        setRefreshingHosts(false);
+      }
+    },
+    [locale],
+  );
+
+  useEffect(() => {
+    void refreshHosts(undefined, clientSettings.ui.show_self_in_host_list ?? false);
+  }, [clientSettings.ui.show_self_in_host_list, refreshHosts]);
+
+  const refreshLocalHostSnapshot = useCallback(async () => {
     try {
-      const items = await listDiscoveredHosts();
-      setHosts(items);
-    } catch (err) {
-      setErrorGuide(translateErrorToGuide(String(err), locale));
+      const [ov, pin] = await Promise.all([
+        adminAdapter.getOverview(),
+        adminAdapter.getPinStatus(),
+      ]);
+      setHostOverview(ov);
+      setHostPin(pin);
+    } catch {
+      // ignore transient admin startup window
     }
-  }, [locale]);
+  }, [adminAdapter]);
 
   const refreshLocalHost = useCallback(async () => {
     try {
-      setLocalHost(await getLocalHostStatus());
+      const next = await getLocalHostStatus();
+      const sig = JSON.stringify(next);
+      if (sig !== lastLocalHostJsonRef.current) {
+        lastLocalHostJsonRef.current = sig;
+        setLocalHost(next);
+      }
+      if (next.running) {
+        void refreshLocalHostSnapshot();
+      } else {
+        setHostOverview(null);
+        setHostPin(null);
+      }
     } catch {
       // ignore
     }
+  }, [refreshLocalHostSnapshot]);
+
+  const handleRefreshHostPin = useCallback(async () => {
+    setHostPinBusy(true);
+    try {
+      const fresh = await adminAdapter.issuePin();
+      setHostPin(fresh);
+    } catch (err) {
+      setErrorGuide(translateErrorToGuide(err instanceof Error ? err.message : String(err), locale));
+    } finally {
+      setHostPinBusy(false);
+    }
+  }, [adminAdapter, locale]);
+
+  // Tick active pairing PIN countdown smoothly every second on the workbench card.
+  useEffect(() => {
+    if (!localHost.running || !hostPin?.active || hostPin.remaining_secs <= 0) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setHostPin((prev) => {
+        if (!prev || !prev.active) return prev;
+        const nextSecs = Math.max(0, prev.remaining_secs - 1);
+        return {
+          ...prev,
+          remaining_secs: nextSecs,
+          active: nextSecs > 0,
+        };
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [localHost.running, hostPin?.active, hostPin?.remaining_secs]);
+
+  useEffect(() => {
+    void getHostAutostart().then(setHostAutostart).catch(() => {});
   }, []);
 
   useEffect(() => {
     void getClientSettings()
       .then((loaded) => {
         setClientSettings(loaded);
+        autoDiscoverLanRef.current = loaded.ui.auto_discover_lan;
         if (!hasUrlThemeOverride()) {
           const tVal = loaded.ui.theme;
           if (tVal === "system" || tVal === "dark" || tVal === "light") {
@@ -183,17 +409,21 @@ export const App: React.FC = () => {
             setLocaleMode(lVal as LocaleMode);
           }
         }
+        void refreshHosts(loaded.ui.auto_discover_lan);
       })
-      .catch(() => {});
+      .catch(() => {
+        void refreshHosts();
+      });
     void listLocalAudioDevices().then(setAudioDevices).catch(() => {});
     void listLocalCameras().then(setCameras).catch(() => {});
-    void refreshHosts();
     void refreshLocalHost();
     const localTimer = window.setInterval(() => {
-      void refreshLocalHost();
+      if (document.visibilityState === "visible") {
+        void refreshLocalHost();
+      }
     }, 4000);
     const hostsTimer = window.setInterval(() => {
-      if (document.visibilityState === "visible") {
+      if (document.visibilityState === "visible" && pageRef.current === "hosts") {
         void refreshHosts();
       }
     }, 8000);
@@ -216,7 +446,7 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // Preview hash hooks for automated visual testing (`#modal=pin`, `#modal=error`, `#drawer=override`)
+  // Preview hash hooks for automated visual testing
   useEffect(() => {
     const h = window.location.hash;
     if (h === "#modal=pin") {
@@ -240,13 +470,19 @@ export const App: React.FC = () => {
   // Subscribe to JSON-Lines session events forwarded from Tauri Rust backend
   useEffect(() => {
     let cleanup = () => {};
+    void listActiveSessions().then(setActiveSessions).catch(() => {});
     void listenSessionEvents((ev) => {
       if (ev.ev === "pin_required") {
         setPinBusy(false);
+        setPendingApproval(null);
         setPinValue("");
+        setPasswordValue("");
+        setPinAuthMode("pin");
         setPinChallenge({
+          sessionId: ev.session_id,
           hostName: ev.host_name ?? "PrismLink Host",
           fingerprint: ev.fingerprint ?? "",
+          unattendedPasswordAccepted: Boolean(ev.unattended_password_accepted),
           error: null,
         });
         if (pinDialogRef.current && !pinDialogRef.current.open) {
@@ -254,38 +490,73 @@ export const App: React.FC = () => {
         }
       } else if (ev.ev === "pin_rejected") {
         setPinBusy(false);
+        setPendingApproval(null);
         setPinValue("");
+        setPasswordValue("");
         setPinChallenge((prev) => ({
+          sessionId: ev.session_id ?? prev?.sessionId,
           hostName: prev?.hostName ?? "PrismLink Host",
           fingerprint: prev?.fingerprint ?? "",
+          unattendedPasswordAccepted: prev?.unattendedPasswordAccepted,
           error: ev.reason ?? "invalid_pin",
         }));
         if (pinDialogRef.current && !pinDialogRef.current.open) {
           pinDialogRef.current.showModal();
         }
+      } else if (ev.ev === "pending_approval") {
+        setPinBusy(false);
+        setPinChallenge(null);
+        pinDialogRef.current?.close();
+        quickPairDialogRef.current?.close();
+        setPendingApproval({
+          sessionId: ev.session_id,
+          hostName: ev.host_name ?? "PrismLink Host",
+        });
+      } else if (ev.ev === "approval_denied") {
+        setPinBusy(false);
+        setPendingApproval(null);
+        setConnectingHostId(null);
+        pinDialogRef.current?.close();
+        setErrorGuide(translateErrorToGuide(`approval_denied ${ev.reason ?? ""}`, locale));
+        void listActiveSessions().then(setActiveSessions).catch(() => {});
       } else if (ev.ev === "handshake_accepted") {
         setPinBusy(false);
+        setPendingApproval(null);
         setPinChallenge(null);
         pinDialogRef.current?.close();
         quickPairDialogRef.current?.close();
         setConnectingHostId(null);
         void refreshHosts();
+        void listActiveSessions().then(setActiveSessions).catch(() => {});
         if (ev.link_profile?.toLowerCase().includes("derp") && clientSettings.ui.show_connection_warnings) {
           setErrorGuide(translateErrorToGuide("tailscale derp relay", locale));
         } else {
           setErrorGuide(null);
         }
+      } else if (ev.ev === "reconnecting") {
+        void listActiveSessions().then(setActiveSessions).catch(() => {});
+      } else if (ev.ev === "reconnected") {
+        setErrorGuide(null);
+        void listActiveSessions().then(setActiveSessions).catch(() => {});
       } else if (ev.ev === "error") {
         setPinBusy(false);
+        setPendingApproval(null);
         setConnectingHostId(null);
         pinDialogRef.current?.close();
         setErrorGuide(translateErrorToGuide(ev.message ?? ev.code ?? "error", locale));
+        void listActiveSessions().then(setActiveSessions).catch(() => {});
       } else if (ev.ev === "disconnected") {
         setPinBusy(false);
+        setPendingApproval((prev) =>
+          prev && ev.session_id && prev.sessionId !== ev.session_id ? prev : null,
+        );
         setConnectingHostId(null);
-        setPinChallenge(null);
+        setPinChallenge((prev) =>
+          prev && ev.session_id && prev.sessionId !== ev.session_id ? prev : null,
+        );
         pinDialogRef.current?.close();
         void refreshHosts();
+        void listActiveSessions().then(setActiveSessions).catch(() => {});
       }
     }).then((fn) => {
       cleanup = fn;
@@ -300,7 +571,11 @@ export const App: React.FC = () => {
       ? clientSettings.ui.hud_default_mode
       : "micro_pill";
 
-  const handleConnectHost = async (host: UnifiedHostCardDto, pinOverride?: string | null) => {
+  const handleConnectHost = async (
+    host: UnifiedHostCardDto,
+    pinOverride?: string | null,
+    appId?: string | null,
+  ) => {
     if (!host.primaryTcpAddr) return;
     setConnectingHostId(host.hostId);
     setErrorGuide(null);
@@ -309,22 +584,24 @@ export const App: React.FC = () => {
       ? (clientSettings.profiles ?? []).find((p) => p.id === ov.profile_id) ?? null
       : null;
     const effChroma = ov?.chroma ?? boundProfile?.video.chroma ?? clientSettings.video.chroma;
-    const effectivePreset: ScenePresetId =
-      effChroma === "yuv444" ? "sharp_office" : "fps_competitive";
+    const effectivePreset: ScenePresetId = effChroma === "yuv444" ? "sharp_office" : "fps_competitive";
     try {
       await launchNativeSession({
         target: host.primaryTcpAddr,
         candidateAddrs: host.candidateAddrs,
         udpPort: host.udpPort,
-        hostId: host.hostId,
-        hostName: host.displayName,
+        hostId: host.hostIdSynthetic ? null : host.hostId,
+        hostName: host.customAlias?.trim() || host.displayName,
         preset: effectivePreset,
         pin: pinOverride ?? null,
+        appId: appId ?? null,
         theme: resolvedTheme,
         locale,
         hudMode: hudDefaultMode,
+        keepLauncherOpen: keepLauncherOpen || activeSessions.length > 0,
         settings: clientSettings,
       });
+      void listActiveSessions().then(setActiveSessions).catch(() => {});
     } catch (err) {
       setConnectingHostId(null);
       setErrorGuide(
@@ -358,11 +635,14 @@ export const App: React.FC = () => {
           hostName: parsed.hostName ?? null,
           preset: activePresetFallback,
           pin: pinToUse,
+          unattendedPassword: quickPassword.length > 0 ? quickPassword : null,
           theme: resolvedTheme,
           locale,
           hudMode: hudDefaultMode,
+          keepLauncherOpen: keepLauncherOpen || activeSessions.length > 0,
           settings: clientSettings,
         });
+        void listActiveSessions().then(setActiveSessions).catch(() => {});
       } catch (err) {
         setErrorGuide(translateErrorToGuide(err instanceof Error ? err.message : String(err), locale));
       }
@@ -370,7 +650,9 @@ export const App: React.FC = () => {
     }
 
     if (!raw) return;
-    const addr = raw.includes(":") ? raw : `${raw}:48989`;
+    const parsedAddr = parseHostAndPort(raw, 48989);
+    if (!parsedAddr) return;
+    const addr = parsedAddr.formatted;
     const parsedUdp = Number(quickUdpPort);
     const udpPort = Number.isInteger(parsedUdp) && parsedUdp >= 1 && parsedUdp <= 65535 ? parsedUdp : 48990;
     quickPairDialogRef.current?.close();
@@ -383,11 +665,14 @@ export const App: React.FC = () => {
         hostName: null,
         preset: activePresetFallback,
         pin: pinToUse,
+        unattendedPassword: quickPassword.length > 0 ? quickPassword : null,
         theme: resolvedTheme,
         locale,
         hudMode: hudDefaultMode,
+        keepLauncherOpen: keepLauncherOpen || activeSessions.length > 0,
         settings: clientSettings,
       });
+      void listActiveSessions().then(setActiveSessions).catch(() => {});
     } catch (err) {
       setErrorGuide(translateErrorToGuide(err instanceof Error ? err.message : String(err), locale));
     }
@@ -397,7 +682,7 @@ export const App: React.FC = () => {
     if (sixDigits.length !== 6) return;
     setPinBusy(true);
     try {
-      await submitSessionPin(sixDigits);
+      await submitSessionPin(sixDigits, pinChallenge?.sessionId);
     } catch (err) {
       setPinBusy(false);
       setPinChallenge((prev) =>
@@ -406,275 +691,1271 @@ export const App: React.FC = () => {
     }
   };
 
+  const handlePasswordSubmit = async () => {
+    if (!passwordValue) return;
+    setPinBusy(true);
+    try {
+      await submitSessionPassword(passwordValue, pinChallenge?.sessionId);
+    } catch (err) {
+      setPinBusy(false);
+      setPinChallenge((prev) =>
+        prev ? { ...prev, error: err instanceof Error ? err.message : String(err) } : null,
+      );
+    }
+  };
+
+  const allTags = useMemo(() => {
+    const s = new Set<string>();
+    for (const h of hosts) {
+      for (const tg of h.tags ?? []) {
+        s.add(tg);
+      }
+    }
+    return Array.from(s).sort();
+  }, [hosts]);
+
   const filteredHosts = useMemo(() => {
+    let list = hosts;
+    if (hostFilter === "favorites") {
+      list = list.filter((h) => Boolean(h.favorite));
+    } else if (hostFilter === "recent") {
+      list = list.filter((h) => (h.lastConnectedUnix ?? 0) > 0);
+    } else if (hostFilter.startsWith("tag:")) {
+      const wantTag = hostFilter.slice(4).toLowerCase();
+      list = list.filter((h) => (h.tags ?? []).some((tg) => tg.toLowerCase() === wantTag));
+    }
     const q = search.trim().toLowerCase();
-    if (!q) return hosts;
-    return hosts.filter(
-      (h) =>
-        h.displayName.toLowerCase().includes(q) ||
-        h.shortFingerprint.toLowerCase().includes(q) ||
-        (h.primaryTcpAddr ?? "").toLowerCase().includes(q),
-    );
-  }, [hosts, search]);
+    if (q) {
+      list = list.filter(
+        (h) =>
+          h.displayName.toLowerCase().includes(q) ||
+          (h.customAlias ?? "").toLowerCase().includes(q) ||
+          (h.notes ?? "").toLowerCase().includes(q) ||
+          (h.tags ?? []).some((tg) => tg.toLowerCase().includes(q)) ||
+          h.shortFingerprint.toLowerCase().includes(q) ||
+          (h.primaryTcpAddr ?? "").toLowerCase().includes(q),
+      );
+    }
+    const sorted = [...list];
+    if (sortMode === "name") {
+      sorted.sort((a, b) =>
+        (a.customAlias?.trim() || a.displayName).localeCompare(b.customAlias?.trim() || b.displayName),
+      );
+    } else if (sortMode === "rtt") {
+      sorted.sort((a, b) => {
+        const ra = a.online && typeof a.rttMs === "number" ? a.rttMs : Number.POSITIVE_INFINITY;
+        const rb = b.online && typeof b.rttMs === "number" ? b.rttMs : Number.POSITIVE_INFINITY;
+        return ra - rb;
+      });
+    } else if (sortMode === "recent" || hostFilter === "recent") {
+      sorted.sort((a, b) => (b.lastConnectedUnix ?? 0) - (a.lastConnectedUnix ?? 0));
+    }
+    return sorted;
+  }, [hosts, search, hostFilter, sortMode]);
 
   const onlineCount = hosts.filter((h) => h.online).length;
   const offlineCount = hosts.length - onlineCount;
   const zh = locale === "zh-CN";
 
-  const navItems: Array<{ id: NavPage; label: string; Icon: React.FC<{ size?: number }> }> = [
-    { id: "hosts", label: t("nav.hosts"), Icon: Monitor },
-    { id: "this_device", label: t("nav.this_device"), Icon: Server },
-    { id: "audio_input", label: t("nav.audio_input"), Icon: Headphones },
-    { id: "settings", label: t("nav.settings"), Icon: Settings },
+  const configWarningMsg = useMemo(() => {
+    if (!clientSettings.ui.show_config_warnings || dismissedConfigWarn) return null;
+    const v = clientSettings.video;
+    if (v.chroma === "yuv444" && v.hdr10) {
+      return zh
+        ? "当前同时启用了 4:4:4 采样与 10-bit HDR：部分硬件编码器不支持 4:4:4 + HDR 组合，可能会自动回退至 4:2:0。"
+        : "4:4:4 chroma and 10-bit HDR are both enabled: some hardware encoders may fall back to 4:2:0.";
+    }
+    if (v.bitrate_kbps > 150_000) {
+      return zh
+        ? `当前目标码率（${Math.round(v.bitrate_kbps / 1000)} Mbps）高于 150 Mbps LAN 建议上限，请确认两端有线万兆/2.5G 链路带宽充足。`
+        : `Bitrate (${Math.round(v.bitrate_kbps / 1000)} Mbps) exceeds the 150 Mbps LAN recommendation; ensure sufficient wired bandwidth.`;
+    }
+    return null;
+  }, [clientSettings.ui.show_config_warnings, clientSettings.video, dismissedConfigWarn, zh]);
+
+  const navItems: Array<{
+    id: NavPage;
+    label: string;
+    Icon: React.FC<{ size?: number }>;
+    badge?: string | null;
+  }> = [
+    {
+      id: "hosts",
+      label: t("nav.hosts"),
+      Icon: Monitor,
+      badge: onlineCount > 0 ? String(onlineCount) : null,
+    },
+    {
+      id: "this_device",
+      label: t("nav.this_device"),
+      Icon: Server,
+      badge: null,
+    },
+    {
+      id: "settings",
+      label: t("nav.settings"),
+      Icon: Settings,
+      badge: null,
+    },
   ];
 
+  const cycleThemeQuick = () => {
+    const order: ThemeMode[] = ["system", "dark", "light"];
+    const next = order[(order.indexOf(themeMode) + 1) % order.length];
+    setThemeMode(next);
+    persistClientSettings({ ...clientSettings, ui: { ...clientSettings.ui, theme: next } });
+  };
+
+  const toggleLocaleQuick = () => {
+    const next: LocaleMode = locale === "zh-CN" ? "en" : "zh-CN";
+    setLocaleMode(next);
+    persistClientSettings({ ...clientSettings, ui: { ...clientSettings.ui, locale: next } });
+  };
+
+  const toggleLocalHostCore = useCallback(
+    async (forceEnable?: boolean) => {
+      setHostActionBusy(true);
+      try {
+        const wantEnable = forceEnable ?? !localHost.running;
+        const nextStatus = wantEnable
+          ? await startLocalHostService()
+          : await stopLocalHostService();
+        lastLocalHostJsonRef.current = JSON.stringify(nextStatus);
+        setLocalHost(nextStatus);
+        persistClientSettings({
+          ...clientSettings,
+          ui: { ...clientSettings.ui, allow_remote_control: nextStatus.running },
+        });
+        if (nextStatus.running) {
+          const [ov, pin] = await Promise.all([
+            adminAdapter.getOverview().catch(() => null),
+            adminAdapter.getPinStatus().catch(() => null),
+          ]);
+          if (ov) setHostOverview(ov);
+          if (pin && pin.active) {
+            setHostPin(pin);
+          } else {
+            const fresh = await adminAdapter.issuePin().catch(() => pin);
+            if (fresh) setHostPin(fresh);
+          }
+        } else {
+          setHostOverview(null);
+          setHostPin(null);
+        }
+      } catch (err) {
+        setErrorGuide(translateErrorToGuide(err instanceof Error ? err.message : String(err), locale));
+      } finally {
+        setHostActionBusy(false);
+      }
+    },
+    [adminAdapter, clientSettings, localHost.running, locale, persistClientSettings],
+  );
+
+  const handleToggleLocalHost = async (ev?: React.MouseEvent) => {
+    ev?.stopPropagation();
+    await toggleLocalHostCore();
+  };
+
+  const handleToggleAutostart = async () => {
+    setHostAutostartBusy(true);
+    try {
+      const updated = await setHostAutostartService(!hostAutostart);
+      setHostAutostart(updated);
+    } catch (err) {
+      setErrorGuide(translateErrorToGuide(err instanceof Error ? err.message : String(err), locale));
+    } finally {
+      setHostAutostartBusy(false);
+    }
+  };
+
+  const copyBannerText = (field: "id" | "pin", text: string) => {
+    if (!text) return;
+    void navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedBannerField(field);
+    window.setTimeout(() => setCopiedBannerField((cur) => (cur === field ? null : cur)), 1600);
+  };
+
+  // Wire unified system tray menu actions ("toggle_host" and "pin_qr").
+  useEffect(() => {
+    let cleanup = () => {};
+    void listenTrayActions((action) => {
+      if (action === "toggle_host") {
+        void toggleLocalHostCore();
+      } else if (action === "pin_qr") {
+        setPage("hosts");
+        void (async () => {
+          if (!localHost.running) {
+            await toggleLocalHostCore(true);
+          } else {
+            await handleRefreshHostPin();
+          }
+          if (hostQrDialogRef.current && !hostQrDialogRef.current.open) {
+            hostQrDialogRef.current.showModal();
+          }
+        })();
+      }
+    }).then((unlisten) => {
+      cleanup = unlisten;
+    });
+    return () => cleanup();
+  }, [handleRefreshHostPin, localHost.running, toggleLocalHostCore]);
+
+  const openQuickPair = () => {
+    setQuickInput("");
+    setQuickPin("");
+    setQuickPassword("");
+    setQuickParsed(null);
+    quickPairDialogRef.current?.showModal();
+  };
+
   return (
-    <div className="pl-app-shell">
+    <div className="pl-app-shell" data-collapsed={sidebarCollapsed ? "true" : "false"}>
+      {/* Left Navigation Sidebar (Collapses cleanly to 66px icon rail, becomes top header on <=720px) */}
       <aside className="pl-sidebar">
         <div className="pl-sidebar-top">
-          <div style={{ display: "flex", alignItems: "center", gap: "10px", paddingInline: "8px" }}>
-            <PrismLinkLogo size={28} />
-            <div>
-              <div style={{ fontWeight: 700, fontSize: "14.5px", letterSpacing: "-0.02em" }}>
-                PrismLink
-              </div>
-              <div className="font-mono" style={{ fontSize: "10.5px", color: "var(--text-muted)" }}>
-                v0.1.0
-              </div>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: sidebarCollapsed ? "center" : "space-between",
+              gap: "8px",
+              paddingInline: sidebarCollapsed ? "0" : "6px",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: "10px", minInlineSize: 0 }}>
+              <PrismLinkLogo size={28} />
+              {!sidebarCollapsed && (
+                <div style={{ minInlineSize: 0 }}>
+                  <div style={{ fontWeight: 700, fontSize: "14.5px", letterSpacing: "-0.025em", lineHeight: 1.15 }}>
+                    PrismLink
+                  </div>
+                  <div className="font-mono" style={{ fontSize: "10.5px", color: "var(--text-muted)" }}>
+                    v0.1.0
+                  </div>
+                </div>
+              )}
             </div>
+            <button
+              type="button"
+              className="pl-btn pl-btn-ghost pl-sidebar-collapse-btn"
+              onClick={toggleSidebar}
+              aria-label={sidebarCollapsed ? (zh ? "展开侧边栏" : "Expand sidebar") : zh ? "收起侧边栏" : "Collapse sidebar"}
+              title={sidebarCollapsed ? (zh ? "展开侧边栏" : "Expand sidebar") : zh ? "收起侧边栏" : "Collapse sidebar"}
+              style={{
+                padding: "4px",
+                minInlineSize: "26px",
+                minBlockSize: "26px",
+                display: sidebarCollapsed ? "none" : "inline-flex",
+              }}
+            >
+              <PanelLeftClose size={15} aria-hidden="true" />
+            </button>
           </div>
 
-          <nav aria-label="Primary navigation" className="pl-sidebar-nav">
-            {navItems.map(({ id, label, Icon }) => {
+          {sidebarCollapsed && (
+            <button
+              type="button"
+              className="pl-btn pl-btn-ghost pl-sidebar-collapse-btn"
+              onClick={toggleSidebar}
+              aria-label={zh ? "展开侧边栏" : "Expand sidebar"}
+              title={zh ? "展开侧边栏" : "Expand sidebar"}
+              style={{ padding: "5px", inlineSize: "100%", minBlockSize: "30px" }}
+            >
+              <PanelLeftOpen size={15} aria-hidden="true" />
+            </button>
+          )}
+
+          {/* Quick Search / Pair Shortcut */}
+          {!sidebarCollapsed && (
+            <button
+              type="button"
+              className="pl-sidebar-quicksearch"
+              onClick={() => {
+                setPage("hosts");
+                window.setTimeout(() => searchInputRef.current?.focus(), 20);
+              }}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "8px",
+                inlineSize: "100%",
+                padding: "7px 10px",
+                borderRadius: "var(--radius-md)",
+                border: "1px solid var(--border-subtle)",
+                background: "var(--bg-input)",
+                color: "var(--text-muted)",
+                fontSize: "12px",
+                cursor: "pointer",
+              }}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: "7px" }}>
+                <Search size={13} aria-hidden="true" />
+                <span>{zh ? "搜索或配对…" : "Search or pair…"}</span>
+              </span>
+              <kbd className="pl-kbd">⌘K</kbd>
+            </button>
+          )}
+
+          <nav aria-label={zh ? "主导航" : "Primary navigation"} className="pl-sidebar-nav">
+            {navItems.map(({ id, label, Icon, badge }) => {
               const active = page === id;
               return (
                 <button
                   key={id}
                   type="button"
+                  className="pl-nav-btn"
                   aria-current={active ? "page" : undefined}
-                  onClick={() => {
-                    if (id === "audio_input") {
-                      setSettingsTab("audio");
-                    } else if (id === "settings") {
-                      setSettingsTab("video");
-                    }
-                    setPage(id);
-                  }}
+                  title={sidebarCollapsed ? label : undefined}
+                  onClick={() => setPage(id)}
                   style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: "10px",
-                    inlineSize: "100%",
-                    padding: "9px 10px",
-                    borderRadius: "var(--radius-md)",
-                    border: "1px solid transparent",
-                    background: active ? "var(--accent-soft)" : "transparent",
-                    borderColor: active ? "transparent" : "transparent",
-                    color: active ? "var(--accent-text)" : "var(--text-secondary)",
-                    fontWeight: active ? 600 : 500,
-                    fontSize: "13px",
-                    cursor: "pointer",
-                    textAlign: "start",
+                    justifyContent: sidebarCollapsed ? "center" : "space-between",
+                    padding: sidebarCollapsed ? "9px" : "8px 11px",
                   }}
                 >
-                  <Icon size={16} />
-                  <span>{label}</span>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: "10px", minInlineSize: 0 }}>
+                    <Icon size={16} />
+                    {!sidebarCollapsed && <span>{label}</span>}
+                  </span>
+                  {!sidebarCollapsed && badge && (
+                    <span
+                      className="font-mono"
+                      style={{
+                        padding: "1px 7px",
+                        borderRadius: "999px",
+                        fontSize: "11px",
+                        fontWeight: 600,
+                        background: active ? "var(--accent-primary)" : "var(--bg-elevated)",
+                        color: active ? "var(--accent-fg)" : "var(--text-secondary)",
+                      }}
+                    >
+                      {badge}
+                    </span>
+                  )}
+                  {!sidebarCollapsed && id === "this_device" && localHost.running && (
+                    <span
+                      className="pl-status-radar"
+                      data-live="true"
+                      style={{ color: "var(--status-lan)" }}
+                      aria-hidden="true"
+                    />
+                  )}
                 </button>
               );
             })}
           </nav>
+
+          {/* Compact mobile-only header controls */}
+          <div style={{ display: "none" }} className="pl-mobile-top-actions" />
         </div>
 
-        <button
-          type="button"
-          className="pl-sidebar-footer"
-          onClick={() => setPage("this_device")}
-          style={{
-            display: "grid",
-            gap: "3px",
-            padding: "10px 12px",
-            borderRadius: "10px",
-            border: "1px solid var(--border-subtle)",
-            background: "var(--bg-surface)",
-            textAlign: "start",
-            cursor: "pointer",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: "7px", fontSize: "12px", fontWeight: 600 }}>
-            <span
-              aria-hidden="true"
-              style={{
-                inlineSize: "7px",
-                blockSize: "7px",
-                borderRadius: "50%",
-                background: localHost.running ? "var(--status-lan)" : "var(--status-offline)",
-              }}
-            />
-            <span style={{ color: "var(--text-primary)" }}>
-              {localHost.running
+        <div className="pl-sidebar-footer" style={{ display: "grid", gap: "8px" }}>
+          <div
+            style={{
+              display: "flex",
+              flexDirection: sidebarCollapsed ? "column" : "row",
+              gap: "6px",
+            }}
+          >
+            <button
+              type="button"
+              className="pl-btn"
+              onClick={cycleThemeQuick}
+              aria-label={t("theme.label")}
+              title={t("theme.label")}
+              style={{ flex: 1, fontSize: "11.5px", padding: "5px 8px", minBlockSize: "30px" }}
+            >
+              {themeMode === "system" ? (
+                <SunMoon size={13} aria-hidden="true" />
+              ) : themeMode === "dark" ? (
+                <Moon size={13} aria-hidden="true" />
+              ) : (
+                <Sun size={13} aria-hidden="true" />
+              )}
+              {!sidebarCollapsed && (
+                <span>
+                  {themeMode === "system"
+                    ? t("theme.system")
+                    : themeMode === "dark"
+                      ? t("theme.dark")
+                      : t("theme.light")}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              className="pl-btn"
+              onClick={toggleLocaleQuick}
+              aria-label={t("lang.label")}
+              title={t("lang.label")}
+              style={{ fontSize: "11.5px", padding: "5px 8px", minBlockSize: "30px" }}
+            >
+              <Globe size={13} aria-hidden="true" />
+              {!sidebarCollapsed && (
+                <span>{localeMode === "system" ? (zh ? "中/EN" : "EN/中") : zh ? "中文" : "EN"}</span>
+              )}
+            </button>
+          </div>
+
+          {/* Local Host Dock Card */}
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={() => setPage("this_device")}
+            onKeyDown={(ev) => {
+              if (ev.key === "Enter" || ev.key === " ") {
+                ev.preventDefault();
+                setPage("this_device");
+              }
+            }}
+            title={
+              localHost.running
                 ? zh
-                  ? "本机被控运行中"
-                  : "Local Host Running"
+                  ? "本机被控运行中 — 点击管理"
+                  : "Local Host Running — Click to manage"
                 : zh
-                  ? "本机被控未启动"
-                  : "Local Host Stopped"}
-            </span>
+                  ? "本机被控未启动 — 点击管理"
+                  : "Local Host Stopped — Click to manage"
+            }
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: sidebarCollapsed ? "center" : "space-between",
+              gap: "8px",
+              inlineSize: "100%",
+              padding: sidebarCollapsed ? "9px 6px" : "10px 11px",
+              borderRadius: "var(--radius-md)",
+              border: `1px solid ${localHost.running ? "rgb(16 185 129 / 0.25)" : "var(--border-subtle)"}`,
+              background: "var(--bg-surface)",
+              cursor: "pointer",
+            }}
+          >
+            {sidebarCollapsed ? (
+              <span
+                className="pl-status-radar"
+                data-live={localHost.running ? "true" : "false"}
+                style={{ color: localHost.running ? "var(--status-lan)" : "var(--status-offline)" }}
+                aria-hidden="true"
+              />
+            ) : (
+              <>
+                <div style={{ display: "grid", gap: "2px", minInlineSize: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: "7px", fontSize: "12px", fontWeight: 600 }}>
+                    <span
+                      className="pl-status-radar"
+                      data-live={localHost.running ? "true" : "false"}
+                      style={{ color: localHost.running ? "var(--status-lan)" : "var(--status-offline)" }}
+                      aria-hidden="true"
+                    />
+                    <span
+                      style={{
+                        color: "var(--text-primary)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {localHost.running
+                        ? zh
+                          ? "本机被控运行中"
+                          : "Host Running"
+                        : zh
+                          ? "本机被控未启动"
+                          : "Host Stopped"}
+                    </span>
+                  </div>
+                  <div className="font-mono" style={{ fontSize: "10.5px", color: "var(--text-muted)" }}>
+                    {localHost.running && localHost.adminPort
+                      ? `127.0.0.1:${localHost.adminPort}`
+                      : zh
+                        ? "点击进入管理"
+                        : "Click to manage"}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className={localHost.running ? "pl-btn pl-btn-danger" : "pl-btn pl-btn-ghost"}
+                  disabled={hostActionBusy}
+                  aria-label={localHost.running ? (zh ? "停止本机服务" : "Stop Local Host") : zh ? "启动本机服务" : "Start Local Host"}
+                  title={localHost.running ? (zh ? "停止本机服务" : "Stop Local Host") : zh ? "启动本机服务" : "Start Local Host"}
+                  onClick={(ev) => void handleToggleLocalHost(ev)}
+                  style={{ padding: "4px", minInlineSize: "26px", minBlockSize: "26px", flexShrink: 0 }}
+                >
+                  {localHost.running ? (
+                    <Square size={11} fill="currentColor" aria-hidden="true" />
+                  ) : (
+                    <Play size={12} fill="currentColor" aria-hidden="true" />
+                  )}
+                </button>
+              </>
+            )}
           </div>
-          <div className="font-mono" style={{ fontSize: "11px", color: "var(--text-muted)" }}>
-            {localHost.running && localHost.adminPort
-              ? `127.0.0.1:${localHost.adminPort}`
-              : zh
-                ? "点击进入管理"
-                : "Click to manage"}
-          </div>
-        </button>
+        </div>
       </aside>
 
-      <main style={{ display: "flex", flexDirection: "column", minInlineSize: 0 }}>
-        {/* Page 1: Hosts — Minimalist 4-element Host Card Grid + Per-Host Override Drawer */}
+      {/* Main Independent Scrollable Viewport */}
+      <main ref={mainScrollRef} className="pl-main-scroll">
+        {errorGuide && (
+          <div style={{ padding: "18px 30px 0" }}>
+            <ErrorGuideCard
+              guide={errorGuide}
+              onDismiss={() => setErrorGuide(null)}
+              onPrimaryAction={(kind) => {
+                if (kind === "switch_saver") {
+                  persistClientSettings({
+                    ...clientSettings,
+                    video: {
+                      ...clientSettings.video,
+                      width: 1280,
+                      height: 720,
+                      fps: 60,
+                      bitrate_kbps: 12_000,
+                      chroma: "yuv420",
+                    },
+                  });
+                  setErrorGuide(null);
+                } else if (kind === "open_health") {
+                  setPage("this_device");
+                  setErrorGuide(null);
+                } else if (kind === "open_pin") {
+                  openQuickPair();
+                } else {
+                  void refreshHosts();
+                  setErrorGuide(null);
+                }
+              }}
+            />
+          </div>
+        )}
+
+        {/* Page 1: Hosts — Precision Command Bar + Unified Filter/Sort/View Toolbar + 2-Tier Host Cards */}
         {page === "hosts" && (
-          <div className="pl-main-pad">
+          <div className="pl-main-pad pl-view-enter">
+            {/* Top Precision Header Bar */}
             <header
               style={{
                 display: "flex",
                 flexWrap: "wrap",
                 alignItems: "center",
                 justifyContent: "space-between",
-                gap: "12px",
+                gap: "12px 16px",
               }}
             >
-              <div>
-                <h1 style={{ margin: 0, fontSize: "20px", fontWeight: 650, letterSpacing: "-0.02em" }}>
-                  {t("hosts.title")}
-                </h1>
-                <p style={{ margin: "3px 0 0", fontSize: "12.5px", color: "var(--text-secondary)" }}>
-                  {t("hosts.online_count", { online: onlineCount, offline: offlineCount })}
-                </p>
+              <div style={{ display: "grid", gap: "5px" }}>
+                <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "10px" }}>
+                  <h1 style={{ margin: 0, fontSize: "21px", fontWeight: 700, letterSpacing: "-0.025em" }}>
+                    {t("hosts.title")}
+                  </h1>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                    <span
+                      className="tabular-nums"
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "5px",
+                        padding: "2px 9px",
+                        borderRadius: "999px",
+                        background: onlineCount > 0 ? "var(--status-lan-soft)" : "var(--bg-elevated)",
+                        color: onlineCount > 0 ? "var(--status-lan)" : "var(--text-muted)",
+                        fontSize: "11.5px",
+                        fontWeight: 600,
+                      }}
+                    >
+                      <span className="pl-status-radar" data-live={onlineCount > 0 ? "true" : "false"} aria-hidden="true" />
+                      {zh ? `${onlineCount} 台在线` : `${onlineCount} online`}
+                    </span>
+                    {offlineCount > 0 && (
+                      <span
+                        className="tabular-nums"
+                        style={{
+                          padding: "2px 9px",
+                          borderRadius: "999px",
+                          background: "var(--bg-elevated)",
+                          color: "var(--text-muted)",
+                          fontSize: "11.5px",
+                          fontWeight: 500,
+                        }}
+                      >
+                        {zh ? `${offlineCount} 台离线` : `${offlineCount} offline`}
+                      </span>
+                    )}
+                  </div>
+                </div>
               </div>
-              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "10px" }}>
+
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
                 <ProfileDropdown settings={clientSettings} onChange={persistClientSettings} />
-                <button type="button" className="pl-btn" onClick={() => void refreshHosts()}>
-                  <RefreshCw size={14} aria-hidden="true" />
-                  <span>{t("hosts.refresh")}</span>
+                <button
+                  type="button"
+                  className="pl-btn"
+                  aria-pressed={keepLauncherOpen}
+                  title={
+                    zh
+                      ? "开启后建立串流时保持启动器窗口常驻，方便同时连接多台主机"
+                      : "Keep launcher open when streaming to launch multiple concurrent sessions"
+                  }
+                  onClick={() => setKeepLauncherOpen((v) => !v)}
+                  style={{ fontSize: "12.5px" }}
+                >
+                  <Layers size={14} aria-hidden="true" />
+                  <span>{zh ? "多会话常驻" : "Keep Open"}</span>
                 </button>
                 <button
                   type="button"
-                  className="pl-btn pl-btn-primary"
-                  onClick={() => {
-                    setQuickInput("");
-                    setQuickPin("");
-                    setQuickParsed(null);
-                    quickPairDialogRef.current?.showModal();
-                  }}
+                  className="pl-btn"
+                  disabled={refreshingHosts}
+                  onClick={() => void refreshHosts()}
+                  aria-label={t("hosts.refresh")}
+                  title={t("hosts.refresh")}
                 >
+                  <RefreshCw size={14} aria-hidden="true" />
+                  <span>{t("hosts.refresh")}</span>
+                </button>
+                <button type="button" className="pl-btn pl-btn-primary" onClick={openQuickPair}>
                   <Plus size={14} aria-hidden="true" />
                   <span>{t("hosts.add_pair")}</span>
                 </button>
               </div>
             </header>
 
-            <div style={{ position: "relative", maxInlineSize: "460px" }}>
-              <Search
-                size={15}
-                aria-hidden="true"
-                style={{
-                  position: "absolute",
-                  insetInlineStart: "12px",
-                  insetBlockStart: "50%",
-                  transform: "translateY(-50%)",
-                  color: "var(--text-muted)",
-                  pointerEvents: "none",
-                }}
-              />
-              <input
-                ref={searchInputRef}
-                type="search"
-                value={search}
-                onChange={(ev) => {
-                  const v = ev.target.value;
-                  if (v.trim().startsWith("prismlink://pair?")) {
-                    const parsed = parsePairUri(v);
-                    if (parsed) {
-                      setQuickInput(v.trim());
-                      setQuickParsed(parsed);
-                      setQuickPin(parsed.pin ?? "");
-                      setSearch("");
-                      quickPairDialogRef.current?.showModal();
-                      return;
-                    }
-                  }
-                  setSearch(v);
-                }}
-                placeholder={t("hosts.search_placeholder")}
-                style={{
-                  inlineSize: "100%",
-                  padding: "9px 12px 9px 36px",
-                  borderRadius: "10px",
-                  border: "1px solid var(--border-subtle)",
-                  background: "var(--bg-surface)",
-                  color: "var(--text-primary)",
-                  fontSize: "13px",
-                }}
-              />
-            </div>
+            {/* Unified Workbench Banner: "This Device" Remote-Control Control Strip */}
+            <section
+              aria-label={zh ? "本机被控状态" : "This Device Remote Control"}
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "14px 18px",
+                padding: "14px 18px",
+                borderRadius: "var(--radius-lg)",
+                border: localHost.running
+                  ? "1px solid rgb(16 185 129 / 0.34)"
+                  : "1px solid var(--border-subtle)",
+                background: localHost.running
+                  ? "linear-gradient(135deg, var(--bg-surface) 0%, color-mix(in srgb, var(--status-lan) 7%, var(--bg-surface)) 100%)"
+                  : "var(--bg-surface)",
+                boxShadow: "var(--shadow-card)",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: "12px", minInlineSize: 0, flex: "1 1 280px" }}>
+                <div
+                  style={{
+                    inlineSize: "40px",
+                    blockSize: "40px",
+                    borderRadius: "var(--radius-md)",
+                    background: localHost.running ? "var(--status-lan-soft)" : "var(--bg-elevated)",
+                    border: `1px solid ${localHost.running ? "rgb(16 185 129 / 0.3)" : "var(--border-subtle)"}`,
+                    display: "grid",
+                    placeItems: "center",
+                    color: localHost.running ? "var(--status-lan)" : "var(--text-muted)",
+                    flexShrink: 0,
+                  }}
+                >
+                  <ShieldCheck size={19} aria-hidden="true" />
+                </div>
 
-            {errorGuide && (
-              <ErrorGuideCard
-                guide={errorGuide}
-                onDismiss={() => setErrorGuide(null)}
-                onPrimaryAction={(kind) => {
-                  if (kind === "switch_saver") {
-                    persistClientSettings({
-                      ...clientSettings,
-                      video: {
-                        ...clientSettings.video,
-                        width: 1280,
-                        height: 720,
-                        fps: 60,
-                        bitrate_kbps: 12_000,
-                        chroma: "yuv420",
-                      },
-                    });
-                    setErrorGuide(null);
-                  } else if (kind === "open_health") {
-                    setPage("this_device");
-                    setErrorGuide(null);
-                  } else if (kind === "open_pin") {
-                    quickPairDialogRef.current?.showModal();
-                  } else {
-                    void refreshHosts();
-                    setErrorGuide(null);
-                  }
+                <div style={{ display: "grid", gap: "4px", minInlineSize: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "8px" }}>
+                    <span style={{ fontSize: "14px", fontWeight: 700, color: "var(--text-primary)" }}>
+                      {hostOverview?.host_name ?? (zh ? "本机设备" : "This Device")}
+                    </span>
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "5px",
+                        padding: "2px 8px",
+                        borderRadius: "999px",
+                        fontSize: "11px",
+                        fontWeight: 600,
+                        background: localHost.running ? "var(--status-lan-soft)" : "var(--bg-elevated)",
+                        color: localHost.running ? "var(--status-lan)" : "var(--text-muted)",
+                      }}
+                    >
+                      <span
+                        className="pl-status-radar"
+                        data-live={localHost.running ? "true" : "false"}
+                        aria-hidden="true"
+                      />
+                      {localHost.running
+                        ? zh
+                          ? "允许被控中"
+                          : "Accepting Connections"
+                        : zh
+                          ? "仅主控模式（本机未开放）"
+                          : "Controller Only (Host Off)"}
+                    </span>
+                    {localHost.running && (hostOverview?.active_sessions.length ?? 0) > 0 && (
+                      <span
+                        className="tabular-nums"
+                        style={{
+                          padding: "2px 8px",
+                          borderRadius: "999px",
+                          fontSize: "11px",
+                          fontWeight: 600,
+                          background: "var(--accent-soft)",
+                          color: "var(--accent-text)",
+                        }}
+                      >
+                        {zh
+                          ? `${hostOverview?.active_sessions.length} 台设备已连入`
+                          : `${hostOverview?.active_sessions.length} connected`}
+                      </span>
+                    )}
+                  </div>
+
+                  {localHost.running ? (
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: "8px 12px",
+                        fontSize: "12px",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      {hostOverview?.short_fingerprint && (
+                        <button
+                          type="button"
+                          className="pl-btn pl-btn-ghost font-mono"
+                          onClick={() => copyBannerText("id", hostOverview.short_fingerprint)}
+                          title={zh ? "点击复制本机指纹 ID" : "Copy device fingerprint"}
+                          style={{
+                            padding: "1px 7px",
+                            minBlockSize: "22px",
+                            fontSize: "11.5px",
+                            border: "1px solid var(--border-subtle)",
+                            background: "var(--bg-elevated)",
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          <span>ID {hostOverview.short_fingerprint}</span>
+                          {copiedBannerField === "id" ? (
+                            <Check size={11} style={{ color: "var(--status-lan)" }} aria-hidden="true" />
+                          ) : (
+                            <Copy size={11} aria-hidden="true" />
+                          )}
+                        </button>
+                      )}
+                      <span className="font-mono" style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
+                        {hostOverview?.local_addrs?.[0]
+                          ? `${hostOverview.local_addrs[0]}:${hostOverview.tcp_port}`
+                          : "TCP 48989"}
+                        {hostOverview?.web_enabled ? ` · Web :${hostOverview.web_port}` : ""}
+                      </span>
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
+                      {zh
+                        ? "默认关闭以保护本机端口；打开右侧开关后即可生成 6 位配对码供手机或其他电脑远程控制本机。"
+                        : "Off by default so no ports open silently. Turn on to generate a 6-digit PIN for incoming control."}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
+                {localHost.running && (
+                  <>
+                    {hostPin?.active && hostPin.pin ? (
+                      <div
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: "6px",
+                          padding: "3px 6px 3px 10px",
+                          borderRadius: "var(--radius-md)",
+                          border: "1px solid var(--border-subtle)",
+                          background: "var(--bg-elevated)",
+                        }}
+                      >
+                        <KeyRound size={13} style={{ color: "var(--accent-primary)" }} aria-hidden="true" />
+                        <span
+                          className="font-mono tabular-nums"
+                          style={{ fontSize: "14px", fontWeight: 700, letterSpacing: "0.08em", color: "var(--text-primary)" }}
+                        >
+                          {`${hostPin.pin.slice(0, 3)} ${hostPin.pin.slice(3)}`}
+                        </span>
+                        <span className="font-mono tabular-nums" style={{ fontSize: "11px", color: "var(--text-muted)" }}>
+                          {hostPin.remaining_secs}s
+                        </span>
+                        <button
+                          type="button"
+                          className="pl-btn pl-btn-ghost"
+                          aria-label={zh ? "复制 6 位配对码" : "Copy 6-digit PIN"}
+                          title={zh ? "复制配对码" : "Copy PIN"}
+                          onClick={() => copyBannerText("pin", hostPin.pin ?? "")}
+                          style={{ padding: "2px", minInlineSize: "24px", minBlockSize: "24px" }}
+                        >
+                          {copiedBannerField === "pin" ? (
+                            <Check size={12} style={{ color: "var(--status-lan)" }} aria-hidden="true" />
+                          ) : (
+                            <Copy size={12} aria-hidden="true" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          className="pl-btn pl-btn-ghost"
+                          disabled={hostPinBusy}
+                          aria-label={zh ? "刷新配对码" : "Refresh PIN"}
+                          title={zh ? "刷新配对码" : "Refresh PIN"}
+                          onClick={() => void handleRefreshHostPin()}
+                          style={{ padding: "2px", minInlineSize: "24px", minBlockSize: "24px" }}
+                        >
+                          <RefreshCw size={12} aria-hidden="true" />
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="pl-btn"
+                        disabled={hostPinBusy}
+                        onClick={() => void handleRefreshHostPin()}
+                        style={{ fontSize: "12px" }}
+                      >
+                        <KeyRound size={13} aria-hidden="true" />
+                        <span>{zh ? "生成 6 位配对码" : "New 6-Digit PIN"}</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      className="pl-btn"
+                      onClick={() => {
+                        if (!hostPin?.active) {
+                          void handleRefreshHostPin();
+                        }
+                        hostQrDialogRef.current?.showModal();
+                      }}
+                      style={{ fontSize: "12px" }}
+                    >
+                      <QrCode size={13} aria-hidden="true" />
+                      <span>{zh ? "二维码" : "QR"}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="pl-btn pl-btn-ghost"
+                      onClick={() => setPage("this_device")}
+                      title={zh ? "进入本机安全与管理（信任设备、无人值守密码、SDDM 自动解锁）" : "Open Host & Security Console"}
+                      style={{ fontSize: "12px" }}
+                    >
+                      <SlidersHorizontal size={13} aria-hidden="true" />
+                      <span>{zh ? "安全与管理" : "Manage"}</span>
+                    </button>
+                  </>
+                )}
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={localHost.running}
+                  disabled={hostActionBusy}
+                  onClick={(ev) => void handleToggleLocalHost(ev)}
+                  className={localHost.running ? "pl-btn pl-btn-primary" : "pl-btn"}
+                  style={{
+                    fontSize: "12.5px",
+                    gap: "8px",
+                    paddingInline: "12px",
+                  }}
+                >
+                  <span
+                    aria-hidden="true"
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      inlineSize: "28px",
+                      blockSize: "16px",
+                      borderRadius: "999px",
+                      padding: "2px",
+                      background: localHost.running ? "rgb(255 255 255 / 0.28)" : "var(--border-strong)",
+                      transition: "background 150ms ease",
+                    }}
+                  >
+                    <span
+                      style={{
+                        inlineSize: "12px",
+                        blockSize: "12px",
+                        borderRadius: "999px",
+                        background: "#ffffff",
+                        transform: localHost.running ? "translateX(12px)" : "translateX(0)",
+                        transition: "transform 150ms ease",
+                      }}
+                    />
+                  </span>
+                  <span>
+                    {hostActionBusy
+                      ? zh
+                        ? "切换中…"
+                        : "Updating…"
+                      : localHost.running
+                        ? zh
+                          ? "允许被控"
+                          : "Allow Control"
+                        : zh
+                          ? "开启被控"
+                          : "Enable Host"}
+                  </span>
+                </button>
+              </div>
+            </section>
+
+            {configWarningMsg && (
+              <div
+                role="status"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "12px",
+                  padding: "10px 14px",
+                  borderRadius: "var(--radius-md)",
+                  border: "1px solid rgb(245 158 11 / 0.35)",
+                  background: "var(--status-derp-soft)",
+                  color: "var(--text-primary)",
+                  fontSize: "12.5px",
                 }}
-              />
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                  <AlertTriangle size={15} style={{ color: "var(--status-derp)", flexShrink: 0 }} aria-hidden="true" />
+                  <span>{configWarningMsg}</span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="pl-btn"
+                    style={{ padding: "2px 8px", minBlockSize: "24px", fontSize: "11.5px" }}
+                    onClick={() => {
+                      setSettingsCategory("display");
+                      setPage("settings");
+                    }}
+                  >
+                    {zh ? "调整设置" : "Adjust"}
+                  </button>
+                  <button
+                    type="button"
+                    className="pl-btn pl-btn-ghost"
+                    aria-label={t("common.close")}
+                    onClick={() => setDismissedConfigWarn(true)}
+                    style={{ padding: "2px", minInlineSize: "24px", minBlockSize: "24px" }}
+                  >
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
             )}
+
+            {pendingApproval && (
+              <div
+                role="status"
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "10px",
+                  padding: "12px 16px",
+                  borderRadius: "var(--radius-md)",
+                  border: "1px solid var(--status-derp)",
+                  background: "var(--status-derp-soft)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <div style={{ fontSize: "13px" }}>
+                  <strong>{pendingApproval.hostName}</strong> —{" "}
+                  {zh
+                    ? "正在等待被控端操作者审批本次接入请求（30 秒内）…"
+                    : "Waiting for host operator to approve this connection (30s)…"}
+                </div>
+                <button
+                  type="button"
+                  className="pl-btn"
+                  onClick={() => {
+                    const sid = pendingApproval.sessionId;
+                    setPendingApproval(null);
+                    setConnectingHostId(null);
+                    void cancelNativeSession(sid);
+                  }}
+                >
+                  {t("pin.cancel")}
+                </button>
+              </div>
+            )}
+
+            {activeSessions.length > 0 && (
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                  padding: "10px 14px",
+                  borderRadius: "var(--radius-md)",
+                  border: "1px solid rgb(16 185 129 / 0.28)",
+                  background: "var(--bg-surface)",
+                  fontSize: "12.5px",
+                }}
+              >
+                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
+                  <span className="pl-status-radar" data-live="true" style={{ color: "var(--status-lan)" }} aria-hidden="true" />
+                  <span style={{ fontWeight: 600 }}>
+                    {zh
+                      ? `活动远控会话 (${activeSessions.length})`
+                      : `Active Sessions (${activeSessions.length})`}
+                  </span>
+                  {activeSessions.map((s) => (
+                    <span
+                      key={s.sessionId}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "6px",
+                        padding: "3px 9px",
+                        borderRadius: "999px",
+                        border: "1px solid var(--border-subtle)",
+                        background: "var(--bg-elevated)",
+                        fontSize: "12px",
+                      }}
+                    >
+                      <span>{s.hostName}</span>
+                      <button
+                        type="button"
+                        className="pl-btn pl-btn-ghost"
+                        aria-label={zh ? `断开 ${s.hostName}` : `Disconnect ${s.hostName}`}
+                        style={{ padding: "0 2px", minInlineSize: "18px", minBlockSize: "18px" }}
+                        onClick={() => {
+                          void cancelNativeSession(s.sessionId).then(() =>
+                            listActiveSessions().then(setActiveSessions).catch(() => {}),
+                          );
+                        }}
+                      >
+                        <X size={11} aria-hidden="true" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Unified Single-Row Search, Filter, Sort & Grid/List Toolbar */}
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "10px",
+                padding: "10px 12px",
+                borderRadius: "var(--radius-lg)",
+                border: "1px solid var(--border-subtle)",
+                background: "var(--bg-surface)",
+                boxShadow: "var(--shadow-card)",
+              }}
+            >
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "10px", flex: "1 1 360px" }}>
+                <div style={{ position: "relative", flex: "1 1 220px", maxInlineSize: "360px" }}>
+                  <Search
+                    size={14}
+                    aria-hidden="true"
+                    style={{
+                      position: "absolute",
+                      insetInlineStart: "11px",
+                      insetBlockStart: "50%",
+                      transform: "translateY(-50%)",
+                      color: "var(--text-muted)",
+                      pointerEvents: "none",
+                    }}
+                  />
+                  <input
+                    ref={searchInputRef}
+                    type="search"
+                    className="pl-input"
+                    value={search}
+                    onChange={(ev) => {
+                      const v = ev.target.value;
+                      if (v.trim().startsWith("prismlink://pair?")) {
+                        const parsed = parsePairUri(v);
+                        if (parsed) {
+                          setQuickInput(v.trim());
+                          setQuickParsed(parsed);
+                          setQuickPin(parsed.pin ?? "");
+                          setSearch("");
+                          quickPairDialogRef.current?.showModal();
+                          return;
+                        }
+                      }
+                      setSearch(v);
+                    }}
+                    placeholder={t("hosts.search_placeholder")}
+                    style={{
+                      paddingInlineStart: "33px",
+                      minBlockSize: "32px",
+                      fontSize: "12.5px",
+                    }}
+                  />
+                </div>
+
+                <div className="pl-segmented" role="group" aria-label={zh ? "主机筛选" : "Filter hosts"}>
+                  <button
+                    type="button"
+                    className="pl-segmented-btn"
+                    aria-pressed={hostFilter === "all"}
+                    onClick={() => setHostFilter("all")}
+                  >
+                    <span>{zh ? `全部 (${hosts.length})` : `All (${hosts.length})`}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="pl-segmented-btn"
+                    aria-pressed={hostFilter === "favorites"}
+                    onClick={() => setHostFilter("favorites")}
+                  >
+                    <Star
+                      size={12}
+                      fill={hostFilter === "favorites" ? "var(--status-derp)" : "none"}
+                      style={{ color: hostFilter === "favorites" ? "var(--status-derp)" : "currentColor" }}
+                      aria-hidden="true"
+                    />
+                    <span>{zh ? "收藏" : "Favorites"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="pl-segmented-btn"
+                    aria-pressed={hostFilter === "recent"}
+                    onClick={() => setHostFilter("recent")}
+                  >
+                    <span>{zh ? "最近" : "Recent"}</span>
+                  </button>
+                </div>
+
+                {allTags.length > 0 && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "5px", alignItems: "center" }}>
+                    {allTags.map((tg) => {
+                      const key = `tag:${tg}`;
+                      const active = hostFilter === key;
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          className="pl-btn"
+                          aria-pressed={active}
+                          style={{ padding: "2px 9px", minBlockSize: "26px", fontSize: "11.5px", borderRadius: "999px" }}
+                          onClick={() => setHostFilter(active ? "all" : key)}
+                        >
+                          #{tg}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Sort & View Switcher */}
+              <div style={{ display: "flex", alignItems: "center", gap: "8px", flexShrink: 0 }}>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: "5px" }}>
+                  <ArrowUpDown size={13} style={{ color: "var(--text-muted)" }} aria-hidden="true" />
+                  <select
+                    className="pl-select"
+                    aria-label={zh ? "排序方式" : "Sort hosts"}
+                    value={sortMode}
+                    onChange={(ev) => setSortMode(ev.target.value as HostSortMode)}
+                    style={{ inlineSize: "auto", minBlockSize: "30px", fontSize: "12px", padding: "3px 26px 3px 9px" }}
+                  >
+                    <option value="smart">{zh ? "智能排序" : "Smart"}</option>
+                    <option value="rtt">{zh ? "最低延迟" : "Lowest RTT"}</option>
+                    <option value="recent">{zh ? "最近连接" : "Most Recent"}</option>
+                    <option value="name">{zh ? "名称 A–Z" : "Name A–Z"}</option>
+                  </select>
+                </label>
+
+                <div className="pl-segmented" role="group" aria-label={zh ? "布局切换" : "View layout"}>
+                  <button
+                    type="button"
+                    className="pl-segmented-btn"
+                    aria-pressed={viewMode === "grid"}
+                    aria-label={zh ? "网格视图" : "Grid view"}
+                    title={zh ? "网格视图" : "Grid view"}
+                    onClick={() => changeViewMode("grid")}
+                    style={{ padding: "3px 7px" }}
+                  >
+                    <LayoutGrid size={14} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className="pl-segmented-btn"
+                    aria-pressed={viewMode === "list"}
+                    aria-label={zh ? "列表视图" : "List view"}
+                    title={zh ? "列表视图" : "List view"}
+                    onClick={() => changeViewMode("list")}
+                    style={{ padding: "3px 7px" }}
+                  >
+                    <List size={14} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            </div>
 
             {filteredHosts.length === 0 ? (
               <div
                 style={{
                   display: "grid",
                   placeItems: "center",
-                  gap: "10px",
-                  padding: "56px 24px",
-                  borderRadius: "14px",
+                  gap: "12px",
+                  padding: "64px 24px",
+                  borderRadius: "var(--radius-xl)",
                   border: "1px dashed var(--border-strong)",
+                  background: "var(--bg-surface)",
                   textAlign: "center",
                 }}
               >
-                <Monitor size={28} style={{ color: "var(--text-muted)" }} aria-hidden="true" />
-                <div style={{ fontWeight: 600, fontSize: "15px" }}>{t("hosts.empty_title")}</div>
-                <div style={{ fontSize: "13px", color: "var(--text-secondary)", maxInlineSize: "420px" }}>
-                  {t("hosts.empty_desc")}
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    inlineSize: "52px",
+                    blockSize: "52px",
+                    borderRadius: "14px",
+                    background: "var(--accent-soft)",
+                    color: "var(--accent-text)",
+                  }}
+                >
+                  <Monitor size={24} aria-hidden="true" />
+                </span>
+                <div style={{ display: "grid", gap: "4px" }}>
+                  <div style={{ fontWeight: 600, fontSize: "15.5px" }}>{t("hosts.empty_title")}</div>
+                  <div style={{ fontSize: "13px", color: "var(--text-secondary)", maxInlineSize: "430px" }}>
+                    {t("hosts.empty_desc")}
+                  </div>
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", justifyContent: "center", marginTop: "4px" }}>
+                  {(search.trim() || hostFilter !== "all") && (
+                    <button
+                      type="button"
+                      className="pl-btn"
+                      onClick={() => {
+                        setSearch("");
+                        setHostFilter("all");
+                      }}
+                    >
+                      {zh ? "清除筛选条件" : "Clear Filters"}
+                    </button>
+                  )}
+                  <button type="button" className="pl-btn" onClick={() => void refreshHosts()}>
+                    <RefreshCw size={14} aria-hidden="true" />
+                    <span>{zh ? "重新扫描发现" : "Rescan Network"}</span>
+                  </button>
+                  <button type="button" className="pl-btn pl-btn-primary" onClick={openQuickPair}>
+                    <Plus size={14} aria-hidden="true" />
+                    <span>{t("hosts.add_pair")}</span>
+                  </button>
                 </div>
               </div>
             ) : (
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(auto-fill, minmax(290px, 1fr))",
-                  gap: "16px",
-                }}
-              >
+              <div className={viewMode === "list" ? "pl-host-list" : "pl-host-grid"}>
                 {filteredHosts.map((host) => {
                   const ov = clientSettings.host_overrides[host.hostId];
                   const boundProfile = ov?.profile_id
@@ -694,13 +1975,44 @@ export const App: React.FC = () => {
                     <HostCard
                       key={host.hostId}
                       host={host}
+                      layout={viewMode}
                       profileBadgeLabel={cardBadge}
                       connecting={connectingHostId === host.hostId}
                       hasOverride={hasAnyOverride(ov)}
-                      onConnect={(h) => void handleConnectHost(h)}
+                      autoUnlockEnabled={Boolean(ov?.auto_unlock_on_connect)}
+                      onConnect={(h, appId) => void handleConnectHost(h, null, appId)}
+                      onToggleFavorite={(h) => {
+                        const parsed = h.primaryTcpAddr ? parseHostAndPort(h.primaryTcpAddr, 48989) : null;
+                        void updateKnownHost({
+                          hostId: h.hostId,
+                          displayName: h.displayName,
+                          customAlias: h.customAlias ?? undefined,
+                          tags: h.tags,
+                          favorite: !h.favorite,
+                          notes: h.notes,
+                          address: parsed?.host,
+                          tcpPort: parsed?.port,
+                          udpPort: parsed ? h.udpPort || 48990 : 0,
+                          wolMac: h.wolMac ?? null,
+                        })
+                          .then(setHosts)
+                          .catch((err) => setErrorGuide(translateErrorToGuide(String(err), locale)));
+                      }}
                       onConfigure={(h) => setEditingHost(h)}
                       onWake={(h) => {
                         if (h.wolMac) void wakeHostByMac(h.wolMac);
+                      }}
+                      onRemoveHost={(h) => {
+                        void removeKnownHost(h.hostId)
+                          .then((updated) => {
+                            setHosts(updated);
+                            if (clientSettings.host_overrides[h.hostId]) {
+                              const nextMap = { ...clientSettings.host_overrides };
+                              delete nextMap[h.hostId];
+                              persistClientSettings({ ...clientSettings, host_overrides: nextMap });
+                            }
+                          })
+                          .catch((err) => setErrorGuide(translateErrorToGuide(String(err), locale)));
                       }}
                     />
                   );
@@ -710,55 +2022,108 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {/* Page 2: This Device (Host Management Console) */}
+        {/* Page 2: This Device (Local Host Hero Control + Full-Width Host Admin Console) */}
         {page === "this_device" && (
-          <div className="pl-main-pad">
+          <div className="pl-main-pad pl-view-enter">
             <section
+              className="pl-section"
               style={{
                 display: "flex",
                 flexWrap: "wrap",
                 alignItems: "center",
                 justifyContent: "space-between",
-                gap: "12px",
-                padding: "16px 20px",
-                borderRadius: "12px",
-                border: "1px solid var(--border-subtle)",
-                background: "var(--bg-surface)",
+                gap: "14px",
+                padding: "18px 22px",
                 maxInlineSize: "1060px",
                 inlineSize: "100%",
                 marginInline: "auto",
+                borderColor: localHost.running ? "rgb(16 185 129 / 0.28)" : "var(--border-subtle)",
               }}
             >
-              <div>
-                <div style={{ fontWeight: 650, fontSize: "15px" }}>
-                  {zh ? "本机 PrismLink Host 服务" : "Local PrismLink Host Service"}
-                </div>
-                <div style={{ fontSize: "12.5px", color: "var(--text-secondary)", marginTop: "2px" }}>
-                  {localHost.running
-                    ? zh
-                      ? `运行中（调度方式：${localHost.managedBy} · 管理端口 127.0.0.1:${localHost.adminPort}）`
-                      : `Running (${localHost.managedBy} · 127.0.0.1:${localHost.adminPort})`
-                    : zh
-                      ? "未检测到正在运行的本机 Host 服务，可一键启动。"
-                      : "Local PrismLink Host is currently stopped."}
+              <div style={{ display: "flex", alignItems: "center", gap: "14px", minInlineSize: 0 }}>
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    inlineSize: "42px",
+                    blockSize: "42px",
+                    borderRadius: "12px",
+                    background: localHost.running ? "var(--status-lan-soft)" : "var(--bg-elevated)",
+                    color: localHost.running ? "var(--status-lan)" : "var(--text-muted)",
+                    flexShrink: 0,
+                  }}
+                >
+                  <Server size={20} aria-hidden="true" />
+                </span>
+                <div style={{ display: "grid", gap: "3px", minInlineSize: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "8px" }}>
+                    <h1 style={{ margin: 0, fontWeight: 700, fontSize: "16.5px", letterSpacing: "-0.02em" }}>
+                      {zh ? "本机 PrismLink Host 被控服务" : "Local PrismLink Host Service"}
+                    </h1>
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "5px",
+                        padding: "2px 9px",
+                        borderRadius: "999px",
+                        fontSize: "11.5px",
+                        fontWeight: 600,
+                        background: localHost.running ? "var(--status-lan-soft)" : "var(--status-offline-soft)",
+                        color: localHost.running ? "var(--status-lan)" : "var(--status-offline)",
+                      }}
+                    >
+                      <span className="pl-status-radar" data-live={localHost.running ? "true" : "false"} aria-hidden="true" />
+                      {localHost.running ? (zh ? "运行中" : "Running") : zh ? "已停止" : "Stopped"}
+                    </span>
+                  </div>
+                  <div className="font-mono" style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                    {localHost.running
+                      ? zh
+                        ? `调度方式：${localHost.managedBy} · 本地管理 API 127.0.0.1:${localHost.adminPort}`
+                        : `Mode: ${localHost.managedBy} · Local Admin API 127.0.0.1:${localHost.adminPort}`
+                      : zh
+                        ? "启动后允许局域网、Tailscale 或自建中继客户端连接控制本机。"
+                        : "Start the local daemon to accept incoming LAN, Tailscale, or relay sessions."}
+                  </div>
                 </div>
               </div>
-              <div style={{ display: "flex", gap: "8px" }}>
+
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
+                <button
+                  type="button"
+                  className="pl-btn"
+                  role="switch"
+                  aria-checked={hostAutostart}
+                  disabled={hostAutostartBusy}
+                  onClick={() => void handleToggleAutostart()}
+                  title={
+                    zh
+                      ? "控制 systemd --user prismlink.service 开机自动启动本机被控服务"
+                      : "Enable or disable systemd --user prismlink.service autostart on login"
+                  }
+                  style={{ fontSize: "12.5px" }}
+                >
+                  <span>{zh ? "开机自动被控" : "Autostart Host"}</span>
+                  <span
+                    className="font-mono"
+                    style={{
+                      fontSize: "11px",
+                      color: hostAutostart ? "var(--status-lan)" : "var(--text-muted)",
+                    }}
+                  >
+                    {hostAutostart ? (zh ? "已开" : "ON") : zh ? "关闭" : "OFF"}
+                  </span>
+                </button>
                 {localHost.running ? (
                   <button
                     type="button"
                     className="pl-btn pl-btn-danger"
                     disabled={hostActionBusy}
-                    onClick={async () => {
-                      setHostActionBusy(true);
-                      try {
-                        setLocalHost(await stopLocalHostService());
-                      } finally {
-                        setHostActionBusy(false);
-                      }
-                    }}
+                    onClick={(ev) => void handleToggleLocalHost(ev)}
                   >
-                    <Square size={13} aria-hidden="true" />
+                    <Square size={12} fill="currentColor" aria-hidden="true" />
                     <span>{zh ? "停止本机服务" : "Stop Host"}</span>
                   </button>
                 ) : (
@@ -766,21 +2131,10 @@ export const App: React.FC = () => {
                     type="button"
                     className="pl-btn pl-btn-primary"
                     disabled={hostActionBusy}
-                    onClick={async () => {
-                      setHostActionBusy(true);
-                      try {
-                        setLocalHost(await startLocalHostService());
-                      } catch (err) {
-                        setErrorGuide(
-                          translateErrorToGuide(err instanceof Error ? err.message : String(err), locale),
-                        );
-                      } finally {
-                        setHostActionBusy(false);
-                      }
-                    }}
+                    onClick={(ev) => void handleToggleLocalHost(ev)}
                   >
-                    <Play size={13} aria-hidden="true" />
-                    <span>{zh ? "一键启动本机 Host" : "Start Local Host"}</span>
+                    <Play size={13} fill="currentColor" aria-hidden="true" />
+                    <span>{zh ? "开启本机被控" : "Enable Local Host"}</span>
                   </button>
                 )}
               </div>
@@ -791,6 +2145,11 @@ export const App: React.FC = () => {
                 adapter={adminAdapter}
                 initialTab={adminInitialTab}
                 showHeader={false}
+                mode="ops"
+                onOpenSettings={(cat) => {
+                  if (cat) setSettingsCategory(cat);
+                  setPage("settings");
+                }}
                 onAdminPortRebound={() => {
                   window.setTimeout(() => void refreshLocalHost(), 250);
                 }}
@@ -799,22 +2158,32 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {/* Page 3 & 4: Client Settings Center (Audio/Voice & Full Settings Tabs) */}
-        {(page === "audio_input" || page === "settings") && (
-          <div className="pl-main-pad">
-            <ClientSettingsView
-              key={`${page}-${settingsTab}`}
+        {/* Page 3: Unified Settings Center */}
+        {page === "settings" && (
+          <div className="pl-main-pad pl-view-enter">
+            <UnifiedSettingsCenter
               settings={clientSettings}
               onChange={persistClientSettings}
               audioDevices={audioDevices}
               cameras={cameras}
-              initialTab={page === "audio_input" ? "audio" : settingsTab}
-              onExportJson={exportClientSettings}
-              onImportJson={async (raw) => {
+              initialCategory={settingsCategory}
+              localHostRunning={localHost.running}
+              localHostBusy={hostActionBusy}
+              onEnableLocalHost={() => void toggleLocalHostCore(true)}
+              hostAutostart={hostAutostart}
+              hostAutostartBusy={hostAutostartBusy}
+              onToggleHostAutostart={() => void handleToggleAutostart()}
+              adminAdapter={adminAdapter}
+              onNavigateToTrustedDevices={() => setPage("this_device")}
+              onAdminPortRebound={() => {
+                window.setTimeout(() => void refreshLocalHost(), 250);
+              }}
+              onExportClientJson={exportClientSettings}
+              onImportClientJson={async (raw) => {
                 const updated = await importClientSettings(raw);
                 setClientSettings(updated);
               }}
-              onResetDefault={async () => {
+              onResetClientDefault={async () => {
                 const updated = await resetClientSettings();
                 setClientSettings(updated);
               }}
@@ -822,6 +2191,34 @@ export const App: React.FC = () => {
           </div>
         )}
       </main>
+
+      {/* Compact Mobile Bottom Navigation Bar (<= 720px) */}
+      <nav aria-label={zh ? "移动底部导航" : "Mobile navigation"} className="pl-mobile-bottom-nav">
+        {navItems.map(({ id, label, Icon }) => {
+          const active = page === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              className="pl-btn pl-btn-ghost"
+              aria-current={active ? "page" : undefined}
+              onClick={() => setPage(id)}
+              style={{
+                flexDirection: "column",
+                gap: "3px",
+                padding: "6px 4px",
+                fontSize: "11px",
+                fontWeight: active ? 600 : 500,
+                color: active ? "var(--accent-text)" : "var(--text-muted)",
+                background: active ? "var(--accent-soft)" : "transparent",
+              }}
+            >
+              <Icon size={17} />
+              <span>{label}</span>
+            </button>
+          );
+        })}
+      </nav>
 
       {/* Per-Host Override & Endpoint Management Slide-Over Drawer (Native <dialog>) */}
       <HostOverrideDrawer
@@ -848,6 +2245,10 @@ export const App: React.FC = () => {
           const updated = await updateKnownHost({
             hostId: patch.hostId,
             displayName: patch.displayName,
+            customAlias: patch.customAlias,
+            tags: patch.tags,
+            favorite: patch.favorite,
+            notes: patch.notes,
             address: patch.address,
             tcpPort: patch.tcpPort,
             udpPort: patch.udpPort,
@@ -870,21 +2271,56 @@ export const App: React.FC = () => {
         onClose={() => setEditingHost(null)}
       />
 
-      {/* Native Modal <dialog> 1: Dynamic 6-Box PIN Challenge */}
-      <dialog ref={pinDialogRef} className="pl-dialog" aria-labelledby="launcher-pin-title">
+      {/* Native Modal <dialog> 1: Dynamic 6-Box PIN / Unattended Password Challenge */}
+      <dialog
+        ref={pinDialogRef}
+        className="pl-dialog"
+        aria-labelledby="launcher-pin-title"
+        onCancel={(ev) => {
+          ev.preventDefault();
+          const sid = pinChallenge?.sessionId;
+          pinDialogRef.current?.close();
+          setPinChallenge(null);
+          void cancelNativeSession(sid);
+        }}
+        onClick={(ev) => {
+          const rect = ev.currentTarget.getBoundingClientRect();
+          if (
+            ev.clientX < rect.left ||
+            ev.clientX > rect.right ||
+            ev.clientY < rect.top ||
+            ev.clientY > rect.bottom
+          ) {
+            const sid = pinChallenge?.sessionId;
+            pinDialogRef.current?.close();
+            setPinChallenge(null);
+            void cancelNativeSession(sid);
+          }
+        }}
+      >
         <div style={{ display: "grid", gap: "16px", padding: "22px 24px" }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            <h2 id="launcher-pin-title" style={{ margin: 0, fontSize: "17px", fontWeight: 650 }}>
-              {t("pin.title")}
-            </h2>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+              <span className="pl-section-icon">
+                <KeyRound size={15} aria-hidden="true" />
+              </span>
+              <h2 id="launcher-pin-title" style={{ margin: 0, fontSize: "16.5px", fontWeight: 600 }}>
+                {pinAuthMode === "password"
+                  ? zh
+                    ? "输入无人值守访问密码"
+                    : "Enter Unattended Password"
+                  : t("pin.title")}
+              </h2>
+            </div>
             <button
               type="button"
               className="pl-btn pl-btn-ghost"
               aria-label={t("common.close")}
               onClick={() => {
+                const sid = pinChallenge?.sessionId;
                 pinDialogRef.current?.close();
                 setPinChallenge(null);
-                void cancelNativeSession();
+                void cancelNativeSession(sid);
               }}
               style={{ padding: "4px", minInlineSize: "28px", minBlockSize: "28px" }}
             >
@@ -894,17 +2330,62 @@ export const App: React.FC = () => {
 
           <p style={{ margin: 0, fontSize: "12.5px", color: "var(--text-secondary)" }}>
             {pinChallenge
-              ? `${pinChallenge.hostName} (${pinChallenge.fingerprint}) — ${t("pin.subtitle")}`
+              ? `${pinChallenge.hostName} (${pinChallenge.fingerprint}) — ${
+                  pinAuthMode === "password"
+                    ? zh
+                      ? "使用主机配置的固定访问密码（Argon2id 验证）"
+                      : "Authenticate with the host's configured unattended password"
+                    : t("pin.subtitle")
+                }`
               : t("pin.subtitle")}
           </p>
 
-          <PinSixBox
-            value={pinValue}
-            onChange={setPinValue}
-            onComplete={(six) => void handlePinSubmit(six)}
-            disabled={pinBusy}
-            error={Boolean(pinChallenge?.error)}
-          />
+          {pinChallenge?.unattendedPasswordAccepted && (
+            <div className="pl-segmented" style={{ inlineSize: "100%" }}>
+              <button
+                type="button"
+                className="pl-segmented-btn"
+                aria-pressed={pinAuthMode === "pin"}
+                style={{ flex: 1 }}
+                onClick={() => setPinAuthMode("pin")}
+              >
+                {zh ? "6 位一次性配对码" : "6-Digit PIN"}
+              </button>
+              <button
+                type="button"
+                className="pl-segmented-btn"
+                aria-pressed={pinAuthMode === "password"}
+                style={{ flex: 1 }}
+                onClick={() => setPinAuthMode("password")}
+              >
+                {zh ? "无人值守密码" : "Unattended Password"}
+              </button>
+            </div>
+          )}
+
+          {pinAuthMode === "pin" ? (
+            <PinSixBox
+              value={pinValue}
+              onChange={setPinValue}
+              onComplete={(six) => void handlePinSubmit(six)}
+              disabled={pinBusy}
+              error={Boolean(pinChallenge?.error)}
+            />
+          ) : (
+            <input
+              type="password"
+              className="pl-input"
+              value={passwordValue}
+              disabled={pinBusy}
+              placeholder={zh ? "输入无人值守密码…" : "Enter unattended password…"}
+              onChange={(ev) => setPasswordValue(ev.target.value)}
+              onKeyDown={(ev) => {
+                if (ev.key === "Enter" && passwordValue.length > 0 && !pinBusy) {
+                  void handlePasswordSubmit();
+                }
+              }}
+            />
+          )}
 
           {pinChallenge?.error && (
             <div style={{ fontSize: "12.5px", color: "var(--status-danger)" }}>
@@ -917,9 +2398,10 @@ export const App: React.FC = () => {
               type="button"
               className="pl-btn"
               onClick={() => {
+                const sid = pinChallenge?.sessionId;
                 pinDialogRef.current?.close();
                 setPinChallenge(null);
-                void cancelNativeSession();
+                void cancelNativeSession(sid);
               }}
             >
               {t("pin.cancel")}
@@ -927,8 +2409,13 @@ export const App: React.FC = () => {
             <button
               type="button"
               className="pl-btn pl-btn-primary"
-              disabled={pinBusy || pinValue.length !== 6}
-              onClick={() => void handlePinSubmit(pinValue)}
+              disabled={
+                pinBusy ||
+                (pinAuthMode === "pin" ? pinValue.length !== 6 : passwordValue.length === 0)
+              }
+              onClick={() =>
+                void (pinAuthMode === "pin" ? handlePinSubmit(pinValue) : handlePasswordSubmit())
+              }
             >
               {pinBusy ? t("pin.verifying") : t("pin.submit")}
             </button>
@@ -937,12 +2424,36 @@ export const App: React.FC = () => {
       </dialog>
 
       {/* Native Modal <dialog> 2: Quick Pair */}
-      <dialog ref={quickPairDialogRef} className="pl-dialog" aria-labelledby="quick-pair-title">
+      <dialog
+        ref={quickPairDialogRef}
+        className="pl-dialog"
+        aria-labelledby="quick-pair-title"
+        onCancel={(ev) => {
+          ev.preventDefault();
+          quickPairDialogRef.current?.close();
+        }}
+        onClick={(ev) => {
+          const rect = ev.currentTarget.getBoundingClientRect();
+          if (
+            ev.clientX < rect.left ||
+            ev.clientX > rect.right ||
+            ev.clientY < rect.top ||
+            ev.clientY > rect.bottom
+          ) {
+            quickPairDialogRef.current?.close();
+          }
+        }}
+      >
         <div style={{ display: "grid", gap: "16px", padding: "22px 24px" }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            <h2 id="quick-pair-title" style={{ margin: 0, fontSize: "17px", fontWeight: 650 }}>
-              {t("hosts.add_pair")}
-            </h2>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+              <span className="pl-section-icon">
+                <Plus size={15} aria-hidden="true" />
+              </span>
+              <h2 id="quick-pair-title" style={{ margin: 0, fontSize: "16.5px", fontWeight: 600 }}>
+                {t("hosts.add_pair")}
+              </h2>
+            </div>
             <button
               type="button"
               className="pl-btn pl-btn-ghost"
@@ -954,9 +2465,9 @@ export const App: React.FC = () => {
             </button>
           </div>
 
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 110px", gap: "10px" }}>
-            <label style={{ display: "grid", gap: "6px" }}>
-              <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 104px", gap: "10px" }}>
+            <label style={{ display: "grid", gap: "5px" }}>
+              <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                 {t("pin.paste_uri")}
               </span>
               <input
@@ -971,12 +2482,16 @@ export const App: React.FC = () => {
                   if (parsed?.pin) setQuickPin(parsed.pin);
                   if (parsed?.udpPort) setQuickUdpPort(String(parsed.udpPort));
                 }}
-                placeholder="prismlink://pair?v=1&hid=... 或 192.168.1.100:48989"
+                placeholder={
+                  zh
+                    ? "prismlink://pair?v=1&hid=... 或 192.168.1.100:48989"
+                    : "prismlink://pair?v=1&hid=... or 192.168.1.100:48989"
+                }
               />
             </label>
 
-            <label style={{ display: "grid", gap: "6px" }}>
-              <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+            <label style={{ display: "grid", gap: "5px" }}>
+              <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                 {zh ? "UDP 端口" : "UDP Port"}
               </span>
               <input
@@ -995,9 +2510,9 @@ export const App: React.FC = () => {
             <div
               style={{
                 padding: "10px 12px",
-                borderRadius: "9px",
+                borderRadius: "var(--radius-md)",
                 border: "1px solid var(--border-subtle)",
-                background: "var(--bg-sidebar)",
+                background: "var(--bg-elevated)",
                 fontSize: "12px",
                 color: "var(--text-secondary)",
               }}
@@ -1007,8 +2522,8 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          <div style={{ display: "grid", gap: "8px" }}>
-            <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+          <div style={{ display: "grid", gap: "7px" }}>
+            <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
               {zh ? "6 位配对码（若设备已互信可留空）" : "6-Digit PIN (optional if already trusted)"}
             </span>
             <PinSixBox
@@ -1022,12 +2537,21 @@ export const App: React.FC = () => {
             />
           </div>
 
+          <label style={{ display: "grid", gap: "5px" }}>
+            <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
+              {zh ? "无人值守密码（可选，与 6 位 PIN 二选一）" : "Unattended Password (optional alternative to PIN)"}
+            </span>
+            <input
+              type="password"
+              className="pl-input"
+              value={quickPassword}
+              onChange={(ev) => setQuickPassword(ev.target.value)}
+              placeholder={zh ? "若主机配置了固定密码可直接输入…" : "Optional host unattended password…"}
+            />
+          </label>
+
           <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}>
-            <button
-              type="button"
-              className="pl-btn"
-              onClick={() => quickPairDialogRef.current?.close()}
-            >
+            <button type="button" className="pl-btn" onClick={() => quickPairDialogRef.current?.close()}>
               {t("pin.cancel")}
             </button>
             <button
@@ -1039,6 +2563,42 @@ export const App: React.FC = () => {
               {t("hosts.connect")}
             </button>
           </div>
+        </div>
+      </dialog>
+
+      {/* Native <dialog> for Workbench QR Pairing & 6-Digit PIN */}
+      <dialog
+        ref={hostQrDialogRef}
+        className="pl-dialog"
+        style={{ inlineSize: "min(460px, calc(100vw - 2rem))" }}
+      >
+        <div style={{ padding: "20px", display: "grid", gap: "14px" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
+            <div>
+              <h2 style={{ margin: 0, fontSize: "16px", fontWeight: 700 }}>
+                {zh ? "扫码或输入配对码连接本机" : "Scan QR or Enter PIN to Connect"}
+              </h2>
+              <div className="font-mono" style={{ fontSize: "11.5px", color: "var(--text-muted)", marginTop: "2px" }}>
+                {hostOverview?.host_name ?? "PrismLink"}
+                {hostOverview?.short_fingerprint ? ` · ID ${hostOverview.short_fingerprint}` : ""}
+              </div>
+            </div>
+            <button
+              type="button"
+              className="pl-btn pl-btn-ghost"
+              aria-label={t("common.close")}
+              onClick={() => hostQrDialogRef.current?.close()}
+              style={{ padding: "4px", minInlineSize: "28px", minBlockSize: "28px" }}
+            >
+              <X size={15} aria-hidden="true" />
+            </button>
+          </div>
+
+          <QrPairingPanel
+            status={hostPin}
+            busy={hostPinBusy}
+            onGenerate={() => void handleRefreshHostPin()}
+          />
         </div>
       </dialog>
     </div>

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -20,7 +20,10 @@ use crate::audit::{AuditLogEntry, AuditLogStore};
 use crate::host_settings::{
     AdminSessionStateFile, HostAppConfig, PersistedHostSettings, default_audit_log_path,
 };
-use crate::pairing::{AuthorizedClient, PairingManager, PinStatusSnapshot};
+use crate::pairing::{
+    ApprovalDecision, AuthorizedClient, PairingManager, PendingApprovalInfo, PinStatusSnapshot,
+    SessionPermissions, hash_unattended_password,
+};
 use crate::power::sync_host_autostart;
 use crate::traits::{
     AudioBackend, ClipboardBackend, CreatedVirtualDisplay, InputInjector, PlatformHealthItem,
@@ -41,13 +44,63 @@ pub struct ActiveSessionInfo {
     pub link_profile: String,
     pub transport: String,
     pub connected_since_unix: u64,
+    #[serde(default)]
+    pub permissions: SessionPermissions,
+}
+
+/// Single session text chat message exchanged between Host operator and remote Client.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatLogEntry {
+    pub message_id: u64,
+    pub sender_name: String,
+    pub from_host: bool,
+    pub text: String,
+    pub timestamp_unix: u64,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveNativeSessionEntry {
     pub info: ActiveSessionInfo,
+    pub client_node_id: NodeId,
+    pub auth_source: crate::pairing::TrustSource,
     pub kick_tx: watch::Sender<bool>,
-    pub file_send_tx: mpsc::UnboundedSender<PathBuf>,
+    pub permissions_tx: watch::Sender<SessionPermissions>,
+    pub file_send_tx: mpsc::UnboundedSender<(PathBuf, u64, [u8; 32])>,
+    pub chat_tx: mpsc::UnboundedSender<ChatLogEntry>,
+    pub chat_history: Arc<Mutex<VecDeque<ChatLogEntry>>>,
+}
+
+pub type ApprovalNotifier = Arc<dyn Fn(&PendingApprovalInfo) + Send + Sync>;
+
+/// High-level Host lifecycle / collaboration event emitted to platform-native OS notifications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostEventNotification {
+    ClientConnected {
+        client_name: String,
+        peer_addr: String,
+        link_profile: String,
+    },
+    ClientDisconnected {
+        client_name: String,
+        reason: String,
+    },
+    ChatMessage {
+        sender_name: String,
+        text: String,
+    },
+    FileReceived {
+        sender_name: String,
+        file_name: String,
+        size_bytes: u64,
+    },
+}
+
+pub type HostEventNotifier = Arc<dyn Fn(&HostEventNotification, &str) + Send + Sync>;
+
+pub(crate) struct PendingApprovalEntry {
+    pub info: PendingApprovalInfo,
+    pub expires_at: Instant,
+    pub reply: oneshot::Sender<ApprovalDecision>,
 }
 
 /// Request sent from `HostAdminHandle` to `HostServer`'s live Network Rebind Supervisor.
@@ -99,6 +152,12 @@ pub struct AdminOverviewResponse {
     pub tailscale_state: String,
     pub tailscale_derp_region: Option<String>,
     pub require_pin_always: bool,
+    #[serde(default)]
+    pub unattended_password_configured: bool,
+    #[serde(default)]
+    pub relay_key_configured: bool,
+    #[serde(default)]
+    pub pending_approvals: Vec<PendingApprovalInfo>,
     pub virtual_display_supported: bool,
     pub active_virtual_display_id: Option<u32>,
     pub virtual_camera_supported: bool,
@@ -132,7 +191,13 @@ pub struct AdminSettingsPatch {
     pub admin_port: Option<u16>,
     pub enable_mdns: Option<bool>,
     pub enable_tailscale_discovery: Option<bool>,
+    pub relay_server: Option<Option<String>>,
+    pub relay_key: Option<Option<String>>,
     pub require_pin_always: Option<bool>,
+    pub require_session_approval: Option<bool>,
+    pub skip_approval_for_paired: Option<bool>,
+    pub persist_tailscale_whois_trust: Option<bool>,
+    pub allow_remote_power: Option<bool>,
     pub enable_webrtc_gateway: Option<bool>,
     pub web_tls_cert: Option<Option<String>>,
     pub web_tls_key: Option<Option<String>>,
@@ -159,7 +224,9 @@ pub struct AdminSettingsPatch {
     pub hw_low_latency: Option<bool>,
     pub static_frame_downclock: Option<bool>,
     pub lock_on_disconnect: Option<bool>,
+    pub auto_unlock_on_connect: Option<bool>,
     pub privacy_black_screen: Option<bool>,
+    pub privacy_lock_physical_input: Option<bool>,
 
     pub preferred_audio_device: Option<Option<String>>,
     pub mute_host_on_connect: Option<bool>,
@@ -175,10 +242,27 @@ pub struct AdminSettingsPatch {
     pub file_save_dir: Option<String>,
     pub file_max_mb: Option<u32>,
     pub file_rate_limit_mbps: Option<u32>,
+    pub file_browser_enabled: Option<bool>,
+    pub file_browser_root: Option<Option<String>>,
+    pub allow_file_browser_delete: Option<bool>,
+
+    pub notifications_enabled: Option<bool>,
+    pub notify_on_connect: Option<bool>,
+    pub notify_on_disconnect: Option<bool>,
+    pub notify_on_chat: Option<bool>,
+    pub notify_on_file_transfer: Option<bool>,
 
     pub global_prep_cmd: Option<Option<String>>,
     pub global_undo_cmd: Option<Option<String>>,
     pub apps: Option<Vec<HostAppConfig>>,
+}
+
+/// Per-device policy patch for `PATCH /admin/api/devices/{client_id}`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AuthorizedClientPolicyPatch {
+    pub allow_auto_unlock: Option<bool>,
+    pub skip_approval: Option<bool>,
+    pub client_name: Option<String>,
 }
 
 /// Dynamic hook that lets `HostAdminHandle` swap live WebRTC gateway state inside `HostServer`.
@@ -207,10 +291,17 @@ pub struct HostAdminState {
     pub clipboard: Option<Arc<dyn ClipboardBackend>>,
     pub virtual_display: Arc<dyn VirtualDisplayBackend>,
     pub virtual_camera: Arc<dyn VirtualCameraBackend>,
+    pub gamepad: RwLock<Option<Arc<dyn crate::GamepadInjector>>>,
+    pub privacy: RwLock<Arc<dyn crate::PrivacyModeBackend>>,
     pub active_virtual_display: Mutex<Option<CreatedVirtualDisplay>>,
     pub health_checks: Vec<PlatformHealthItem>,
     pub audit_log: Arc<AuditLogStore>,
     pub(crate) active_sessions: RwLock<HashMap<u64, ActiveNativeSessionEntry>>,
+    pub(crate) pending_approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
+    pub(crate) approval_notifier: RwLock<Option<ApprovalNotifier>>,
+    pub(crate) event_notifier: RwLock<Option<HostEventNotifier>>,
+    pub(crate) resumable_sessions: Mutex<HashMap<u64, crate::pairing::ResumableSessionEntry>>,
+    pub(crate) argon2_sem: Arc<tokio::sync::Semaphore>,
     pub(crate) webrtc_slot: tokio::sync::Mutex<DynamicWebRtcSlot>,
     pub dynamic_webrtc_hook: Arc<DynamicWebRtcProxy>,
     pub(crate) rebind_net_tx: RwLock<Option<mpsc::UnboundedSender<NetworkRebindRequest>>>,
@@ -220,6 +311,28 @@ pub struct HostAdminState {
     bearer_token: String,
     cookie_token: String,
     bootstrap_tokens: Mutex<HashMap<String, Instant>>,
+}
+
+impl HostAdminState {
+    /// Emit a Host OS notification if enabled in `PersistedHostSettings` and a platform notifier is attached.
+    pub fn emit_event_notification(&self, event: HostEventNotification) {
+        let (allowed, ui_lang) = {
+            let s = self.settings.read().unwrap();
+            let cat_ok = match &event {
+                HostEventNotification::ClientConnected { .. } => s.notify_on_connect,
+                HostEventNotification::ClientDisconnected { .. } => s.notify_on_disconnect,
+                HostEventNotification::ChatMessage { .. } => s.notify_on_chat,
+                HostEventNotification::FileReceived { .. } => s.notify_on_file_transfer,
+            };
+            (s.notifications_enabled && cat_ok, s.ui_language.clone())
+        };
+        if !allowed {
+            return;
+        }
+        if let Some(notifier) = self.event_notifier.read().unwrap().clone() {
+            notifier(&event, &ui_lang);
+        }
+    }
 }
 
 /// Proxy implementing `WebRtcGatewayHook` so `HostServer` sessions automatically publish frames
@@ -246,6 +359,24 @@ impl DynamicWebRtcProxy {
             .unwrap()
             .as_ref()
             .map(|g| g.active_peer_count())
+            .unwrap_or(0)
+    }
+
+    pub fn disconnect_all_peers(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|g| g.disconnect_all_peers())
+            .unwrap_or(0)
+    }
+
+    pub fn disconnect_password_peers(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|g| g.disconnect_password_peers())
             .unwrap_or(0)
     }
 }
@@ -279,6 +410,18 @@ impl WebRtcGatewayHook for DynamicWebRtcProxy {
             .unwrap()
             .as_ref()
             .is_some_and(|gw| gw.take_idr_request())
+    }
+
+    fn broadcast_chat_json(&self, json: &str) {
+        if let Some(gw) = self.inner.read().unwrap().as_ref() {
+            gw.broadcast_chat_json(json);
+        }
+    }
+
+    fn broadcast_annotation_json(&self, json: &str) {
+        if let Some(gw) = self.inner.read().unwrap().as_ref() {
+            gw.broadcast_annotation_json(json);
+        }
     }
 }
 
@@ -331,11 +474,24 @@ impl HostAdminHandle {
     }
 
     /// Mint a 30-second single-use Bootstrap Token for opening `/admin` from the native Tray.
+    /// Capped at 64 active tokens to prevent unbounded memory growth (M-3).
     pub fn issue_bootstrap_token(&self) -> String {
+        const MAX_BOOTSTRAP_TOKENS: usize = 64;
         let tok = random_hex_32();
         let now = Instant::now();
         let mut guard = self.state.bootstrap_tokens.lock().unwrap();
         guard.retain(|_, exp| *exp > now);
+        while guard.len() >= MAX_BOOTSTRAP_TOKENS {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
         guard.insert(tok.clone(), now + BOOTSTRAP_TOKEN_TTL);
         tok
     }
@@ -370,6 +526,15 @@ impl HostAdminHandle {
         let _ = self.state.shutdown_tx.send(true);
     }
 
+    pub async fn wait_for_shutdown_request(&self) {
+        let mut rx = self.state.shutdown_tx.subscribe();
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
     pub fn active_sessions(&self) -> Vec<ActiveSessionInfo> {
         self.state
             .active_sessions
@@ -399,11 +564,282 @@ impl HostAdminHandle {
             .values()
             .map(|e| e.kick_tx.clone())
             .collect();
-        let count = entries.len();
+        let native_count = entries.len();
         for tx in entries {
             let _ = tx.send(true);
         }
-        count
+        let web_count = self.state.dynamic_webrtc_hook.disconnect_all_peers();
+        native_count.saturating_add(web_count)
+    }
+
+    pub fn set_approval_notifier(&self, notifier: Option<ApprovalNotifier>) {
+        *self.state.approval_notifier.write().unwrap() = notifier;
+    }
+
+    pub fn set_event_notifier(&self, notifier: Option<HostEventNotifier>) {
+        *self.state.event_notifier.write().unwrap() = notifier;
+    }
+
+    /// Emit a Host OS notification if enabled in `PersistedHostSettings` and a platform notifier is attached.
+    pub fn emit_event_notification(&self, event: HostEventNotification) {
+        self.state.emit_event_notification(event);
+    }
+
+    /// Set or clear the fixed unattended access password (strictly Argon2id-hashed off the Tokio worker).
+    pub async fn set_unattended_password(
+        &self,
+        password: Option<String>,
+    ) -> Result<AdminOverviewResponse, HostError> {
+        let new_hash = match password {
+            Some(pw) if !pw.is_empty() => {
+                let hashed = tokio::task::spawn_blocking(move || hash_unattended_password(&pw))
+                    .await
+                    .map_err(|e| HostError::Config(format!("password hash task failed: {e}")))??;
+                Some(hashed)
+            }
+            _ => None,
+        };
+        let action_detail = if new_hash.is_some() {
+            "unattended Argon2id password configured"
+        } else {
+            "unattended password cleared"
+        };
+        {
+            let mut s = self.state.settings.write().unwrap();
+            s.unattended_password_hash = new_hash;
+            if let Err(e) = s.save_atomic(&self.state.settings_path) {
+                warn!(error = %e, "Failed to persist host.toml after password change");
+            }
+        }
+        // Invalidate any 30s resumable tokens created via the prior unattended password (C-1).
+        self.state
+            .resumable_sessions
+            .lock()
+            .unwrap()
+            .retain(|_, entry| entry.via != crate::pairing::TrustSource::UnattendedPassword);
+        // Immediately kick all live native and WebRTC sessions authenticated via unattended password (M-2).
+        let pw_kick_txs: Vec<watch::Sender<bool>> = self
+            .state
+            .active_sessions
+            .read()
+            .unwrap()
+            .values()
+            .filter(|e| e.auth_source == crate::pairing::TrustSource::UnattendedPassword)
+            .map(|e| e.kick_tx.clone())
+            .collect();
+        for tx in pw_kick_txs {
+            let _ = tx.send(true);
+        }
+        let _ = self.state.dynamic_webrtc_hook.disconnect_password_peers();
+        self.state.audit_log.record(
+            "password_updated",
+            "LocalAdmin",
+            self.state.host_id.short_fingerprint(),
+            "127.0.0.1",
+            "Loopback",
+            action_detail,
+        );
+        Ok(self.overview().await)
+    }
+
+    pub(crate) fn register_pending_approval(
+        &self,
+        client_id: &NodeId,
+        client_name: &str,
+        peer_addr: SocketAddr,
+        via: &str,
+        ttl: Duration,
+    ) -> (String, oneshot::Receiver<ApprovalDecision>) {
+        let req_id = random_hex_32();
+        let now = Instant::now();
+        let info = PendingApprovalInfo {
+            request_id: req_id.clone(),
+            client_id: client_id.to_string(),
+            client_name: client_name.to_owned(),
+            peer_addr: peer_addr.to_string(),
+            via: via.to_owned(),
+            requested_at_unix: unix_now_secs(),
+            remaining_secs: ttl.as_secs(),
+        };
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut guard = self.state.pending_approvals.lock().unwrap();
+            guard.retain(|_, entry| entry.expires_at > now);
+            // Bound pending approval queue to 16 entries so flooders cannot grow RAM unboundedly.
+            if guard.len() >= 16
+                && let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, e)| e.expires_at)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            }
+            guard.insert(
+                req_id.clone(),
+                PendingApprovalEntry {
+                    info: info.clone(),
+                    expires_at: now + ttl,
+                    reply: tx,
+                },
+            );
+        }
+        if let Some(notifier) = self.state.approval_notifier.read().unwrap().clone() {
+            notifier(&info);
+        }
+        (req_id, rx)
+    }
+
+    pub(crate) fn remove_pending_approval(&self, request_id: &str) {
+        self.state
+            .pending_approvals
+            .lock()
+            .unwrap()
+            .remove(request_id);
+    }
+
+    pub fn list_pending_approvals(&self) -> Vec<PendingApprovalInfo> {
+        let now = Instant::now();
+        let mut guard = self.state.pending_approvals.lock().unwrap();
+        guard.retain(|_, entry| entry.expires_at > now);
+        guard
+            .values()
+            .map(|entry| {
+                let mut info = entry.info.clone();
+                info.remaining_secs = entry.expires_at.saturating_duration_since(now).as_secs();
+                info
+            })
+            .collect()
+    }
+
+    pub fn decide_pending_approval(&self, request_id: &str, decision: ApprovalDecision) -> bool {
+        let entry = self
+            .state
+            .pending_approvals
+            .lock()
+            .unwrap()
+            .remove(request_id);
+        let Some(entry) = entry else {
+            return false;
+        };
+        let detail = match &decision {
+            ApprovalDecision::Accept(p) if p.view_only => "approved (view_only)".to_owned(),
+            ApprovalDecision::Accept(_) => "approved (full_control)".to_owned(),
+            ApprovalDecision::Reject(r) => format!("rejected ({r})"),
+        };
+        self.state.audit_log.record(
+            "session_approval",
+            &entry.info.client_name,
+            &entry.info.client_id,
+            &entry.info.peer_addr,
+            "TLS",
+            detail,
+        );
+        entry.reply.send(decision).is_ok()
+    }
+
+    pub fn update_session_permissions(
+        &self,
+        session_id_str: &str,
+        perms: SessionPermissions,
+    ) -> bool {
+        let Ok(id) = session_id_str.parse::<u64>() else {
+            return false;
+        };
+        let mut sessions = self.state.active_sessions.write().unwrap();
+        let Some(entry) = sessions.get_mut(&id) else {
+            return false;
+        };
+        entry.info.permissions = perms;
+        let _ = entry.permissions_tx.send(perms);
+        true
+    }
+
+    pub fn patch_session_permissions(
+        &self,
+        session_id_str: &str,
+        patch: &serde_json::Value,
+    ) -> Option<SessionPermissions> {
+        let id = session_id_str.parse::<u64>().ok()?;
+        let mut sessions = self.state.active_sessions.write().unwrap();
+        let entry = sessions.get_mut(&id)?;
+        let mut perms = entry.info.permissions;
+        if let Some(v) = patch.get("allow_keyboard_mouse").and_then(|b| b.as_bool()) {
+            perms.allow_keyboard_mouse = v;
+        }
+        if let Some(v) = patch.get("allow_gamepad").and_then(|b| b.as_bool()) {
+            perms.allow_gamepad = v;
+        }
+        if let Some(v) = patch.get("allow_clipboard").and_then(|b| b.as_bool()) {
+            perms.allow_clipboard = v;
+        }
+        if let Some(v) = patch.get("allow_file_transfer").and_then(|b| b.as_bool()) {
+            perms.allow_file_transfer = v;
+        }
+        if let Some(v) = patch.get("allow_remote_power").and_then(|b| b.as_bool()) {
+            perms.allow_remote_power = v;
+        }
+        if let Some(v) = patch.get("view_only").and_then(|b| b.as_bool()) {
+            perms.view_only = v;
+        }
+        entry.info.permissions = perms;
+        let _ = entry.permissions_tx.send(perms);
+        Some(perms)
+    }
+
+    pub fn list_session_chat(&self, session_id_str: &str) -> Option<Vec<ChatLogEntry>> {
+        let id = session_id_str.parse::<u64>().ok()?;
+        let sessions = self.state.active_sessions.read().unwrap();
+        let entry = sessions.get(&id)?;
+        let hist = entry.chat_history.lock().unwrap();
+        Some(hist.iter().cloned().collect())
+    }
+
+    pub fn send_session_chat(
+        &self,
+        session_id_str: &str,
+        text: &str,
+    ) -> Result<ChatLogEntry, HostError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(HostError::Config("chat message cannot be empty".into()));
+        }
+        let clipped: String = trimmed.chars().take(2048).collect();
+        let id = session_id_str
+            .parse::<u64>()
+            .map_err(|_| HostError::Config("invalid session_id".into()))?;
+        let host_name = self.state.settings.read().unwrap().host_name.clone();
+        let now_unix = unix_now_secs();
+        let msg_id = (now_unix << 16) ^ (rand::random::<u16>() as u64);
+        let entry_msg = ChatLogEntry {
+            message_id: msg_id,
+            sender_name: host_name,
+            from_host: true,
+            text: clipped,
+            timestamp_unix: now_unix,
+        };
+        let sessions = self.state.active_sessions.read().unwrap();
+        let Some(sess) = sessions.get(&id) else {
+            return Err(HostError::Config("session not found".into()));
+        };
+        {
+            let mut hist = sess.chat_history.lock().unwrap();
+            if hist.len() >= 100 {
+                hist.pop_front();
+            }
+            hist.push_back(entry_msg.clone());
+        }
+        let _ = sess.chat_tx.send(entry_msg.clone());
+        let ws_json = serde_json::json!({
+            "type": "chat",
+            "message_id": entry_msg.message_id,
+            "sender": entry_msg.sender_name,
+            "from_host": true,
+            "text": entry_msg.text,
+            "timestamp_unix": entry_msg.timestamp_unix,
+        })
+        .to_string();
+        self.state.dynamic_webrtc_hook.broadcast_chat_json(&ws_json);
+        Ok(entry_msg)
     }
 
     pub fn list_devices(&self) -> Vec<AuthorizedClient> {
@@ -418,15 +854,75 @@ impl HostAdminHandle {
             .collect()
     }
 
+    pub fn update_device_policy(
+        &self,
+        client_id_str: &str,
+        patch: AuthorizedClientPolicyPatch,
+    ) -> Result<Option<AuthorizedClient>, HostError> {
+        let node_id: NodeId = client_id_str
+            .parse()
+            .map_err(|e| HostError::Config(format!("invalid client_id: {e}")))?;
+        let updated = {
+            let mut mgr = self.state.pairing.lock().unwrap();
+            let updated = mgr.update_client_policy(
+                &node_id,
+                patch.allow_auto_unlock,
+                patch.skip_approval,
+                patch.client_name,
+            );
+            if updated.is_some() {
+                mgr.trust_store()
+                    .save_to_path(&self.state.authorized_clients_path)?;
+            }
+            updated
+        };
+        if let Some(ref dev) = updated {
+            self.state.audit_log.record(
+                "device_policy_updated",
+                dev.client_name.clone(),
+                dev.client_id.to_string(),
+                "127.0.0.1",
+                "LocalAdmin",
+                format!(
+                    "allow_auto_unlock={}, skip_approval={}",
+                    dev.allow_auto_unlock, dev.skip_approval
+                ),
+            );
+        }
+        Ok(updated)
+    }
+
     pub fn revoke_device(&self, client_id_str: &str) -> Result<bool, HostError> {
         let node_id: NodeId = client_id_str
             .parse()
             .map_err(|e| HostError::Config(format!("invalid client_id: {e}")))?;
-        let mut mgr = self.state.pairing.lock().unwrap();
-        let removed = mgr.revoke_client(&node_id).is_some();
-        if removed {
-            mgr.trust_store()
-                .save_to_path(&self.state.authorized_clients_path)?;
+        let removed = {
+            let mut mgr = self.state.pairing.lock().unwrap();
+            let removed = mgr.revoke_client(&node_id).is_some();
+            if removed {
+                mgr.trust_store()
+                    .save_to_path(&self.state.authorized_clients_path)?;
+            }
+            removed
+        };
+        // Immediately purge all 30s resumable tokens owned by the revoked device (C-1).
+        self.state
+            .resumable_sessions
+            .lock()
+            .unwrap()
+            .retain(|_, entry| entry.client_node_id != node_id);
+        // Immediately kick all live native sessions belonging to the revoked device (M-2).
+        let kick_txs: Vec<watch::Sender<bool>> = self
+            .state
+            .active_sessions
+            .read()
+            .unwrap()
+            .values()
+            .filter(|e| e.client_node_id == node_id)
+            .map(|e| e.kick_tx.clone())
+            .collect();
+        for tx in kick_txs {
+            let _ = tx.send(true);
         }
         Ok(removed)
     }
@@ -563,19 +1059,33 @@ impl HostAdminHandle {
         let supports_hw_444 = caps.iter().any(|c| c.supports_yuv444);
         let supports_sw_444 = caps.iter().any(|c| c.supports_sw_yuv444);
 
-        let active_virtual_display_id = self
+        let active_vd_display = self
             .state
             .active_virtual_display
             .lock()
             .unwrap()
             .as_ref()
-            .map(|d| d.display.display_id);
-        let displays = self
+            .map(|d| d.display.clone());
+        let active_virtual_display_id = active_vd_display.as_ref().map(|d| d.display_id);
+        let mut displays = self
             .state
             .video_factory
             .probe_displays()
             .unwrap_or_default();
+        if let Some(vd) = active_vd_display
+            && !displays.iter().any(|d| d.display_id == vd.display_id)
+        {
+            displays.push(vd);
+        }
         let audio_outputs = self.state.audio.list_output_devices();
+
+        let unattended_password_configured = settings.unattended_password_hash.is_some();
+        let relay_key_configured = settings
+            .relay_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty());
+        let pending_approvals = self.list_pending_approvals();
+        let redacted_settings = settings.redacted();
 
         AdminOverviewResponse {
             host_id: self.state.host_id.to_string(),
@@ -595,6 +1105,9 @@ impl HostAdminHandle {
             tailscale_state,
             tailscale_derp_region,
             require_pin_always: self.state.pairing.lock().unwrap().require_pin_always(),
+            unattended_password_configured,
+            relay_key_configured,
+            pending_approvals,
             virtual_display_supported: self.state.virtual_display.is_supported(),
             active_virtual_display_id,
             virtual_camera_supported: self.state.virtual_camera.is_supported(),
@@ -606,7 +1119,7 @@ impl HostAdminHandle {
             hardware_codecs,
             supports_hw_444,
             supports_sw_444,
-            settings,
+            settings: redacted_settings,
             rebound_admin_port: None,
             rebound_bootstrap_url: None,
         }
@@ -863,8 +1376,26 @@ impl HostAdminHandle {
         if let Some(v) = patch.enable_tailscale_discovery {
             settings.enable_tailscale_discovery = v;
         }
+        if let Some(srv) = patch.relay_server {
+            settings.relay_server = srv.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        }
+        if let Some(rk) = patch.relay_key {
+            settings.relay_key = rk.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        }
         if let Some(req_pin) = patch.require_pin_always {
             settings.require_pin_always = req_pin;
+        }
+        if let Some(v) = patch.require_session_approval {
+            settings.require_session_approval = v;
+        }
+        if let Some(v) = patch.skip_approval_for_paired {
+            settings.skip_approval_for_paired = v;
+        }
+        if let Some(v) = patch.persist_tailscale_whois_trust {
+            settings.persist_tailscale_whois_trust = v;
+        }
+        if let Some(v) = patch.allow_remote_power {
+            settings.allow_remote_power = v;
         }
         if let Some(v) = patch.enable_webrtc_gateway {
             settings.enable_webrtc_gateway = v;
@@ -889,7 +1420,7 @@ impl HostAdminHandle {
         if let Some(v) = patch.link_profile_override
             && matches!(
                 v.as_str(),
-                "auto" | "lan" | "tailscale_p2p" | "tailscale_derp"
+                "auto" | "lan" | "tailscale_p2p" | "tailscale_derp" | "relay_p2p" | "relay_tunnel"
             )
         {
             settings.link_profile_override = v;
@@ -898,7 +1429,7 @@ impl HostAdminHandle {
             settings.mtu_override = mtu.map(|m| m.clamp(1000, 1460));
         }
         if let Some(wb) = patch.wayland_backend
-            && matches!(wb.as_str(), "auto" | "kde" | "gnome" | "portal")
+            && matches!(wb.as_str(), "auto" | "kde" | "gnome" | "wlroots" | "portal")
         {
             settings.wayland_backend = wb;
         }
@@ -948,8 +1479,14 @@ impl HostAdminHandle {
         if let Some(v) = patch.lock_on_disconnect {
             settings.lock_on_disconnect = v;
         }
+        if let Some(v) = patch.auto_unlock_on_connect {
+            settings.auto_unlock_on_connect = v;
+        }
         if let Some(v) = patch.privacy_black_screen {
             settings.privacy_black_screen = v;
+        }
+        if let Some(v) = patch.privacy_lock_physical_input {
+            settings.privacy_lock_physical_input = v;
         }
         if let Some(dev) = patch.preferred_audio_device {
             settings.preferred_audio_device = dev.filter(|s| !s.trim().is_empty());
@@ -1004,6 +1541,30 @@ impl HostAdminHandle {
         }
         if let Some(v) = patch.file_rate_limit_mbps {
             settings.file_rate_limit_mbps = v.clamp(5, 100);
+        }
+        if let Some(v) = patch.file_browser_enabled {
+            settings.file_browser_enabled = v;
+        }
+        if let Some(root) = patch.file_browser_root {
+            settings.file_browser_root = root.filter(|s| !s.trim().is_empty());
+        }
+        if let Some(v) = patch.allow_file_browser_delete {
+            settings.allow_file_browser_delete = v;
+        }
+        if let Some(v) = patch.notifications_enabled {
+            settings.notifications_enabled = v;
+        }
+        if let Some(v) = patch.notify_on_connect {
+            settings.notify_on_connect = v;
+        }
+        if let Some(v) = patch.notify_on_disconnect {
+            settings.notify_on_disconnect = v;
+        }
+        if let Some(v) = patch.notify_on_chat {
+            settings.notify_on_chat = v;
+        }
+        if let Some(v) = patch.notify_on_file_transfer {
+            settings.notify_on_file_transfer = v;
         }
         if let Some(cmd) = patch.global_prep_cmd {
             settings.global_prep_cmd = cmd.filter(|s| !s.trim().is_empty());
@@ -1127,7 +1688,10 @@ impl HostAdminHandle {
         if settings.autostart_enabled != old_settings.autostart_enabled
             || settings.start_minimized_tray != old_settings.start_minimized_tray
         {
-            sync_host_autostart(settings.autostart_enabled, settings.start_minimized_tray);
+            let auto_en = settings.autostart_enabled;
+            let auto_min = settings.start_minimized_tray;
+            let _ =
+                tokio::task::spawn_blocking(move || sync_host_autostart(auto_en, auto_min)).await;
         }
 
         *self.state.settings.write().unwrap() = settings.clone();
@@ -1283,6 +1847,62 @@ impl HostAdminHandle {
         })
     }
 
+    /// Generate and atomically persist (`0600`) a self-signed ECDSA P-256 HTTPS cert+key pair for the
+    /// WebRTC Lite portal, configure `web_tls_cert`/`web_tls_key`, and rebind WebRTC live (`M-1`).
+    pub async fn generate_self_signed_web_tls(
+        &self,
+    ) -> Result<(String, String, AdminOverviewResponse), HostError> {
+        let (host_name, _web_port, _web_enabled, _web_is_https, candidate_addrs) =
+            self.collect_pairing_context().await;
+        let clean_host: String = host_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        let mut san_names = vec!["localhost".to_owned()];
+        if !clean_host.is_empty() {
+            san_names.push(clean_host.clone());
+            san_names.push(format!("{clean_host}.local"));
+        }
+        let mut san_ips = vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        ];
+        for ip in candidate_addrs {
+            if !san_ips.contains(&ip) {
+                san_ips.push(ip);
+            }
+        }
+        let (cert_pem, key_pem) =
+            prismlink_net::generate_self_signed_web_tls_pem(&san_names, &san_ips)?;
+        let base_dir = self
+            .state
+            .settings_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf();
+        let cert_path = base_dir.join("web_tls_cert.pem");
+        let key_path = base_dir.join("web_tls_key.pem");
+        crate::atomic_write_secret(&cert_path, cert_pem.as_bytes())?;
+        crate::atomic_write_secret(&key_path, key_pem.as_bytes())?;
+        let cert_str = cert_path.to_string_lossy().into_owned();
+        let key_str = key_path.to_string_lossy().into_owned();
+        let patch = AdminSettingsPatch {
+            web_tls_cert: Some(Some(cert_str.clone())),
+            web_tls_key: Some(Some(key_str.clone())),
+            ..Default::default()
+        };
+        let (overview, _pending) = self.update_settings_with_rebind(patch).await?;
+        self.state.audit_log.record(
+            "web_tls_generated",
+            "LocalAdmin",
+            self.state.host_id.short_fingerprint(),
+            "127.0.0.1",
+            "Loopback",
+            format!("generated self-signed HTTPS cert at {cert_str}"),
+        );
+        Ok((cert_str, key_str, overview))
+    }
+
     pub fn list_audit_log(&self, limit: usize) -> Vec<AuditLogEntry> {
         self.state.audit_log.list_recent(limit)
     }
@@ -1295,24 +1915,118 @@ impl HostAdminHandle {
         &self,
         raw: &str,
     ) -> Result<AdminOverviewResponse, HostError> {
-        let imported = PersistedHostSettings::import_json(raw)?;
+        let (ov, pending) = self.import_settings_json_with_rebind(raw, false).await?;
+        if let Some(p) = pending {
+            self.clone().execute_pending_admin_rebind(p).await;
+        }
+        Ok(ov)
+    }
+
+    /// Import a `PersistedHostSettings` JSON snapshot.
+    ///
+    /// Security boundary (`R2-H11`): By default (`allow_privileged_commands = false`), imported JSON
+    /// NEVER injects arbitrary OS command hooks (`global_prep_cmd`, `global_undo_cmd`,
+    /// `apps[*].{launch_cmd,prep_cmd,undo_cmd}`) or overrides TLS key/cert paths (`web_tls_cert`,
+    /// `web_tls_key`); existing Host values are preserved unless explicitly opted in.
+    pub(crate) async fn import_settings_json_with_rebind(
+        &self,
+        raw: &str,
+        allow_privileged_commands: bool,
+    ) -> Result<(AdminOverviewResponse, Option<PendingAdminRebind>), HostError> {
+        let mut imported = PersistedHostSettings::import_json(raw)?;
+        let (
+            global_prep_cmd,
+            global_undo_cmd,
+            web_tls_cert,
+            web_tls_key,
+            bind_ip,
+            relay_server,
+            require_pin_always,
+            require_session_approval,
+            skip_approval_for_paired,
+            persist_tailscale_whois_trust,
+            allow_remote_power,
+            enable_webrtc_gateway,
+            file_save_dir,
+            file_browser_enabled,
+            file_browser_root,
+            allow_file_browser_delete,
+        ) = if allow_privileged_commands {
+            (
+                Some(imported.global_prep_cmd),
+                Some(imported.global_undo_cmd),
+                Some(imported.web_tls_cert),
+                Some(imported.web_tls_key),
+                Some(imported.bind_ip),
+                Some(imported.relay_server),
+                Some(imported.require_pin_always),
+                Some(imported.require_session_approval),
+                Some(imported.skip_approval_for_paired),
+                Some(imported.persist_tailscale_whois_trust),
+                Some(imported.allow_remote_power),
+                Some(imported.enable_webrtc_gateway),
+                Some(imported.file_save_dir),
+                Some(imported.file_browser_enabled),
+                Some(imported.file_browser_root),
+                Some(imported.allow_file_browser_delete),
+            )
+        } else {
+            let existing = self.state.settings.read().unwrap().clone();
+            for app in &mut imported.apps {
+                if let Some(prev) = existing.apps.iter().find(|a| a.id == app.id) {
+                    app.launch_cmd = prev.launch_cmd.clone();
+                    app.prep_cmd = prev.prep_cmd.clone();
+                    app.undo_cmd = prev.undo_cmd.clone();
+                    app.working_dir = prev.working_dir.clone();
+                } else {
+                    app.launch_cmd = None;
+                    app.prep_cmd = None;
+                    app.undo_cmd = None;
+                    app.working_dir = None;
+                }
+            }
+            (
+                None,
+                None,
+                None,
+                None,
+                Some(existing.bind_ip),
+                Some(existing.relay_server),
+                Some(existing.require_pin_always),
+                Some(existing.require_session_approval),
+                Some(existing.skip_approval_for_paired),
+                Some(existing.persist_tailscale_whois_trust),
+                Some(existing.allow_remote_power),
+                Some(existing.enable_webrtc_gateway),
+                Some(existing.file_save_dir),
+                Some(existing.file_browser_enabled),
+                Some(existing.file_browser_root),
+                Some(existing.allow_file_browser_delete),
+            )
+        };
         let patch = AdminSettingsPatch {
             host_name: Some(imported.host_name),
             ui_language: Some(imported.ui_language),
             log_level: Some(imported.log_level),
             autostart_enabled: Some(imported.autostart_enabled),
             start_minimized_tray: Some(imported.start_minimized_tray),
-            bind_ip: Some(imported.bind_ip),
+            bind_ip,
             tcp_port: Some(imported.tcp_port),
             udp_port: Some(imported.udp_port),
             web_port: Some(imported.web_port),
             admin_port: Some(imported.admin_port),
             enable_mdns: Some(imported.enable_mdns),
             enable_tailscale_discovery: Some(imported.enable_tailscale_discovery),
-            require_pin_always: Some(imported.require_pin_always),
-            enable_webrtc_gateway: Some(imported.enable_webrtc_gateway),
-            web_tls_cert: Some(imported.web_tls_cert),
-            web_tls_key: Some(imported.web_tls_key),
+            relay_server,
+            relay_key: None,
+            require_pin_always,
+            require_session_approval,
+            skip_approval_for_paired,
+            persist_tailscale_whois_trust,
+            allow_remote_power,
+            enable_webrtc_gateway,
+            web_tls_cert,
+            web_tls_key,
             max_bitrate_kbps: Some(imported.max_bitrate_kbps),
             fec_mode: Some(imported.fec_mode),
             fec_min_parity_percent: Some(imported.fec_min_parity_percent),
@@ -1334,7 +2048,9 @@ impl HostAdminHandle {
             hw_low_latency: Some(imported.hw_low_latency),
             static_frame_downclock: Some(imported.static_frame_downclock),
             lock_on_disconnect: Some(imported.lock_on_disconnect),
+            auto_unlock_on_connect: Some(imported.auto_unlock_on_connect),
             privacy_black_screen: Some(imported.privacy_black_screen),
+            privacy_lock_physical_input: Some(imported.privacy_lock_physical_input),
             preferred_audio_device: Some(imported.preferred_audio_device),
             mute_host_on_connect: Some(imported.mute_host_on_connect),
             virtual_mic_enabled: Some(imported.virtual_mic_enabled),
@@ -1346,36 +2062,85 @@ impl HostAdminHandle {
             clipboard_direction: Some(imported.clipboard_direction),
             clipboard_max_mb: Some(imported.clipboard_max_mb),
             file_transfer_enabled: Some(imported.file_transfer_enabled),
-            file_save_dir: Some(imported.file_save_dir),
+            file_save_dir,
             file_max_mb: Some(imported.file_max_mb),
             file_rate_limit_mbps: Some(imported.file_rate_limit_mbps),
-            global_prep_cmd: Some(imported.global_prep_cmd),
-            global_undo_cmd: Some(imported.global_undo_cmd),
+            file_browser_enabled,
+            file_browser_root,
+            allow_file_browser_delete,
+            notifications_enabled: Some(imported.notifications_enabled),
+            notify_on_connect: Some(imported.notify_on_connect),
+            notify_on_disconnect: Some(imported.notify_on_disconnect),
+            notify_on_chat: Some(imported.notify_on_chat),
+            notify_on_file_transfer: Some(imported.notify_on_file_transfer),
+            global_prep_cmd,
+            global_undo_cmd,
             apps: Some(imported.apps),
             virtual_display_active: None,
         };
-        self.update_settings(patch).await
+        self.update_settings_with_rebind(patch).await
     }
 
     pub async fn reset_settings_default(&self) -> Result<AdminOverviewResponse, HostError> {
+        let (ov, pending) = self.reset_settings_default_with_rebind().await?;
+        if let Some(p) = pending {
+            self.clone().execute_pending_admin_rebind(p).await;
+        }
+        Ok(ov)
+    }
+
+    pub(crate) async fn reset_settings_default_with_rebind(
+        &self,
+    ) -> Result<(AdminOverviewResponse, Option<PendingAdminRebind>), HostError> {
         let def = PersistedHostSettings::default();
         let json = def.export_json()?;
-        self.import_settings_json(&json).await
+        // Resetting to defaults safely clears all optional hooks & TLS overrides to None.
+        self.import_settings_json_with_rebind(&json, true).await
     }
 
     /// Initiate a rate-limited `Host -> Client` file push over `ChannelId::FileTransfer`.
-    pub fn send_file_to_active_session(
+    /// Offloads metadata check and single-pass SHA-256 hashing onto `spawn_blocking` (`R2-M11`).
+    pub async fn send_file_to_active_session(
         &self,
         path: PathBuf,
         session_id: Option<&str>,
     ) -> Result<(String, String), HostError> {
-        if !path.is_file() {
-            return Err(HostError::Config(format!(
-                "file not found: {}",
-                path.display()
-            )));
+        let (ft_enabled, max_bytes) = {
+            let s = self.state.settings.read().unwrap();
+            (
+                s.file_transfer_enabled,
+                u64::from(s.file_max_mb.clamp(1, 16_384)) * 1024 * 1024,
+            )
+        };
+        if !ft_enabled {
+            return Err(HostError::Config(
+                "file transfer disabled by host policy".into(),
+            ));
         }
-        let digest = sha256_file(&path)?;
+        let path_for_hash = path.clone();
+        let (total_bytes, digest) = tokio::task::spawn_blocking(move || {
+            let meta = std::fs::metadata(&path_for_hash).map_err(|_| {
+                HostError::Config(format!("file not found: {}", path_for_hash.display()))
+            })?;
+            if !meta.is_file() {
+                return Err(HostError::Config(format!(
+                    "not a regular file: {}",
+                    path_for_hash.display()
+                )));
+            }
+            if meta.len() > max_bytes {
+                return Err(HostError::Config(format!(
+                    "file size {} exceeds host limit {} bytes",
+                    meta.len(),
+                    max_bytes
+                )));
+            }
+            let digest = sha256_file(&path_for_hash)?;
+            Ok::<(u64, [u8; 32]), HostError>((meta.len(), digest))
+        })
+        .await
+        .map_err(|e| HostError::Config(format!("file hash task failed: {e}")))??;
+
         let hex_sha: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         let sessions = self.state.active_sessions.read().unwrap();
         let entry = if let Some(sid_str) = session_id {
@@ -1394,7 +2159,7 @@ impl HostAdminHandle {
         let target_sid = entry.info.session_id.clone();
         entry
             .file_send_tx
-            .send(path)
+            .send((path, total_bytes, digest))
             .map_err(|_| HostError::Config("session file channel closed".into()))?;
         Ok((target_sid, hex_sha))
     }
@@ -1417,7 +2182,9 @@ impl HostAdminHandle {
         if slot.running.is_some() {
             return Ok(());
         }
-        let gw = Str0mWebRtcGateway::new(
+        let weak_state = Arc::downgrade(&self.state);
+        let weak_state_admin = Arc::downgrade(&self.state);
+        let mut gw = Str0mWebRtcGateway::new(
             settings.host_name.clone(),
             self.state.platform_os,
             self.state.video_factory.clone(),
@@ -1430,7 +2197,18 @@ impl HostAdminHandle {
             self.state.clipboard.clone(),
             self.state.pairing.clone(),
         )
+        .with_settings_provider(Arc::new(move || {
+            weak_state
+                .upgrade()
+                .map(|s| s.settings.read().unwrap().clone())
+                .unwrap_or_default()
+        }))
+        .with_admin_state(weak_state_admin)
+        .with_privacy(self.state.privacy.read().unwrap().clone())
         .with_virtual_camera(self.state.virtual_camera.clone());
+        if let Some(gp) = self.state.gamepad.read().unwrap().clone() {
+            gw = gw.with_gamepad(gp);
+        }
         let bind_addr = SocketAddr::new(self.bind_ip(), settings.web_port);
         let cert_path = settings.web_tls_cert.as_deref().map(std::path::Path::new);
         let key_path = settings.web_tls_key.as_deref().map(std::path::Path::new);
@@ -1548,6 +2326,7 @@ pub async fn start_admin_http_server(
         "Local-only PrismLink Host /admin console listening (loopback isolated)"
     );
 
+    let conn_sem = Arc::new(tokio::sync::Semaphore::new(32));
     let task = tokio::spawn(async move {
         loop {
             match listener.accept().await {
@@ -1555,9 +2334,14 @@ pub async fn start_admin_http_server(
                     if !peer_addr.ip().is_loopback() {
                         continue;
                     }
+                    let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let h = handle.clone();
                     let bound_port = local_addr.port();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         handle_admin_connection(stream, bound_port, h).await;
                     });
                 }
@@ -1577,10 +2361,11 @@ pub async fn start_admin_http_server(
 }
 
 async fn handle_admin_connection(mut stream: TcpStream, bound_port: u16, handle: HostAdminHandle) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut raw = Vec::with_capacity(4096);
     let mut chunk = [0u8; 2048];
     let header_end = loop {
-        let Ok(n) = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+        let Ok(n) = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
             .await
             .unwrap_or(Ok(0))
         else {
@@ -1614,8 +2399,46 @@ async fn handle_admin_connection(mut stream: TcpStream, bound_port: u16, handle:
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim().to_owned();
+            // Reject Transfer-Encoding and duplicate security-sensitive headers (fixes M-3 smuggling).
+            if key == "transfer-encoding" {
+                let _ = write_response(
+                    &mut stream,
+                    400,
+                    "application/json",
+                    br#"{"error":"transfer_encoding_unsupported"}"#,
+                    &[],
+                )
+                .await;
+                return;
+            }
+            if matches!(
+                key.as_str(),
+                "host" | "origin" | "content-length" | "sec-fetch-site"
+            ) && headers.contains_key(&key)
+            {
+                let _ = write_response(
+                    &mut stream,
+                    400,
+                    "application/json",
+                    br#"{"error":"duplicate_sensitive_header"}"#,
+                    &[],
+                )
+                .await;
+                return;
+            }
             if key == "content-length" {
-                content_length = val.parse().unwrap_or(0);
+                let Ok(parsed_len) = val.parse::<usize>() else {
+                    let _ = write_response(
+                        &mut stream,
+                        400,
+                        "application/json",
+                        br#"{"error":"invalid_content_length"}"#,
+                        &[],
+                    )
+                    .await;
+                    return;
+                };
+                content_length = parsed_len;
             }
             headers.insert(key, val);
         }
@@ -1642,7 +2465,7 @@ async fn handle_admin_connection(mut stream: TcpStream, bound_port: u16, handle:
 
     let body_start = header_end + 4;
     while raw.len() < body_start + content_length {
-        let Ok(n) = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+        let Ok(n) = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
             .await
             .unwrap_or(Ok(0))
         else {
@@ -1764,6 +2587,48 @@ async fn handle_admin_connection(mut stream: TcpStream, bound_port: u16, handle:
             let json = serde_json::to_vec(&devices).unwrap_or_default();
             let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
         }
+        ("PATCH", p) if p.starts_with("/admin/api/devices/") => {
+            let id = p.trim_start_matches("/admin/api/devices/");
+            match serde_json::from_slice::<AuthorizedClientPolicyPatch>(body) {
+                Err(e) => {
+                    let json =
+                        serde_json::json!({ "error": format!("invalid device patch json: {e}") })
+                            .to_string();
+                    let _ =
+                        write_response(&mut stream, 400, "application/json", json.as_bytes(), &[])
+                            .await;
+                }
+                Ok(patch) => match handle.update_device_policy(id, patch) {
+                    Ok(Some(dev)) => {
+                        let json = serde_json::to_vec(&dev).unwrap_or_default();
+                        let _ =
+                            write_response(&mut stream, 200, "application/json", &json, &[]).await;
+                    }
+                    Ok(None) => {
+                        let json = serde_json::json!({ "error": "device not found" }).to_string();
+                        let _ = write_response(
+                            &mut stream,
+                            404,
+                            "application/json",
+                            json.as_bytes(),
+                            &[],
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        let json = serde_json::json!({ "error": e.to_string() }).to_string();
+                        let _ = write_response(
+                            &mut stream,
+                            400,
+                            "application/json",
+                            json.as_bytes(),
+                            &[],
+                        )
+                        .await;
+                    }
+                },
+            }
+        }
         ("DELETE", p) if p.starts_with("/admin/api/devices/") => {
             let id = p.trim_start_matches("/admin/api/devices/");
             match handle.revoke_device(id) {
@@ -1775,6 +2640,152 @@ async fn handle_admin_connection(mut stream: TcpStream, bound_port: u16, handle:
                 }
                 Err(e) => {
                     let json = serde_json::json!({ "error": e.to_string() }).to_string();
+                    let _ =
+                        write_response(&mut stream, 400, "application/json", json.as_bytes(), &[])
+                            .await;
+                }
+            }
+        }
+        ("POST", "/admin/api/password") => {
+            // Strict schema validation: malformed JSON, missing `"password"`, or wrong value types
+            // MUST return 400 rather than silently clearing the configured unattended password (L-1).
+            let parsed_pw: Result<Option<String>, &'static str> =
+                match serde_json::from_slice::<serde_json::Value>(body) {
+                    Ok(serde_json::Value::Object(map)) => {
+                        if map.len() != 1 || !map.contains_key("password") {
+                            Err("request body must be {\"password\": string | null}")
+                        } else {
+                            match map.get("password") {
+                                Some(serde_json::Value::Null) => Ok(None),
+                                Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+                                _ => Err("password field must be a string or null"),
+                            }
+                        }
+                    }
+                    _ => Err("malformed JSON body for /admin/api/password"),
+                };
+            match parsed_pw {
+                Err(msg) => {
+                    let json = serde_json::json!({ "error": msg }).to_string();
+                    let _ =
+                        write_response(&mut stream, 400, "application/json", json.as_bytes(), &[])
+                            .await;
+                }
+                Ok(pw) => match handle.set_unattended_password(pw).await {
+                    Ok(ov) => {
+                        let json = serde_json::to_vec(&ov).unwrap_or_default();
+                        let _ =
+                            write_response(&mut stream, 200, "application/json", &json, &[]).await;
+                    }
+                    Err(e) => {
+                        let json = serde_json::json!({ "error": e.to_string() }).to_string();
+                        let _ = write_response(
+                            &mut stream,
+                            400,
+                            "application/json",
+                            json.as_bytes(),
+                            &[],
+                        )
+                        .await;
+                    }
+                },
+            }
+        }
+        ("GET", "/admin/api/approvals") => {
+            let list = handle.list_pending_approvals();
+            let json = serde_json::to_vec(&list).unwrap_or_default();
+            let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
+        }
+        ("POST", p) if p.starts_with("/admin/api/approvals/") && p.ends_with("/decide") => {
+            let req_id = p
+                .trim_start_matches("/admin/api/approvals/")
+                .trim_end_matches("/decide");
+            let parsed = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+            let action = if let Some(dec) = parsed.get("decision").and_then(|v| v.as_str()) {
+                dec
+            } else if parsed.get("accepted").and_then(|v| v.as_bool()) == Some(true) {
+                if parsed.get("view_only").and_then(|v| v.as_bool()) == Some(true) {
+                    "view_only"
+                } else {
+                    "accept"
+                }
+            } else {
+                "reject"
+            };
+            let decision = match action {
+                "accept" => {
+                    let perms = parsed
+                        .get("permissions")
+                        .and_then(|v| serde_json::from_value::<SessionPermissions>(v.clone()).ok())
+                        .unwrap_or_default();
+                    ApprovalDecision::Accept(perms)
+                }
+                "view_only" => ApprovalDecision::Accept(SessionPermissions::view_only_preset()),
+                _ => {
+                    let reason = parsed
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("denied by host operator")
+                        .to_owned();
+                    ApprovalDecision::Reject(reason)
+                }
+            };
+            let decided = handle.decide_pending_approval(req_id, decision);
+            let status = if decided { 200 } else { 404 };
+            let json = serde_json::json!({ "decided": decided }).to_string();
+            let _ = write_response(
+                &mut stream,
+                status,
+                "application/json",
+                json.as_bytes(),
+                &[],
+            )
+            .await;
+        }
+        ("PATCH", p) if p.starts_with("/admin/api/sessions/") && p.ends_with("/permissions") => {
+            let sid = p
+                .trim_start_matches("/admin/api/sessions/")
+                .trim_end_matches("/permissions");
+            match serde_json::from_slice::<serde_json::Value>(body) {
+                Ok(patch) if patch.is_object() => {
+                    match handle.patch_session_permissions(sid, &patch) {
+                        Some(perms) => {
+                            let json = serde_json::json!({ "updated": true, "permissions": perms })
+                                .to_string();
+                            let _ = write_response(
+                                &mut stream,
+                                200,
+                                "application/json",
+                                json.as_bytes(),
+                                &[],
+                            )
+                            .await;
+                        }
+                        None => {
+                            let json = serde_json::json!({ "updated": false }).to_string();
+                            let _ = write_response(
+                                &mut stream,
+                                404,
+                                "application/json",
+                                json.as_bytes(),
+                                &[],
+                            )
+                            .await;
+                        }
+                    }
+                }
+                Ok(_) => {
+                    let _ = write_response(
+                        &mut stream,
+                        400,
+                        "application/json",
+                        br#"{"error":"expected_json_object"}"#,
+                        &[],
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    let json = serde_json::json!({ "error": format!("bad_json: {e}") }).to_string();
                     let _ =
                         write_response(&mut stream, 400, "application/json", json.as_bytes(), &[])
                             .await;
@@ -1793,6 +2804,58 @@ async fn handle_admin_connection(mut stream: TcpStream, bound_port: u16, handle:
             let json = serde_json::json!({ "disconnected": disconnected }).to_string();
             let _ =
                 write_response(&mut stream, 200, "application/json", json.as_bytes(), &[]).await;
+        }
+        ("GET", p) if p.starts_with("/admin/api/sessions/") && p.ends_with("/chat") => {
+            let sid = p
+                .trim_start_matches("/admin/api/sessions/")
+                .trim_end_matches("/chat");
+            match handle.list_session_chat(sid) {
+                Some(messages) => {
+                    let json = serde_json::to_vec(&messages).unwrap_or_default();
+                    let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
+                }
+                None => {
+                    let _ = write_response(
+                        &mut stream,
+                        404,
+                        "application/json",
+                        br#"{"error":"session_not_found"}"#,
+                        &[],
+                    )
+                    .await;
+                }
+            }
+        }
+        ("POST", p) if p.starts_with("/admin/api/sessions/") && p.ends_with("/chat") => {
+            let sid = p
+                .trim_start_matches("/admin/api/sessions/")
+                .trim_end_matches("/chat");
+            let text = serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v.get("text").and_then(|s| s.as_str()).map(str::to_owned))
+                .unwrap_or_default();
+            match handle.send_session_chat(sid, &text) {
+                Ok(entry) => {
+                    let json = serde_json::to_vec(&entry).unwrap_or_default();
+                    let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
+                }
+                Err(e) => {
+                    let status = if e.to_string().contains("not found") {
+                        404
+                    } else {
+                        400
+                    };
+                    let json = serde_json::json!({ "error": e.to_string() }).to_string();
+                    let _ = write_response(
+                        &mut stream,
+                        status,
+                        "application/json",
+                        json.as_bytes(),
+                        &[],
+                    )
+                    .await;
+                }
+            }
         }
         ("GET", "/admin/api/health") => {
             let report = handle.health_report().await;
@@ -1835,10 +2898,23 @@ async fn handle_admin_connection(mut stream: TcpStream, bound_port: u16, handle:
         },
         ("POST", "/admin/api/config/import") => {
             let raw_str = String::from_utf8_lossy(body);
-            match handle.import_settings_json(&raw_str).await {
-                Ok(ov) => {
+            let allow_priv = query
+                .and_then(|q| extract_query_param(q, "allow_privileged_commands"))
+                .is_some_and(|v| v == "true" || v == "1");
+            match handle
+                .import_settings_json_with_rebind(&raw_str, allow_priv)
+                .await
+            {
+                Ok((ov, pending_admin)) => {
                     let json = serde_json::to_vec(&ov).unwrap_or_default();
                     let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
+                    let _ = stream.shutdown().await;
+                    if let Some(pending) = pending_admin {
+                        let h = handle.clone();
+                        tokio::spawn(async move {
+                            h.execute_pending_admin_rebind(pending).await;
+                        });
+                    }
                 }
                 Err(e) => {
                     let status = if e.to_string().contains("port") {
@@ -1858,17 +2934,27 @@ async fn handle_admin_connection(mut stream: TcpStream, bound_port: u16, handle:
                 }
             }
         }
-        ("POST", "/admin/api/config/reset") => match handle.reset_settings_default().await {
-            Ok(ov) => {
-                let json = serde_json::to_vec(&ov).unwrap_or_default();
-                let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
+        ("POST", "/admin/api/config/reset") => {
+            match handle.reset_settings_default_with_rebind().await {
+                Ok((ov, pending_admin)) => {
+                    let json = serde_json::to_vec(&ov).unwrap_or_default();
+                    let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
+                    let _ = stream.shutdown().await;
+                    if let Some(pending) = pending_admin {
+                        let h = handle.clone();
+                        tokio::spawn(async move {
+                            h.execute_pending_admin_rebind(pending).await;
+                        });
+                    }
+                }
+                Err(e) => {
+                    let json = serde_json::json!({ "error": e.to_string() }).to_string();
+                    let _ =
+                        write_response(&mut stream, 409, "application/json", json.as_bytes(), &[])
+                            .await;
+                }
             }
-            Err(e) => {
-                let json = serde_json::json!({ "error": e.to_string() }).to_string();
-                let _ = write_response(&mut stream, 409, "application/json", json.as_bytes(), &[])
-                    .await;
-            }
-        },
+        }
         ("POST", "/admin/api/files/send") => {
             let parsed = serde_json::from_slice::<serde_json::Value>(body).ok();
             let path_opt = parsed
@@ -1879,7 +2965,7 @@ async fn handle_admin_connection(mut stream: TcpStream, bound_port: u16, handle:
                 .as_ref()
                 .and_then(|v| v.get("session_id").and_then(|s| s.as_str()));
             match path_opt {
-                Some(path) => match handle.send_file_to_active_session(path, session_opt) {
+                Some(path) => match handle.send_file_to_active_session(path, session_opt).await {
                     Ok((sid, sha256)) => {
                         let json = serde_json::json!({
                             "transfer_started": true,
@@ -1959,6 +3045,29 @@ async fn handle_admin_connection(mut stream: TcpStream, bound_port: u16, handle:
                 },
                 Err(e) => {
                     let json = serde_json::json!({ "error": format!("bad_json: {e}") }).to_string();
+                    let _ =
+                        write_response(&mut stream, 400, "application/json", json.as_bytes(), &[])
+                            .await;
+                }
+            }
+        }
+        ("POST", "/admin/api/web-tls/generate-self-signed") => {
+            match handle.generate_self_signed_web_tls().await {
+                Ok((cert_path, key_path, overview)) => {
+                    let json = serde_json::json!({
+                        "ok": true,
+                        "cert_path": cert_path,
+                        "key_path": key_path,
+                        "web_is_https": overview.web_is_https,
+                        "overview": overview,
+                    })
+                    .to_string();
+                    let _ =
+                        write_response(&mut stream, 200, "application/json", json.as_bytes(), &[])
+                            .await;
+                }
+                Err(e) => {
+                    let json = serde_json::json!({ "error": e.to_string() }).to_string();
                     let _ =
                         write_response(&mut stream, 400, "application/json", json.as_bytes(), &[])
                             .await;
@@ -2102,7 +3211,7 @@ fn enrich_health_item(raw: &PlatformHealthItem) -> AdminHealthItem {
             if raw.ok {
                 None
             } else {
-                Some("sudo install -Dm644 packaging/linux/org.prismlink.Host.desktop /usr/share/applications/org.prismlink.Host.desktop".into())
+                Some("sudo install -Dm644 packaging/linux/com.crackrammer.prismlink.desktop /usr/share/applications/com.crackrammer.prismlink.desktop".into())
             },
         ),
         "wayland-backend" => (
@@ -2248,6 +3357,8 @@ async fn write_response<S: AsyncWrite + Unpin>(
          Cache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\n\
          X-Frame-Options: DENY\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         Content-Security-Policy: default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'\r\n\
          Connection: close\r\n",
         body.len()
     );
@@ -2256,9 +3367,15 @@ async fn write_response<S: AsyncWrite + Unpin>(
         head.push_str("\r\n");
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await?;
-    stream.flush().await
+    tokio::time::timeout(Duration::from_secs(10), async {
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(body).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "admin response write timeout")
+    })?
 }
 
 /// Guardrail #1: Validate pairwise port distinctness and pre-probe newly claimed ports
@@ -2336,13 +3453,15 @@ fn validate_ports_and_probe(
             new_web == old_web && new_bind_ip == old_bind_ip,
         )?;
     }
-    // `/admin` strictly binds 127.0.0.1 — NEVER `new_bind_ip`!
-    probe_tcp(
-        "admin_port",
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        new_admin,
-        new_admin == old_admin || owned_tcp_ports.contains(&new_admin),
-    )?;
+    // `/admin` strictly binds 127.0.0.1 — NEVER `new_bind_ip`! Only probe when `/admin` HTTP is enabled.
+    if old_admin != 0 {
+        probe_tcp(
+            "admin_port",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            new_admin,
+            new_admin == old_admin || owned_tcp_ports.contains(&new_admin),
+        )?;
+    }
     if new_udp != old_udp || new_bind_ip != old_bind_ip {
         std::net::UdpSocket::bind(SocketAddr::new(new_bind_ip, new_udp)).map_err(|e| {
             HostError::Config(format!(
@@ -2402,10 +3521,17 @@ pub(crate) fn build_admin_state(
         clipboard,
         virtual_display,
         virtual_camera,
+        gamepad: RwLock::new(None),
+        privacy: RwLock::new(Arc::new(crate::NoopPrivacyModeBackend)),
         active_virtual_display: Mutex::new(None),
         health_checks,
         audit_log: Arc::new(AuditLogStore::open(audit_path)),
         active_sessions: RwLock::new(HashMap::new()),
+        pending_approvals: Mutex::new(HashMap::new()),
+        approval_notifier: RwLock::new(None),
+        event_notifier: RwLock::new(None),
+        resumable_sessions: Mutex::new(HashMap::new()),
+        argon2_sem: Arc::new(tokio::sync::Semaphore::new(4)),
         webrtc_slot: tokio::sync::Mutex::new(DynamicWebRtcSlot {
             gateway: initial_webrtc_gw,
             running: initial_webrtc_running,
@@ -2800,6 +3926,379 @@ mod tests {
         if let Some(srv) = handle.state.admin_server_slot.lock().await.take() {
             srv.stop();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn admin_config_import_strips_privileged_commands_by_default() {
+        let dir = std::env::temp_dir().join(format!(
+            "prismlink-admin-import-sec-{}",
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host_id = IdentityKeypair::generate().node_id();
+        let pairing = Arc::new(Mutex::new(PairingManager::new(
+            host_id,
+            false,
+            TrustStore::new(),
+        )));
+        let (shutdown_tx, _rx) = watch::channel(false);
+        let init_settings = PersistedHostSettings {
+            tcp_port: 49211,
+            udp_port: 49212,
+            web_port: 49213,
+            admin_port: 49214,
+            enable_webrtc_gateway: false,
+            global_prep_cmd: Some("trusted_prep".into()),
+            ..PersistedHostSettings::default()
+        };
+        let state = build_admin_state(
+            host_id,
+            "linux",
+            49211,
+            49212,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            dir.join("authorized_clients.toml"),
+            dir.join("host.toml"),
+            dir.join("admin_session.json"),
+            init_settings,
+            pairing,
+            Arc::new(TestPatternPipelineFactory::default()),
+            Arc::new(DummyInput),
+            Arc::new(DummyAudio),
+            false,
+            None,
+            Arc::new(DummyVd),
+            Arc::new(NoopVirtualCameraBackend),
+            vec![],
+            None,
+            None,
+            Arc::new(DynamicWebRtcProxy::new(None)),
+            shutdown_tx,
+        );
+        let handle = HostAdminHandle::new(state);
+
+        // Craft an imported JSON containing hostile command hooks & TLS overrides
+        let mut hostile = PersistedHostSettings {
+            tcp_port: 49211,
+            udp_port: 49212,
+            web_port: 49213,
+            admin_port: 49214,
+            enable_webrtc_gateway: false,
+            host_name: "ImportedSafeName".into(),
+            global_prep_cmd: Some("evil_cmd".into()),
+            global_undo_cmd: Some("evil_undo".into()),
+            web_tls_cert: Some("/etc/shadow".into()),
+            ..PersistedHostSettings::default()
+        };
+        hostile.apps.push(HostAppConfig {
+            id: "evil_app".into(),
+            name: "Evil".into(),
+            launch_cmd: Some("rm -rf /".into()),
+            prep_cmd: Some("evil_prep".into()),
+            undo_cmd: Some("evil_undo".into()),
+            working_dir: Some("/tmp".into()),
+        });
+        let raw_json = hostile.export_json().unwrap();
+        let (ov, _) = handle
+            .import_settings_json_with_rebind(&raw_json, false)
+            .await
+            .unwrap();
+        assert_eq!(ov.settings.host_name, "ImportedSafeName");
+        assert_eq!(
+            ov.settings.global_prep_cmd.as_deref(),
+            Some("trusted_prep"),
+            "default import must preserve existing Host global_prep_cmd"
+        );
+        assert_eq!(ov.settings.global_undo_cmd, None);
+        assert_eq!(ov.settings.web_tls_cert, None);
+        let imported_app = ov
+            .settings
+            .apps
+            .iter()
+            .find(|a| a.id == "evil_app")
+            .unwrap();
+        assert_eq!(imported_app.launch_cmd, None);
+        assert_eq!(imported_app.prep_cmd, None);
+        assert_eq!(imported_app.undo_cmd, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn password_change_evicts_password_resumables_and_caps_pending_approvals() {
+        let dir =
+            std::env::temp_dir().join(format!("prismlink-admin-c1-h7-{}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host_id = IdentityKeypair::generate().node_id();
+        let client_id = IdentityKeypair::generate().node_id();
+        let pairing = Arc::new(Mutex::new(PairingManager::new(
+            host_id,
+            false,
+            TrustStore::new(),
+        )));
+        let (shutdown_tx, _) = watch::channel(false);
+        let state = build_admin_state(
+            host_id,
+            "linux",
+            49221,
+            49222,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            dir.join("authorized_clients.toml"),
+            dir.join("host.toml"),
+            dir.join("admin_session.json"),
+            PersistedHostSettings::default(),
+            pairing,
+            Arc::new(TestPatternPipelineFactory::default()),
+            Arc::new(DummyInput),
+            Arc::new(DummyAudio),
+            false,
+            None,
+            Arc::new(DummyVd),
+            Arc::new(NoopVirtualCameraBackend),
+            vec![],
+            None,
+            None,
+            Arc::new(DynamicWebRtcProxy::new(None)),
+            shutdown_tx,
+        );
+        let handle = HostAdminHandle::new(state);
+
+        // C-1: Changing/clearing unattended password MUST invalidate UnattendedPassword resume tokens
+        // while keeping unrelated PairingPin resume tokens intact.
+        {
+            let mut res = handle.state.resumable_sessions.lock().unwrap();
+            let exp = std::time::Instant::now() + Duration::from_secs(30);
+            res.insert(
+                101,
+                crate::pairing::ResumableSessionEntry {
+                    client_node_id: client_id,
+                    resume_token: [0xAA; 32],
+                    permissions: SessionPermissions::default(),
+                    via: crate::pairing::TrustSource::UnattendedPassword,
+                    expires_at: exp,
+                },
+            );
+            res.insert(
+                102,
+                crate::pairing::ResumableSessionEntry {
+                    client_node_id: client_id,
+                    resume_token: [0xBB; 32],
+                    permissions: SessionPermissions::default(),
+                    via: crate::pairing::TrustSource::PairingPin,
+                    expires_at: exp,
+                },
+            );
+        }
+        handle
+            .set_unattended_password(Some("NewPhase11Pass!".to_owned()))
+            .await
+            .expect("set_unattended_password");
+        {
+            let res = handle.state.resumable_sessions.lock().unwrap();
+            assert!(
+                !res.contains_key(&101),
+                "UnattendedPassword resumable token must be evicted on password change"
+            );
+            assert!(
+                res.contains_key(&102),
+                "PairingPin resumable token should survive unattended password update"
+            );
+        }
+
+        // H-7: Pending approvals queue MUST stay bounded to 16 entries under burst flood.
+        for i in 0..20u16 {
+            let _ = handle.register_pending_approval(
+                &client_id,
+                &format!("FloodPeer-{i}"),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_000 + i),
+                "PairingPin",
+                Duration::from_secs(30),
+            );
+        }
+        assert_eq!(
+            handle.list_pending_approvals().len(),
+            16,
+            "pending approval queue must be capped at 16 entries"
+        );
+
+        // M-2: Revoking a paired device or changing unattended password MUST immediately kick live sessions.
+        let other_client_id = IdentityKeypair::generate().node_id();
+        let (kick_tx_pw, kick_rx_pw) = watch::channel(false);
+        let (kick_tx_pin, kick_rx_pin) = watch::channel(false);
+        let (perm_tx1, _) = watch::channel(SessionPermissions::default());
+        let (perm_tx2, _) = watch::channel(SessionPermissions::default());
+        let (f_tx1, _) = mpsc::unbounded_channel();
+        let (f_tx2, _) = mpsc::unbounded_channel();
+        let (c_tx1, _) = mpsc::unbounded_channel();
+        let (c_tx2, _) = mpsc::unbounded_channel();
+        {
+            let mut active = handle.state.active_sessions.write().unwrap();
+            active.insert(
+                501,
+                ActiveNativeSessionEntry {
+                    info: ActiveSessionInfo {
+                        session_id: "501".into(),
+                        client_name: "PwClient".into(),
+                        peer_addr: "127.0.0.1:40001".into(),
+                        link_profile: "LanDirect".into(),
+                        transport: "native-udp".into(),
+                        connected_since_unix: 1,
+                        permissions: SessionPermissions::default(),
+                    },
+                    client_node_id: other_client_id,
+                    auth_source: crate::pairing::TrustSource::UnattendedPassword,
+                    kick_tx: kick_tx_pw,
+                    permissions_tx: perm_tx1,
+                    file_send_tx: f_tx1,
+                    chat_tx: c_tx1,
+                    chat_history: Arc::new(Mutex::new(VecDeque::new())),
+                },
+            );
+            active.insert(
+                502,
+                ActiveNativeSessionEntry {
+                    info: ActiveSessionInfo {
+                        session_id: "502".into(),
+                        client_name: "PairedClient".into(),
+                        peer_addr: "127.0.0.1:40002".into(),
+                        link_profile: "LanDirect".into(),
+                        transport: "native-udp".into(),
+                        connected_since_unix: 1,
+                        permissions: SessionPermissions::default(),
+                    },
+                    client_node_id: client_id,
+                    auth_source: crate::pairing::TrustSource::PairingPin,
+                    kick_tx: kick_tx_pin,
+                    permissions_tx: perm_tx2,
+                    file_send_tx: f_tx2,
+                    chat_tx: c_tx2,
+                    chat_history: Arc::new(Mutex::new(VecDeque::new())),
+                },
+            );
+        }
+        handle
+            .set_unattended_password(Some("RotatedPass!2026".to_owned()))
+            .await
+            .expect("rotate password");
+        assert!(
+            *kick_rx_pw.borrow(),
+            "password-authed live session MUST be kicked on password rotation"
+        );
+        assert!(
+            !*kick_rx_pin.borrow(),
+            "PIN-paired session must NOT be kicked by password rotation"
+        );
+
+        let _ = handle.revoke_device(&client_id.to_string()).unwrap();
+        assert!(
+            *kick_rx_pin.borrow(),
+            "revoked device live session MUST be kicked immediately"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn per_device_policy_patch_persists_and_isolates_auto_unlock() {
+        let dir = std::env::temp_dir().join(format!(
+            "prismlink-dev-policy-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let identity = prismlink_protocol::IdentityKeypair::generate();
+        let client_a_kp = prismlink_protocol::IdentityKeypair::generate();
+        let client_b_kp = prismlink_protocol::IdentityKeypair::generate();
+
+        // Simulate legacy authorized_clients.toml lacking allow_auto_unlock & skip_approval
+        let legacy_toml = format!(
+            "[[clients]]\nclient_id = \"{}\"\nclient_name = \"Laptop-A\"\ned25519_pubkey_hex = \"{}\"\ntrust_source = \"PairingPin\"\n\n\
+             [[clients]]\nclient_id = \"{}\"\nclient_name = \"Phone-B\"\ned25519_pubkey_hex = \"{}\"\ntrust_source = \"PairingPin\"\n",
+            client_a_kp.node_id(),
+            crate::pairing::hex_encode_32(&client_a_kp.public_key_bytes()),
+            client_b_kp.node_id(),
+            crate::pairing::hex_encode_32(&client_b_kp.public_key_bytes()),
+        );
+        let auth_path = dir.join("authorized_clients.toml");
+        std::fs::write(&auth_path, legacy_toml).unwrap();
+        let store = crate::pairing::TrustStore::load_from_path(&auth_path).unwrap();
+        let a_loaded = store.get(&client_a_kp.node_id()).unwrap();
+        assert!(!a_loaded.allow_auto_unlock);
+        assert!(a_loaded.skip_approval);
+
+        let pairing = Arc::new(Mutex::new(PairingManager::new(
+            identity.node_id(),
+            false,
+            store,
+        )));
+        let (shutdown_tx, _) = watch::channel(false);
+        let state = build_admin_state(
+            identity.node_id(),
+            "linux",
+            49231,
+            49232,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            auth_path.clone(),
+            dir.join("host_settings.toml"),
+            dir.join("admin_session.json"),
+            PersistedHostSettings::default(),
+            pairing,
+            Arc::new(TestPatternPipelineFactory::default()),
+            Arc::new(DummyInput),
+            Arc::new(DummyAudio),
+            false,
+            None,
+            Arc::new(DummyVd),
+            Arc::new(NoopVirtualCameraBackend),
+            vec![],
+            None,
+            None,
+            Arc::new(DynamicWebRtcProxy::new(None)),
+            shutdown_tx,
+        );
+        let handle = HostAdminHandle::new(state);
+
+        // Enable allow_auto_unlock ONLY on Laptop-A, disable skip_approval on Phone-B
+        let updated_a = handle
+            .update_device_policy(
+                &client_a_kp.node_id().to_string(),
+                AuthorizedClientPolicyPatch {
+                    allow_auto_unlock: Some(true),
+                    skip_approval: None,
+                    client_name: Some("My Work Laptop".into()),
+                },
+            )
+            .unwrap()
+            .expect("Laptop-A exists");
+        assert!(updated_a.allow_auto_unlock);
+        assert!(updated_a.skip_approval);
+        assert_eq!(updated_a.client_name, "My Work Laptop");
+
+        let updated_b = handle
+            .update_device_policy(
+                &client_b_kp.node_id().to_string(),
+                AuthorizedClientPolicyPatch {
+                    allow_auto_unlock: Some(false),
+                    skip_approval: Some(false),
+                    client_name: None,
+                },
+            )
+            .unwrap()
+            .expect("Phone-B exists");
+        assert!(!updated_b.allow_auto_unlock);
+        assert!(!updated_b.skip_approval);
+
+        // Reload from disk and verify strict per-device persistence & isolation
+        let reloaded = crate::pairing::TrustStore::load_from_path(&auth_path).unwrap();
+        let a_disk = reloaded.get(&client_a_kp.node_id()).unwrap();
+        let b_disk = reloaded.get(&client_b_kp.node_id()).unwrap();
+        assert!(a_disk.allow_auto_unlock);
+        assert!(a_disk.skip_approval);
+        assert_eq!(a_disk.client_name, "My Work Laptop");
+        assert!(!b_disk.allow_auto_unlock);
+        assert!(!b_disk.skip_approval);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

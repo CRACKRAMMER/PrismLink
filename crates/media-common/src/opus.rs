@@ -183,6 +183,7 @@ mod native_opus {
         raw: *mut PlOpusDecoderOpaque,
         sample_rate: u32,
         channels: u16,
+        decode_scratch: Vec<f32>,
     }
 
     unsafe impl Send for OpusAudioDecoder {}
@@ -208,6 +209,7 @@ mod native_opus {
                 raw,
                 sample_rate,
                 channels,
+                decode_scratch: vec![0.0f32; 2880 * usize::from(channels)],
             })
         }
 
@@ -253,7 +255,10 @@ mod native_opus {
             decode_fec: bool,
         ) -> Result<Vec<f32>, String> {
             let ch = usize::from(self.channels);
-            let mut out = vec![0.0f32; samples_per_ch * ch];
+            let needed = samples_per_ch * ch;
+            if self.decode_scratch.len() < needed {
+                self.decode_scratch.resize(needed, 0.0);
+            }
             let mut err_buf = [0 as c_char; 256];
             let (ptr, len) = match opus_data {
                 Some(d) => (d.as_ptr(), d.len() as c_int),
@@ -264,7 +269,7 @@ mod native_opus {
                     self.raw,
                     ptr,
                     len,
-                    out.as_mut_ptr(),
+                    self.decode_scratch.as_mut_ptr(),
                     samples_per_ch as c_int,
                     c_int::from(decode_fec),
                     err_buf.as_mut_ptr(),
@@ -277,8 +282,8 @@ mod native_opus {
                     .into_owned();
                 return Err(msg);
             }
-            out.truncate((decoded as usize) * ch);
-            Ok(out)
+            let exact_len = (decoded as usize) * ch;
+            Ok(self.decode_scratch[..exact_len].to_vec())
         }
     }
 

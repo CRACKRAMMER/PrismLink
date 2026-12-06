@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -8,9 +8,111 @@ use prismlink_protocol::{NodeId, PairUriPayload};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
-use crate::HostError;
+use crate::{HostError, atomic_write_secret};
 
 pub const DEFAULT_PIN_TTL: Duration = Duration::from_secs(60);
+/// Maximum failed PIN attempts allowed against one issued 6-digit PIN across ALL IPs before burning it (C-1).
+pub const MAX_GLOBAL_PIN_FAILURES: usize = 5;
+/// Maximum host-wide failed unattended-password attempts within `PinRateLimiter::WINDOW` (60s)
+/// across all IPs / relayed keypairs (H-4).
+pub const MAX_GLOBAL_PASSWORD_FAILURES: usize = 20;
+
+/// Sliding-window per-IP PIN brute-force rate limiter (`5 failures / 60s`) with bounded IP tracking
+/// so attackers cannot exhaust Host RAM by cycling spoofed/IPv6 addresses (C-1 & M-3).
+#[derive(Debug, Default)]
+pub struct PinRateLimiter {
+    failures: HashMap<IpAddr, VecDeque<Instant>>,
+}
+
+impl PinRateLimiter {
+    pub const MAX_FAILURES_PER_WINDOW: usize = 5;
+    pub const WINDOW: Duration = Duration::from_secs(60);
+    pub const MAX_TRACKED_IPS: usize = 4096;
+
+    fn prune(&mut self, now: Instant) {
+        self.failures.retain(|_, entries| {
+            while let Some(&ts) = entries.front() {
+                if now.duration_since(ts) > Self::WINDOW {
+                    entries.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !entries.is_empty()
+        });
+    }
+
+    pub fn is_blocked(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let Some(entries) = self.failures.get_mut(&ip) else {
+            return false;
+        };
+        while let Some(&ts) = entries.front() {
+            if now.duration_since(ts) > Self::WINDOW {
+                entries.pop_front();
+            } else {
+                break;
+            }
+        }
+        let blocked = entries.len() >= Self::MAX_FAILURES_PER_WINDOW;
+        if entries.is_empty() {
+            self.failures.remove(&ip);
+        }
+        blocked
+    }
+
+    pub fn retry_after_secs(&mut self, ip: IpAddr, now: Instant) -> u64 {
+        if let Some(entries) = self.failures.get(&ip)
+            && let Some(&oldest) = entries.front()
+        {
+            let elapsed = now.duration_since(oldest);
+            return Self::WINDOW.saturating_sub(elapsed).as_secs().max(1);
+        }
+        Self::WINDOW.as_secs()
+    }
+
+    pub fn record_failure(&mut self, ip: IpAddr, now: Instant) {
+        if self.failures.len() >= Self::MAX_TRACKED_IPS && !self.failures.contains_key(&ip) {
+            self.prune(now);
+            if self.failures.len() >= Self::MAX_TRACKED_IPS {
+                // Evict one arbitrary stale entry so map memory stays strictly bounded.
+                if let Some(evict_ip) = self.failures.keys().next().copied() {
+                    self.failures.remove(&evict_ip);
+                }
+            }
+        }
+        let entries = self.failures.entry(ip).or_default();
+        while let Some(&ts) = entries.front() {
+            if now.duration_since(ts) > Self::WINDOW {
+                entries.pop_front();
+            } else {
+                break;
+            }
+        }
+        entries.push_back(now);
+    }
+
+    pub fn record_success(&mut self, ip: IpAddr) {
+        self.failures.remove(&ip);
+    }
+
+    /// Roll back only the most recent pre-reserved failure timestamp for `ip` (e.g. when an
+    /// Argon2id concurrency semaphore times out) without clearing prior brute-force strikes (H-1).
+    pub fn rollback_single_failure(&mut self, ip: IpAddr) {
+        let should_remove = if let Some(entries) = self.failures.get_mut(&ip) {
+            entries.pop_back();
+            entries.is_empty()
+        } else {
+            false
+        };
+        if should_remove {
+            self.failures.remove(&ip);
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorizedClient {
@@ -19,6 +121,14 @@ pub struct AuthorizedClient {
     /// Hex-encoded 32-byte Ed25519 verifying key.
     pub ed25519_pubkey_hex: String,
     pub trust_source: TrustSource,
+    /// Per-device opt-in allowing this paired client to unlock an active OS lock screen
+    /// or login greeter upon connecting (must ALSO be requested by the client for this host).
+    #[serde(default)]
+    pub allow_auto_unlock: bool,
+    /// Per-device bypass of the Host operator approval prompt when `require_session_approval` is enabled.
+    /// Defaults to `true` for backward compatibility with existing paired devices.
+    #[serde(default = "default_true")]
+    pub skip_approval: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +136,129 @@ pub enum TrustSource {
     PairingPin,
     TailscaleWhoIs,
     PreProvisioned,
+    UnattendedPassword,
+}
+
+/// Fine-grained live per-session capability permissions controlled by the Host (RustDesk-style).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionPermissions {
+    pub allow_keyboard_mouse: bool,
+    pub allow_gamepad: bool,
+    pub allow_clipboard: bool,
+    pub allow_file_transfer: bool,
+    pub allow_remote_power: bool,
+    pub view_only: bool,
+}
+
+impl Default for SessionPermissions {
+    fn default() -> Self {
+        Self {
+            allow_keyboard_mouse: true,
+            allow_gamepad: true,
+            allow_clipboard: true,
+            allow_file_transfer: true,
+            allow_remote_power: true,
+            view_only: false,
+        }
+    }
+}
+
+impl SessionPermissions {
+    pub fn view_only_preset() -> Self {
+        Self {
+            allow_keyboard_mouse: false,
+            allow_gamepad: false,
+            allow_clipboard: false,
+            allow_file_transfer: false,
+            allow_remote_power: false,
+            view_only: true,
+        }
+    }
+
+    pub fn can_keyboard_mouse(&self) -> bool {
+        !self.view_only && self.allow_keyboard_mouse
+    }
+
+    pub fn can_gamepad(&self) -> bool {
+        !self.view_only && self.allow_gamepad
+    }
+
+    pub fn can_clipboard(&self) -> bool {
+        !self.view_only && self.allow_clipboard
+    }
+
+    pub fn can_file_transfer(&self) -> bool {
+        !self.view_only && self.allow_file_transfer
+    }
+
+    pub fn can_remote_power(&self) -> bool {
+        !self.view_only && self.allow_remote_power
+    }
+
+    pub fn can_mutate_host_state(&self) -> bool {
+        !self.view_only
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResumableSessionEntry {
+    pub client_node_id: NodeId,
+    pub resume_token: [u8; 32],
+    pub permissions: SessionPermissions,
+    pub via: TrustSource,
+    pub expires_at: Instant,
+}
+
+/// Snapshot of an incoming remote connection awaiting Host-side operator approval (30s window).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingApprovalInfo {
+    pub request_id: String,
+    pub client_id: String,
+    pub client_name: String,
+    pub peer_addr: String,
+    pub via: String,
+    pub requested_at_unix: u64,
+    pub remaining_secs: u64,
+}
+
+/// Host operator decision for a pending incoming session approval request.
+#[derive(Debug, Clone)]
+pub enum ApprovalDecision {
+    Accept(SessionPermissions),
+    Reject(String),
+}
+
+/// Hash a fixed unattended access password with Argon2id (random 128-bit salt, PHC string).
+pub fn hash_unattended_password(password: &str) -> Result<String, HostError> {
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    use argon2::{Algorithm, Argon2, Params, Version};
+
+    let len = password.len();
+    if !(8..=128).contains(&len) {
+        return Err(HostError::Config(
+            "unattended password must be between 8 and 128 characters".into(),
+        ));
+    }
+    let salt = SaltString::generate(&mut rand::rngs::OsRng);
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::default());
+    let hash = argon2
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|e| HostError::Config(format!("Argon2id password hashing failed: {e}")))?;
+    Ok(hash.to_string())
+}
+
+/// Constant-time Argon2id PHC password hash verification.
+pub fn verify_unattended_password_hash(password: &str, phc_hash: &str) -> bool {
+    use argon2::Argon2;
+    use argon2::password_hash::{PasswordHash, PasswordVerifier};
+
+    let Ok(parsed) = PasswordHash::new(phc_hash) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -73,12 +306,8 @@ impl TrustStore {
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), HostError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let data = self.to_toml_string()?;
-        std::fs::write(path, data)?;
-        Ok(())
+        atomic_write_secret(path, data.as_bytes())
     }
 
     pub fn is_authorized(&self, client_id: &NodeId, pubkey: &[u8; 32]) -> bool {
@@ -86,6 +315,14 @@ impl TrustStore {
         self.clients
             .get(client_id)
             .is_some_and(|c| c.ed25519_pubkey_hex.eq_ignore_ascii_case(&expected_hex))
+    }
+
+    pub fn get(&self, client_id: &NodeId) -> Option<&AuthorizedClient> {
+        self.clients.get(client_id)
+    }
+
+    pub fn get_mut(&mut self, client_id: &NodeId) -> Option<&mut AuthorizedClient> {
+        self.clients.get_mut(client_id)
     }
 
     pub fn insert(&mut self, entry: AuthorizedClient) {
@@ -128,27 +365,43 @@ pub enum AuthClaim {
     AlreadyPaired,
     PairingPin(String),
     TailscaleWhoIs,
+    UnattendedPassword(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthDecision {
     Accepted {
         newly_paired: bool,
+        /// `true` ONLY when the peer matched an existing persistent entry in `TrustStore` (M-3).
+        already_paired: bool,
         via: TrustSource,
     },
     PinRequired,
     PinInvalid,
+    RateLimited {
+        retry_after_secs: u64,
+    },
     Rejected(String),
 }
 
-/// Manages TOFU 6-digit time-limited PIN pairing (60s TTL + QR code payload) AND
-/// default-enabled Tailscale LocalAPI `WhoIs` same-account auto-trust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebPinResult {
+    Accepted,
+    Invalid,
+    RateLimited { retry_after_secs: u64 },
+}
+
+/// Manages TOFU 6-digit time-limited PIN pairing (60s TTL + unified TCP/WebRTC brute-force lockout +
+/// 5-failure global PIN burn) AND Tailscale LocalAPI `WhoIs` same-account auto-trust (rejecting ACL-tagged nodes).
 pub struct PairingManager {
     host_id: NodeId,
     require_pin_always: bool,
     trust_store: TrustStore,
     active_pin: Option<ActivePinChallenge>,
+    active_pin_failed_attempts: usize,
     last_pin_consumed: bool,
+    rate_limiter: PinRateLimiter,
+    global_password_failures: VecDeque<Instant>,
 }
 
 impl PairingManager {
@@ -158,7 +411,10 @@ impl PairingManager {
             require_pin_always,
             trust_store,
             active_pin: None,
+            active_pin_failed_attempts: 0,
             last_pin_consumed: false,
+            rate_limiter: PinRateLimiter::default(),
+            global_password_failures: VecDeque::new(),
         }
     }
 
@@ -178,6 +434,142 @@ impl PairingManager {
         self.trust_store.remove(client_id)
     }
 
+    pub fn get_client(&self, client_id: &NodeId) -> Option<&AuthorizedClient> {
+        self.trust_store.get(client_id)
+    }
+
+    pub fn update_client_policy(
+        &mut self,
+        client_id: &NodeId,
+        allow_auto_unlock: Option<bool>,
+        skip_approval: Option<bool>,
+        client_name: Option<String>,
+    ) -> Option<AuthorizedClient> {
+        let entry = self.trust_store.get_mut(client_id)?;
+        if let Some(v) = allow_auto_unlock {
+            entry.allow_auto_unlock = v;
+        }
+        if let Some(v) = skip_approval {
+            entry.skip_approval = v;
+        }
+        if let Some(name) = client_name {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                entry.client_name = trimmed.chars().take(64).collect();
+            }
+        }
+        Some(entry.clone())
+    }
+
+    /// Check shared per-IP brute-force lockout before offloading Argon2id verification.
+    pub fn check_rate_limit(&mut self, ip: IpAddr, now: Instant) -> Option<u64> {
+        if self.rate_limiter.is_blocked(ip, now) {
+            Some(self.rate_limiter.retry_after_secs(ip, now))
+        } else {
+            None
+        }
+    }
+
+    pub fn record_auth_failure(&mut self, ip: IpAddr, now: Instant) {
+        self.rate_limiter.record_failure(ip, now);
+    }
+
+    pub fn record_auth_success(&mut self, ip: IpAddr) {
+        self.rate_limiter.record_success(ip);
+    }
+
+    /// Undo a single pre-reserved failure timestamp without resetting prior failure history (H-1).
+    pub fn rollback_auth_failure(&mut self, ip: IpAddr) {
+        self.rate_limiter.rollback_single_failure(ip);
+    }
+
+    fn prune_global_password_failures(&mut self, now: Instant) {
+        while let Some(&ts) = self.global_password_failures.front() {
+            if now.duration_since(ts) > PinRateLimiter::WINDOW {
+                self.global_password_failures.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Dual-bucket + host-wide sliding-window rate check for unattended password attempts (H-4).
+    /// Enforces `primary_ip` (direct peer IP or relayed client NodeId bucket), optional `secondary_ip`
+    /// (relay-reported client source IP), AND the host-wide global password failure cap.
+    pub fn check_password_rate_limit(
+        &mut self,
+        primary_ip: IpAddr,
+        secondary_ip: Option<IpAddr>,
+        now: Instant,
+    ) -> Option<u64> {
+        self.prune_global_password_failures(now);
+        let mut retry: Option<u64> = None;
+        if self.rate_limiter.is_blocked(primary_ip, now) {
+            retry = Some(self.rate_limiter.retry_after_secs(primary_ip, now));
+        }
+        if let Some(sec) = secondary_ip
+            && sec != primary_ip
+            && self.rate_limiter.is_blocked(sec, now)
+        {
+            let r = self.rate_limiter.retry_after_secs(sec, now);
+            retry = Some(retry.map_or(r, |prev| prev.max(r)));
+        }
+        if self.global_password_failures.len() >= MAX_GLOBAL_PASSWORD_FAILURES {
+            let r = self
+                .global_password_failures
+                .front()
+                .map(|oldest| {
+                    PinRateLimiter::WINDOW
+                        .saturating_sub(now.duration_since(*oldest))
+                        .as_secs()
+                        .max(1)
+                })
+                .unwrap_or_else(|| PinRateLimiter::WINDOW.as_secs());
+            retry = Some(retry.map_or(r, |prev| prev.max(r)));
+        }
+        retry
+    }
+
+    /// Reserve one unattended-password verification attempt across primary, secondary, and global windows (H-4).
+    pub fn reserve_password_attempt(
+        &mut self,
+        primary_ip: IpAddr,
+        secondary_ip: Option<IpAddr>,
+        now: Instant,
+    ) {
+        self.prune_global_password_failures(now);
+        self.rate_limiter.record_failure(primary_ip, now);
+        if let Some(sec) = secondary_ip
+            && sec != primary_ip
+        {
+            self.rate_limiter.record_failure(sec, now);
+        }
+        self.global_password_failures.push_back(now);
+    }
+
+    /// Roll back ONLY the pre-reserved attempt (e.g. Argon2id semaphore timeout) without clearing
+    /// any prior failure strikes on `primary_ip`, `secondary_ip`, or the global window (H-1 + H-4).
+    pub fn rollback_password_attempt(&mut self, primary_ip: IpAddr, secondary_ip: Option<IpAddr>) {
+        self.rate_limiter.rollback_single_failure(primary_ip);
+        if let Some(sec) = secondary_ip
+            && sec != primary_ip
+        {
+            self.rate_limiter.rollback_single_failure(sec);
+        }
+        self.global_password_failures.pop_back();
+    }
+
+    /// Clear per-peer failure streaks and release this attempt's global reservation after successful auth.
+    pub fn record_password_success(&mut self, primary_ip: IpAddr, secondary_ip: Option<IpAddr>) {
+        self.rate_limiter.record_success(primary_ip);
+        if let Some(sec) = secondary_ip
+            && sec != primary_ip
+        {
+            self.rate_limiter.record_success(sec);
+        }
+        self.global_password_failures.pop_back();
+    }
+
     /// Generate a fresh one-time 6-digit PIN (60s TTL) + compact QR pairing URI.
     pub fn issue_pin(&mut self, now: Instant) -> ActivePinChallenge {
         self.issue_pin_with_context(now, None, &[], 48989, 48990, None)
@@ -194,7 +586,7 @@ impl PairingManager {
         udp_port: u16,
         web_portal_base_url: Option<&str>,
     ) -> ActivePinChallenge {
-        let code: u32 = rand::thread_rng().gen_range(0..1_000_000);
+        let code: u32 = rand::rngs::OsRng.gen_range(0..1_000_000);
         let pin = format!("{code:06}");
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -222,6 +614,7 @@ impl PairingManager {
             web_qr_payload,
         };
         self.active_pin = Some(challenge.clone());
+        self.active_pin_failed_attempts = 0;
         self.last_pin_consumed = false;
         challenge
     }
@@ -231,6 +624,7 @@ impl PairingManager {
         if let Some(active) = &self.active_pin {
             if now >= active.expires_at {
                 self.active_pin = None;
+                self.active_pin_failed_attempts = 0;
             } else {
                 let remaining_secs = active.expires_at.saturating_duration_since(now).as_secs();
                 return PinStatusSnapshot {
@@ -257,27 +651,57 @@ impl PairingManager {
         }
     }
 
-    /// Constant-time verification of a 6-digit pairing PIN for the built-in WebRTC signaling API.
-    /// Consumes the one-time PIN immediately upon success and rejects expired PINs.
-    pub fn verify_web_pin(&mut self, now: Instant, submitted_pin: &str) -> bool {
+    /// Unified constant-time PIN verification shared by the built-in WebRTC signaling API.
+    /// Enforces per-IP sliding-window lockout AND burns the active PIN after 5 total failures (C-1).
+    pub fn verify_web_pin_for_ip(
+        &mut self,
+        now: Instant,
+        peer_ip: IpAddr,
+        submitted_pin: &str,
+    ) -> WebPinResult {
+        if self.rate_limiter.is_blocked(peer_ip, now) {
+            return WebPinResult::RateLimited {
+                retry_after_secs: self.rate_limiter.retry_after_secs(peer_ip, now),
+            };
+        }
         let Some(active) = &self.active_pin else {
-            return false;
+            self.rate_limiter.record_failure(peer_ip, now);
+            return WebPinResult::Invalid;
         };
         if now > active.expires_at {
             self.active_pin = None;
-            return false;
+            self.active_pin_failed_attempts = 0;
+            self.rate_limiter.record_failure(peer_ip, now);
+            return WebPinResult::Invalid;
         }
         if constant_time_eq_str(submitted_pin.trim(), &active.pin) {
             self.active_pin = None;
+            self.active_pin_failed_attempts = 0;
             self.last_pin_consumed = true;
-            true
+            self.rate_limiter.record_success(peer_ip);
+            WebPinResult::Accepted
         } else {
-            false
+            self.rate_limiter.record_failure(peer_ip, now);
+            self.active_pin_failed_attempts += 1;
+            if self.active_pin_failed_attempts >= MAX_GLOBAL_PIN_FAILURES {
+                // Burn the active PIN immediately after 5 failed guesses across any combination of IPs.
+                self.active_pin = None;
+                self.active_pin_failed_attempts = 0;
+            }
+            WebPinResult::Invalid
         }
     }
 
-    /// Authorize an incoming mutually-authenticated TLS 1.3 peer (whose Ed25519 key was already
-    /// cryptographically proven during the TLS 1.3 handshake!).
+    /// Backwards-compatible wrapper for local unit tests without explicit peer IP.
+    pub fn verify_web_pin(&mut self, now: Instant, submitted_pin: &str) -> bool {
+        matches!(
+            self.verify_web_pin_for_ip(now, IpAddr::V4(Ipv4Addr::LOCALHOST), submitted_pin),
+            WebPinResult::Accepted
+        )
+    }
+
+    /// Authorize an incoming mutually-authenticated TLS 1.3 peer using default safe policy
+    /// (`host_is_tagged = false`, `persist_tailscale_whois = false`).
     pub fn evaluate_client(
         &mut self,
         now: Instant,
@@ -286,6 +710,36 @@ impl PairingManager {
         claim: &AuthClaim,
         peer_tailscale_whois: Option<&TailscaleWhoIs>,
         host_tailscale_user_id: Option<i64>,
+    ) -> AuthDecision {
+        self.evaluate_client_with_policy(
+            now,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            client_pubkey,
+            client_name,
+            claim,
+            peer_tailscale_whois,
+            host_tailscale_user_id,
+            false,
+            false,
+        )
+    }
+
+    /// Full policy-aware authorization for incoming mutually-authenticated TLS 1.3 peers:
+    /// - Enforces shared per-IP + global 5-failure PIN burn (`C-1`).
+    /// - Rejects Tailscale ACL-tagged nodes (`!whois.is_tagged && !host_is_tagged`, `H-5`).
+    /// - Honors user-configurable `persist_tailscale_whois` (default `false` = dynamic per-session).
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_client_with_policy(
+        &mut self,
+        now: Instant,
+        peer_ip: IpAddr,
+        client_pubkey: &[u8; 32],
+        client_name: &str,
+        claim: &AuthClaim,
+        peer_tailscale_whois: Option<&TailscaleWhoIs>,
+        host_tailscale_user_id: Option<i64>,
+        host_is_tagged: bool,
+        persist_tailscale_whois: bool,
     ) -> AuthDecision {
         let client_id = NodeId::from_ed25519_pubkey(client_pubkey);
 
@@ -299,58 +753,88 @@ impl PairingManager {
                 .unwrap_or(TrustSource::PreProvisioned);
             return AuthDecision::Accepted {
                 newly_paired: false,
+                already_paired: true,
                 via,
             };
         }
 
-        // 2. Same Tailscale user (non-shared node) auto-trust via LocalAPI WhoIs (enabled unless require_pin_always).
+        // 2. Same Tailscale user (strictly non-shared AND non-tagged on BOTH host & peer!)
+        //    auto-trust via LocalAPI WhoIs (enabled unless require_pin_always).
         if !self.require_pin_always
+            && !host_is_tagged
             && let (Some(whois), Some(host_uid)) = (peer_tailscale_whois, host_tailscale_user_id)
             && !whois.is_shared_in
+            && !whois.is_tagged
             && whois.user_id != 0
             && whois.user_id == host_uid
         {
-            self.trust_store.insert(AuthorizedClient {
-                client_id,
-                client_name: client_name.to_owned(),
-                ed25519_pubkey_hex: hex_encode_32(client_pubkey),
-                trust_source: TrustSource::TailscaleWhoIs,
-            });
+            if persist_tailscale_whois {
+                self.trust_store.insert(AuthorizedClient {
+                    client_id,
+                    client_name: client_name.to_owned(),
+                    ed25519_pubkey_hex: hex_encode_32(client_pubkey),
+                    trust_source: TrustSource::TailscaleWhoIs,
+                    allow_auto_unlock: false,
+                    skip_approval: true,
+                });
+            }
             return AuthDecision::Accepted {
-                newly_paired: true,
+                newly_paired: persist_tailscale_whois,
+                already_paired: false,
                 via: TrustSource::TailscaleWhoIs,
             };
         }
 
-        // 3. One-time 6-digit PIN verification (TOFU).
+        // 3. One-time 6-digit PIN verification (TOFU) with unified rate limiting & 5-failure burn.
         match claim {
             AuthClaim::PairingPin(submitted_pin) => {
+                if self.rate_limiter.is_blocked(peer_ip, now) {
+                    return AuthDecision::RateLimited {
+                        retry_after_secs: self.rate_limiter.retry_after_secs(peer_ip, now),
+                    };
+                }
                 let Some(active) = &self.active_pin else {
+                    self.rate_limiter.record_failure(peer_ip, now);
                     return AuthDecision::PinRequired;
                 };
                 if now > active.expires_at {
                     self.active_pin = None;
+                    self.active_pin_failed_attempts = 0;
+                    self.rate_limiter.record_failure(peer_ip, now);
                     return AuthDecision::PinInvalid;
                 }
-                if constant_time_eq_str(submitted_pin, &active.pin) {
+                if constant_time_eq_str(submitted_pin.trim(), &active.pin) {
                     // Consume one-time PIN immediately
                     self.active_pin = None;
+                    self.active_pin_failed_attempts = 0;
                     self.last_pin_consumed = true;
+                    self.rate_limiter.record_success(peer_ip);
                     self.trust_store.insert(AuthorizedClient {
                         client_id,
                         client_name: client_name.to_owned(),
                         ed25519_pubkey_hex: hex_encode_32(client_pubkey),
                         trust_source: TrustSource::PairingPin,
+                        allow_auto_unlock: false,
+                        skip_approval: true,
                     });
                     AuthDecision::Accepted {
                         newly_paired: true,
+                        already_paired: false,
                         via: TrustSource::PairingPin,
                     }
                 } else {
+                    self.rate_limiter.record_failure(peer_ip, now);
+                    self.active_pin_failed_attempts += 1;
+                    if self.active_pin_failed_attempts >= MAX_GLOBAL_PIN_FAILURES {
+                        self.active_pin = None;
+                        self.active_pin_failed_attempts = 0;
+                    }
                     AuthDecision::PinInvalid
                 }
             }
-            AuthClaim::AlreadyPaired | AuthClaim::TailscaleWhoIs => AuthDecision::PinRequired,
+            AuthClaim::AlreadyPaired
+            | AuthClaim::TailscaleWhoIs
+            | AuthClaim::UnattendedPassword(_) => AuthDecision::PinRequired,
         }
     }
 }
@@ -364,15 +848,17 @@ pub fn hex_encode_32(bytes: &[u8; 32]) -> String {
     s
 }
 
-fn constant_time_eq_str(a: &str, b: &str) -> bool {
+#[inline(never)]
+pub(crate) fn constant_time_eq_str(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
-    if ab.len() != bb.len() {
-        return false;
+    let max_len = ab.len().max(bb.len());
+    // Keep full `usize` length XOR (never truncate `as u8`, which aliases mod-256 lengths, R2-M10).
+    let mut diff: usize = ab.len() ^ bb.len();
+    for i in 0..max_len {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        diff |= usize::from(std::hint::black_box(x ^ y));
     }
-    let mut diff = 0u8;
-    for (&x, &y) in ab.iter().zip(bb.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }

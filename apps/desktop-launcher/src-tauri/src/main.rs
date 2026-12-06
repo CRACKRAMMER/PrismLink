@@ -6,22 +6,209 @@ mod local_host;
 mod session_ipc;
 mod settings;
 
+use std::ffi::OsString;
 use std::path::Path;
 
-use tauri::Manager;
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager};
 use tracing_subscriber::EnvFilter;
 
+#[derive(Debug, PartialEq, Eq)]
+enum UnifiedSubcommand {
+    Host(Vec<OsString>),
+    Greeter(Vec<OsString>),
+    Stream(Vec<OsString>),
+    Help,
+    Version,
+}
+
+/// Inspect raw argv BEFORE initializing GTK/WebKitGTK/Tauri so background host daemons,
+/// SDDM greeter daemons, and isolated SDL3/Vulkan streaming players start with zero GUI overhead.
+fn dispatch_subcommand(raw_args: &[OsString]) -> Option<UnifiedSubcommand> {
+    let first = raw_args.get(1)?.to_str()?;
+    match first {
+        "host" => {
+            let mut forwarded = Vec::with_capacity(raw_args.len().saturating_sub(1));
+            forwarded.push(OsString::from("prismlink host"));
+            forwarded.extend(raw_args.iter().skip(2).cloned());
+            Some(UnifiedSubcommand::Host(forwarded))
+        }
+        "greeter" => {
+            let mut forwarded = Vec::with_capacity(raw_args.len());
+            forwarded.push(OsString::from("prismlink greeter"));
+            let has_flag = raw_args
+                .iter()
+                .skip(2)
+                .any(|a| a.to_str() == Some("--system-greeter"));
+            if !has_flag {
+                forwarded.push(OsString::from("--system-greeter"));
+            }
+            forwarded.extend(raw_args.iter().skip(2).cloned());
+            Some(UnifiedSubcommand::Greeter(forwarded))
+        }
+        "stream" | "connect" => {
+            let mut forwarded = Vec::with_capacity(raw_args.len().saturating_sub(1));
+            forwarded.push(OsString::from("prismlink stream"));
+            forwarded.extend(raw_args.iter().skip(2).cloned());
+            Some(UnifiedSubcommand::Stream(forwarded))
+        }
+        "-h" | "--help" | "help" => Some(UnifiedSubcommand::Help),
+        "-V" | "--version" | "version" => Some(UnifiedSubcommand::Version),
+        _ => None,
+    }
+}
+
+fn print_unified_help() {
+    println!(
+        "PrismLink v{ver} — Unified ultra-low-latency remote desktop & game streaming\n\
+         \n\
+         USAGE:\n\
+         \x20 prismlink                     Launch the unified PrismLink desktop app (GUI workbench)\n\
+         \x20 prismlink host [OPTIONS]      Run headless remote-control host daemon (~30 MB RAM)\n\
+         \x20 prismlink greeter [OPTIONS]   Run Linux SDDM/plasmalogin DRM/KMS greeter daemon\n\
+         \x20 prismlink stream [OPTIONS]    Run native zero-copy SDL3 + Vulkan/wgpu streaming player\n\
+         \n\
+         Run `prismlink <subcommand> --help` for full options of each mode.",
+        ver = env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct GuiTrayLockGuard(std::sync::Mutex<Option<std::fs::File>>);
+
+#[cfg(target_os = "linux")]
+fn acquire_linux_gui_tray_lock() -> Option<std::fs::File> {
+    let lock_path = if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !dir.is_empty()
+    {
+        std::path::PathBuf::from(dir).join("prismlink-gui-tray.lock")
+    } else {
+        std::env::temp_dir().join("prismlink-gui-tray.lock")
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+fn setup_unified_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let open_item = MenuItemBuilder::with_id("open", "Open PrismLink").build(app)?;
+    let toggle_host_item =
+        MenuItemBuilder::with_id("toggle_host", "Toggle Remote Control").build(app)?;
+    let pin_item = MenuItemBuilder::with_id("pin_qr", "Generate 6-Digit PIN & QR").build(app)?;
+    let quit_item = MenuItemBuilder::with_id("quit", "Quit PrismLink").build(app)?;
+
+    let menu = MenuBuilder::new(app)
+        .item(&open_item)
+        .item(&toggle_host_item)
+        .item(&pin_item)
+        .separator()
+        .item(&quit_item)
+        .build()?;
+
+    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png"))?;
+
+    TrayIconBuilder::with_id("com.crackrammer.prismlink")
+        .icon(icon)
+        .tooltip("PrismLink")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open" => show_main_window(app),
+            "toggle_host" => {
+                show_main_window(app);
+                let _ = app.emit("prismlink-tray-action", "toggle_host");
+            }
+            "pin_qr" => {
+                show_main_window(app);
+                let _ = app.emit("prismlink-tray-action", "pin_qr");
+            }
+            "quit" => {
+                app.state::<session_ipc::SessionIpcState>().kill_all();
+                app.state::<local_host::LocalHostManager>()
+                    .shutdown_managed_child();
+                #[cfg(target_os = "linux")]
+                if let Some(guard) = app.try_state::<GuiTrayLockGuard>()
+                    && let Ok(mut slot) = guard.0.lock()
+                {
+                    *slot = None;
+                }
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        })
+        .build(app)?;
+
+    #[cfg(target_os = "linux")]
+    if let Some(lock_file) = acquire_linux_gui_tray_lock() {
+        app.manage(GuiTrayLockGuard(std::sync::Mutex::new(Some(lock_file))));
+    }
+
+    Ok(())
+}
+
 fn main() {
+    let raw_args: Vec<OsString> = std::env::args_os().collect();
+    match dispatch_subcommand(&raw_args) {
+        Some(UnifiedSubcommand::Host(args)) | Some(UnifiedSubcommand::Greeter(args)) => {
+            if let Err(e) = prismlink_host_bin::run_host_cli(args) {
+                eprintln!("prismlink host error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some(UnifiedSubcommand::Stream(args)) => {
+            if let Err(e) = prismlink_client_desktop::run_stream_cli(args) {
+                eprintln!("prismlink stream error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some(UnifiedSubcommand::Help) => {
+            print_unified_help();
+            return;
+        }
+        Some(UnifiedSubcommand::Version) => {
+            println!("prismlink {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        None => {}
+    }
+
     // Guardrail #1 & #4: Configure Linux Wayland WebKitGTK DMABUF compatibility BEFORE spawning
     // any threads or initializing GTK / WebKitGTK.
     #[cfg(target_os = "linux")]
     configure_linux_webkit_compat_before_threads();
 
-    tracing_subscriber::fmt()
+    let _ = tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
-        .init();
+        .try_init();
 
     tauri::Builder::default()
         .setup(|app| {
@@ -31,6 +218,22 @@ fn main() {
                     tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png"))
             {
                 let _ = win.set_icon(icon);
+            }
+            if let Err(e) = setup_unified_tray(app) {
+                tracing::warn!(error = %e, "System tray unavailable; continuing without tray icon");
+            }
+            if let Ok(loaded) = settings::get_client_settings() {
+                settings::apply_window_display_mode(app.handle(), &loaded.ui.gui_display_mode);
+                // Honor remembered "Allow Remote Control" preference (defaults to false on first install).
+                if loaded.ui.allow_remote_control {
+                    let handle = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        let mgr = handle.state::<local_host::LocalHostManager>();
+                        if let Err(e) = local_host::start_local_host_inner(mgr.inner()).await {
+                            tracing::warn!(error = %e, "Auto-resume local remote control host failed");
+                        }
+                    });
+                }
             }
             Ok(())
         })
@@ -43,7 +246,9 @@ fn main() {
             discovery::wake_host,
             discovery::parse_pair_uri_cmd,
             session_ipc::start_session,
+            session_ipc::list_active_sessions,
             session_ipc::submit_session_pin,
+            session_ipc::submit_session_password,
             session_ipc::send_session_file,
             session_ipc::cancel_session_file,
             session_ipc::toggle_session_camera,
@@ -51,6 +256,8 @@ fn main() {
             local_host::local_host_status,
             local_host::start_local_host,
             local_host::stop_local_host,
+            local_host::get_host_autostart,
+            local_host::set_host_autostart,
             local_host::local_admin_request,
             settings::get_client_settings,
             settings::save_client_settings,
@@ -61,13 +268,29 @@ fn main() {
             settings::list_local_cameras,
         ])
         .on_window_event(|win, ev| {
-            if let tauri::WindowEvent::CloseRequested { .. } = ev {
-                let state = win.state::<session_ipc::SessionIpcState>();
-                state.kill_active();
+            if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
+                let host_running = win
+                    .state::<local_host::LocalHostManager>()
+                    .is_host_running();
+                let hide_to_tray = settings::get_client_settings()
+                    .map(|s| s.ui.minimize_to_tray_on_close)
+                    .unwrap_or(true);
+                #[cfg(target_os = "linux")]
+                let gui_tray_available = win.try_state::<GuiTrayLockGuard>().is_some();
+                #[cfg(not(target_os = "linux"))]
+                let gui_tray_available = true;
+                if host_running && hide_to_tray && gui_tray_available {
+                    // Keep incoming remote control alive silently in the unified system tray.
+                    api.prevent_close();
+                    let _ = win.hide();
+                } else {
+                    let state = win.state::<session_ipc::SessionIpcState>();
+                    state.kill_all();
+                }
             }
         })
         .run(tauri::generate_context!())
-        .expect("error while running PrismLink Desktop Launcher");
+        .expect("error while running PrismLink");
 }
 
 #[cfg(target_os = "linux")]
@@ -86,5 +309,49 @@ fn configure_linux_webkit_compat_before_threads() {
         unsafe {
             std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os_args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn unified_subcommand_dispatcher_routes_all_modes_cleanly() {
+        assert_eq!(dispatch_subcommand(&os_args(&["prismlink"])), None);
+        assert_eq!(
+            dispatch_subcommand(&os_args(&["prismlink", "host", "--enable-web"])),
+            Some(UnifiedSubcommand::Host(os_args(&[
+                "prismlink host",
+                "--enable-web"
+            ])))
+        );
+        assert_eq!(
+            dispatch_subcommand(&os_args(&["prismlink", "greeter", "--no-admin"])),
+            Some(UnifiedSubcommand::Greeter(os_args(&[
+                "prismlink greeter",
+                "--system-greeter",
+                "--no-admin"
+            ])))
+        );
+        assert_eq!(
+            dispatch_subcommand(&os_args(&["prismlink", "stream", "--session-ipc"])),
+            Some(UnifiedSubcommand::Stream(os_args(&[
+                "prismlink stream",
+                "--session-ipc"
+            ])))
+        );
+        assert_eq!(
+            dispatch_subcommand(&os_args(&["prismlink", "--help"])),
+            Some(UnifiedSubcommand::Help)
+        );
+        assert_eq!(
+            dispatch_subcommand(&os_args(&["prismlink", "--version"])),
+            Some(UnifiedSubcommand::Version)
+        );
     }
 }

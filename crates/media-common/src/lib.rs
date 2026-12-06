@@ -20,6 +20,7 @@ pub use asr::{
 };
 pub use audio::{
     AudioCaptureConfig, AudioChannelLayout, AudioPcmFrame, EncodedAudioPacket, VirtualMicConfig,
+    remix_interleaved_f32,
 };
 pub use clipboard::{
     ClipboardFormatMeta, ClipboardOfferMeta, ClipboardSyncEngine, LocalClipboardDecision,
@@ -27,11 +28,11 @@ pub use clipboard::{
 };
 pub use file_transfer::{
     FILE_TRANSFER_CHUNK_BYTES, FileRatePacer, IncomingFileReceiver, allocate_non_clobbering_path,
-    sanitize_transfer_filename, sha256_file,
+    sanitize_relative_dir, sanitize_transfer_filename, sha256_file,
 };
 pub use input::{
     GamepadHapticsEvent, GamepadKind, GamepadState, HighFreqInputRecord, MouseButton,
-    decode_high_freq_batch, encode_high_freq_batch,
+    decode_high_freq_batch, encode_high_freq_batch, encode_high_freq_batch_into,
 };
 pub use opus::{
     AudioJitterDecoder, OpusAudioDecoder, OpusAudioEncoder, decode_audio_datagram,
@@ -91,7 +92,35 @@ mod tests {
             LocalClipboardDecision::SuppressedAntiLoop
         );
 
-        // Step 3: User actually pastes on Client -> Host lazily slices into rate-limited 32KB chunks
+        // Step 3: User actually pastes on Client -> explicitly register fetch request (R2-H6)
+        // First prove unsolicited chunks for the active remote offer are rejected before requesting!
+        assert!(
+            client_clip
+                .ingest_lazy_chunk(
+                    offer.offer_id,
+                    "image/png",
+                    0,
+                    payload.len() as u64,
+                    &payload[..1024],
+                    false,
+                )
+                .is_err(),
+            "unsolicited chunks must be rejected even when offer_id matches active_remote_offer"
+        );
+        client_clip.register_fetch_request(offer.offer_id);
+        // Empty non-final chunks must also be rejected so TTL cannot be refreshed forever
+        assert!(
+            client_clip
+                .ingest_lazy_chunk(
+                    offer.offer_id,
+                    "image/png",
+                    0,
+                    payload.len() as u64,
+                    &[],
+                    false
+                )
+                .is_err()
+        );
         let chunks = host_clip.slice_for_lazy_send(&payload);
         assert_eq!(chunks.len(), 4); // 32K + 32K + 32K + 4K
         let mut assembled = None;
@@ -171,6 +200,51 @@ mod tests {
         assert!(decision.target_bitrate_kbps <= derp.max_bitrate_kbps);
         assert!(decision.fec_ratio_permille >= derp.base_fec_ratio_permille);
         assert!(decision.fec_ratio_permille <= derp.max_fec_ratio_permille);
+
+        // Verify initial bitrate seed & RTT-gradient congestion backoff without packet loss.
+        let lan = LinkProfile::lan_direct();
+        let mut abr_rtt = AbrController::new_with_initial_bitrate(lan, 40_000);
+        assert_eq!(abr_rtt.current_bitrate_kbps(), 40_000);
+        let d0 = abr_rtt.on_telemetry(NetworkTelemetry {
+            rtt_us: 2_000,
+            jitter_us: 200,
+            packet_loss_permille: 0,
+            unrecovered_frames: 0,
+        });
+        assert_eq!(d0.target_bitrate_kbps, 40_000);
+        // Two consecutive RTT spikes (+25 ms above baseline) must trigger 10% delay-based backoff.
+        let _ = abr_rtt.on_telemetry(NetworkTelemetry {
+            rtt_us: 28_000,
+            jitter_us: 1_000,
+            packet_loss_permille: 0,
+            unrecovered_frames: 0,
+        });
+        let d2 = abr_rtt.on_telemetry(NetworkTelemetry {
+            rtt_us: 30_000,
+            jitter_us: 1_000,
+            packet_loss_permille: 0,
+            unrecovered_frames: 0,
+        });
+        assert_eq!(d2.target_bitrate_kbps, 36_000);
+    }
+
+    #[test]
+    fn clipboard_rejects_unsolicited_offer_and_enforces_max_bytes() {
+        let mut clip = ClipboardSyncEngine::new();
+        clip.set_max_item_bytes(64 * 1024);
+
+        // Unsolicited offer_id must be rejected immediately (M-3).
+        assert!(
+            clip.ingest_lazy_chunk(999, "text/plain", 0, 100, &[0u8; 100], true)
+                .is_err()
+        );
+
+        // Registered offer exceeding max_item_bytes must be rejected.
+        clip.register_fetch_request(7);
+        assert!(
+            clip.ingest_lazy_chunk(7, "image/png", 0, 128 * 1024, &[0u8; 1024], false)
+                .is_err()
+        );
     }
 
     #[test]
