@@ -2,6 +2,9 @@
   <?ifndef ProductVersion?>
   <?define ProductVersion = "0.1.0.0" ?>
   <?endif?>
+  <?ifndef RepoRoot?>
+  <?define RepoRoot = "." ?>
+  <?endif?>
   <Package
     Name="PrismLink"
     Manufacturer="PrismLink Contributors"
@@ -14,7 +17,7 @@
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="PrismLink">
         <Component Id="UnifiedBinary" Guid="A93F6F41-E46E-498D-9D1C-41008568E001">
-          <File Id="PrismLinkExe" Source="..\..\apps\desktop-launcher\src-tauri\target\release\prismlink.exe" KeyPath="yes" />
+          <File Id="PrismLinkExe" Source="$(var.RepoRoot)\apps\desktop-launcher\src-tauri\target\release\prismlink.exe" KeyPath="yes" />
           <ServiceInstall
             Id="PrismLinkHostService"
             Name="PrismLinkHost"
@@ -32,7 +35,7 @@
             Wait="yes" />
         </Component>
         <Component Id="RelayBinary" Guid="A93F6F41-E46E-498D-9D1C-41008568E003">
-          <File Id="PrismLinkRelayExe" Source="..\..\target\release\prismlink-relay.exe" KeyPath="yes" />
+          <File Id="PrismLinkRelayExe" Source="$(var.RepoRoot)\target\release\prismlink-relay.exe" KeyPath="yes" />
         </Component>
       </Directory>
     </StandardDirectory>

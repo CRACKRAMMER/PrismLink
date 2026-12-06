@@ -6,7 +6,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$Root = Resolve-Path "$PSScriptRoot\..\.."
+$Root = (Resolve-Path "$PSScriptRoot\..\..").Path
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
   if ($env:PRISMLINK_OUT_DIR) {
     $OutDir = $env:PRISMLINK_OUT_DIR
@@ -70,6 +70,7 @@ try {
       $RuntimeDlls += (Join-Path $DllStage "SDL3.dll")
     }
   }
+  Write-Host ("Bundling {0} runtime DLL(s): {1}" -f $RuntimeDlls.Count, (($RuntimeDlls | ForEach-Object { Split-Path $_ -Leaf }) -join ", "))
 
   $DllWxs = Join-Path $DllStage "runtime-dlls.wxs"
   $DllLines = @(
@@ -126,7 +127,7 @@ try {
     Write-Host "WINDOWS_CERTIFICATE / WINDOWS_CERT_PFX_PATH not configured or signtool unavailable; falling back to unsigned MSI/ZIP."
   }
 
-  $WixArgs = @("build", "packaging\windows\prismlink.wxs", $DllWxs, "-d", "ProductVersion=$MsiVersion")
+  $WixArgs = @("build", "-arch", "x64", "packaging\windows\prismlink.wxs", $DllWxs, "-d", "ProductVersion=$MsiVersion", "-d", "RepoRoot=$Root")
 
   if ($CanonicalNames) {
     $MsiOut = Join-Path $OutDir "prismlink-windows-x64.msi"
