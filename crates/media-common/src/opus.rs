@@ -381,8 +381,8 @@ mod fallback_opus {
             let ch = usize::from(self.channels);
             let max_total = max_samples_per_ch * ch;
             let mut out = Vec::with_capacity((opus_data.len() / 2).min(max_total));
-            for pair in opus_data.chunks_exact(2).take(max_total) {
-                let v = i16::from_le_bytes([pair[0], pair[1]]);
+            for pair in opus_data.as_chunks::<2>().0.iter().take(max_total) {
+                let v = i16::from_le_bytes(*pair);
                 out.push(f32::from(v) / 32768.0);
             }
             Ok(out)

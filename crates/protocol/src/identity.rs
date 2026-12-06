@@ -103,7 +103,7 @@ impl FromStr for NodeId {
             )));
         }
         let mut out = [0u8; 16];
-        for (i, chunk) in stripped.as_bytes().chunks_exact(2).enumerate() {
+        for (i, chunk) in stripped.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let hex_str = std::str::from_utf8(chunk)
                 .map_err(|e| ProtocolError::InvalidIdentity(e.to_string()))?;
             out[i] = u8::from_str_radix(hex_str, 16)

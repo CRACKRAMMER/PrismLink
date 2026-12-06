@@ -299,7 +299,7 @@ impl FallbackNlmsAecProcessor {
         if !self.enabled {
             return;
         }
-        for chunk in mono_48k.chunks_exact(3) {
+        for chunk in mono_48k.as_chunks::<3>().0 {
             let s16 = (chunk[0] + chunk[1] + chunk[2]) * (1.0 / 3.0);
             if self.far_ring_16k.len() >= Self::MAX_RING_16K {
                 self.far_ring_16k.pop_front();

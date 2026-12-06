@@ -1334,14 +1334,14 @@ impl PrismLinkAndroidClient {
             let count = mono_48k_f32_le.len() / 4;
             if count <= 960 {
                 let mut stack_buf = [0.0f32; 960];
-                for (i, chunk) in mono_48k_f32_le.chunks_exact(4).enumerate() {
-                    stack_buf[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                for (i, chunk) in mono_48k_f32_le.as_chunks::<4>().0.iter().enumerate() {
+                    stack_buf[i] = f32::from_le_bytes(*chunk);
                 }
                 sess.push_mic_pcm_48k_mono(&stack_buf[..count]);
             } else {
                 let mut heap_buf = Vec::with_capacity(count);
-                for chunk in mono_48k_f32_le.chunks_exact(4) {
-                    heap_buf.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                for chunk in mono_48k_f32_le.as_chunks::<4>().0 {
+                    heap_buf.push(f32::from_le_bytes(*chunk));
                 }
                 sess.push_mic_pcm_48k_mono(&heap_buf);
             }
@@ -1799,8 +1799,10 @@ mod tests {
         assert_eq!(frame.pcm_f32_le.len(), samples.len() * 4);
         let decoded: Vec<f32> = frame
             .pcm_f32_le
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         assert_eq!(decoded, samples);
     }

@@ -236,7 +236,9 @@ impl AudioBackend for WindowsWasapiAudioBackend {
                                 total_samples.saturating_mul(3),
                             );
                             bytes
-                                .chunks_exact(3)
+                                .as_chunks::<3>()
+                                .0
+                                .iter()
                                 .map(|c| {
                                     let raw = ((c[0] as i32) << 8)
                                         | ((c[1] as i32) << 16)

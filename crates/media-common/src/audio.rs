@@ -98,13 +98,13 @@ pub fn remix_interleaved_f32(src: &[f32], src_ch: usize, dst_ch: usize) -> Vec<f
 
     match (src_ch, dst_ch) {
         (1, 2) => {
-            for (&s, dst) in src.iter().zip(out.chunks_exact_mut(2)) {
+            for (&s, dst) in src.iter().zip(out.as_chunks_mut::<2>().0.iter_mut()) {
                 dst[0] = s;
                 dst[1] = s;
             }
         }
         (2, 1) => {
-            for (s, dst) in src.chunks_exact(2).zip(out.iter_mut()) {
+            for (s, dst) in src.as_chunks::<2>().0.iter().zip(out.iter_mut()) {
                 *dst = 0.5 * (s[0] + s[1]);
             }
         }
@@ -116,14 +116,24 @@ pub fn remix_interleaved_f32(src: &[f32], src_ch: usize, dst_ch: usize) -> Vec<f
             }
         }
         (2, 6 | 8) => {
-            for (s, dst) in src.chunks_exact(2).zip(out.chunks_exact_mut(dst_ch)) {
+            for (s, dst) in src
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(out.chunks_exact_mut(dst_ch))
+            {
                 dst[0] = s[0];
                 dst[1] = s[1];
             }
         }
         (6, 2) => {
             // Standard 5.1 channel order: FL, FR, FC, LFE, BL, BR
-            for (s, dst) in src.chunks_exact(6).zip(out.chunks_exact_mut(2)) {
+            for (s, dst) in src
+                .as_chunks::<6>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<2>().0.iter_mut())
+            {
                 let (fl, fr, fc, bl, br) = (s[0], s[1], s[2], s[4], s[5]);
                 dst[0] = (fl + fc * INV_SQRT2 + bl * INV_SQRT2).clamp(-1.0, 1.0);
                 dst[1] = (fr + fc * INV_SQRT2 + br * INV_SQRT2).clamp(-1.0, 1.0);
@@ -131,19 +141,34 @@ pub fn remix_interleaved_f32(src: &[f32], src_ch: usize, dst_ch: usize) -> Vec<f
         }
         (8, 2) => {
             // Standard 7.1 channel order: FL, FR, FC, LFE, BL, BR, SL, SR
-            for (s, dst) in src.chunks_exact(8).zip(out.chunks_exact_mut(2)) {
+            for (s, dst) in src
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<2>().0.iter_mut())
+            {
                 let (fl, fr, fc, bl, br, sl, sr) = (s[0], s[1], s[2], s[4], s[5], s[6], s[7]);
                 dst[0] = (fl + fc * INV_SQRT2 + (bl + sl) * 0.5).clamp(-1.0, 1.0);
                 dst[1] = (fr + fc * INV_SQRT2 + (br + sr) * 0.5).clamp(-1.0, 1.0);
             }
         }
         (6, 8) => {
-            for (s, dst) in src.chunks_exact(6).zip(out.chunks_exact_mut(8)) {
+            for (s, dst) in src
+                .as_chunks::<6>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<8>().0.iter_mut())
+            {
                 dst[..6].copy_from_slice(s);
             }
         }
         (8, 6) => {
-            for (s, dst) in src.chunks_exact(8).zip(out.chunks_exact_mut(6)) {
+            for (s, dst) in src
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<6>().0.iter_mut())
+            {
                 dst[0] = s[0];
                 dst[1] = s[1];
                 dst[2] = s[2];
@@ -160,7 +185,10 @@ pub fn remix_interleaved_f32(src: &[f32], src_ch: usize, dst_ch: usize) -> Vec<f
             }
         }
         (_, 2) => {
-            for (s, dst) in src.chunks_exact(src_ch).zip(out.chunks_exact_mut(2)) {
+            for (s, dst) in src
+                .chunks_exact(src_ch)
+                .zip(out.as_chunks_mut::<2>().0.iter_mut())
+            {
                 dst[0] = s[0];
                 dst[1] = if src_ch > 1 { s[1] } else { s[0] };
             }

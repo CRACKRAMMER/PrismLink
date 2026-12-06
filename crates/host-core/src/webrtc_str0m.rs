@@ -2992,7 +2992,10 @@ fn parse_hex_32(hex: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (slot, pair) in out.iter_mut().zip(trimmed.as_bytes().chunks_exact(2)) {
+    for (slot, pair) in out
+        .iter_mut()
+        .zip(trimmed.as_bytes().as_chunks::<2>().0.iter())
+    {
         let s = std::str::from_utf8(pair).ok()?;
         *slot = u8::from_str_radix(s, 16).ok()?;
     }

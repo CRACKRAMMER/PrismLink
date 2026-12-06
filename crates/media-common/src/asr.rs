@@ -13,7 +13,9 @@ pub trait LocalAsrEngine: Send + Sync {
 /// Decimate 48 kHz mono f32 audio to 16 kHz mono f32 (3-tap box anti-alias filter).
 pub fn resample_48k_to_16k_mono(pcm_48k: &[f32]) -> Vec<f32> {
     pcm_48k
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|c| ((c[0] + c[1] + c[2]) * (1.0 / 3.0)).clamp(-1.0, 1.0))
         .collect()
 }

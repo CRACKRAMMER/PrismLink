@@ -106,6 +106,9 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Install protoc
+        shell: pwsh
+        run: choco install protoc -y --no-progress
       - name: Build Web assets
         run: |
           pnpm install --frozen-lockfile
@@ -162,7 +165,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install Android NDK 29 & build native .so + UniFFI
         run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler cmake ninja-build
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler cmake ninja-build pkg-config libopus-dev
           yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "platforms;android-36" "build-tools;36.1.0" || true
           ./scripts/build-android.sh
       - name: Run Android JUnit tests & assemble Debug APK

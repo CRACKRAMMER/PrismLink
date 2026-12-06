@@ -200,9 +200,8 @@ static Boolean pl_has_property(AudioServerPlugInDriverRef d, AudioObjectID id, p
                 || addr->mSelector == kAudioDevicePropertyStreams
                 || addr->mSelector == kAudioDevicePropertyNominalSampleRate
                 || addr->mSelector == kAudioDevicePropertyAvailableNominalSampleRates
-                || addr->mSelector == kAudioDevicePropertyStreamConfiguration
                 || addr->mSelector == kAudioDevicePropertyZeroTimeStampPeriod
-                || addr->mSelector == kAudioDevicePropertyDeviceCanBeDefaultInputDevice;
+                || addr->mSelector == kAudioDevicePropertyDeviceCanBeDefaultDevice;
         case kPlObjectID_Stream_Input:
             return addr->mSelector == kAudioObjectPropertyBaseClass
                 || addr->mSelector == kAudioObjectPropertyClass
@@ -242,12 +241,6 @@ static AudioStreamBasicDescription pl_mono_f32_asbd(void) {
 static OSStatus pl_get_property_data_size(AudioServerPlugInDriverRef d, AudioObjectID id, pid_t pid, const AudioObjectPropertyAddress *addr, UInt32 qsize, const void *qdata, UInt32 *out_size) {
     (void)d; (void)pid; (void)qsize; (void)qdata;
     if (!addr || !out_size) return kAudioHardwareIllegalOperationError;
-    if (id == kPlObjectID_Device && addr->mSelector == kAudioDevicePropertyStreamConfiguration) {
-        *out_size = (addr->mScope == kAudioObjectPropertyScopeInput)
-            ? (UInt32)(offsetof(AudioBufferList, mBuffers) + sizeof(AudioBuffer))
-            : (UInt32)offsetof(AudioBufferList, mBuffers);
-        return 0;
-    }
     if (id == kPlObjectID_Device && addr->mSelector == kAudioDevicePropertyStreams) {
         *out_size = (addr->mScope == kAudioObjectPropertyScopeInput) ? sizeof(AudioObjectID) : 0;
         return 0;
@@ -323,9 +316,13 @@ static OSStatus pl_get_property_data(AudioServerPlugInDriverRef d, AudioObjectID
                 *out_size = sizeof(UInt32);
                 return 0;
             case kAudioDevicePropertyDeviceIsAlive:
-            case kAudioDevicePropertyDeviceCanBeDefaultInputDevice:
                 if (in_size < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
                 *((UInt32 *)out_data) = 1;
+                *out_size = sizeof(UInt32);
+                return 0;
+            case kAudioDevicePropertyDeviceCanBeDefaultDevice:
+                if (in_size < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+                *((UInt32 *)out_data) = (addr->mScope == kAudioObjectPropertyScopeInput) ? 1U : 0U;
                 *out_size = sizeof(UInt32);
                 return 0;
             case kAudioDevicePropertyDeviceIsRunning:
@@ -360,24 +357,6 @@ static OSStatus pl_get_property_data(AudioServerPlugInDriverRef d, AudioObjectID
                     *out_size = 0;
                 }
                 return 0;
-            case kAudioDevicePropertyStreamConfiguration: {
-                AudioBufferList *abl = (AudioBufferList *)out_data;
-                if (addr->mScope == kAudioObjectPropertyScopeInput) {
-                    UInt32 need = (UInt32)(offsetof(AudioBufferList, mBuffers) + sizeof(AudioBuffer));
-                    if (in_size < need) return kAudioHardwareBadPropertySizeError;
-                    abl->mNumberBuffers = 1;
-                    abl->mBuffers[0].mNumberChannels = 1;
-                    abl->mBuffers[0].mDataByteSize = 0;
-                    abl->mBuffers[0].mData = NULL;
-                    *out_size = need;
-                } else {
-                    UInt32 need = (UInt32)offsetof(AudioBufferList, mBuffers);
-                    if (in_size < need) return kAudioHardwareBadPropertySizeError;
-                    abl->mNumberBuffers = 0;
-                    *out_size = need;
-                }
-                return 0;
-            }
             default:
                 if (in_size < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
                 *((UInt32 *)out_data) = kAudioDeviceClassID;

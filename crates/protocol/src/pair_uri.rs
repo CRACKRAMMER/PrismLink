@@ -283,7 +283,7 @@ fn decode_b64url_16(s: &str) -> Result<[u8; 16], ProtocolError> {
     let raw = s.as_bytes();
     let mut out = [0u8; 16];
     let mut o = 0;
-    for chunk in raw[..20].chunks_exact(4) {
+    for chunk in raw[..20].as_chunks::<4>().0 {
         let n = (val(chunk[0])? << 18)
             | (val(chunk[1])? << 12)
             | (val(chunk[2])? << 6)

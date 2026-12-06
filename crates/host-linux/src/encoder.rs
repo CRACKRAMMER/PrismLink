@@ -972,7 +972,7 @@ mod tests {
         let mut enc = SwFallbackEncoder::new(&cfg).expect("libx264 sw encoder init");
         // Fill a 640x360 BGRX buffer with bright blue-white pixels
         let mut buf = vec![0u8; 640 * 360 * 4];
-        for px in buf.chunks_exact_mut(4) {
+        for px in buf.as_chunks_mut::<4>().0 {
             px[0] = 255; // B
             px[1] = 128; // G
             px[2] = 32; // R
