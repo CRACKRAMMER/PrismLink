@@ -2,6 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
 use egui::{FontData, FontDefinitions, FontFamily};
+#[cfg(not(target_os = "linux"))]
+use tracing::info;
+#[cfg(target_os = "linux")]
 use tracing::{debug, info};
 
 /// Non-blocking background CJK system font loader so large `.ttc` font files NEVER block

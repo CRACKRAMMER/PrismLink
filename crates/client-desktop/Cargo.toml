@@ -34,9 +34,11 @@ tracing-subscriber.workspace = true
 wgpu = "27"
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = "0.38"
-libc = "0.2"
 sdl3 = { version = "0.22", features = ["hidapi", "raw-window-handle", "use-pkg-config"] }
 wgpu-hal = "27"
 

@@ -55,6 +55,7 @@
       <ComponentRef Id="UnifiedBinary" />
       <ComponentRef Id="RelayBinary" />
       <ComponentRef Id="StartMenuShortcuts" />
+      <ComponentGroupRef Id="RuntimeDlls" />
     </Feature>
   </Package>
 </Wix>

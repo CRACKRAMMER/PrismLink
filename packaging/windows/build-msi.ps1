@@ -26,16 +26,64 @@ Push-Location $Root
 try {
   if (-not $SkipBuild) {
     Write-Host "[1/4] Building Web & Desktop UI assets via pnpm..."
-    pnpm install --frozen-lockfile
-    pnpm --filter @prismlink/web build
-    pnpm --filter @prismlink/desktop-launcher build
+    & pnpm install --frozen-lockfile
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & pnpm --filter @prismlink/web build
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & pnpm --filter @prismlink/desktop-launcher build
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "[2/4] Building unified Windows binary (prismlink.exe) + standalone relay (prismlink-relay.exe)..."
-    cargo build --release --locked --bin prismlink-relay
-    cargo build --release --locked --manifest-path apps\desktop-launcher\src-tauri\Cargo.toml --bin prismlink
+    & cargo build --release --locked --bin prismlink-relay
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & cargo build --release --locked --manifest-path apps\desktop-launcher\src-tauri\Cargo.toml --bin prismlink
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   } else {
     Write-Host "[1/4..2/4] Reusing prebuilt Windows release binaries (-SkipBuild)..."
   }
+
+  foreach ($ReqBin in @("apps\desktop-launcher\src-tauri\target\release\prismlink.exe", "target\release\prismlink-relay.exe")) {
+    if (-not (Test-Path $ReqBin)) {
+      throw "Missing expected Windows release binary: $ReqBin"
+    }
+  }
+
+  $DllStage = Join-Path $Root "target\windows-runtime-dlls"
+  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $DllStage
+  New-Item -ItemType Directory -Force -Path $DllStage | Out-Null
+  $RuntimeDlls = @()
+  if (-not [string]::IsNullOrWhiteSpace($env:FFMPEG_DIR)) {
+    $FfBin = Join-Path $env:FFMPEG_DIR "bin"
+    if (Test-Path $FfBin) {
+      foreach ($Pattern in @("avcodec-*.dll", "avformat-*.dll", "avutil-*.dll", "swresample-*.dll", "swscale-*.dll")) {
+        Get-ChildItem -Path $FfBin -Filter $Pattern -File -ErrorAction SilentlyContinue | ForEach-Object {
+          Copy-Item $_.FullName -Destination $DllStage -Force
+          $RuntimeDlls += (Join-Path $DllStage $_.Name)
+        }
+      }
+    }
+  }
+
+  $DllWxs = Join-Path $DllStage "runtime-dlls.wxs"
+  $DllLines = @(
+    '<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">',
+    '  <Fragment>',
+    '    <ComponentGroup Id="RuntimeDlls" Directory="INSTALLFOLDER">'
+  )
+  $DllIdx = 0
+  foreach ($DllPath in $RuntimeDlls) {
+    $DllIdx++
+    $EscPath = [System.Security.SecurityElement]::Escape($DllPath)
+    $DllLines += "      <Component Id=`"RuntimeDll$DllIdx`" Guid=`"*`">"
+    $DllLines += "        <File Id=`"RuntimeDllFile$DllIdx`" Source=`"$EscPath`" KeyPath=`"yes`" />"
+    $DllLines += '      </Component>'
+  }
+  $DllLines += @(
+    '    </ComponentGroup>',
+    '  </Fragment>',
+    '</Wix>'
+  )
+  [IO.File]::WriteAllLines($DllWxs, $DllLines, [System.Text.UTF8Encoding]::new($false))
 
   New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
@@ -71,7 +119,7 @@ try {
     Write-Host "WINDOWS_CERTIFICATE / WINDOWS_CERT_PFX_PATH not configured or signtool unavailable; falling back to unsigned MSI/ZIP."
   }
 
-  $WixArgs = @("build", "packaging\windows\prismlink.wxs", "-d", "ProductVersion=$MsiVersion")
+  $WixArgs = @("build", "packaging\windows\prismlink.wxs", $DllWxs, "-d", "ProductVersion=$MsiVersion")
 
   if ($CanonicalNames) {
     $MsiOut = Join-Path $OutDir "prismlink-windows-x64.msi"
@@ -96,6 +144,9 @@ try {
   New-Item -ItemType Directory -Force -Path $ZipStage | Out-Null
   foreach ($Bin in @("apps\desktop-launcher\src-tauri\target\release\prismlink.exe", "target\release\prismlink-relay.exe")) {
     Copy-Item $Bin -Destination $ZipStage
+  }
+  foreach ($DllPath in $RuntimeDlls) {
+    Copy-Item $DllPath -Destination $ZipStage
   }
   if (Test-Path "README.md") {
     Copy-Item "README.md" -Destination $ZipStage

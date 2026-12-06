@@ -260,15 +260,57 @@ pub fn is_usable_mdns_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Deterministic preference order for mDNS candidates: RFC 1918 IPv4 LAN first, then other IPv4,
-/// then routable IPv6 (Global / ULA).
+/// Deterministic preference order for mDNS/multi-candidate endpoints:
+/// 1. `192.168.0.0/16` (most common physical home/office LANs)
+/// 2. `10.0.0.0/8` (enterprise LANs; placed after 192.168/16 to avoid overlay VPN/ZeroTier shadowing)
+/// 3. `172.16.0.0/12` (often Docker/WSL/proxy TUN interfaces such as 172.17–172.19)
+/// 4. Tailscale CGNAT `100.64.0.0/10`
+/// 5. Other IPv4
+/// 6. Routable IPv6 (Global / ULA)
 pub fn mdns_ip_sort_key(ip: IpAddr) -> (u8, IpAddr) {
     let tier = match ip {
-        IpAddr::V4(v4) if v4.is_private() => 0,
-        IpAddr::V4(_) => 1,
-        IpAddr::V6(_) => 2,
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            if a == 192 && b == 168 {
+                0
+            } else if a == 10 {
+                1
+            } else if a == 172 && (16..=31).contains(&b) {
+                2
+            } else if a == 100 && (64..=127).contains(&b) {
+                3
+            } else {
+                4
+            }
+        }
+        IpAddr::V6(_) => 5,
     };
     (tier, ip)
+}
+
+/// Returns true for known virtual, container, bridge, or tunnel interface names.
+pub fn is_virtual_or_tunnel_interface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "lo"
+        || lower.starts_with("tailscale")
+        || lower.starts_with("tun")
+        || lower.starts_with("tap")
+        || lower.starts_with("utun")
+        || lower.starts_with("virbr")
+        || lower.starts_with("docker")
+        || lower.starts_with("br-")
+        || lower.starts_with("veth")
+        || lower.starts_with("podman")
+        || lower.starts_with("cni")
+        || lower.starts_with("flannel")
+        || lower.starts_with("kube")
+        || lower.starts_with("waydroid")
+        || lower.starts_with("wg")
+        || lower.starts_with("zt")
+        || lower.starts_with("vmnet")
+        || lower.starts_with("vboxnet")
+        || lower.starts_with("vethernet")
+        || lower.starts_with("wsl")
 }
 
 impl MdnsDiscoveryProvider {
@@ -289,6 +331,34 @@ impl MdnsDiscoveryProvider {
         // Disable IPv6 mDNS interfaces so `enable_addr_auto()` never publishes un-scoped
         // `fe80::/10` link-local AAAA records that fail `connect(2)` with `EINVAL` on clients.
         let _ = mdns.disable_interface(IfKind::IPv6);
+        // Exclude virtual/TUN/overlay/down interfaces on Linux so mDNS only advertises real LAN
+        // addresses (prevents unreachable TUN/ZeroTier/libvirt IPs from poisoning client discovery).
+        #[cfg(target_os = "linux")]
+        if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+            let mut ifaces: Vec<(String, bool, bool)> = Vec::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let path = entry.path();
+                let is_physical = path.join("device").exists();
+                let is_up = std::fs::read_to_string(path.join("operstate"))
+                    .map(|s| s.trim().eq_ignore_ascii_case("up"))
+                    .unwrap_or(false);
+                ifaces.push((name, is_physical, is_up));
+            }
+            let has_physical_up = ifaces.iter().any(|(name, is_phys, is_up)| {
+                *is_phys && *is_up && !is_virtual_or_tunnel_interface(name)
+            });
+            for (name, is_phys, is_up) in ifaces {
+                let should_disable = if has_physical_up {
+                    !is_phys || !is_up || is_virtual_or_tunnel_interface(&name)
+                } else {
+                    !is_up || is_virtual_or_tunnel_interface(&name)
+                };
+                if should_disable {
+                    let _ = mdns.disable_interface(IfKind::Name(name));
+                }
+            }
+        }
         let mut props = vec![
             ("host_id".to_owned(), host_id.to_string()),
             ("os".to_owned(), platform_os.to_owned()),
@@ -493,8 +563,25 @@ mod tests {
         )));
         assert!(!is_unscoped_ipv6_link_local(SocketAddr::new(lan_v4, 48989)));
 
-        let mut ips = vec![ula_v6, lan_v4];
+        let mut ips = vec![
+            ula_v6,
+            "172.19.0.1".parse().unwrap(),
+            "10.240.165.237".parse().unwrap(),
+            lan_v4,
+        ];
         ips.sort_by_key(|&ip| mdns_ip_sort_key(ip));
-        assert_eq!(ips, vec![lan_v4, ula_v6]);
+        assert_eq!(
+            ips,
+            vec![
+                lan_v4,
+                "10.240.165.237".parse().unwrap(),
+                "172.19.0.1".parse().unwrap(),
+                ula_v6,
+            ]
+        );
+        assert!(is_virtual_or_tunnel_interface("virbr0"));
+        assert!(is_virtual_or_tunnel_interface("ztdiyvnw5v"));
+        assert!(is_virtual_or_tunnel_interface("tailscale0"));
+        assert!(!is_virtual_or_tunnel_interface("enp4s0"));
     }
 }

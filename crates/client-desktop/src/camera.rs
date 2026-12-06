@@ -5,6 +5,9 @@ use std::time::{Duration, Instant};
 
 use prismlink_client_core::ActiveClientSession;
 use prismlink_media_common::{CameraFrameI420, generate_synthetic_camera_i420};
+#[cfg(not(target_os = "linux"))]
+use tracing::info;
+#[cfg(target_os = "linux")]
 use tracing::{info, warn};
 
 #[cfg(target_os = "linux")]

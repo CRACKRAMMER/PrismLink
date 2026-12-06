@@ -1320,7 +1320,7 @@ pub async fn connect_to_host_with_progress(
 
     // Step 1: 4-tier Happy Eyeballs probe (LAN > Tailscale P2P > Relay P2P > DERP/Relay Tunnel)
     let prober = PathProber::new(Duration::from_millis(350));
-    let (mut target_ep, mut link_profile, mut link_warning, probed_rtt_ms) =
+    let (mut target_ep, mut link_profile, mut link_warning, probed_rtt_ms, probe_succeeded) =
         if usable_candidates.is_empty() {
             let relay_addr = resolve_relay_addr(options.relay_server.as_deref().unwrap()).await?;
             (
@@ -1333,6 +1333,7 @@ pub async fn connect_to_host_with_progress(
                 LinkProfile::relay_tunnel(None),
                 Some(LinkWarning::RelayTunnelActive),
                 20.0,
+                true,
             )
         } else {
             match prober.probe_and_select(&usable_candidates).await {
@@ -1341,17 +1342,17 @@ pub async fn connect_to_host_with_progress(
                     sel.winner.resolved_profile,
                     sel.winner.warning,
                     sel.winner.rtt_avg.as_secs_f32() * 1000.0,
+                    true,
                 ),
-                Err(_) => (
-                    usable_candidates[0].clone(),
-                    LinkProfile::lan_direct(),
-                    None,
-                    1.0,
-                ),
+                Err(_) => {
+                    let first = usable_candidates[0].clone();
+                    let profile = default_profile_for_endpoint(&first);
+                    (first, profile, None, 1.0, false)
+                }
             }
         };
 
-    // Step 2: TLS 1.3 TCP mutual Ed25519 connection (with automatic zero-knowledge Relay fallback)
+    // Step 2: TLS 1.3 TCP mutual Ed25519 connection (multi-candidate Happy Eyeballs + Relay fallback)
     let policy = match options.expected_host_id {
         Some(id) => PeerTrustPolicy::Pinned(id),
         None => PeerTrustPolicy::TofuOrAppAuth,
@@ -1383,10 +1384,37 @@ pub async fn connect_to_host_with_progress(
         relay_ticket_opt = Some(ticket);
         stream
     } else {
-        match tokio::time::timeout(connect_timeout, TcpStream::connect(target_ep.tcp_addr)).await {
-            Ok(Ok(stream)) => stream,
-            direct_err => {
-                // Automatic fallback to configured self-hosted `prismlink-relay` if direct TCP fails!
+        let mut tcp_order: Vec<CandidateEndpoint> = Vec::with_capacity(usable_candidates.len() + 1);
+        tcp_order.push(target_ep.clone());
+        for cand in &usable_candidates {
+            if !tcp_order.iter().any(|e| e.tcp_addr == cand.tcp_addr) {
+                tcp_order.push(cand.clone());
+            }
+        }
+        match connect_tcp_candidates(&tcp_order, connect_timeout).await {
+            Ok((connected_ep, stream)) => {
+                if connected_ep.tcp_addr != target_ep.tcp_addr || !probe_succeeded {
+                    if connected_ep.tcp_addr != target_ep.tcp_addr {
+                        info!(
+                            initial_addr = %target_ep.tcp_addr,
+                            connected_addr = %connected_ep.tcp_addr,
+                            "Happy Eyeballs TCP failover connected via alternate candidate"
+                        );
+                    }
+                    target_ep = connected_ep.clone();
+                    link_profile = default_profile_for_endpoint(&connected_ep);
+                    link_warning = if connected_ep.tailscale_derp_region.is_some() {
+                        Some(LinkWarning::DerpRelayActive {
+                            region: connected_ep.tailscale_derp_region.clone(),
+                        })
+                    } else {
+                        None
+                    };
+                }
+                stream
+            }
+            Err(direct_err) => {
+                // Automatic fallback to configured self-hosted `prismlink-relay` if all direct TCP candidates fail!
                 if let (Some(relay_spec), Some(host_id)) = (
                     options
                         .relay_server
@@ -1398,7 +1426,7 @@ pub async fn connect_to_host_with_progress(
                     info!(
                         %relay_addr,
                         %host_id,
-                        "Direct TCP unreachable; falling back to zero-knowledge prismlink-relay tunnel"
+                        "Direct TCP unreachable across all candidates; falling back to zero-knowledge prismlink-relay tunnel"
                     );
                     let (stream, ticket) = open_client_relay_tunnel(
                         relay_addr,
@@ -1417,13 +1445,7 @@ pub async fn connect_to_host_with_progress(
                     relay_ticket_opt = Some(ticket);
                     stream
                 } else {
-                    return match direct_err {
-                        Ok(Err(e)) => Err(ClientError::Net(prismlink_net::NetError::from(e))),
-                        Err(_) => Err(ClientError::Net(prismlink_net::NetError::Tls(
-                            "TCP connect to host timed out".into(),
-                        ))),
-                        Ok(Ok(_)) => unreachable!(),
-                    };
+                    return Err(ClientError::Net(prismlink_net::NetError::from(direct_err)));
                 }
             }
         }
@@ -4377,5 +4399,178 @@ fn current_platform_proto() -> proto::PlatformOs {
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         proto::PlatformOs::Unspecified
+    }
+}
+
+fn default_profile_for_endpoint(ep: &CandidateEndpoint) -> LinkProfile {
+    if let Some(region) = &ep.tailscale_derp_region {
+        LinkProfile::tailscale_derp(Some(region.clone()))
+    } else if ep.source == EndpointSource::Tailscale
+        || prismlink_net::prober::is_tailscale_cgnat_ip(ep.tcp_addr.ip())
+    {
+        LinkProfile::tailscale_p2p()
+    } else {
+        LinkProfile::lan_direct()
+    }
+}
+
+/// Staggered RFC 8305 Happy Eyeballs TCP connect across all deduplicated candidate endpoints.
+/// An immediate OS failure (e.g. `EHOSTUNREACH` / `ECONNREFUSED` on a virtual/firewalled IP)
+/// wakes the next candidate immediately so failover takes milliseconds instead of waiting for timeouts.
+async fn connect_tcp_candidates(
+    ordered: &[CandidateEndpoint],
+    total_timeout: Duration,
+) -> Result<(CandidateEndpoint, TcpStream), std::io::Error> {
+    if ordered.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "no TCP candidates available",
+        ));
+    }
+    if ordered.len() == 1 {
+        let ep = ordered[0].clone();
+        let stream = tokio::time::timeout(total_timeout, TcpStream::connect(ep.tcp_addr))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("TCP connect to {} timed out", ep.tcp_addr),
+                )
+            })??;
+        return Ok((ep, stream));
+    }
+
+    let deadline = tokio::time::Instant::now() + total_timeout;
+    let mut join_set: tokio::task::JoinSet<(
+        usize,
+        CandidateEndpoint,
+        Result<TcpStream, std::io::Error>,
+    )> = tokio::task::JoinSet::new();
+    let stagger = Duration::from_millis(150);
+    let mut first_err: Option<std::io::Error> = None;
+
+    let spawn_next = |idx: usize,
+                      set: &mut tokio::task::JoinSet<(
+        usize,
+        CandidateEndpoint,
+        Result<TcpStream, std::io::Error>,
+    )>| {
+        let ep = ordered[idx].clone();
+        set.spawn(async move {
+            let res = TcpStream::connect(ep.tcp_addr).await;
+            (idx, ep, res)
+        });
+    };
+
+    spawn_next(0, &mut join_set);
+    let mut next_idx = 1usize;
+
+    loop {
+        if join_set.is_empty() {
+            if next_idx < ordered.len() {
+                spawn_next(next_idx, &mut join_set);
+                next_idx += 1;
+                continue;
+            }
+            return Err(first_err.unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "all direct TCP candidates failed",
+                )
+            }));
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            join_set.abort_all();
+            return Err(first_err.unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "TCP connect to host timed out",
+                )
+            }));
+        }
+
+        let wake_at = if next_idx < ordered.len() {
+            (now + stagger).min(deadline)
+        } else {
+            deadline
+        };
+
+        tokio::select! {
+            joined = join_set.join_next() => {
+                match joined {
+                    Some(Ok((_idx, ep, Ok(stream)))) => {
+                        join_set.abort_all();
+                        return Ok((ep, stream));
+                    }
+                    Some(Ok((_idx, _ep, Err(err)))) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        // Fail-fast: launch the next candidate immediately without waiting for stagger!
+                        if next_idx < ordered.len() {
+                            spawn_next(next_idx, &mut join_set);
+                            next_idx += 1;
+                        }
+                    }
+                    Some(Err(_join_err)) => {}
+                    None => {}
+                }
+            }
+            _ = tokio::time::sleep_until(wake_at) => {
+                if next_idx < ordered.len() && tokio::time::Instant::now() < deadline {
+                    spawn_next(next_idx, &mut join_set);
+                    next_idx += 1;
+                } else if tokio::time::Instant::now() >= deadline {
+                    join_set.abort_all();
+                    return Err(first_err.unwrap_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "TCP connect to host timed out",
+                        )
+                    }));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tcp_failover_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn connect_tcp_candidates_fails_over_from_dead_primary_to_live_secondary() {
+        // Reserve a closed localhost port as dead candidate[0]
+        let dead_sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_sock.local_addr().unwrap();
+        drop(dead_sock);
+
+        // Live listener as candidate[1]
+        let live_sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_sock.local_addr().unwrap();
+
+        let candidates = vec![
+            CandidateEndpoint {
+                source: EndpointSource::LanMdns,
+                tcp_addr: dead_addr,
+                udp_addr: dead_addr,
+                tailscale_derp_region: None,
+            },
+            CandidateEndpoint {
+                source: EndpointSource::Tailscale,
+                tcp_addr: live_addr,
+                udp_addr: live_addr,
+                tailscale_derp_region: None,
+            },
+        ];
+
+        let (winner, _stream) = connect_tcp_candidates(&candidates, Duration::from_secs(2))
+            .await
+            .expect("should fail over to live secondary candidate");
+        assert_eq!(winner.tcp_addr, live_addr);
+        assert_eq!(winner.source, EndpointSource::Tailscale);
     }
 }

@@ -520,6 +520,7 @@ impl WgpuVideoRenderer {
         let matrix_kind = frame.color_matrix() as u32;
         let full_range = u32::from(frame.full_range());
         let transfer_fn = frame.transfer_fn() as u32;
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
         let frame_layout = frame.pixel_layout();
 
         // 1. Linux Vulkan Zero-Copy DMA-BUF attempt (single-probe + latched fallback)

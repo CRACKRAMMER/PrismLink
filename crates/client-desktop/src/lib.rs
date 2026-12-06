@@ -5766,6 +5766,7 @@ fn run_headless_benchmark(
     let mut max_decode_us: u32 = 0;
     let mut total_bytes: u64 = 0;
     let mut drm_prime_frames: u32 = 0;
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut dmabuf_zero_copy_hits: u32 = 0;
     let mut audio_frames: u32 = 0;
     let mut audio_channels: u16 = 0;
