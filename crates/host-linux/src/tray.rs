@@ -17,16 +17,26 @@ pub(crate) fn gui_tray_lock_path() -> PathBuf {
     {
         return PathBuf::from(dir).join("prismlink-gui-tray.lock");
     }
-    std::env::temp_dir().join("prismlink-gui-tray.lock")
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".cache")
+            .join("prismlink")
+            .join("prismlink-gui-tray.lock");
+    }
+    // SAFETY: `geteuid()` is always safe to call on Unix.
+    let uid = unsafe { libc::geteuid() };
+    std::env::temp_dir().join(format!("prismlink-gui-tray-{uid}.lock"))
 }
 
 /// Probe whether the PrismLink desktop GUI currently holds the exclusive tray lock.
 pub(crate) fn is_gui_tray_active_at(path: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+
     let Ok(file) = std::fs::OpenOptions::new()
         .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
     else {
         return false;
@@ -365,7 +375,7 @@ pub async fn spawn_linux_tray_if_graphical(admin: HostAdminHandle) -> Option<Lin
         } else {
             None
         };
-        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Consume the immediate first tick since we already handled initial registration above.
         interval.tick().await;

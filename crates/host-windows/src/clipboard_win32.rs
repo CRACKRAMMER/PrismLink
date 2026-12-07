@@ -254,6 +254,7 @@ unsafe fn capture_local_win32_clipboard(hwnd: HWND, st: &SharedClipboardState) {
 pub struct Win32DelayedClipboard {
     state: Arc<SharedClipboardState>,
     hwnd_raw: Arc<std::sync::atomic::AtomicIsize>,
+    stop_requested: Arc<std::sync::atomic::AtomicBool>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -273,6 +274,9 @@ impl Win32DelayedClipboard {
         *GLOBAL_CLIP_STATE.lock().unwrap() = Some(Arc::downgrade(&state));
         let hwnd_raw = Arc::new(std::sync::atomic::AtomicIsize::new(0));
         let hwnd_bg = hwnd_raw.clone();
+        let stop_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop_requested.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
         let join = thread::Builder::new()
             .name("prismlink-win32-clip".into())
@@ -284,6 +288,10 @@ impl Win32DelayedClipboard {
                     ..Default::default()
                 };
                 RegisterClassW(&wc);
+                if stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                    let _ = ready_tx.try_send(());
+                    return;
+                }
                 if let Ok(hwnd) = CreateWindowExW(
                     Default::default(),
                     PCWSTR(cls_name.as_ptr()),
@@ -299,23 +307,37 @@ impl Win32DelayedClipboard {
                     None,
                 ) {
                     hwnd_bg.store(hwnd.0 as isize, std::sync::atomic::Ordering::Release);
+                    let _ = ready_tx.try_send(());
+                    if stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = DestroyWindow(hwnd);
+                        hwnd_bg.store(0, std::sync::atomic::Ordering::Release);
+                        return;
+                    }
                     let _ = AddClipboardFormatListener(hwnd);
                     info!("Windows Win32 HWND_MESSAGE delayed-rendering clipboard active");
                     let mut msg = MSG::default();
-                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    while !stop_bg.load(std::sync::atomic::Ordering::Acquire)
+                        && GetMessageW(&mut msg, None, 0, 0).as_bool()
+                    {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
                     hwnd_bg.store(0, std::sync::atomic::Ordering::Release);
                 } else {
+                    let _ = ready_tx.try_send(());
                     warn!("CreateWindowExW(HWND_MESSAGE) failed for Win32 clipboard");
                 }
             })
             .ok();
 
+        if join.is_some() {
+            let _ = ready_rx.recv_timeout(Duration::from_millis(250));
+        }
+
         Self {
             state,
             hwnd_raw,
+            stop_requested,
             join: Mutex::new(join),
         }
     }
@@ -323,6 +345,8 @@ impl Win32DelayedClipboard {
 
 impl Drop for Win32DelayedClipboard {
     fn drop(&mut self) {
+        self.stop_requested
+            .store(true, std::sync::atomic::Ordering::Release);
         let raw = self.hwnd_raw.swap(0, std::sync::atomic::Ordering::AcqRel);
         if raw != 0 {
             let hwnd = HWND(raw as *mut std::ffi::c_void);

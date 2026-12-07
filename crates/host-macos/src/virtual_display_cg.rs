@@ -71,7 +71,7 @@ pub struct MacOsCgVirtualDisplayBackend {
 impl MacOsCgVirtualDisplayBackend {
     pub fn new() -> Self {
         Self {
-            next_id: AtomicU32::new(1),
+            next_id: AtomicU32::new(0),
             active: Mutex::new(HashMap::new()),
         }
     }
@@ -243,11 +243,10 @@ impl VirtualDisplayBackend for MacOsCgVirtualDisplayBackend {
                 std::mem::transmute(objc_msgSend as *const ());
             let cg_display_id =
                 get_display_id(virtual_display, sel_registerName(c"displayID".as_ptr()));
-            let display_id = if cg_display_id != 0 {
-                cg_display_id
-            } else {
-                self.next_id.fetch_add(1, Ordering::Relaxed)
-            };
+            // Allocate a compact logical display ID in 100..250 so it never collides with
+            // physical display indices (0..99) and never truncates in the 1-byte `AbsoluteMouse` wire field.
+            let display_id = 100 + (self.next_id.fetch_add(1, Ordering::Relaxed) % 150);
+            crate::pipeline_sck_vt::register_virtual_cg_display(display_id, cg_display_id);
             let _name_c = CString::new(format!("PrismLink-CGVD-{display_id}")).ok();
             self.active
                 .lock()
@@ -256,6 +255,7 @@ impl VirtualDisplayBackend for MacOsCgVirtualDisplayBackend {
 
             info!(
                 display_id,
+                cg_display_id,
                 width = spec.width,
                 height = spec.height,
                 refresh_hz,
@@ -279,6 +279,7 @@ impl VirtualDisplayBackend for MacOsCgVirtualDisplayBackend {
     }
 
     fn destroy_virtual_display(&self, display_id: u32) -> Result<(), HostError> {
+        crate::pipeline_sck_vt::unregister_virtual_cg_display(display_id);
         if let Some(removed) = self.active.lock().unwrap().remove(&display_id) {
             drop(removed);
             info!(display_id, "Destroyed macOS CGVirtualDisplay");

@@ -220,16 +220,14 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* Status radar pulse (for live LAN / P2P / Local Host dots) */
+/* Status radar pulse (compositor-only opacity pulse to avoid CPU box-shadow repaints on WebKitGTK) */
 @keyframes pl-radar-pulse {
-  0% {
-    box-shadow: 0 0 0 0 currentColor;
-  }
-  70% {
-    box-shadow: 0 0 0 5px transparent;
-  }
+  0%,
   100% {
-    box-shadow: 0 0 0 0 transparent;
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
   }
 }
 
@@ -244,7 +242,7 @@ body {
 
 @media (prefers-reduced-motion: no-preference) {
   .pl-status-radar[data-live="true"] {
-    animation: pl-radar-pulse 2.2s cubic-bezier(0.24, 0, 0.38, 1) infinite;
+    animation: pl-radar-pulse 2.4s ease-in-out infinite;
   }
 }
 

@@ -158,6 +158,11 @@ impl MacOsPasteboardClipboard {
                         break;
                     }
                     let cc = unsafe { pl_macos_pasteboard_change_count() };
+                    if cc < 0 {
+                        // Main runloop is not running (startup or shutdown teardown); never treat
+                        // bounded dispatch timeout as a clipboard mutation.
+                        continue;
+                    }
                     let prev = st_bg.last_change_count.load(Ordering::Acquire);
                     if cc == prev {
                         continue;

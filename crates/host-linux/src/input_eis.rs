@@ -390,18 +390,35 @@ impl EisState {
                     }
                 }
                 EisCmd::MouseScroll(dx, dy) => {
+                    if !dx.is_finite() || !dy.is_finite() {
+                        continue;
+                    }
                     if let Some(dev) = self.pick_scroll_device()
                         && let Some(scroll) = dev.interface::<ei::Scroll>()
                     {
                         self.ensure_emulating(&dev);
                         // High-resolution Wayland/libei `v120` discrete scroll (1 standard detent = 120,
                         // typically ~3 lines in GTK/Qt/Chromium/terminals vs the previous tiny 15px).
-                        self.scroll_v120_acc_x += dx * 120.0;
-                        self.scroll_v120_acc_y += -dy * 120.0;
-                        let step_x = self.scroll_v120_acc_x.trunc() as i32;
-                        let step_y = self.scroll_v120_acc_y.trunc() as i32;
-                        self.scroll_v120_acc_x -= step_x as f32;
-                        self.scroll_v120_acc_y -= step_y as f32;
+                        let delta_x = dx * 120.0;
+                        let delta_y = -dy * 120.0;
+                        if (delta_x > 0.0 && self.scroll_v120_acc_x < 0.0)
+                            || (delta_x < 0.0 && self.scroll_v120_acc_x > 0.0)
+                        {
+                            self.scroll_v120_acc_x = 0.0;
+                        }
+                        if (delta_y > 0.0 && self.scroll_v120_acc_y < 0.0)
+                            || (delta_y < 0.0 && self.scroll_v120_acc_y > 0.0)
+                        {
+                            self.scroll_v120_acc_y = 0.0;
+                        }
+                        self.scroll_v120_acc_x += delta_x;
+                        self.scroll_v120_acc_y += delta_y;
+                        let raw_x = self.scroll_v120_acc_x.trunc();
+                        let raw_y = self.scroll_v120_acc_y.trunc();
+                        self.scroll_v120_acc_x -= raw_x;
+                        self.scroll_v120_acc_y -= raw_y;
+                        let step_x = (raw_x as i32).clamp(-12_000, 12_000);
+                        let step_y = (raw_y as i32).clamp(-12_000, 12_000);
                         if step_x != 0 || step_y != 0 {
                             scroll.scroll_discrete(step_x, step_y);
                             mark_touched(&mut touched_devs, &dev);
@@ -624,6 +641,9 @@ impl InputInjector for EisInputInjector {
     }
 
     fn mouse_scroll(&self, delta_x: f32, delta_y: f32) -> Result<(), HostError> {
+        if !delta_x.is_finite() || !delta_y.is_finite() {
+            return Ok(());
+        }
         let _ = self.tx.try_send(EisCmd::MouseScroll(delta_x, delta_y));
         Ok(())
     }

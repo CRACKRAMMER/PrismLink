@@ -93,10 +93,11 @@ pub fn spawn_video_media_thread_for_stream(
     let join = thread::Builder::new()
         .name(format!("prismlink-video-media-{stream_id}"))
         .spawn(move || -> Result<(), HostError> {
-            let mut active_fps = initial_config.fps.clamp(15, 360);
-            let mut active_cfr = initial_config.constant_fps;
+            let mut active_cfg = initial_config.clone();
+            let mut active_fps = active_cfg.fps.clamp(15, 360);
+            let mut active_cfr = active_cfg.constant_fps;
             let mut pipeline = match factory
-                .create_pipeline_for_display(initial_config.display_id, initial_config)
+                .create_pipeline_for_display(active_cfg.display_id, active_cfg.clone())
             {
                 Ok(p) => p,
                 Err(e) => {
@@ -114,7 +115,7 @@ pub fn spawn_video_media_thread_for_stream(
 
             let compute_step_timeout = |fps: u32, cfr: bool| -> Duration {
                 if cfr {
-                    let us = (1_000_000u64 / u64::from(fps.clamp(15, 360))).clamp(2_000, 16_000);
+                    let us = (1_000_000u64 / u64::from(fps.clamp(15, 360))).clamp(2_000, 67_000);
                     Duration::from_micros(us)
                 } else {
                     Duration::from_millis(16)
@@ -125,26 +126,30 @@ pub fn spawn_video_media_thread_for_stream(
             let mut last_pli_idr_emitted: Option<Instant> = None;
             let mut eviction_idr_pending = false;
             let mut urgent_idr = true; // First frame & topology/reconfig bypass cooldown
+            let mut reset_backoff_ms: u64 = 50;
             while !stop_clone.load(Ordering::Acquire) {
                 let maybe_reconf = reconf_clone.lock().unwrap().take();
                 if let Some(new_cfg) = maybe_reconf {
                     let next_fps = new_cfg.fps.clamp(15, 360);
                     let next_cfr = new_cfg.constant_fps;
-                    if let Err(e) = pipeline.reconfigure(new_cfg) {
+                    if let Err(e) = pipeline.reconfigure(new_cfg.clone()) {
                         warn!(error = %e, "failed to reconfigure live video pipeline");
                     } else {
+                        active_cfg = new_cfg;
                         active_fps = next_fps;
                         active_cfr = next_cfr;
                         step_timeout = compute_step_timeout(active_fps, active_cfr);
                         idr_clone.store(true, Ordering::Release);
                         urgent_idr = true;
+                        reset_backoff_ms = 50;
                     }
                 }
                 let new_br = bitrate_clone.swap(0, Ordering::AcqRel);
-                if new_br > 0
-                    && let Err(e) = pipeline.update_bitrate(new_br)
-                {
-                    warn!(error = %e, bitrate_kbps = new_br, "failed to update encoder bitrate");
+                if new_br > 0 {
+                    active_cfg.target_bitrate_kbps = new_br;
+                    if let Err(e) = pipeline.update_bitrate(new_br) {
+                        warn!(error = %e, bitrate_kbps = new_br, "failed to update encoder bitrate");
+                    }
                 }
 
                 let explicit_idr_pending = idr_clone.load(Ordering::Acquire);
@@ -178,6 +183,7 @@ pub fn spawn_video_media_thread_for_stream(
                 };
                 match step_result {
                     PipelineStep::Encoded(mut pkt) => {
+                        reset_backoff_ms = 50;
                         pkt.stream_id = stream_id;
                         if pkt.is_idr {
                             let now = Instant::now();
@@ -210,7 +216,45 @@ pub fn spawn_video_media_thread_for_stream(
                         urgent_idr = true;
                     }
                     PipelineStep::RecoverableReset => {
-                        warn!("capture pipeline reported recoverable reset; requesting IDR");
+                        warn!(
+                            stream_id,
+                            backoff_ms = reset_backoff_ms,
+                            "capture pipeline reported recoverable reset; rebuilding pipeline and requesting IDR"
+                        );
+                        // Sleep in short interruptible slices so stop/shutdown stays responsive
+                        // while preventing a 100% CPU tight-loop across DXGI_ERROR_ACCESS_LOST
+                        // (UAC / lock screen / display switch) or disconnected capture channels.
+                        let mut remaining_ms = reset_backoff_ms;
+                        while remaining_ms > 0 && !stop_clone.load(Ordering::Acquire) {
+                            let slice_ms = remaining_ms.min(25);
+                            thread::sleep(Duration::from_millis(slice_ms));
+                            remaining_ms -= slice_ms;
+                        }
+                        if stop_clone.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match factory
+                            .create_pipeline_for_display(active_cfg.display_id, active_cfg.clone())
+                        {
+                            Ok(new_pipeline) => {
+                                pipeline = new_pipeline;
+                                reset_backoff_ms = 50;
+                                info!(
+                                    stream_id,
+                                    backend = pipeline.backend_name(),
+                                    "rebuilt video capture pipeline after recoverable reset"
+                                );
+                            }
+                            Err(e) => {
+                                warn!(
+                                    stream_id,
+                                    error = %e,
+                                    next_backoff_ms = (reset_backoff_ms * 2).min(500),
+                                    "pipeline rebuild after recoverable reset failed; will retry"
+                                );
+                                reset_backoff_ms = (reset_backoff_ms * 2).min(500);
+                            }
+                        }
                         idr_clone.store(true, Ordering::Release);
                         urgent_idr = true;
                     }

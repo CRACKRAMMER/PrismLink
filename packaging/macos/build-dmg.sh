@@ -66,14 +66,21 @@ clang -bundle -O3 -Wall -Wextra -Werror -framework CoreAudio -framework CoreFoun
   "$ROOT_DIR/packaging/macos/PrismLinkAudioPlugin/PrismLinkAudioPlugin.c" \
   -o "$HAL_DIR/Contents/MacOS/PrismLinkVirtualMic"
 
+ENTITLEMENTS="$ROOT_DIR/packaging/macos/entitlements.plist"
 if [ -n "${APPLE_SIGNING_IDENTITY:-}" ] && [ "${APPLE_SIGNING_IDENTITY}" != "-" ]; then
   echo "Signing macOS bundles with Developer ID: ${APPLE_SIGNING_IDENTITY}..."
-  codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$HAL_DIR"
-  codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_DIR"
+  codesign --force --options runtime --timestamp --identifier com.crackrammer.prismlink.virtualmic --sign "$APPLE_SIGNING_IDENTITY" "$HAL_DIR/Contents/MacOS/PrismLinkVirtualMic"
+  codesign --force --options runtime --timestamp --identifier com.crackrammer.prismlink.virtualmic --sign "$APPLE_SIGNING_IDENTITY" "$HAL_DIR"
+  codesign --force --options runtime --timestamp --identifier com.crackrammer.prismlink.relay --sign "$APPLE_SIGNING_IDENTITY" "$APP_DIR/Contents/MacOS/prismlink-relay"
+  codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --identifier com.crackrammer.prismlink --sign "$APPLE_SIGNING_IDENTITY" "$APP_DIR/Contents/MacOS/prismlink"
+  codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --identifier com.crackrammer.prismlink --sign "$APPLE_SIGNING_IDENTITY" "$APP_DIR"
 else
   echo "APPLE_SIGNING_IDENTITY not set (or '-'); falling back to ad-hoc codesign..."
-  codesign --force --deep --sign - "$HAL_DIR"
-  codesign --force --deep --sign - "$APP_DIR"
+  codesign --force --identifier com.crackrammer.prismlink.virtualmic --sign - "$HAL_DIR/Contents/MacOS/PrismLinkVirtualMic"
+  codesign --force --identifier com.crackrammer.prismlink.virtualmic --sign - "$HAL_DIR"
+  codesign --force --identifier com.crackrammer.prismlink.relay --sign - "$APP_DIR/Contents/MacOS/prismlink-relay"
+  codesign --force --identifier com.crackrammer.prismlink --sign - "$APP_DIR/Contents/MacOS/prismlink"
+  codesign --force --identifier com.crackrammer.prismlink --sign - "$APP_DIR"
 fi
 
 echo "[4/4] Creating ${OUT_DMG}..."

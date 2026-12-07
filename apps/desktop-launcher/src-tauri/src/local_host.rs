@@ -39,6 +39,14 @@ impl LocalHostManager {
             self.running_flag.store(false, Ordering::Release);
         }
     }
+
+    /// Release ownership of a GUI-spawned child `prismlink host` without terminating it so the
+    /// background host daemon (and its native Linux `ksni` tray) continues running after the GUI
+    /// window exits.
+    #[cfg(target_os = "linux")]
+    pub fn detach_managed_child(&self) {
+        let _ = self.spawned_child.lock().unwrap().take();
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -410,7 +418,10 @@ async fn proxy_admin_http(
     let session_path = default_admin_session_path();
     let session = AdminSessionStateFile::read_from(&session_path)
         .map_err(|_| "Local PrismLink Host is not running or /admin is disabled".to_owned())?;
-    verify_local_host_pid(session.pid)?;
+    let host_pid = session.pid;
+    tokio::task::spawn_blocking(move || verify_local_host_pid(host_pid))
+        .await
+        .map_err(|e| format!("Local Host PID verification task failed: {e}"))??;
 
     let addr = format!("127.0.0.1:{}", session.port);
     let mut stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr))
@@ -580,6 +591,13 @@ pub async fn start_local_host_inner(
             .stderr(Stdio::inherit());
         #[cfg(not(target_os = "linux"))]
         cmd.arg("--no-tray");
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            // Put the spawned Linux host daemon in its own process group so closing the GUI
+            // window cleanly detaches it and hands tray ownership back to its lightweight ksni tray.
+            cmd.process_group(0);
+        }
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;

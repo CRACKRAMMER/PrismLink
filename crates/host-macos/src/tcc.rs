@@ -1,15 +1,15 @@
 use prismlink_host_core::PlatformHealthItem;
 
 unsafe extern "C" {
-    fn CGPreflightScreenCaptureAccess() -> bool;
-    fn AXIsProcessTrusted() -> bool;
+    fn CGPreflightScreenCaptureAccess() -> u8;
+    fn AXIsProcessTrusted() -> u8;
 }
 
 /// Preflight macOS TCC permissions (`Screen Recording` + `Accessibility`) at startup so
 /// PrismLink surfaces exact actionable onboarding hints before starting capture/input.
 pub fn collect_tcc_health_checks() -> Vec<PlatformHealthItem> {
-    let screen_ok = unsafe { CGPreflightScreenCaptureAccess() };
-    let access_ok = unsafe { AXIsProcessTrusted() };
+    let screen_ok = unsafe { CGPreflightScreenCaptureAccess() != 0 };
+    let access_ok = unsafe { AXIsProcessTrusted() != 0 };
 
     vec![
         PlatformHealthItem {

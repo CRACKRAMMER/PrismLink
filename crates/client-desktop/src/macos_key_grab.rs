@@ -282,10 +282,10 @@ pub fn classify_macos_cg_event(
             if hotkeys.is_ptt_hid(hid) {
                 out.push(CapturedMacEvent::Ptt(true));
             }
-            if !repeat
-                && let Some(action) = hotkeys.match_action_hid(hid, ctrl, alt, shift, super_key)
-            {
-                out.push(CapturedMacEvent::Hotkey(action));
+            if let Some(action) = hotkeys.match_action_hid(hid, ctrl, alt, shift, super_key) {
+                if !repeat {
+                    out.push(CapturedMacEvent::Hotkey(action));
+                }
                 return (true, out);
             }
             out.push(CapturedMacEvent::Key {
@@ -306,6 +306,24 @@ pub fn classify_macos_cg_event(
             (true, out)
         }
         RawMacKeyKind::FlagsChanged => {
+            if hid == 0x39 {
+                // macOS delivers CapsLock transitions as a single latched `FlagsChanged` edge.
+                // Emit a complete press+release tap so remote Hosts toggle CapsLock cleanly
+                // without leaving key 0x39 logically held down forever.
+                return (
+                    true,
+                    vec![
+                        CapturedMacEvent::Key {
+                            hid_usage: 0x39,
+                            pressed: true,
+                        },
+                        CapturedMacEvent::Key {
+                            hid_usage: 0x39,
+                            pressed: false,
+                        },
+                    ],
+                );
+            }
             let Some(pressed) = resolve_modifier_pressed(cg_keycode, flags) else {
                 return (false, Vec::new());
             };
@@ -326,7 +344,7 @@ pub fn classify_macos_cg_event(
 pub fn is_macos_accessibility_trusted() -> bool {
     #[cfg(target_os = "macos")]
     {
-        unsafe { macos_impl::AXIsProcessTrusted() }
+        unsafe { macos_impl::AXIsProcessTrusted() != 0 }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -340,6 +358,20 @@ pub fn request_macos_accessibility_permission() -> bool {
     #[cfg(target_os = "macos")]
     {
         macos_impl::prompt_accessibility_permission()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// Clear any stale ad-hoc CDHash Accessibility TCC entry for `com.crackrammer.prismlink`
+/// (e.g. after upgrading `PrismLink.app` across ad-hoc signed releases) and re-prompt macOS
+/// Accessibility authorization cleanly.
+pub fn reset_and_request_macos_accessibility_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::reset_and_prompt_accessibility_permission()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -405,8 +437,8 @@ mod macos_impl {
         static kCFTypeDictionaryValueCallBacks: u8;
         static kAXTrustedCheckOptionPrompt: CFStringRef;
 
-        pub fn AXIsProcessTrusted() -> bool;
-        fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+        pub fn AXIsProcessTrusted() -> u8;
+        fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> u8;
 
         fn CFDictionaryCreate(
             allocator: CFAllocatorRef,
@@ -442,7 +474,7 @@ mod macos_impl {
             callback: CGEventTapCallBack,
             user_info: *mut c_void,
         ) -> CFMachPortRef;
-        fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+        fn CGEventTapEnable(tap: CFMachPortRef, enable: u8);
         fn CGEventGetIntegerValueField(event: CGEventRef, field: CGEventField) -> i64;
         fn CGEventGetFlags(event: CGEventRef) -> CGEventFlags;
     }
@@ -460,11 +492,11 @@ mod macos_impl {
                 &raw const kCFTypeDictionaryValueCallBacks as *const c_void,
             );
             if !dict.is_null() {
-                let ok = AXIsProcessTrustedWithOptions(dict);
+                let ok = AXIsProcessTrustedWithOptions(dict) != 0;
                 CFRelease(dict);
                 ok
             } else {
-                AXIsProcessTrusted()
+                AXIsProcessTrusted() != 0
             }
         };
         if !trusted {
@@ -475,6 +507,13 @@ mod macos_impl {
                 .spawn();
         }
         trusted
+    }
+
+    pub fn reset_and_prompt_accessibility_permission() -> bool {
+        let _ = Command::new("/usr/bin/tccutil")
+            .args(["reset", "Accessibility", "com.crackrammer.prismlink"])
+            .status();
+        prompt_accessibility_permission()
     }
 
     struct TapContext {
@@ -500,7 +539,7 @@ mod macos_impl {
         {
             let port = ctx.tap_port.load(Ordering::Acquire);
             if !port.is_null() {
-                unsafe { CGEventTapEnable(port, true) };
+                unsafe { CGEventTapEnable(port, 1) };
             }
             return event;
         }
@@ -581,7 +620,14 @@ mod macos_impl {
             let retry_due = self
                 .last_retry_at
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
-            if want_active && self.status != MacosKeyGrabStatus::Active && retry_due {
+            // Only auto-retry on the 2s timer while waiting for Accessibility permission
+            // (which is a cheap non-blocking `AXIsProcessTrusted()` check). Once `TapUnavailable`
+            // (e.g. Secure Event Input active), avoid spawning/blocking a thread every 2s on the
+            // SDL render thread — retry explicitly on `refresh_now()` (FocusGained / HUD click).
+            if want_active
+                && self.status == MacosKeyGrabStatus::NeedsAccessibilityPermission
+                && retry_due
+            {
                 self.try_install_tap();
             }
             self.active.store(
@@ -594,12 +640,19 @@ mod macos_impl {
             self.rx.try_iter()
         }
 
+        pub fn refresh_now(&mut self) {
+            if self.status != MacosKeyGrabStatus::Active {
+                self.last_retry_at = None;
+                self.try_install_tap();
+            }
+        }
+
         fn try_install_tap(&mut self) {
             self.last_retry_at = Some(Instant::now());
             if self.thread.is_some() {
                 return;
             }
-            if !unsafe { AXIsProcessTrusted() } {
+            if unsafe { AXIsProcessTrusted() } == 0 {
                 self.status = MacosKeyGrabStatus::NeedsAccessibilityPermission;
                 return;
             }
@@ -664,7 +717,7 @@ mod macos_impl {
                             *guard = Some(SendRunLoop(rl));
                         }
                         CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
-                        CGEventTapEnable(tap, true);
+                        CGEventTapEnable(tap, 1);
                     }
                     let _ = ready_tx.send(true);
 
@@ -677,7 +730,7 @@ mod macos_impl {
                     }
 
                     unsafe {
-                        CGEventTapEnable(tap, false);
+                        CGEventTapEnable(tap, 0);
                         CFRunLoopRemoveSource(rl, source, kCFRunLoopCommonModes);
                         CFMachPortInvalidate(tap);
                         CFRelease(source as CFTypeRef);
@@ -762,6 +815,8 @@ impl MacosKeyGrabber {
     }
 
     pub fn set_active(&mut self, _want_active: bool) {}
+
+    pub fn refresh_now(&mut self) {}
 
     pub fn try_drain(&self) -> impl Iterator<Item = CapturedMacEvent> + '_ {
         self._rx.try_iter()
@@ -872,5 +927,42 @@ mod tests {
             resolve_modifier_pressed(0x37, CG_FLAG_COMMAND | NX_DEVICE_RCMD | NX_NONCOALESCEDMASK),
             Some(false)
         );
+    }
+
+    #[test]
+    fn capslock_flags_changed_emits_tap_and_hotkey_repeat_is_swallowed() {
+        let matcher = HotkeyMatcher::new(prismlink_client_core::ClientHotkeySettings::default());
+
+        // CapsLock FlagsChanged must emit a complete press+release tap instead of leaving 0x39 stuck.
+        let (swallow, evs) = classify_macos_cg_event(
+            RawMacKeyKind::FlagsChanged,
+            0x39,
+            CG_FLAG_ALPHA_SHIFT,
+            &matcher,
+        );
+        assert!(swallow);
+        assert_eq!(
+            evs,
+            vec![
+                CapturedMacEvent::Key {
+                    hid_usage: 0x39,
+                    pressed: true
+                },
+                CapturedMacEvent::Key {
+                    hid_usage: 0x39,
+                    pressed: false
+                }
+            ]
+        );
+
+        // Auto-repeat on a matched local escape hotkey must be swallowed without leaking KeyDown.
+        let (swallow, evs) = classify_macos_cg_event(
+            RawMacKeyKind::KeyDown { repeat: true },
+            0x23,
+            CG_FLAG_CONTROL | CG_FLAG_ALTERNATE | CG_FLAG_SHIFT,
+            &matcher,
+        );
+        assert!(swallow);
+        assert!(evs.is_empty());
     }
 }

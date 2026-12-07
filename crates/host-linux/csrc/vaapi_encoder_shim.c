@@ -881,6 +881,7 @@ int pl_vaapi_enc_encode_dmabuf(
         &vpp_buf
     );
     if (st != VA_STATUS_SUCCESS) {
+        av_frame_unref(enc->work_frame);
         vaDestroySurfaces(enc->va_display, &src_surf, 1);
         pl_set_err(err_buf, err_cap, "vaCreateBuffer(VideoProc): %s", vaErrorStr(st));
         return -1;
@@ -898,6 +899,7 @@ int pl_vaapi_enc_encode_dmabuf(
     vaDestroySurfaces(enc->va_display, &src_surf, 1);
 
     if (st != VA_STATUS_SUCCESS) {
+        av_frame_unref(enc->work_frame);
         pl_set_err(err_buf, err_cap, "VideoProc render failed: %s", vaErrorStr(st));
         return -1;
     }

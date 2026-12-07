@@ -213,6 +213,9 @@ impl Default for ClientSessionPermissions {
 pub struct ConnectOptions {
     pub client_name: String,
     pub candidates: Vec<CandidateEndpoint>,
+    /// Optional manually pinned IP address from Host settings; when reachable, always preferred
+    /// over Happy Eyeballs tier ranking (falls back cleanly to other reachable endpoints if offline).
+    pub preferred_ip: Option<std::net::IpAddr>,
     pub expected_host_id: Option<NodeId>,
     pub require_pinned_host_for_password: bool,
     pub pairing_pin: Option<String>,
@@ -261,6 +264,7 @@ impl ConnectOptions {
                 udp_addr,
                 tailscale_derp_region: None,
             }],
+            preferred_ip: None,
             expected_host_id: None,
             // Strict default (H-3): never transmit unattended_password over unpinned TOFU TLS.
             require_pinned_host_for_password: true,
@@ -1356,7 +1360,10 @@ pub async fn connect_to_host_with_progress(
                 true,
             )
         } else {
-            match prober.probe_and_select(&usable_candidates).await {
+            match prober
+                .probe_and_select_with_preference(&usable_candidates, options.preferred_ip)
+                .await
+            {
                 Ok(sel) => (
                     sel.winner.endpoint,
                     sel.winner.resolved_profile,

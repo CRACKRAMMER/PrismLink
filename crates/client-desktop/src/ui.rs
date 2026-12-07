@@ -606,6 +606,7 @@ pub enum UiAction {
     SwitchDisplay(u32),
     MoveToLocalDisplay(usize),
     RequestMacosAccessibility,
+    ResetMacosAccessibility,
     OpenSecondaryDisplayWindow(u32),
     CloseSecondaryDisplayWindow(u8),
     TogglePrivacyMode(bool),
@@ -1930,9 +1931,9 @@ pub fn draw_in_stream_osd(
                                                     ui.horizontal_wrapped(|ui| {
                                                         ui.label(
                                                             egui::RichText::new(if zh {
-                                                                "macOS 系统快捷键拦截需「辅助功能」权限"
+                                                                "macOS 系统快捷键拦截需「辅助功能」权限（升级新版后若已勾选仍无效，请点重置）"
                                                             } else {
-                                                                "macOS Accessibility required for Cmd+Space / Cmd+Tab capture"
+                                                                "macOS Accessibility required for Cmd+Space / Cmd+Tab capture (use Reset if already toggled after upgrade)"
                                                             })
                                                             .size(12.0)
                                                             .color(c32(pal.status_derp, 255)),
@@ -1947,6 +1948,18 @@ pub fn draw_in_stream_osd(
                                                         {
                                                             actions.push(
                                                                 UiAction::RequestMacosAccessibility,
+                                                            );
+                                                        }
+                                                        if ui
+                                                            .small_button(if zh {
+                                                                "重置旧版授权"
+                                                            } else {
+                                                                "Reset Stale TCC"
+                                                            })
+                                                            .clicked()
+                                                        {
+                                                            actions.push(
+                                                                UiAction::ResetMacosAccessibility,
                                                             );
                                                         }
                                                     });

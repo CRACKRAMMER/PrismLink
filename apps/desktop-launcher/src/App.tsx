@@ -87,6 +87,7 @@ import {
   removeKnownHost,
   requestMacosAccessibility,
   resetClientSettings,
+  resetMacosAccessibility,
   saveClientSettings,
   setHostAutostart as setHostAutostartService,
   startLocalHostService,
@@ -247,6 +248,9 @@ export const App: React.FC = () => {
   useEffect(() => {
     pageRef.current = page;
     mainScrollRef.current?.scrollTo({ top: 0 });
+    if (page === "settings") {
+      void checkMacosAccessibility().then(setMacosAccessibility).catch(() => {});
+    }
   }, [page]);
 
   const [pinChallenge, setPinChallenge] = useState<{
@@ -434,8 +438,15 @@ export const App: React.FC = () => {
     void refreshLocalHost();
     const onWinFocus = () => {
       void listLocalMonitors().then(setLocalMonitors).catch(() => {});
+      void checkMacosAccessibility().then(setMacosAccessibility).catch(() => {});
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void checkMacosAccessibility().then(setMacosAccessibility).catch(() => {});
+      }
     };
     window.addEventListener("focus", onWinFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     const localTimer = window.setInterval(() => {
       if (document.visibilityState === "visible") {
         void refreshLocalHost();
@@ -448,6 +459,7 @@ export const App: React.FC = () => {
     }, 8000);
     return () => {
       window.removeEventListener("focus", onWinFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       window.clearInterval(localTimer);
       window.clearInterval(hostsTimer);
     };
@@ -606,9 +618,16 @@ export const App: React.FC = () => {
     const effChroma = ov?.chroma ?? boundProfile?.video.chroma ?? clientSettings.video.chroma;
     const effectivePreset: ScenePresetId = effChroma === "yuv444" ? "sharp_office" : "fps_competitive";
     try {
+      const candidateAddrs =
+        host.endpoints && host.endpoints.length > 0
+          ? host.endpoints.map((ep) =>
+              `${ep.ip.includes(":") && !ep.ip.startsWith("[") ? `[${ep.ip}]` : ep.ip}:${ep.tcpPort}`,
+            )
+          : host.candidateAddrs;
       await launchNativeSession({
         target: host.primaryTcpAddr,
-        candidateAddrs: host.candidateAddrs,
+        candidateAddrs,
+        preferredIp: host.preferredIp ?? null,
         udpPort: host.udpPort,
         hostId: host.hostIdSynthetic ? null : host.hostId,
         hostName: host.customAlias?.trim() || host.displayName,
@@ -2195,8 +2214,23 @@ export const App: React.FC = () => {
                 void listLocalMonitors().then(setLocalMonitors).catch(() => {});
               }}
               macosAccessibility={macosAccessibility}
+              onCheckMacosAccessibility={() => {
+                void checkMacosAccessibility().then(setMacosAccessibility).catch(() => {});
+              }}
               onRequestMacosAccessibility={() => {
                 void requestMacosAccessibility()
+                  .then((res) => {
+                    setMacosAccessibility(res);
+                    if (!res.granted) {
+                      window.setTimeout(() => {
+                        void checkMacosAccessibility().then(setMacosAccessibility).catch(() => {});
+                      }, 3000);
+                    }
+                  })
+                  .catch(() => {});
+              }}
+              onResetMacosAccessibility={() => {
+                void resetMacosAccessibility()
                   .then((res) => {
                     setMacosAccessibility(res);
                     if (!res.granted) {

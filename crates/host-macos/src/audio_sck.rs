@@ -249,6 +249,23 @@ impl AudioBackend for MacOsSckAudioBackend {
 
     fn check_virtual_mic_readiness(&self) -> VirtualMicStatus {
         if Path::new(COREAUDIO_HAL_BIN_PATH).is_file() {
+            let shm_dir = Path::new(COREAUDIO_SHM_DIR);
+            let shm_writable = if shm_dir.is_dir() {
+                // SAFETY: `COREAUDIO_SHM_DIR` is a static NUL-free ASCII path; verify write+exec
+                // permission for the current unprivileged user via `access(W_OK | X_OK)`.
+                std::ffi::CString::new(COREAUDIO_SHM_DIR)
+                    .ok()
+                    .is_some_and(|c| unsafe {
+                        libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0
+                    })
+            } else {
+                std::fs::create_dir_all(shm_dir).is_ok()
+            };
+            if !shm_writable {
+                return VirtualMicStatus::MissingDriver {
+                    guidance: "PrismLinkVirtualMic.driver is installed, but /Library/Application Support/PrismLink is not writable; re-run install-hal-plugin.sh to prepare permissions".into(),
+                };
+            }
             VirtualMicStatus::Ready {
                 device_name: "PrismLink Virtual Microphone (CoreAudio AudioServerPlugIn)".into(),
             }

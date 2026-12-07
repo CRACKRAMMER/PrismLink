@@ -80,7 +80,9 @@ export interface UnifiedSettingsCenterProps {
   localMonitors?: LocalMonitorDto[];
   onRefreshLocalMonitors?: () => void;
   macosAccessibility?: MacosAccessibilityDto | null;
+  onCheckMacosAccessibility?: () => void;
   onRequestMacosAccessibility?: () => void;
+  onResetMacosAccessibility?: () => void;
   initialCategory?: UnifiedSettingsCategory;
   localHostRunning: boolean;
   localHostBusy?: boolean;
@@ -412,7 +414,9 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
   localMonitors = [],
   onRefreshLocalMonitors,
   macosAccessibility = null,
+  onCheckMacosAccessibility,
   onRequestMacosAccessibility,
+  onResetMacosAccessibility,
   initialCategory = "general",
   localHostRunning,
   localHostBusy = false,
@@ -2305,18 +2309,42 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                         ? "已获得 macOS「辅助功能」权限：无边框全屏与独占全屏下均可拦截 Win/Cmd+Space、Cmd+Tab 等系统热键并直传远端。"
                         : "macOS Accessibility granted: Cmd/Win+Space, Cmd+Tab, and system chords will be intercepted and forwarded in borderless & fullscreen."
                       : zh
-                        ? "macOS 默认会在系统层拦截 Win/Cmd+Space 与 Cmd+Tab。请授予 PrismLink「辅助功能」权限以启用无边框/全屏系统热键透传。"
-                        : "macOS intercepts Cmd/Win+Space and Cmd+Tab before apps see them. Grant Accessibility permission to PrismLink to capture system shortcuts."}
+                        ? "macOS 默认会在系统层拦截 Win/Cmd+Space 与 Cmd+Tab。请授予 PrismLink「辅助功能」权限；若更新版本后勾选仍显示未授权，可点击「重置旧版授权」清除旧签名缓存后重新勾选。"
+                        : "macOS intercepts Cmd/Win+Space and Cmd+Tab before apps see them. Grant Accessibility permission to PrismLink; if it stays unauthorized after upgrading, click Reset Stale TCC to clear cached ad-hoc signatures and re-authorize."}
                   </span>
-                  {!macosAccessibility.granted && onRequestMacosAccessibility && (
-                    <button
-                      type="button"
-                      className="pl-btn pl-btn-primary"
-                      style={{ whiteSpace: "nowrap", fontSize: "12px", padding: "5px 10px" }}
-                      onClick={onRequestMacosAccessibility}
-                    >
-                      {zh ? "授予辅助功能权限" : "Grant Accessibility"}
-                    </button>
+                  {!macosAccessibility.granted && (
+                    <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0, flexWrap: "wrap" }}>
+                      {onRequestMacosAccessibility && (
+                        <button
+                          type="button"
+                          className="pl-btn pl-btn-primary"
+                          style={{ whiteSpace: "nowrap", fontSize: "12px", padding: "5px 10px" }}
+                          onClick={onRequestMacosAccessibility}
+                        >
+                          {zh ? "授予辅助功能权限" : "Grant Accessibility"}
+                        </button>
+                      )}
+                      {onResetMacosAccessibility && (
+                        <button
+                          type="button"
+                          className="pl-btn pl-btn-secondary"
+                          style={{ whiteSpace: "nowrap", fontSize: "12px", padding: "5px 10px" }}
+                          onClick={onResetMacosAccessibility}
+                        >
+                          {zh ? "重置旧版授权" : "Reset Stale TCC"}
+                        </button>
+                      )}
+                      {onCheckMacosAccessibility && (
+                        <button
+                          type="button"
+                          className="pl-btn pl-btn-ghost"
+                          style={{ whiteSpace: "nowrap", fontSize: "12px", padding: "5px 8px" }}
+                          onClick={onCheckMacosAccessibility}
+                        >
+                          {zh ? "重新检测" : "Recheck"}
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               )}

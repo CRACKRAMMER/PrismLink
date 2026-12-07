@@ -129,10 +129,11 @@ where
         .try_init();
 
     let settings_path = default_host_settings_path();
-    let persisted = PersistedHostSettings::load_or_default(&settings_path)
+    let persisted_opt = PersistedHostSettings::load_or_default(&settings_path)
         .ok()
-        .flatten()
-        .unwrap_or_default();
+        .flatten();
+    let has_persisted_settings = persisted_opt.is_some();
+    let persisted = persisted_opt.unwrap_or_default();
 
     let persisted_bind: IpAddr = persisted
         .bind_ip
@@ -170,6 +171,10 @@ where
         enable_mdns: !cli.disable_mdns && persisted.enable_mdns,
         enable_webrtc_gateway: if cli.system_greeter {
             cli.enable_web
+        } else if has_persisted_settings {
+            // Respect explicit user preference saved in `host.toml` (so turning off Built-in
+            // Web Gateway persists even when systemd/MSI/Launcher launches with `--enable-web`).
+            persisted.enable_webrtc_gateway
         } else {
             cli.enable_web || persisted.enable_webrtc_gateway
         },

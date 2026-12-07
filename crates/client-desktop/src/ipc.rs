@@ -17,6 +17,8 @@ pub enum IpcCommand {
         target: String,
         #[serde(default)]
         candidate_addrs: Vec<String>,
+        #[serde(default)]
+        preferred_ip: Option<String>,
         #[serde(default = "default_udp_port")]
         udp_port: u16,
         #[serde(default)]

@@ -2402,6 +2402,7 @@ where
                 IpcCommand::Connect {
                     target,
                     candidate_addrs,
+                    preferred_ip,
                     udp_port,
                     host_id,
                     host_name: _,
@@ -2448,41 +2449,52 @@ where
                     let pref_audio_layout =
                         parse_audio_layout(&client_settings.audio.channel_layout);
 
-                    let mut candidates = Vec::new();
-                    if let Ok(primary_tcp) = target.parse::<SocketAddr>() {
-                        let src = if prismlink_net::prober::is_tailscale_cgnat_ip(primary_tcp.ip())
-                        {
+                    let zt_cidrs: Vec<(std::net::Ipv4Addr, u8)> = rt
+                        .block_on(prismlink_net::zerotier::detect_local_zerotier_networks())
+                        .into_iter()
+                        .flat_map(|n| n.assigned_ipv4)
+                        .collect();
+                    let classify_source = |ip: std::net::IpAddr| -> prismlink_net::EndpointSource {
+                        if prismlink_net::prober::is_tailscale_cgnat_ip(ip) {
                             prismlink_net::EndpointSource::Tailscale
+                        } else if let std::net::IpAddr::V4(v4) = ip
+                            && zt_cidrs.iter().any(|&(net_ip, prefix)| {
+                                prismlink_net::zerotier::ipv4_in_cidr(v4, net_ip, prefix)
+                            })
+                        {
+                            prismlink_net::EndpointSource::ZeroTier
                         } else {
                             prismlink_net::EndpointSource::StaticManual
-                        };
+                        }
+                    };
+                    let mut candidates = Vec::new();
+                    if let Ok(primary_tcp) = target.parse::<SocketAddr>() {
                         candidates.push(prismlink_net::CandidateEndpoint {
-                            source: src,
+                            source: classify_source(primary_tcp.ip()),
                             tcp_addr: primary_tcp,
                             udp_addr: SocketAddr::new(primary_tcp.ip(), udp_port),
                             tailscale_derp_region: None,
                         });
                     }
+                    let fallback_port = candidates
+                        .first()
+                        .map(|c| c.tcp_addr.port())
+                        .unwrap_or(prismlink_net::DEFAULT_TCP_PORT);
                     for raw in candidate_addrs {
-                        if let Ok(ip) = raw.parse::<std::net::IpAddr>() {
-                            let port = candidates
-                                .first()
-                                .map(|c| c.tcp_addr.port())
-                                .unwrap_or(prismlink_net::DEFAULT_TCP_PORT);
-                            let tcp = SocketAddr::new(ip, port);
-                            if !candidates.iter().any(|c| c.tcp_addr == tcp) {
-                                let src = if prismlink_net::prober::is_tailscale_cgnat_ip(ip) {
-                                    prismlink_net::EndpointSource::Tailscale
-                                } else {
-                                    prismlink_net::EndpointSource::StaticManual
-                                };
-                                candidates.push(prismlink_net::CandidateEndpoint {
-                                    source: src,
-                                    tcp_addr: tcp,
-                                    udp_addr: SocketAddr::new(ip, udp_port),
-                                    tailscale_derp_region: None,
-                                });
-                            }
+                        let parsed_tcp = raw.parse::<SocketAddr>().ok().or_else(|| {
+                            raw.parse::<std::net::IpAddr>()
+                                .ok()
+                                .map(|ip| SocketAddr::new(ip, fallback_port))
+                        });
+                        if let Some(tcp) = parsed_tcp
+                            && !candidates.iter().any(|c| c.tcp_addr == tcp)
+                        {
+                            candidates.push(prismlink_net::CandidateEndpoint {
+                                source: classify_source(tcp.ip()),
+                                tcp_addr: tcp,
+                                udp_addr: SocketAddr::new(tcp.ip(), udp_port),
+                                tailscale_derp_region: None,
+                            });
                         }
                     }
                     if candidates.is_empty() {
@@ -2493,12 +2505,16 @@ where
                         continue;
                     }
 
+                    let parsed_preferred_ip = preferred_ip
+                        .as_deref()
+                        .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok());
                     let parsed_hid = host_id
                         .as_deref()
                         .and_then(|s| prismlink_protocol::parse_compact_or_full_node_id(s).ok());
                     let mut opts = ConnectOptions {
                         client_name: "PrismLink-Desktop".into(),
                         candidates,
+                        preferred_ip: parsed_preferred_ip,
                         expected_host_id: parsed_hid,
                         require_pinned_host_for_password: true,
                         pairing_pin: pin,
@@ -2937,6 +2953,7 @@ where
     let mut pressed_mouse_buttons: HashSet<u8> = HashSet::new();
     let mut scroll_acc = ScrollAccumulator::default();
     let mut prev_can_send_host_input = false;
+    let mut shortcut_passthrough_paused = false;
     let mut macos_tcc_toast_shown = false;
     let mut pending_hotkeys: Vec<HotkeyAction> = Vec::with_capacity(4);
     let mut camera_pumper = CameraUplinkPumper::new();
@@ -3139,7 +3156,14 @@ where
         {
             let mut vcfg = sess.active_video_config.read().unwrap().clone();
             let mut changed = false;
-            if client_settings.video.resolution_mode == ResolutionMode::MatchClient {
+            // On Wayland, `window.set_fullscreen(true)` configures asynchronously; when launcher
+            // IPC already pre-negotiated the monitor's native pixels for fullscreen, wait for the
+            // compositor's `Resized`/`PixelSizeChanged` event instead of downgrading to 1280x800.
+            let pre_negotiated_fullscreen_ipc =
+                cli.session_ipc && is_fullscreen && vcfg.width >= 640 && vcfg.height >= 480;
+            if client_settings.video.resolution_mode == ResolutionMode::MatchClient
+                && !pre_negotiated_fullscreen_ipc
+            {
                 let (pw, ph) = window.size_in_pixels();
                 let target_w = pw.clamp(640, 7680) & !1;
                 let target_h = ph.clamp(480, 4320) & !1;
@@ -3307,14 +3331,16 @@ where
         }
         // Apply ShortcutCaptureScope (Never / Fullscreen / Always) — covers both Borderless &
         // Exclusive Fullscreen, and drives native macOS CGEventTap interception for Cmd+Space/Tab.
-        let want_kb_grab = active_session.is_some()
-            && !ui_blocks_host_input
-            && window_focused
+        // Require `can_send_host_input` so unlocking the mouse in fullscreen FPS mode releases
+        // keyboard grab back to the local OS instead of blackholing keystrokes.
+        let shortcut_capture_configured = active_session.is_some()
+            && !shortcut_passthrough_paused
             && match client_settings.input.capture_system_shortcuts {
                 ShortcutCaptureScope::Never => false,
                 ShortcutCaptureScope::Fullscreen => is_fullscreen,
                 ShortcutCaptureScope::Always => true,
             };
+        let want_kb_grab = shortcut_capture_configured && can_send_host_input && window_focused;
         if last_kb_grab != Some(want_kb_grab) {
             window.set_keyboard_grab(want_kb_grab);
             last_kb_grab = Some(want_kb_grab);
@@ -3332,9 +3358,15 @@ where
                 macos_pressed_hids.clear();
             }
         }
-        let macos_accessibility_needed = want_kb_grab
-            && macos_key_grab.status() == MacosKeyGrabStatus::NeedsAccessibilityPermission;
-        if macos_accessibility_needed && !macos_tcc_toast_shown {
+        // Keep the Accessibility authorization banner visible even when the HUD drawer is open
+        // (`ui_blocks_host_input == true`), so the user can actually click "Grant / Reset"!
+        let macos_accessibility_needed = shortcut_capture_configured
+            && matches!(
+                macos_key_grab.status(),
+                MacosKeyGrabStatus::NeedsAccessibilityPermission
+                    | MacosKeyGrabStatus::TapUnavailable
+            );
+        if macos_accessibility_needed && want_kb_grab && !macos_tcc_toast_shown {
             macos_tcc_toast_shown = true;
             let zh = hud_locale.is_zh();
             active_toast = Some(ClientHudToast {
@@ -3477,6 +3509,8 @@ where
                 } => {
                     if window_id == primary_win_id {
                         window_focused = true;
+                        macos_key_grab.refresh_now();
+                        ui_dirty = true;
                     }
                 }
                 Event::Window {
@@ -3952,11 +3986,36 @@ where
                     }
                 }
                 HotkeyAction::ToggleShortcutPassthrough => {
-                    view_only = !view_only;
-                    if view_only && mouse_captured {
-                        mouse_captured = false;
-                        sdl.mouse().set_relative_mouse_mode(&window, false);
-                    }
+                    shortcut_passthrough_paused = !shortcut_passthrough_paused;
+                    let zh = hud_locale.is_zh();
+                    active_toast = Some(ClientHudToast {
+                        title: if shortcut_passthrough_paused {
+                            if zh {
+                                "已暂停系统热键透传".to_owned()
+                            } else {
+                                "System Shortcut Capture Paused".to_owned()
+                            }
+                        } else if zh {
+                            "已恢复系统热键透传".to_owned()
+                        } else {
+                            "System Shortcut Capture Resumed".to_owned()
+                        },
+                        body: if shortcut_passthrough_paused {
+                            if zh {
+                                "Cmd/Win+Space、Alt/Cmd+Tab 等热键现将由本机系统响应".to_owned()
+                            } else {
+                                "OS shortcuts like Cmd/Win+Space and Alt/Cmd+Tab now stay local"
+                                    .to_owned()
+                            }
+                        } else if zh {
+                            "系统热键将重新直传至远端主机".to_owned()
+                        } else {
+                            "System shortcuts will be forwarded to the remote host".to_owned()
+                        },
+                        expires_at: Instant::now() + Duration::from_secs(3),
+                        open_chat_on_click: false,
+                    });
+                    ui_dirty = true;
                 }
                 HotkeyAction::Disconnect => {
                     macos_key_grab.set_active(false);
@@ -4001,7 +4060,8 @@ where
             } else if active_virtual_display_id.is_some()
                 && sess.active_virtual_display_id.read().unwrap().is_none()
             {
-                // Keep synced when Host confirms destruction
+                active_virtual_display_id = None;
+                ui_dirty = true;
             }
             if let Some(mgr) = &mut gamepad_mgr {
                 let allow_gp = !ui_blocks_host_input
@@ -4904,6 +4964,24 @@ where
         if !egui_events.is_empty() {
             ui_dirty = true;
         }
+        // Forward live Host permission mutations over `--session-ipc` even when the in-stream
+        // HUD is hidden (`needs_egui == false`) so the Launcher stays in sync in real time.
+        if let Some(sess) = &active_session {
+            let live_perms = *sess.session_permissions.read().unwrap();
+            if last_emitted_perms != Some(live_perms) {
+                last_emitted_perms = Some(live_perms);
+                if ipc_bridge.is_some() {
+                    IpcBridge::emit(&IpcEvent::SessionPermissionsUpdated {
+                        allow_keyboard_mouse: live_perms.allow_keyboard_mouse,
+                        allow_gamepad: live_perms.allow_gamepad,
+                        allow_clipboard: live_perms.allow_clipboard,
+                        allow_file_transfer: live_perms.allow_file_transfer,
+                        allow_remote_power: live_perms.allow_remote_power,
+                        view_only: live_perms.view_only,
+                    });
+                }
+            }
+        }
         let should_render = should_render_this_tick(
             has_new_video_frame,
             ui_dirty,
@@ -4967,19 +5045,6 @@ where
                             .map(|sw| (sw.stream_id, sw.display_id))
                             .collect();
                         let live_perms = *sess.session_permissions.read().unwrap();
-                        if last_emitted_perms != Some(live_perms) {
-                            last_emitted_perms = Some(live_perms);
-                            if ipc_bridge.is_some() {
-                                IpcBridge::emit(&IpcEvent::SessionPermissionsUpdated {
-                                    allow_keyboard_mouse: live_perms.allow_keyboard_mouse,
-                                    allow_gamepad: live_perms.allow_gamepad,
-                                    allow_clipboard: live_perms.allow_clipboard,
-                                    allow_file_transfer: live_perms.allow_file_transfer,
-                                    allow_remote_power: live_perms.allow_remote_power,
-                                    view_only: live_perms.view_only,
-                                });
-                            }
-                        }
                         let priv_snap = sess.privacy_status.read().unwrap().clone();
                         privacy_black_screen = priv_snap.black_screen;
                         let hk = &client_settings.hotkeys;
@@ -5266,6 +5331,7 @@ where
                     let opts = ConnectOptions {
                         client_name: "PrismLink-Desktop".into(),
                         candidates: card.endpoints.clone(),
+                        preferred_ip: card.preferred_ip,
                         expected_host_id: if card.host_id_synthetic {
                             None
                         } else {
@@ -5388,7 +5454,8 @@ where
                 }
                 UiAction::SwitchCodec(new_codec) => {
                     if let Some(sess) = &active_session {
-                        let mut video = sess.active_video_config.read().unwrap().clone();
+                        let prev_video = sess.active_video_config.read().unwrap().clone();
+                        let mut video = prev_video.clone();
                         video.codec = new_codec;
                         sess.reconfigure_stream(active_preset, video, None);
                         // Stop old decode thread cleanly before spawning replacement on same video_rx
@@ -5409,7 +5476,17 @@ where
                                 sess.request_idr("codec-hot-switch");
                             }
                             Err(e) => {
-                                warn!(error = %e, codec = ?new_codec, "Failed to switch VideoDecoder");
+                                warn!(error = %e, codec = ?new_codec, "Failed to switch VideoDecoder; rolling back to previous codec");
+                                sess.reconfigure_stream(active_preset, prev_video.clone(), None);
+                                if let Ok(restored) = DecodeWorker::spawn(
+                                    sess,
+                                    prev_video.codec,
+                                    client_settings.video.decoder_mode,
+                                    renderer.wants_drm_prime(),
+                                ) {
+                                    active_decoder = Some(restored);
+                                    sess.request_idr("codec-rollback");
+                                }
                             }
                         }
                     }
@@ -5747,6 +5824,16 @@ where
                 }
                 UiAction::RequestMacosAccessibility => {
                     let granted = macos_key_grab::request_macos_accessibility_permission();
+                    macos_key_grab.refresh_now();
+                    if granted {
+                        macos_key_grab.set_active(want_kb_grab);
+                    }
+                    ui_dirty = true;
+                }
+                UiAction::ResetMacosAccessibility => {
+                    let granted =
+                        macos_key_grab::reset_and_request_macos_accessibility_permission();
+                    macos_key_grab.refresh_now();
                     if granted {
                         macos_key_grab.set_active(want_kb_grab);
                     }
@@ -5890,14 +5977,18 @@ where
                             | OsdDisplayMode::Hidden
                     ) {
                         compact_hud_mode = m;
-                        client_settings.ui.hud_default_mode = match m {
+                        let mode_str = match m {
                             OsdDisplayMode::Hidden => "hidden",
                             OsdDisplayMode::StatusDot => "status_dot",
                             OsdDisplayMode::DetailedBar => "detailed_bar",
                             _ => "micro_pill",
                         }
                         .to_owned();
-                        let _ = client_settings.save_atomic(&settings_path);
+                        client_settings.ui.hud_default_mode = mode_str.clone();
+                        let mut persisted =
+                            ClientSettings::load_from_path(&settings_path).unwrap_or_default();
+                        persisted.ui.hud_default_mode = mode_str;
+                        let _ = persisted.save_atomic(&settings_path);
                     }
                     osd_mode = m;
                 }
@@ -5910,26 +6001,37 @@ where
                             | OsdDisplayMode::Hidden
                     ) {
                         compact_hud_mode = m;
-                        client_settings.ui.hud_default_mode = match m {
+                        let mode_str = match m {
                             OsdDisplayMode::Hidden => "hidden",
                             OsdDisplayMode::StatusDot => "status_dot",
                             OsdDisplayMode::DetailedBar => "detailed_bar",
                             _ => "micro_pill",
                         }
                         .to_owned();
-                        let _ = client_settings.save_atomic(&settings_path);
+                        client_settings.ui.hud_default_mode = mode_str.clone();
+                        let mut persisted =
+                            ClientSettings::load_from_path(&settings_path).unwrap_or_default();
+                        persisted.ui.hud_default_mode = mode_str;
+                        let _ = persisted.save_atomic(&settings_path);
                     }
                     // Intentionally keep `osd_mode` unchanged (e.g. stay inside ExpandedControlCenter)
                 }
                 UiAction::SetHudPosition(pos) => {
                     hud_position = pos;
-                    client_settings.ui.hud_position = pos.as_str().to_owned();
-                    let _ = client_settings.save_atomic(&settings_path);
+                    let pos_str = pos.as_str().to_owned();
+                    client_settings.ui.hud_position = pos_str.clone();
+                    let mut persisted =
+                        ClientSettings::load_from_path(&settings_path).unwrap_or_default();
+                    persisted.ui.hud_position = pos_str;
+                    let _ = persisted.save_atomic(&settings_path);
                 }
                 UiAction::SetHudOpacity(pct) => {
                     hud_opacity_percent = pct.clamp(30, 100);
                     client_settings.ui.hud_opacity_percent = hud_opacity_percent;
-                    let _ = client_settings.save_atomic(&settings_path);
+                    let mut persisted =
+                        ClientSettings::load_from_path(&settings_path).unwrap_or_default();
+                    persisted.ui.hud_opacity_percent = hud_opacity_percent;
+                    let _ = persisted.save_atomic(&settings_path);
                 }
                 UiAction::TakeScreenshot => {
                     if let Some(dec) = &active_decoder {

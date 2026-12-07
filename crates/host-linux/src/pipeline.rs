@@ -126,7 +126,7 @@ fn resolve_linux_pipeline_modes(
     let sw_mode =
         force_sw || (!force_nvenc && !force_vaapi && (base_use_sw_fallback || want_sw_444));
     let nvenc_mode = !sw_mode && (force_nvenc || (!force_vaapi && base_use_nvenc));
-    if want_sw_444 {
+    if sw_mode && config.chroma == ChromaSubsampling::Yuv444 {
         // Power guardrail for SW 4:4:4 ("Sharp Text"): enforce static-frame downclock & <= 60fps cap
         config.static_frame_downclock = true;
         config.constant_fps = false;
@@ -213,6 +213,7 @@ impl VideoPipelineFactory for LinuxLivePipelineFactory {
             tuning: self.tuning.clone(),
             next_frame_slot: None,
             last_encoded_at: None,
+            last_was_repeat: false,
             last_frame_hash: None,
             _extra_pw_fd: extra_pw_fd,
             _extra_stream_guard: extra_guard,
@@ -260,6 +261,9 @@ struct LinuxZeroCopyVideoPipeline {
     /// Deadline-based token-bucket pacer anchored to frame arrival (prevents 75Hz->25fps beat-frequency drops!).
     next_frame_slot: Option<Instant>,
     last_encoded_at: Option<Instant>,
+    /// True when the most recently encoded frame was a synthetic CFR idle repeat (so the next real
+    /// compositor frame is NEVER dropped due to phase-locking against synthetic repeat deadlines).
+    last_was_repeat: bool,
     last_frame_hash: Option<u64>,
     _extra_pw_fd: Option<OwnedFd>,
     _extra_stream_guard: Option<Box<dyn Send>>,
@@ -351,6 +355,7 @@ impl VideoPipeline for LinuxZeroCopyVideoPipeline {
         self.use_nvenc = nvenc_mode;
         self.config = config;
         self.next_frame_slot = None;
+        self.last_was_repeat = false;
         // Recreate GPU/SW encoder cleanly on next frame so render node & target FPS/res/chroma match
         self.encoder = None;
         Ok(())
@@ -358,8 +363,7 @@ impl VideoPipeline for LinuxZeroCopyVideoPipeline {
 
     fn step(&mut self, timeout: Duration, force_idr: bool) -> Result<PipelineStep, HostError> {
         let t_cap = Instant::now();
-        let target_fps = if self.use_sw_fallback && self.config.chroma == ChromaSubsampling::Yuv444
-        {
+        let target_fps = if self.use_sw_fallback {
             self.config.fps.clamp(15, SW_444_MAX_FPS)
         } else {
             self.config.fps.clamp(15, 360)
@@ -381,13 +385,29 @@ impl VideoPipeline for LinuxZeroCopyVideoPipeline {
                 && self.frame_id > 0
                 && let Some(enc) = self.encoder.as_mut()
             {
-                let now = Instant::now();
+                let mut now = Instant::now();
+                let idr_due = force_idr
+                    && self
+                        .last_encoded_at
+                        .is_none_or(|t| now.saturating_duration_since(t) >= frame_interval);
+                // Avoid sub-millisecond `pw_loop_iterate(0)` busy spin right before the slot due time.
+                if !idr_due
+                    && let Some(slot) = self.next_frame_slot
+                    && now < slot
+                {
+                    let rem = slot.saturating_duration_since(now);
+                    if rem <= Duration::from_millis(1) {
+                        std::thread::sleep(rem);
+                        now = Instant::now();
+                    }
+                }
                 let due = self.next_frame_slot.is_none_or(|slot| now >= slot);
-                if due || force_idr {
+                if due || idr_due {
                     self.frame_id = self.frame_id.wrapping_add(1).max(1);
                     let ts_us = self.epoch.elapsed().as_micros() as u64;
                     let pkt_opt = enc.repeat_last_frame(self.frame_id, ts_us, force_idr)?;
                     self.last_encoded_at = Some(now);
+                    self.last_was_repeat = true;
                     self.next_frame_slot = Some(match self.next_frame_slot {
                         Some(prev) if prev + frame_interval > now => prev + frame_interval,
                         _ => now + frame_interval,
@@ -406,30 +426,24 @@ impl VideoPipeline for LinuxZeroCopyVideoPipeline {
         // Deadline-based token-bucket FPS limiter anchored to frame ARRIVAL (never post-encode completion!):
         // Prevents beat-frequency aliasing (e.g., 75Hz compositor -> 60fps target drops only 1-in-5 frames
         // cleanly to deliver 60.0 FPS instead of aliasing down to 25 FPS!).
+        // CRITICAL CFR RULE: When the previous emitted frame was a synthetic CFR repeat (`last_was_repeat`),
+        // NEVER drop a fresh real PipeWire frame — doing so phase-locks a 60Hz compositor against 120Hz CFR
+        // repeats and freezes the screen on Frame #1 forever!
+        let next_slot_opt = evaluate_real_frame_pacing(
+            frame_arrived_at,
+            frame_interval,
+            self.next_frame_slot,
+            self.frame_id > 0,
+            force_idr,
+            self.last_was_repeat,
+        );
+        let Some(next_slot) = next_slot_opt else {
+            drop(borrowed);
+            return Ok(PipelineStep::Idle);
+        };
+
         if !force_idr && self.frame_id > 0 {
             let tuning_snap = *self.tuning.read().unwrap();
-            let interval = frame_interval;
-            // Allow 2ms jitter slack so slightly early compositor vblanks are never needlessly skipped
-            let slack = Duration::from_millis(2);
-            if let Some(slot) = self.next_frame_slot
-                && frame_arrived_at + slack < slot
-            {
-                drop(borrowed);
-                return Ok(PipelineStep::Idle);
-            }
-            let next_slot = match self.next_frame_slot {
-                Some(prev) => {
-                    let advanced = prev + interval;
-                    // Never lag behind current arrival by more than 1 interval after idle pauses
-                    if advanced + interval < frame_arrived_at {
-                        frame_arrived_at + interval
-                    } else {
-                        advanced
-                    }
-                }
-                None => frame_arrived_at + interval,
-            };
-
             let allow_static_downclock = !self.config.constant_fps
                 && (self.config.static_frame_downclock
                     || (self.use_sw_fallback && tuning_snap.static_frame_downclock));
@@ -449,10 +463,8 @@ impl VideoPipeline for LinuxZeroCopyVideoPipeline {
                 }
                 self.last_frame_hash = Some(h);
             }
-            self.next_frame_slot = Some(next_slot);
-        } else {
-            self.next_frame_slot = Some(frame_arrived_at);
         }
+        self.next_frame_slot = Some(next_slot);
 
         // Lazy initialize encoder on the first real frame so we match the exact `/dev/dri/renderD*`
         // node that allocated PipeWire/KWin's buffer (multi-GPU safe!).
@@ -517,6 +529,7 @@ impl VideoPipeline for LinuxZeroCopyVideoPipeline {
         let pkt_opt =
             enc.encode_dmabuf(&desc, self.frame_id, ts_us, force_idr || self.frame_id == 1)?;
         self.last_encoded_at = Some(Instant::now());
+        self.last_was_repeat = false;
         // `borrowed` drops right here -> calls `pl_pw_cap_release_frame` returning buffer to PipeWire!
         drop(borrowed);
 
@@ -829,4 +842,110 @@ fn sample_rgb32_frame_hash(desc: &crate::encoder::PlDmaBufDesc) -> Option<u64> {
         y += 16;
     }
     Some(hash)
+}
+
+/// Evaluate whether a newly arrived real PipeWire frame should be encoded now and compute the next
+/// deadline slot.
+///
+/// - On Frame #1 (`!has_prior_frame`) or `force_idr`, always accept and schedule the next slot one
+///   full `frame_interval` in the future (never in the past).
+/// - When the previously emitted frame was a synthetic CFR repeat (`last_was_repeat`), ALWAYS accept
+///   the fresh real frame immediately and re-anchor `next_slot = frame_arrived_at + frame_interval`
+///   so a 60Hz compositor feeding a 120Hz CFR pipeline can never phase-lock into dropping every real
+///   frame.
+/// - Otherwise (back-to-back real frames), drop excess frames arriving more than 2ms ahead of `slot`
+///   so higher-refresh compositors cleanly pace down to `target_fps`.
+fn evaluate_real_frame_pacing(
+    frame_arrived_at: Instant,
+    frame_interval: Duration,
+    next_frame_slot: Option<Instant>,
+    has_prior_frame: bool,
+    force_idr: bool,
+    last_was_repeat: bool,
+) -> Option<Instant> {
+    if !has_prior_frame || force_idr {
+        return Some(frame_arrived_at + frame_interval);
+    }
+    if last_was_repeat {
+        return Some(frame_arrived_at + frame_interval);
+    }
+    let slack = Duration::from_millis(2);
+    if let Some(slot) = next_frame_slot
+        && frame_arrived_at + slack < slot
+    {
+        return None;
+    }
+    let next_slot = match next_frame_slot {
+        Some(prev) => {
+            let advanced = prev + frame_interval;
+            // Never lag behind current arrival by more than 1 interval after idle pauses
+            if advanced + frame_interval < frame_arrived_at {
+                frame_arrived_at + frame_interval
+            } else {
+                advanced
+            }
+        }
+        None => frame_arrived_at + frame_interval,
+    };
+    Some(next_slot)
+}
+
+#[cfg(test)]
+mod cfr_pacing_tests {
+    use super::*;
+
+    #[test]
+    fn first_frame_schedules_next_slot_one_interval_ahead() {
+        let t0 = Instant::now();
+        let interval = Duration::from_micros(8_333);
+        let next = evaluate_real_frame_pacing(t0, interval, None, false, false, false)
+            .expect("first frame must always be accepted");
+        assert_eq!(next, t0 + interval);
+    }
+
+    #[test]
+    fn cfr_120hz_never_drops_60hz_real_frames_after_synthetic_repeat() {
+        let t0 = Instant::now();
+        let cfr_interval = Duration::from_micros(8_333); // 120fps
+        let slot = evaluate_real_frame_pacing(t0, cfr_interval, None, false, false, false);
+        assert!(slot.is_some());
+
+        // Simulate a synthetic CFR repeat firing at t = 8.33ms, pushing slot to 16.66ms,
+        // and another repeat at t = 13.0ms pushing slot to 21.33ms while a real 60Hz KWin
+        // frame arrives at t = 16.67ms (4.66ms before `slot`, outside the 2ms slack window).
+        let synthetic_slot = Some(t0 + Duration::from_micros(21_333));
+        let real_arrival = t0 + Duration::from_micros(16_667);
+        let accepted = evaluate_real_frame_pacing(
+            real_arrival,
+            cfr_interval,
+            synthetic_slot,
+            true,
+            false,
+            true, // previous frame was a synthetic repeat
+        );
+        assert_eq!(
+            accepted,
+            Some(real_arrival + cfr_interval),
+            "fresh real PipeWire frame must never be dropped after a synthetic CFR repeat"
+        );
+    }
+
+    #[test]
+    fn higher_refresh_real_frames_are_still_paced_to_target_fps() {
+        let t0 = Instant::now();
+        let target_60fps = Duration::from_micros(16_667);
+        let slot = evaluate_real_frame_pacing(t0, target_60fps, None, false, false, false);
+        // Real frame arriving 7ms later (144Hz monitor) when target is 60fps should be skipped
+        let early_real = t0 + Duration::from_millis(7);
+        assert_eq!(
+            evaluate_real_frame_pacing(early_real, target_60fps, slot, true, false, false),
+            None
+        );
+        // Real frame arriving at 15ms (within 2ms slack of 16.67ms) should be accepted
+        let on_time_real = t0 + Duration::from_millis(15);
+        assert!(
+            evaluate_real_frame_pacing(on_time_real, target_60fps, slot, true, false, false)
+                .is_some()
+        );
+    }
 }

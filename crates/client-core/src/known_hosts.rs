@@ -619,18 +619,18 @@ async fn probe_known_hosts_concurrently(
             let tcp_addr = ep.tcp_addr;
             let udp_addr = ep.udp_addr;
             join_set.spawn(async move {
-                // Race TCP connect & 1-RTT UDP probe concurrently for fastest reachability check.
-                let (tcp_res, udp_res) = tokio::join!(
-                    probe_tcp_rtt(tcp_addr, timeout),
-                    probe_udp_host_info(udp_addr, timeout),
-                );
-                let best_rtt = match (tcp_res, udp_res) {
-                    (Some(t), Some((_, u))) => Some(t.min(u)),
-                    (Some(t), None) => Some(t),
-                    (None, Some((_, u))) => Some(u),
-                    (None, None) => None,
-                };
-                best_rtt.map(|rtt_ms| (host_id, tcp_addr, rtt_ms))
+                // Prefer connectionless 1-RTT UDP probe first so idle 8s refreshes never churn
+                // bare TCP sockets on the Host; fall back to TCP only when UDP doesn't reply.
+                let udp_budget = (timeout * 2 / 3).max(Duration::from_millis(120));
+                if let Some((_, u)) = probe_udp_host_info(udp_addr, udp_budget).await {
+                    return Some((host_id, tcp_addr, u));
+                }
+                let tcp_budget = timeout
+                    .saturating_sub(udp_budget)
+                    .max(Duration::from_millis(150));
+                probe_tcp_rtt(tcp_addr, tcp_budget)
+                    .await
+                    .map(|t| (host_id, tcp_addr, t))
             });
         }
     }
@@ -686,31 +686,27 @@ async fn probe_unpaired_tailscale_peers(
             for ip in ips {
                 per_ip.spawn(async move {
                     let tcp_addr = SocketAddr::new(ip, tcp_port);
-                    let udp_addr = SocketAddr::new(ip, DEFAULT_UDP_PORT);
-                    let (tcp_res, udp_res) = tokio::join!(
-                        probe_tcp_rtt(tcp_addr, timeout),
-                        probe_udp_host_info(udp_addr, timeout),
-                    );
-                    match (tcp_res, udp_res) {
-                        (Some(t), Some((info, u))) => {
+                    if tcp_port == DEFAULT_TCP_PORT {
+                        let udp_addr = SocketAddr::new(ip, DEFAULT_UDP_PORT);
+                        let udp_budget = (timeout * 2 / 3).max(Duration::from_millis(150));
+                        if let Some((info, u)) = probe_udp_host_info(udp_addr, udp_budget).await {
                             let port = info
                                 .as_ref()
                                 .map(|i| i.tcp_port)
                                 .filter(|&p| p > 0)
                                 .unwrap_or(tcp_port);
-                            Some((SocketAddr::new(ip, port), t.min(u), info))
+                            return Some((SocketAddr::new(ip, port), u, info));
                         }
-                        (Some(t), None) => Some((tcp_addr, t, None)),
-                        (None, Some((Some(info), u))) => {
-                            let port = if info.tcp_port > 0 {
-                                info.tcp_port
-                            } else {
-                                tcp_port
-                            };
-                            Some((SocketAddr::new(ip, port), u, Some(info)))
-                        }
-                        _ => None,
+                        let tcp_budget = timeout
+                            .saturating_sub(udp_budget)
+                            .max(Duration::from_millis(150));
+                        return probe_tcp_rtt(tcp_addr, tcp_budget)
+                            .await
+                            .map(|t| (tcp_addr, t, None));
                     }
+                    probe_tcp_rtt(tcp_addr, timeout)
+                        .await
+                        .map(|t| (tcp_addr, t, None))
                 });
             }
             let mut best: Option<(SocketAddr, f32, Option<ProbeHostInfo>)> = None;
@@ -874,15 +870,9 @@ pub async fn discover_unified_hosts_with_options(
                     let tcp_addr = ep.tcp_addr;
                     let udp_addr = ep.udp_addr;
                     verify_set.spawn(async move {
-                        let (t, u) = tokio::join!(
-                            probe_tcp_rtt(tcp_addr, tcp_probe_timeout),
-                            probe_udp_host_info(udp_addr, tcp_probe_timeout),
-                        );
-                        let rtt = match (t, u) {
-                            (Some(tr), Some((_, ur))) => Some(tr.min(ur)),
-                            (Some(tr), None) => Some(tr),
-                            (None, Some((_, ur))) => Some(ur),
-                            (None, None) => None,
+                        let rtt = match probe_udp_host_info(udp_addr, tcp_probe_timeout).await {
+                            Some((_, ur)) => Some(ur),
+                            None => probe_tcp_rtt(tcp_addr, tcp_probe_timeout).await,
                         };
                         (id, tcp_addr.ip(), rtt)
                     });

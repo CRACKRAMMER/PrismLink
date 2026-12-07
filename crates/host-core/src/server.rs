@@ -832,7 +832,12 @@ impl HostServer {
                                         preauth_permit,
                                         None,
                                     ).await {
-                                        warn!(%peer_addr, error = %e, "client session terminated");
+                                        let msg = e.to_string();
+                                        if msg.contains("tls handshake eof") {
+                                            debug!(%peer_addr, error = %e, "probe connection closed before TLS handshake");
+                                        } else {
+                                            warn!(%peer_addr, error = %e, "client session terminated");
+                                        }
                                     }
                                 });
                             }
@@ -3021,6 +3026,9 @@ async fn handle_client_connection(
                                 && prev.codec == video_cfg.codec
                                 && prev.chroma == video_cfg.chroma
                                 && prev.color_space == video_cfg.color_space
+                                && prev.constant_fps == video_cfg.constant_fps
+                                && prev.static_frame_downclock == video_cfg.static_frame_downclock
+                                && prev.intra_refresh == video_cfg.intra_refresh
                         });
                         active_video_cfg = Some(video_cfg.clone());
                         if let Some((media_handle, _)) = active_media_streams.get(&0) {
@@ -4153,33 +4161,68 @@ async fn handle_client_connection(
                         );
                         match res {
                             Ok(Some(complete)) => {
-                                if let Some(tx) = pending_clip_fetches
-                                    .lock()
-                                    .unwrap()
-                                    .remove(&chunk.offer_id)
+                                let mut map = pending_clip_fetches.lock().unwrap();
+                                if let Some(waiters) =
+                                    map.remove(&(chunk.offer_id, chunk.mime_type.clone()))
                                 {
-                                    let _ = tx.send(Ok(complete));
+                                    for tx in waiters {
+                                        let _ = tx.send(Ok(complete.clone()));
+                                    }
+                                } else if chunk.mime_type.is_empty() {
+                                    let keys: Vec<(u64, String)> = map
+                                        .keys()
+                                        .filter(|(oid, _)| *oid == chunk.offer_id)
+                                        .cloned()
+                                        .collect();
+                                    for k in keys {
+                                        if let Some(waiters) = map.remove(&k) {
+                                            for tx in waiters {
+                                                let _ = tx.send(Ok(complete.clone()));
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             Ok(None) => {}
                             Err(err) => {
-                                if let Some(tx) = pending_clip_fetches
-                                    .lock()
-                                    .unwrap()
-                                    .remove(&chunk.offer_id)
+                                let mut map = pending_clip_fetches.lock().unwrap();
+                                if let Some(waiters) =
+                                    map.remove(&(chunk.offer_id, chunk.mime_type.clone()))
                                 {
-                                    let _ = tx.send(Err(HostError::Clipboard(err)));
+                                    for tx in waiters {
+                                        let _ = tx.send(Err(HostError::Clipboard(err.clone())));
+                                    }
+                                } else {
+                                    let keys: Vec<(u64, String)> = map
+                                        .keys()
+                                        .filter(|(oid, _)| *oid == chunk.offer_id)
+                                        .cloned()
+                                        .collect();
+                                    for k in keys {
+                                        if let Some(waiters) = map.remove(&k) {
+                                            for tx in waiters {
+                                                let _ =
+                                                    tx.send(Err(HostError::Clipboard(err.clone())));
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                     Some(control_envelope::Payload::ClipboardFetchCancel(cancel)) => {
-                        if let Some(tx) = pending_clip_fetches
-                            .lock()
-                            .unwrap()
-                            .remove(&cancel.offer_id)
-                        {
-                            let _ = tx.send(Err(HostError::Clipboard(cancel.reason)));
+                        let mut map = pending_clip_fetches.lock().unwrap();
+                        let keys: Vec<(u64, String)> = map
+                            .keys()
+                            .filter(|(oid, _)| *oid == cancel.offer_id)
+                            .cloned()
+                            .collect();
+                        for k in keys {
+                            if let Some(waiters) = map.remove(&k) {
+                                for tx in waiters {
+                                    let _ = tx.send(Err(HostError::Clipboard(cancel.reason.clone())));
+                                }
+                            }
                         }
                     }
                     Some(control_envelope::Payload::VirtualDisplay(vd_cmd)) => {
@@ -4700,7 +4743,7 @@ async fn handle_client_connection(
 }
 
 type PendingClipFetches =
-    Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Result<Bytes, HostError>>>>>;
+    Arc<Mutex<HashMap<(u64, String), Vec<tokio::sync::oneshot::Sender<Result<Bytes, HostError>>>>>>;
 
 struct SessionClipboardLazyFetcher {
     tcp_tx: Arc<AsyncMutex<tokio::io::WriteHalf<tokio_rustls::server::TlsStream<TcpStream>>>>,
@@ -4711,29 +4754,50 @@ struct SessionClipboardLazyFetcher {
 #[async_trait]
 impl ClipboardLazyFetcher for SessionClipboardLazyFetcher {
     async fn fetch_mime(&self, offer_id: u64, mime_type: &str) -> Result<Bytes, HostError> {
-        self.clip_engine
-            .lock()
-            .unwrap()
-            .register_fetch_request(offer_id);
+        let key = (offer_id, mime_type.to_owned());
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.pending.lock().unwrap().insert(offer_id, tx);
-
-        let env = ControlEnvelope {
-            payload: Some(control_envelope::Payload::ClipboardFetchRequest(
-                proto::ClipboardFetchRequest {
-                    offer_id,
-                    mime_type: mime_type.to_owned(),
-                    max_bytes: 32 * 1024 * 1024,
-                },
-            )),
+        // Coalesce concurrent Wayland/Klipper paste requests for the exact `(offer_id, mime_type)`
+        // pair so we send one wire request per MIME and deliver matching bytes to every waiter
+        // without cross-MIME payload corruption.
+        let need_wire_req = {
+            let mut map = self.pending.lock().unwrap();
+            let waiters = map.entry(key.clone()).or_default();
+            let first = waiters.is_empty();
+            waiters.push(tx);
+            first
         };
-        {
-            let mut w = self.tcp_tx.lock().await;
-            write_tcp_mux_frame(
-                &mut *w,
-                &TcpMuxFrame::new(ChannelId::Clipboard, Bytes::from(env.encode_to_vec())),
-            )
-            .await?;
+
+        if need_wire_req {
+            self.clip_engine
+                .lock()
+                .unwrap()
+                .register_fetch_request(offer_id);
+            let env = ControlEnvelope {
+                payload: Some(control_envelope::Payload::ClipboardFetchRequest(
+                    proto::ClipboardFetchRequest {
+                        offer_id,
+                        mime_type: mime_type.to_owned(),
+                        max_bytes: 32 * 1024 * 1024,
+                    },
+                )),
+            };
+            let send_res = {
+                let mut w = self.tcp_tx.lock().await;
+                write_tcp_mux_frame(
+                    &mut *w,
+                    &TcpMuxFrame::new(ChannelId::Clipboard, Bytes::from(env.encode_to_vec())),
+                )
+                .await
+            };
+            if let Err(e) = send_res {
+                let msg = e.to_string();
+                if let Some(waiters) = self.pending.lock().unwrap().remove(&key) {
+                    for wtx in waiters {
+                        let _ = wtx.send(Err(HostError::Clipboard(msg.clone())));
+                    }
+                }
+                return Err(HostError::Clipboard(msg));
+            }
         }
 
         match tokio::time::timeout(Duration::from_secs(10), rx).await {
@@ -4742,7 +4806,13 @@ impl ClipboardLazyFetcher for SessionClipboardLazyFetcher {
                 "clipboard fetch channel closed".into(),
             )),
             Err(_) => {
-                self.pending.lock().unwrap().remove(&offer_id);
+                let mut map = self.pending.lock().unwrap();
+                if let Some(waiters) = map.get_mut(&key) {
+                    waiters.retain(|w| !w.is_closed());
+                    if waiters.is_empty() {
+                        map.remove(&key);
+                    }
+                }
                 Err(HostError::Clipboard(
                     "lazy clipboard fetch timed out (10s)".into(),
                 ))

@@ -61,6 +61,26 @@ typedef void (*PlMacChangeCountUpdatedFn)(void *userdata, int64_t change_count);
 
 static PlPasteboardLazyProvider *g_active_provider = nil;
 
+/* ARC-retained box for bounded off-main-thread dispatch to the main queue so shutdown or
+ * startup error unwind can NEVER AB-BA deadlock waiting for a stopped NSRunLoop. */
+@interface PlMainSyncBox : NSObject
+@property (nonatomic, strong) dispatch_semaphore_t sem;
+@property (nonatomic, assign) int64_t changeCount;
+@property (nonatomic, assign) int rc;
+@property (nonatomic, assign) uint8_t *copyOut;
+@property (nonatomic, assign) size_t lenOut;
+@property (nonatomic, assign) BOOL callerDone;
+@end
+
+@implementation PlMainSyncBox
+- (void)dealloc {
+    if (_copyOut) {
+        free(_copyOut);
+        _copyOut = NULL;
+    }
+}
+@end
+
 void pl_macos_pasteboard_clear_provider(void) {
     void (^work)(void) = ^{
         g_active_provider = nil;
@@ -74,18 +94,25 @@ void pl_macos_pasteboard_clear_provider(void) {
 }
 
 int64_t pl_macos_pasteboard_change_count(void) {
-    __block int64_t count = 0;
-    void (^work)(void) = ^{
-        @autoreleasepool {
-            count = (int64_t)[[NSPasteboard generalPasteboard] changeCount];
-        }
-    };
     if ([NSThread isMainThread]) {
-        work();
-    } else {
-        dispatch_sync(dispatch_get_main_queue(), work);
+        @autoreleasepool {
+            return (int64_t)[[NSPasteboard generalPasteboard] changeCount];
+        }
     }
-    return count;
+    PlMainSyncBox *box = [[PlMainSyncBox alloc] init];
+    box.sem = dispatch_semaphore_create(0);
+    box.changeCount = -1;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            box.changeCount = (int64_t)[[NSPasteboard generalPasteboard] changeCount];
+        }
+        dispatch_semaphore_signal(box.sem);
+    });
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC));
+    if (dispatch_semaphore_wait(box.sem, deadline) != 0) {
+        return -1;
+    }
+    return box.changeCount;
 }
 
 /* Read local UTF-8 text or PNG bytes from NSPasteboard on the main thread (thread-safe AppKit).
@@ -94,14 +121,16 @@ int pl_macos_pasteboard_read(const char *mime_type, uint8_t **out_data, size_t *
     if (!mime_type || !out_data || !out_len) return -1;
     *out_data = NULL;
     *out_len = 0;
-    __block int rc = -1;
-    __block uint8_t *copyOut = NULL;
-    __block size_t lenOut = 0;
+    NSString *mimeCopy = [NSString stringWithUTF8String:mime_type];
+    if (!mimeCopy) return -1;
+
+    PlMainSyncBox *box = [[PlMainSyncBox alloc] init];
+    box.rc = -1;
     void (^work)(void) = ^{
         @autoreleasepool {
             NSPasteboard *pb = [NSPasteboard generalPasteboard];
             NSData *data = nil;
-            if (strcmp(mime_type, "image/png") == 0) {
+            if ([mimeCopy isEqualToString:@"image/png"]) {
                 data = [pb dataForType:NSPasteboardTypePNG];
             } else {
                 NSString *str = [pb stringForType:NSPasteboardTypeString];
@@ -113,19 +142,46 @@ int pl_macos_pasteboard_read(const char *mime_type, uint8_t **out_data, size_t *
             uint8_t *copy = (uint8_t *)malloc(data.length);
             if (!copy) return;
             memcpy(copy, data.bytes, data.length);
-            copyOut = copy;
-            lenOut = data.length;
-            rc = 0;
+            @synchronized(box) {
+                if (box.callerDone) {
+                    free(copy);
+                } else {
+                    box.copyOut = copy;
+                    box.lenOut = data.length;
+                    box.rc = 0;
+                }
+            }
         }
     };
     if ([NSThread isMainThread]) {
         work();
     } else {
-        dispatch_sync(dispatch_get_main_queue(), work);
+        box.sem = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            work();
+            dispatch_semaphore_signal(box.sem);
+        });
+        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC));
+        if (dispatch_semaphore_wait(box.sem, deadline) != 0) {
+            @synchronized(box) {
+                box.callerDone = YES;
+                if (box.copyOut) {
+                    free(box.copyOut);
+                    box.copyOut = NULL;
+                }
+            }
+            return -1;
+        }
     }
-    if (rc == 0) {
-        *out_data = copyOut;
-        *out_len = lenOut;
+    int rc = -1;
+    @synchronized(box) {
+        box.callerDone = YES;
+        if (box.rc == 0 && box.copyOut) {
+            *out_data = box.copyOut;
+            *out_len = box.lenOut;
+            box.copyOut = NULL;
+            rc = 0;
+        }
     }
     return rc;
 }
@@ -140,7 +196,8 @@ int64_t pl_macos_pasteboard_advertise_lazy(
     PlMacChangeCountUpdatedFn cc_cb,
     void *userdata
 ) {
-    __block int64_t newCount = 0;
+    PlMainSyncBox *box = [[PlMainSyncBox alloc] init];
+    box.changeCount = -1;
     void (^work)(void) = ^{
         @autoreleasepool {
             NSPasteboard *pb = [NSPasteboard generalPasteboard];
@@ -158,15 +215,15 @@ int64_t pl_macos_pasteboard_advertise_lazy(
                 NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
                 [item setDataProvider:prov forTypes:types];
                 [pb writeObjects:@[item]];
-                newCount = (int64_t)[pb changeCount];
+                box.changeCount = (int64_t)[pb changeCount];
                 if (cc_cb) {
-                    cc_cb(userdata, newCount);
+                    cc_cb(userdata, box.changeCount);
                 }
             } else {
                 g_active_provider = nil;
-                newCount = (int64_t)[pb changeCount];
+                box.changeCount = (int64_t)[pb changeCount];
                 if (cc_cb && userdata) {
-                    cc_cb(userdata, newCount);
+                    cc_cb(userdata, box.changeCount);
                 }
                 if (release_fn && userdata) {
                     release_fn(userdata);
@@ -176,10 +233,18 @@ int64_t pl_macos_pasteboard_advertise_lazy(
     };
     if ([NSThread isMainThread]) {
         work();
-    } else {
-        dispatch_sync(dispatch_get_main_queue(), work);
+        return box.changeCount;
     }
-    return newCount;
+    box.sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        work();
+        dispatch_semaphore_signal(box.sem);
+    });
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC));
+    if (dispatch_semaphore_wait(box.sem, deadline) != 0) {
+        return -1;
+    }
+    return box.changeCount;
 }
 
 /* Non-blocking AppKit NSRunLoop pump for macOS menu bar tray & NSPasteboard delegate delivery. */

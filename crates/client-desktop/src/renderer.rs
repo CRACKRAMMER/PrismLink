@@ -386,7 +386,7 @@ impl WgpuVideoRenderer {
         } else {
             wgpu::PresentMode::Fifo
         };
-        let latency = if frame_pacing { 2 } else { 1 };
+        let latency = if vsync && frame_pacing { 2 } else { 1 };
         if self.config.present_mode != desired
             || self.config.desired_maximum_frame_latency != latency
         {

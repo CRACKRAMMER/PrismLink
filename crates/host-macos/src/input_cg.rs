@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 
 use core_graphics::display::CGDisplay;
 use core_graphics::event::{
-    CGEvent, CGEventTapLocation, CGEventType, CGMouseButton, EventField, ScrollEventUnit,
+    CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
+    ScrollEventUnit,
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
@@ -14,21 +15,72 @@ use crate::keymap::hid_usage_to_macos_vk;
 
 const BTN_LEFT_MASK: u8 = 1 << 0;
 const BTN_RIGHT_MASK: u8 = 1 << 1;
-const BTN_OTHER_MASK: u8 = 1 << 2;
+const BTN_MIDDLE_MASK: u8 = 1 << 2;
+const BTN_SIDE_BACK_MASK: u8 = 1 << 3;
+const BTN_SIDE_FWD_MASK: u8 = 1 << 4;
 const DOUBLE_CLICK_MAX_GAP: Duration = Duration::from_millis(500);
 const DOUBLE_CLICK_MAX_DIST_SQ: f64 = 25.0; // 5pt radius
 const SCROLL_PX_PER_DETENT: f32 = 45.0;
+const BOUNDS_CACHE_TTL: Duration = Duration::from_secs(1);
+
+const MOD_LCTRL: u8 = 1 << 0;
+const MOD_LSHIFT: u8 = 1 << 1;
+const MOD_LALT: u8 = 1 << 2;
+const MOD_LGUI: u8 = 1 << 3;
+const MOD_RCTRL: u8 = 1 << 4;
+const MOD_RSHIFT: u8 = 1 << 5;
+const MOD_RALT: u8 = 1 << 6;
+const MOD_RGUI: u8 = 1 << 7;
 
 #[derive(Debug, Default)]
 struct MacInputState {
     pressed_buttons: u8,
+    held_mods: u8,
+    caps_lock: bool,
     cursor_pos: Option<CGPoint>,
+    cached_bounds: Option<((f64, f64, f64, f64), Instant)>,
     last_click_btn: Option<MouseButton>,
     last_click_at: Option<Instant>,
     last_click_pos: Option<CGPoint>,
     click_count: i64,
     scroll_px_acc_x: f32,
     scroll_px_acc_y: f32,
+}
+
+impl MacInputState {
+    fn cg_modifier_flags(&self) -> CGEventFlags {
+        let mut flags = CGEventFlags::CGEventFlagNull;
+        if (self.held_mods & (MOD_LSHIFT | MOD_RSHIFT)) != 0 {
+            flags |= CGEventFlags::CGEventFlagShift;
+        }
+        if (self.held_mods & (MOD_LCTRL | MOD_RCTRL)) != 0 {
+            flags |= CGEventFlags::CGEventFlagControl;
+        }
+        if (self.held_mods & (MOD_LALT | MOD_RALT)) != 0 {
+            flags |= CGEventFlags::CGEventFlagAlternate;
+        }
+        if (self.held_mods & (MOD_LGUI | MOD_RGUI)) != 0 {
+            flags |= CGEventFlags::CGEventFlagCommand;
+        }
+        if self.caps_lock {
+            flags |= CGEventFlags::CGEventFlagAlphaShift;
+        }
+        flags
+    }
+}
+
+fn modifier_bit_for_hid(hid_usage: u16) -> Option<u8> {
+    match hid_usage {
+        0xE0 => Some(MOD_LCTRL),
+        0xE1 => Some(MOD_LSHIFT),
+        0xE2 => Some(MOD_LALT),
+        0xE3 => Some(MOD_LGUI),
+        0xE4 => Some(MOD_RCTRL),
+        0xE5 => Some(MOD_RSHIFT),
+        0xE6 => Some(MOD_RALT),
+        0xE7 => Some(MOD_RGUI),
+        _ => None,
+    }
 }
 
 /// macOS `CGEventPost` input injector supporting true relative mouse deltas
@@ -54,10 +106,10 @@ impl MacOsInputInjector {
             .unwrap_or_else(|| CGPoint::new(0.0, 0.0))
     }
 
-    fn clamp_to_virtual_desktop(pt: CGPoint) -> CGPoint {
+    fn query_virtual_desktop_bounds() -> Option<(f64, f64, f64, f64)> {
         let displays = CGDisplay::active_displays().unwrap_or_else(|_| vec![CGDisplay::main().id]);
         if displays.is_empty() {
-            return pt;
+            return None;
         }
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
@@ -67,24 +119,58 @@ impl MacOsInputInjector {
             let b = CGDisplay::new(id).bounds();
             min_x = min_x.min(b.origin.x);
             min_y = min_y.min(b.origin.y);
-            max_x = max_x.max(b.origin.x + b.size.width - 1.0);
-            max_y = max_y.max(b.origin.y + b.size.height - 1.0);
+            max_x = max_x.max(b.origin.x + (b.size.width - 1.0).max(0.0));
+            max_y = max_y.max(b.origin.y + (b.size.height - 1.0).max(0.0));
         }
         if !min_x.is_finite() || !max_x.is_finite() {
-            return pt;
+            return None;
         }
+        Some((min_x, min_y, max_x, max_y))
+    }
+
+    fn clamp_to_virtual_desktop(st: &mut MacInputState, pt: CGPoint) -> CGPoint {
+        let now = Instant::now();
+        let bounds = match st.cached_bounds {
+            Some((b, at)) if now.saturating_duration_since(at) < BOUNDS_CACHE_TTL => Some(b),
+            _ => {
+                let fresh = Self::query_virtual_desktop_bounds();
+                if let Some(b) = fresh {
+                    st.cached_bounds = Some((b, now));
+                }
+                fresh
+            }
+        };
+        let Some((min_x, min_y, max_x, max_y)) = bounds else {
+            return pt;
+        };
         CGPoint::new(pt.x.clamp(min_x, max_x), pt.y.clamp(min_y, max_y))
     }
 
-    fn move_event_type_for_buttons(mask: u8) -> (CGEventType, CGMouseButton) {
+    fn move_event_type_for_buttons(mask: u8) -> (CGEventType, CGMouseButton, Option<i64>) {
         if (mask & BTN_LEFT_MASK) != 0 {
-            (CGEventType::LeftMouseDragged, CGMouseButton::Left)
+            (CGEventType::LeftMouseDragged, CGMouseButton::Left, None)
         } else if (mask & BTN_RIGHT_MASK) != 0 {
-            (CGEventType::RightMouseDragged, CGMouseButton::Right)
-        } else if (mask & BTN_OTHER_MASK) != 0 {
-            (CGEventType::OtherMouseDragged, CGMouseButton::Center)
+            (CGEventType::RightMouseDragged, CGMouseButton::Right, None)
+        } else if (mask & BTN_MIDDLE_MASK) != 0 {
+            (
+                CGEventType::OtherMouseDragged,
+                CGMouseButton::Center,
+                Some(2),
+            )
+        } else if (mask & BTN_SIDE_BACK_MASK) != 0 {
+            (
+                CGEventType::OtherMouseDragged,
+                CGMouseButton::Center,
+                Some(3),
+            )
+        } else if (mask & BTN_SIDE_FWD_MASK) != 0 {
+            (
+                CGEventType::OtherMouseDragged,
+                CGMouseButton::Center,
+                Some(4),
+            )
         } else {
-            (CGEventType::MouseMoved, CGMouseButton::Left)
+            (CGEventType::MouseMoved, CGMouseButton::Left, None)
         }
     }
 }
@@ -92,21 +178,26 @@ impl MacOsInputInjector {
 impl InputInjector for MacOsInputInjector {
     fn move_mouse_relative(&self, dx: f32, dy: f32) -> Result<(), HostError> {
         let src = Self::source()?;
-        let (next, ev_type, cg_btn) = {
+        let (next, ev_type, cg_btn, other_num, flags) = {
             let mut st = self.state.lock().unwrap();
             let cur = st.cursor_pos.unwrap_or_else(Self::current_cursor_pos);
-            let next = Self::clamp_to_virtual_desktop(CGPoint::new(
-                cur.x + f64::from(dx),
-                cur.y + f64::from(dy),
-            ));
+            let next = Self::clamp_to_virtual_desktop(
+                &mut st,
+                CGPoint::new(cur.x + f64::from(dx), cur.y + f64::from(dy)),
+            );
             st.cursor_pos = Some(next);
-            let (ev_type, cg_btn) = Self::move_event_type_for_buttons(st.pressed_buttons);
-            (next, ev_type, cg_btn)
+            let (ev_type, cg_btn, other_num) =
+                Self::move_event_type_for_buttons(st.pressed_buttons);
+            (next, ev_type, cg_btn, other_num, st.cg_modifier_flags())
         };
         let ev = CGEvent::new_mouse_event(src, ev_type, next, cg_btn)
             .map_err(|_| HostError::Input("CGEvent::new_mouse_event failed".into()))?;
         ev.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx.round() as i64);
         ev.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy.round() as i64);
+        if let Some(btn_num) = other_num {
+            ev.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, btn_num);
+        }
+        ev.set_flags(flags);
         ev.post(CGEventTapLocation::HID);
         Ok(())
     }
@@ -118,42 +209,44 @@ impl InputInjector for MacOsInputInjector {
         display_id: u32,
     ) -> Result<(), HostError> {
         let src = Self::source()?;
-        let disp = if display_id != 0
-            && CGDisplay::active_displays()
-                .ok()
-                .is_some_and(|list| list.contains(&display_id))
-        {
-            CGDisplay::new(display_id)
-        } else {
-            CGDisplay::main()
-        };
+        let disp = CGDisplay::new(crate::pipeline_sck_vt::resolve_macos_cg_display_id(
+            display_id,
+        ));
         let bounds = disp.bounds();
+        let max_dx = (bounds.size.width - 1.0).max(0.0);
+        let max_dy = (bounds.size.height - 1.0).max(0.0);
         let pt = CGPoint::new(
-            bounds.origin.x + bounds.size.width * f64::from(norm_x.clamp(0.0, 1.0)),
-            bounds.origin.y + bounds.size.height * f64::from(norm_y.clamp(0.0, 1.0)),
+            bounds.origin.x + max_dx * f64::from(norm_x.clamp(0.0, 1.0)),
+            bounds.origin.y + max_dy * f64::from(norm_y.clamp(0.0, 1.0)),
         );
-        let (ev_type, cg_btn) = {
+        let (ev_type, cg_btn, other_num, flags) = {
             let mut st = self.state.lock().unwrap();
             st.cursor_pos = Some(pt);
-            Self::move_event_type_for_buttons(st.pressed_buttons)
+            let (ev_type, cg_btn, other_num) =
+                Self::move_event_type_for_buttons(st.pressed_buttons);
+            (ev_type, cg_btn, other_num, st.cg_modifier_flags())
         };
         let ev = CGEvent::new_mouse_event(src, ev_type, pt, cg_btn)
             .map_err(|_| HostError::Input("CGEvent::new_mouse_event failed".into()))?;
+        if let Some(btn_num) = other_num {
+            ev.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, btn_num);
+        }
+        ev.set_flags(flags);
         ev.post(CGEventTapLocation::HID);
         Ok(())
     }
 
     fn mouse_button(&self, button: MouseButton, pressed: bool) -> Result<(), HostError> {
         let src = Self::source()?;
-        let (pos, click_state) = {
+        let (pos, click_state, flags) = {
             let mut st = self.state.lock().unwrap();
             let pos = st.cursor_pos.unwrap_or_else(Self::current_cursor_pos);
             let bit = match button {
                 MouseButton::Left => BTN_LEFT_MASK,
                 MouseButton::Right => BTN_RIGHT_MASK,
-                MouseButton::Middle | MouseButton::SideBack | MouseButton::SideForward => {
-                    BTN_OTHER_MASK
-                }
+                MouseButton::Middle => BTN_MIDDLE_MASK,
+                MouseButton::SideBack => BTN_SIDE_BACK_MASK,
+                MouseButton::SideForward => BTN_SIDE_FWD_MASK,
             };
             if pressed {
                 st.pressed_buttons |= bit;
@@ -178,7 +271,7 @@ impl InputInjector for MacOsInputInjector {
             } else {
                 st.pressed_buttons &= !bit;
             }
-            (pos, st.click_count.max(1))
+            (pos, st.click_count.max(1), st.cg_modifier_flags())
         };
         let (ev_type, cg_btn, other_num) = match (button, pressed) {
             (MouseButton::Left, true) => (CGEventType::LeftMouseDown, CGMouseButton::Left, None),
@@ -210,6 +303,7 @@ impl InputInjector for MacOsInputInjector {
         if let Some(btn_num) = other_num {
             ev.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, btn_num);
         }
+        ev.set_flags(flags);
         ev.post(CGEventTapLocation::HID);
         Ok(())
     }
@@ -218,7 +312,7 @@ impl InputInjector for MacOsInputInjector {
         if !delta_x.is_finite() || !delta_y.is_finite() {
             return Ok(());
         }
-        let (px_x, px_y) = {
+        let (px_x, px_y, flags) = {
             let mut st = self.state.lock().unwrap();
             if (delta_x > 0.0 && st.scroll_px_acc_x < 0.0)
                 || (delta_x < 0.0 && st.scroll_px_acc_x > 0.0)
@@ -236,7 +330,7 @@ impl InputInjector for MacOsInputInjector {
             let sy = st.scroll_px_acc_y.trunc() as i32;
             st.scroll_px_acc_x -= sx as f32;
             st.scroll_px_acc_y -= sy as f32;
-            (sx, sy)
+            (sx, sy, st.cg_modifier_flags())
         };
         if px_x == 0 && px_y == 0 {
             return Ok(());
@@ -246,6 +340,7 @@ impl InputInjector for MacOsInputInjector {
         // where positive `delta_x` means scroll-right), so negate `px_x` (Audit #13).
         let ev = CGEvent::new_scroll_event(src, ScrollEventUnit::PIXEL, 2, px_y, -px_x, 0)
             .map_err(|_| HostError::Input("CGEvent::new_scroll_event failed".into()))?;
+        ev.set_flags(flags);
         ev.post(CGEventTapLocation::HID);
         Ok(())
     }
@@ -254,9 +349,31 @@ impl InputInjector for MacOsInputInjector {
         let Some(vk) = hid_usage_to_macos_vk(hid_usage) else {
             return Ok(());
         };
+        let (is_flags_changed, flags) = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(bit) = modifier_bit_for_hid(hid_usage) {
+                if pressed {
+                    st.held_mods |= bit;
+                } else {
+                    st.held_mods &= !bit;
+                }
+                (true, st.cg_modifier_flags())
+            } else if hid_usage == 0x39 {
+                if pressed {
+                    st.caps_lock = !st.caps_lock;
+                }
+                (true, st.cg_modifier_flags())
+            } else {
+                (false, st.cg_modifier_flags())
+            }
+        };
         let src = Self::source()?;
         let ev = CGEvent::new_keyboard_event(src, vk, pressed)
             .map_err(|_| HostError::Input("CGEvent::new_keyboard_event failed".into()))?;
+        if is_flags_changed {
+            ev.set_type(CGEventType::FlagsChanged);
+        }
+        ev.set_flags(flags);
         ev.post(CGEventTapLocation::HID);
         Ok(())
     }

@@ -482,8 +482,13 @@ pub fn save_client_settings(
     settings: ClientSettings,
 ) -> Result<ClientSettings, String> {
     let path = default_client_settings_path();
+    let prev_display_mode = ClientSettings::load_from_path(&path)
+        .ok()
+        .map(|s| s.ui.gui_display_mode);
     settings.save_atomic(&path).map_err(|e| e.to_string())?;
-    apply_window_display_mode(&app, &settings.ui.gui_display_mode);
+    if prev_display_mode.as_deref() != Some(settings.ui.gui_display_mode.as_str()) {
+        apply_window_display_mode(&app, &settings.ui.gui_display_mode);
+    }
     Ok(settings)
 }
 
@@ -612,6 +617,17 @@ pub fn check_macos_accessibility() -> MacosAccessibilityDto {
 pub fn request_macos_accessibility() -> MacosAccessibilityDto {
     let granted =
         prismlink_client_desktop::macos_key_grab::request_macos_accessibility_permission();
+    MacosAccessibilityDto {
+        supported: cfg!(target_os = "macos"),
+        granted,
+    }
+}
+
+#[tauri::command]
+pub fn reset_macos_accessibility() -> MacosAccessibilityDto {
+    let granted =
+        prismlink_client_desktop::macos_key_grab::reset_and_request_macos_accessibility_permission(
+        );
     MacosAccessibilityDto {
         supported: cfg!(target_os = "macos"),
         granted,

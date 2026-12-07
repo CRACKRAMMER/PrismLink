@@ -385,6 +385,10 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+          cache: gradle
+          cache-dependency-path: |
+            apps/android/**/*.gradle*
+            apps/android/gradle/wrapper/gradle-wrapper.properties
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
@@ -410,7 +414,17 @@ jobs:
           chmod 600 "$KS_PATH"
           ./scripts/build-android.sh --abis arm64-v8a
           export ANDROID_KEYSTORE_PATH="$KS_PATH"
-          (cd apps/android && ./gradlew testDebugUnitTest assembleRelease -PprismlinkVersionName="$VERSION" -PprismlinkAbis=arm64-v8a --no-daemon)
+          for attempt in 1 2 3; do
+            if (cd apps/android && ./gradlew testDebugUnitTest assembleRelease -PprismlinkVersionName="$VERSION" -PprismlinkAbis=arm64-v8a --no-daemon); then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Gradle release build failed after 3 attempts"
+              exit 1
+            fi
+            echo "Gradle build attempt ${attempt} failed (likely transient Maven Central rate limit); retrying in 20s..."
+            sleep 20
+          done
           python3 scripts/package_artifacts.py --platform android-arm64 --target aarch64-linux-android
           APKSIGNER="$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
           "$APKSIGNER" verify --verbose artifacts/prismlink-android-arm64.apk

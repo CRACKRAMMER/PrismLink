@@ -107,17 +107,30 @@ pub fn resolve_link_profile(
 }
 
 /// Deterministic Happy Eyeballs selection rule:
+/// 0. If the user explicitly pinned a `preferred_ip` and it is reachable, it ALWAYS wins.
 /// 1. Reachable physical **LAN Direct** (`LinkProfile::LanDirect`, bypasses TUN) ALWAYS wins over Tailscale.
-/// 2. Next, reachable **Tailscale P2P** (`1180B` ceiling).
-/// 3. Finally, **Tailscale DERP** (`1150B` ceiling + explicit `DerpRelayActive` warning).
+/// 2. Next, reachable **Tailscale P2P** / **ZeroTier** (`1180B` ceiling).
+/// 3. Finally, **Tailscale DERP** / **Relay Tunnel** (`1150B` ceiling + explicit warning).
 ///
 /// Within the same tier, lowest average RTT wins.
-pub fn select_best_path(mut results: Vec<PathProbeResult>) -> Option<SelectedPath> {
+pub fn select_best_path(results: Vec<PathProbeResult>) -> Option<SelectedPath> {
+    select_best_path_with_preference(results, None)
+}
+
+pub fn select_best_path_with_preference(
+    mut results: Vec<PathProbeResult>,
+    preferred_ip: Option<IpAddr>,
+) -> Option<SelectedPath> {
     if results.is_empty() {
         return None;
     }
 
     results.sort_by_key(|r| {
+        let pinned_rank: u8 = if preferred_ip == Some(r.endpoint.tcp_addr.ip()) {
+            0
+        } else {
+            1
+        };
         let tier: u8 = match r.resolved_profile.kind {
             prismlink_protocol::LinkProfileKind::LanDirect => 0,
             prismlink_protocol::LinkProfileKind::TailscaleP2p => 1,
@@ -125,7 +138,7 @@ pub fn select_best_path(mut results: Vec<PathProbeResult>) -> Option<SelectedPat
             prismlink_protocol::LinkProfileKind::TailscaleDerp
             | prismlink_protocol::LinkProfileKind::RelayTunnel => 3,
         };
-        (tier, r.rtt_avg, r.rtt_min)
+        (pinned_rank, tier, r.rtt_avg, r.rtt_min)
     });
 
     let winner = results.remove(0);
@@ -155,6 +168,15 @@ impl PathProber {
         &self,
         candidates: &[CandidateEndpoint],
     ) -> Result<SelectedPath, NetError> {
+        self.probe_and_select_with_preference(candidates, None)
+            .await
+    }
+
+    pub async fn probe_and_select_with_preference(
+        &self,
+        candidates: &[CandidateEndpoint],
+        preferred_ip: Option<IpAddr>,
+    ) -> Result<SelectedPath, NetError> {
         let mut tasks = JoinSet::new();
         for (idx, ep) in candidates.iter().cloned().enumerate() {
             let timeout = self.probe_timeout;
@@ -168,7 +190,8 @@ impl PathProber {
             }
         }
 
-        select_best_path(reachable).ok_or(NetError::NoReachableEndpoint)
+        select_best_path_with_preference(reachable, preferred_ip)
+            .ok_or(NetError::NoReachableEndpoint)
     }
 }
 
@@ -368,5 +391,64 @@ pub fn is_rfc1918_lan_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
         IpAddr::V6(v6) => v6.is_loopback() || ((v6.segments()[0] & 0xfe00) == 0xfc00),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn select_best_path_honors_pinned_preferred_ip_over_lan_tier() {
+        let lan_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let zt_ip = IpAddr::V4(Ipv4Addr::new(10, 147, 20, 5));
+        let lan_ep = CandidateEndpoint {
+            source: EndpointSource::LanMdns,
+            tcp_addr: SocketAddr::new(lan_ip, 48989),
+            udp_addr: SocketAddr::new(lan_ip, 48990),
+            tailscale_derp_region: None,
+        };
+        let zt_ep = CandidateEndpoint {
+            source: EndpointSource::ZeroTier,
+            tcp_addr: SocketAddr::new(zt_ip, 48989),
+            udp_addr: SocketAddr::new(zt_ip, 48990),
+            tailscale_derp_region: None,
+        };
+        let results = vec![
+            PathProbeResult {
+                endpoint: lan_ep.clone(),
+                rtt_min: Duration::from_millis(1),
+                rtt_avg: Duration::from_millis(1),
+                path_mtu_payload: 1420,
+                resolved_profile: LinkProfile::lan_direct(),
+                warning: None,
+            },
+            PathProbeResult {
+                endpoint: zt_ep.clone(),
+                rtt_min: Duration::from_millis(12),
+                rtt_avg: Duration::from_millis(14),
+                path_mtu_payload: 1180,
+                resolved_profile: LinkProfile::tailscale_p2p(),
+                warning: None,
+            },
+        ];
+
+        // Without pinning, physical LAN Direct (tier 0) wins over ZeroTier (tier 1).
+        let unpinned = select_best_path_with_preference(results.clone(), None).unwrap();
+        assert_eq!(unpinned.winner.endpoint.tcp_addr.ip(), lan_ip);
+
+        // With ZeroTier IP explicitly pinned, ZeroTier wins while keeping its locked 1180B MTU.
+        let pinned = select_best_path_with_preference(results.clone(), Some(zt_ip)).unwrap();
+        assert_eq!(pinned.winner.endpoint.tcp_addr.ip(), zt_ip);
+        assert_eq!(
+            pinned.winner.resolved_profile.max_udp_payload_bytes,
+            LinkProfile::TAILSCALE_P2P_MAX_UDP_PAYLOAD
+        );
+
+        // If pinned IP is unreachable (absent from probe results), fall back cleanly to LAN.
+        let offline_pin = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 99));
+        let fallback = select_best_path_with_preference(results, Some(offline_pin)).unwrap();
+        assert_eq!(fallback.winner.endpoint.tcp_addr.ip(), lan_ip);
     }
 }

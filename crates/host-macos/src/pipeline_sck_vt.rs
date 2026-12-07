@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -90,11 +92,77 @@ unsafe extern "C" fn on_mac_encoded_video(
     });
 }
 
-/// Enumerate all active macOS CoreGraphics displays via `CGGetActiveDisplayList`.
+fn virtual_display_cg_map() -> &'static Mutex<HashMap<u32, u32>> {
+    static MAP: OnceLock<Mutex<HashMap<u32, u32>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn register_virtual_cg_display(logical_id: u32, cg_id: u32) {
+    if cg_id != 0 {
+        virtual_display_cg_map()
+            .lock()
+            .unwrap()
+            .insert(logical_id, cg_id);
+    }
+}
+
+pub(crate) fn unregister_virtual_cg_display(logical_id: u32) {
+    virtual_display_cg_map().lock().unwrap().remove(&logical_id);
+}
+
+fn ordered_physical_cg_displays() -> Vec<u32> {
+    let main_id = CGDisplay::main().id;
+    let active = CGDisplay::active_displays().unwrap_or_else(|_| vec![main_id]);
+    let virt_cg_ids: Vec<u32> = virtual_display_cg_map()
+        .lock()
+        .unwrap()
+        .values()
+        .copied()
+        .collect();
+    let mut physical: Vec<u32> = active
+        .into_iter()
+        .filter(|id| !virt_cg_ids.contains(id))
+        .collect();
+    if let Some(pos) = physical.iter().position(|&id| id == main_id)
+        && pos != 0
+    {
+        physical.swap(0, pos);
+    }
+    if physical.is_empty() {
+        physical.push(main_id);
+    }
+    physical
+}
+
+/// Map PrismLink's compact logical `display_id` (0-based physical index or 100+ virtual display
+/// slot, matching Linux/Windows and fitting safely in the 1-byte `AbsoluteMouse` wire field)
+/// back to the live macOS `CGDirectDisplayID`.
+pub(crate) fn resolve_macos_cg_display_id(logical_id: u32) -> u32 {
+    if let Some(&cg_id) = virtual_display_cg_map().lock().unwrap().get(&logical_id) {
+        return cg_id;
+    }
+    let physical = ordered_physical_cg_displays();
+    if let Some(&cg_id) = physical.get(logical_id as usize) {
+        return cg_id;
+    }
+    if logical_id != 0
+        && CGDisplay::active_displays()
+            .ok()
+            .is_some_and(|list| list.contains(&logical_id))
+    {
+        return logical_id;
+    }
+    CGDisplay::main().id
+}
+
+/// Enumerate all active macOS CoreGraphics displays via `CGGetActiveDisplayList`, assigning
+/// compact 0-based logical IDs so `AbsoluteMouse` (`u8`) and HUD display badges never truncate
+/// 32-bit `CGDirectDisplayID` values.
 pub fn enumerate_macos_displays() -> Vec<DisplayInfo> {
     let main_id = CGDisplay::main().id;
-    let ids = CGDisplay::active_displays().unwrap_or_else(|_| vec![main_id]);
-    ids.into_iter()
+    let physical = ordered_physical_cg_displays();
+    let mut out: Vec<DisplayInfo> = physical
+        .into_iter()
         .enumerate()
         .map(|(idx, cg_id)| {
             let disp = CGDisplay::new(cg_id);
@@ -111,7 +179,7 @@ pub fn enumerate_macos_displays() -> Vec<DisplayInfo> {
                 })
                 .unwrap_or(60_000);
             DisplayInfo {
-                display_id: cg_id,
+                display_id: idx as u32,
                 name: if cg_id == main_id {
                     "macOS-Main-Display".into()
                 } else {
@@ -125,7 +193,44 @@ pub fn enumerate_macos_displays() -> Vec<DisplayInfo> {
                 virtual_display: false,
             }
         })
-        .collect()
+        .collect();
+
+    let active = CGDisplay::active_displays().unwrap_or_default();
+    let virt_entries: Vec<(u32, u32)> = virtual_display_cg_map()
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(&logical_id, &cg_id)| (logical_id, cg_id))
+        .collect();
+    for (logical_id, cg_id) in virt_entries {
+        if !active.contains(&cg_id) {
+            continue;
+        }
+        let disp = CGDisplay::new(cg_id);
+        let bounds = disp.bounds();
+        let refresh_mhz = disp
+            .display_mode()
+            .map(|m| {
+                let r = m.refresh_rate();
+                if r > 1.0 {
+                    (r * 1000.0).round() as u32
+                } else {
+                    60_000
+                }
+            })
+            .unwrap_or(60_000);
+        out.push(DisplayInfo {
+            display_id: logical_id,
+            name: format!("PrismLink-CGVD-{logical_id}"),
+            width: (bounds.size.width as u32).max(640),
+            height: (bounds.size.height as u32).max(360),
+            refresh_mhz,
+            primary: false,
+            hdr_capable: true,
+            virtual_display: true,
+        });
+    }
+    out
 }
 
 /// macOS zero-copy ScreenCaptureKit (IOSurface/CVPixelBuffer) -> VideoToolbox (`VTCompressionSession`)
@@ -145,11 +250,7 @@ impl VideoPipelineFactory for MacOsVideoPipelineFactory {
         display_id: u32,
         mut initial: StreamVideoConfig,
     ) -> Result<Box<dyn VideoPipeline>, HostError> {
-        initial.display_id = if display_id == 0 {
-            CGDisplay::main().id
-        } else {
-            display_id
-        };
+        initial.display_id = display_id;
         let pipeline = MacOsSckVtPipeline::start(initial)?;
         Ok(Box::new(pipeline))
     }
@@ -212,9 +313,10 @@ impl MacOsSckVtPipeline {
         };
         let hdr10 = i32::from(config.color_space == ColorSpace::Bt2020Hdr10);
         let constant_fps = i32::from(config.constant_fps);
+        let cg_display_id = resolve_macos_cg_display_id(config.display_id);
         let raw = unsafe {
             pl_sck_vt_create(
-                config.display_id,
+                cg_display_id,
                 config.width.clamp(320, 7680),
                 config.height.clamp(240, 4320),
                 config.fps.clamp(15, 240),
@@ -235,6 +337,7 @@ impl MacOsSckVtPipeline {
         }
         info!(
             display_id = config.display_id,
+            cg_display_id,
             width = config.width,
             height = config.height,
             fps = config.fps,
@@ -274,8 +377,8 @@ impl VideoPipeline for MacOsSckVtPipeline {
     }
 
     fn reconfigure(&mut self, config: StreamVideoConfig) -> Result<(), HostError> {
-        self.stop_raw();
         let next = Self::start(config)?;
+        self.stop_raw();
         *self = next;
         Ok(())
     }

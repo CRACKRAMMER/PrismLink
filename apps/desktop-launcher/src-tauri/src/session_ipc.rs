@@ -20,6 +20,8 @@ pub struct LaunchSessionParams {
     pub target: String,
     #[serde(default)]
     pub candidate_addrs: Vec<String>,
+    #[serde(default)]
+    pub preferred_ip: Option<String>,
     pub udp_port: u16,
     pub host_id: Option<String>,
     pub host_name: Option<String>,
@@ -52,6 +54,7 @@ enum WireIpcCommand<'a> {
     Connect {
         target: &'a str,
         candidate_addrs: &'a [String],
+        preferred_ip: Option<&'a str>,
         udp_port: u16,
         host_id: Option<&'a str>,
         host_name: Option<&'a str>,
@@ -297,6 +300,7 @@ pub fn start_session(
     let connect_cmd = WireIpcCommand::Connect {
         target: &params.target,
         candidate_addrs: &params.candidate_addrs,
+        preferred_ip: params.preferred_ip.as_deref(),
         udp_port: params.udp_port,
         host_id: params.host_id.as_deref(),
         host_name: params.host_name.as_deref(),

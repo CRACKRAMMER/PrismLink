@@ -85,6 +85,7 @@ export interface LaunchSessionPayload {
   sessionId?: string;
   target: string;
   candidateAddrs: string[];
+  preferredIp?: string | null;
   udpPort: number;
   hostId: string | null;
   hostName: string | null;
@@ -429,6 +430,13 @@ export async function requestMacosAccessibility(): Promise<MacosAccessibilityDto
     return { supported: false, granted: true };
   }
   return tauriInvoke<MacosAccessibilityDto>("request_macos_accessibility");
+}
+
+export async function resetMacosAccessibility(): Promise<MacosAccessibilityDto> {
+  if (!isTauriRuntime()) {
+    return { supported: false, granted: true };
+  }
+  return tauriInvoke<MacosAccessibilityDto>("reset_macos_accessibility");
 }
 
 let previewLocalHostRunning =

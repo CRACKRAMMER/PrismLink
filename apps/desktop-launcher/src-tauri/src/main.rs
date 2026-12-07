@@ -86,6 +86,19 @@ fn show_main_window(app: &tauri::AppHandle) {
 struct GuiTrayLockGuard(std::sync::Mutex<Option<std::fs::File>>);
 
 #[cfg(target_os = "linux")]
+fn release_linux_gui_tray_lock(app: &tauri::AppHandle) {
+    if let Some(guard) = app.try_state::<GuiTrayLockGuard>()
+        && let Ok(mut slot) = guard.0.lock()
+    {
+        *slot = None;
+    }
+}
+
+struct TrayAvailable(std::sync::atomic::AtomicBool);
+
+struct DetachHostOnExit(std::sync::atomic::AtomicBool);
+
+#[cfg(target_os = "linux")]
 fn acquire_linux_gui_tray_lock() -> Option<std::fs::File> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
@@ -152,15 +165,14 @@ fn setup_unified_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>
                 let _ = app.emit("prismlink-tray-action", "pin_qr");
             }
             "quit" => {
+                app.state::<DetachHostOnExit>()
+                    .0
+                    .store(false, std::sync::atomic::Ordering::Release);
                 app.state::<session_ipc::SessionIpcState>().kill_all();
                 app.state::<local_host::LocalHostManager>()
                     .shutdown_managed_child();
                 #[cfg(target_os = "linux")]
-                if let Some(guard) = app.try_state::<GuiTrayLockGuard>()
-                    && let Ok(mut slot) = guard.0.lock()
-                {
-                    *slot = None;
-                }
+                release_linux_gui_tray_lock(app);
                 app.exit(0);
             }
             _ => {}
@@ -233,8 +245,15 @@ fn main() {
             {
                 let _ = win.set_icon(icon);
             }
-            if let Err(e) = setup_unified_tray(app) {
-                tracing::warn!(error = %e, "System tray unavailable; continuing without tray icon");
+            match setup_unified_tray(app) {
+                Ok(()) => {
+                    app.state::<TrayAvailable>()
+                        .0
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "System tray unavailable; continuing without tray icon");
+                }
             }
             if let Ok(loaded) = settings::get_client_settings() {
                 settings::apply_window_display_mode(app.handle(), &loaded.ui.gui_display_mode);
@@ -253,6 +272,8 @@ fn main() {
         })
         .manage(session_ipc::SessionIpcState::default())
         .manage(local_host::LocalHostManager::default())
+        .manage(TrayAvailable(std::sync::atomic::AtomicBool::new(false)))
+        .manage(DetachHostOnExit(std::sync::atomic::AtomicBool::new(false)))
         .invoke_handler(tauri::generate_handler![
             discovery::list_hosts,
             discovery::update_known_host,
@@ -283,6 +304,7 @@ fn main() {
             settings::list_local_monitors,
             settings::check_macos_accessibility,
             settings::request_macos_accessibility,
+            settings::reset_macos_accessibility,
         ])
         .on_window_event(|win, ev| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
@@ -293,21 +315,95 @@ fn main() {
                     .map(|s| s.ui.minimize_to_tray_on_close)
                     .unwrap_or(true);
                 #[cfg(target_os = "linux")]
-                let gui_tray_available = win.try_state::<GuiTrayLockGuard>().is_some();
+                {
+                    let has_active_streams = !win
+                        .state::<session_ipc::SessionIpcState>()
+                        .list_active()
+                        .is_empty();
+                    if has_active_streams && hide_to_tray {
+                        // Do not kill an active remote stream window when minimizing the Launcher.
+                        api.prevent_close();
+                        let app_handle = win.app_handle().clone();
+                        let _ = win.app_handle().run_on_main_thread(move || {
+                            if let Some(w) = app_handle.get_webview_window("main") {
+                                let _ = w.minimize();
+                            }
+                        });
+                    } else {
+                        // On Linux, `prismlink host` runs independently (via systemd --user or
+                        // detached process group) with its own lightweight pure-D-Bus `ksni` tray.
+                        // Never block closing the GTK/WebKitGTK window on Wayland with synchronous
+                        // `api.prevent_close() + win.hide()`: release the GUI tray lock so the host
+                        // tray seamlessly takes over and exit the GUI process cleanly with zero CPU.
+                        win.state::<session_ipc::SessionIpcState>().kill_all();
+                        if host_running && hide_to_tray {
+                            win.state::<DetachHostOnExit>()
+                                .0
+                                .store(true, std::sync::atomic::Ordering::Release);
+                            win.state::<local_host::LocalHostManager>()
+                                .detach_managed_child();
+                        } else {
+                            win.state::<local_host::LocalHostManager>()
+                                .shutdown_managed_child();
+                        }
+                        release_linux_gui_tray_lock(win.app_handle());
+                        win.app_handle().exit(0);
+                    }
+                }
                 #[cfg(not(target_os = "linux"))]
-                let gui_tray_available = true;
-                if host_running && hide_to_tray && gui_tray_available {
-                    // Keep incoming remote control alive silently in the unified system tray.
-                    api.prevent_close();
-                    let _ = win.hide();
-                } else {
-                    let state = win.state::<session_ipc::SessionIpcState>();
-                    state.kill_all();
+                {
+                    let tray_available = win
+                        .state::<TrayAvailable>()
+                        .0
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    if host_running && hide_to_tray && tray_available {
+                        // Keep incoming remote control alive silently in the unified system tray.
+                        // Defer `hide()` onto the next main-thread turn so OS close callbacks finish cleanly.
+                        api.prevent_close();
+                        let app_handle = win.app_handle().clone();
+                        let _ = win.app_handle().run_on_main_thread(move || {
+                            if let Some(w) = app_handle.get_webview_window("main") {
+                                if w.is_fullscreen().unwrap_or(false) {
+                                    let _ = w.set_fullscreen(false);
+                                }
+                                let _ = w.hide();
+                            }
+                        });
+                    } else {
+                        win.state::<session_ipc::SessionIpcState>().kill_all();
+                        win.state::<local_host::LocalHostManager>()
+                            .shutdown_managed_child();
+                        win.app_handle().exit(0);
+                    }
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running PrismLink");
+        .build(tauri::generate_context!())
+        .expect("error while building PrismLink")
+        .run(|app_handle, event| match event {
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } => {
+                show_main_window(app_handle);
+            }
+            tauri::RunEvent::Exit => {
+                app_handle.state::<session_ipc::SessionIpcState>().kill_all();
+                let detach = app_handle
+                    .state::<DetachHostOnExit>()
+                    .0
+                    .load(std::sync::atomic::Ordering::Acquire);
+                if !detach {
+                    app_handle
+                        .state::<local_host::LocalHostManager>()
+                        .shutdown_managed_child();
+                }
+                #[cfg(target_os = "linux")]
+                release_linux_gui_tray_lock(app_handle);
+            }
+            _ => {}
+        });
 }
 
 #[cfg(target_os = "linux")]

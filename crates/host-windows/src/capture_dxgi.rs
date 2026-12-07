@@ -221,6 +221,10 @@ impl DxgiCaptureSource {
         &self.context
     }
 
+    pub fn is_gdi_fallback(&self) -> bool {
+        matches!(self.backend, WindowsCaptureBackend::GdiFallback { .. })
+    }
+
     pub fn active_display_info(&self) -> &DisplayInfo {
         &self.active_display.info
     }

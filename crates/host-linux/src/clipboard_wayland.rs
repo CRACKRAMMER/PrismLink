@@ -147,6 +147,8 @@ impl Dispatch<ExtDataControlOfferV1, ()> for WaylandClipState {
     }
 }
 
+const PRISMLINK_OWN_CLIP_MIME: &str = "application/x-prismlink-own-offer";
+
 impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandClipState {
     fn event(
         state: &mut Self,
@@ -167,6 +169,13 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandClipState {
                 };
                 let oid = wayland_client::Proxy::id(&offer).protocol_id();
                 let mimes = state.pending_offers.remove(&oid).unwrap_or_default();
+
+                // Suppress self-echo when KWin/Mutter broadcasts our own `set_selection()` back
+                // to us, preserving true Lazy Fetch (no eager network download until a local app pastes).
+                if mimes.iter().any(|m| m == PRISMLINK_OWN_CLIP_MIME) {
+                    offer.destroy();
+                    return;
+                }
 
                 // Choose primary MIME type to inspect for SHA-256 anti-loop hash & local cache
                 let preferred = pick_preferred_mime(&mimes);
@@ -227,6 +236,10 @@ impl Dispatch<ExtDataControlSourceV1, ()> for WaylandClipState {
     ) {
         match event {
             ext_data_control_source_v1::Event::Send { mime_type, fd } => {
+                if mime_type == PRISMLINK_OWN_CLIP_MIME {
+                    drop(fd);
+                    return;
+                }
                 // STRICT ANTI-DEADLOCK & ANTI-SIGPIPE DISCIPLINE:
                 // Immediately offload pipe write to an independent async task with 5s timeout.
                 // NEVER perform blocking I/O or wait on network inside the Wayland dispatch callback!
@@ -597,6 +610,7 @@ fn run_wayland_clipboard_loop(
                             recent.push_back((offer.sha256_hash, Instant::now()));
                         }
                         let src = mgr.create_data_source(&qh, ());
+                        src.offer(PRISMLINK_OWN_CLIP_MIME.to_owned());
                         for fmt in &offer.formats {
                             src.offer(fmt.mime_type.clone());
                         }
@@ -623,6 +637,7 @@ fn run_wayland_clipboard_loop(
                             recent.push_back((sha256_bytes(&utf8_bytes), Instant::now()));
                         }
                         let src = mgr.create_data_source(&qh, ());
+                        src.offer(PRISMLINK_OWN_CLIP_MIME.to_owned());
                         src.offer("text/plain;charset=utf-8".into());
                         src.offer("UTF8_STRING".into());
                         src.offer("text/plain".into());

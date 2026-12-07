@@ -122,6 +122,8 @@ static void convert_sample_buffer_to_annexb(
     _Atomic int _stopped;
     CVPixelBufferRef _lastPixelBuf;
     uint64_t _lastSubmitNs;
+    CMTime _lastPts;
+    BOOL _hasLastPts;
 }
 @property (nonatomic, assign) VTCompressionSessionRef vtSession;
 @property (nonatomic, assign) CMVideoCodecType codecType;
@@ -131,6 +133,7 @@ static void convert_sample_buffer_to_annexb(
 @property (nonatomic, assign) void *audioUserdata;
 @property (nonatomic, assign) int constantFps;
 @property (nonatomic, assign) uint64_t frameIntervalNs;
+@property (nonatomic, strong) dispatch_source_t cfrTimer;
 @property (nonatomic, strong) NSMutableData *scratchAnnexB;
 @property (nonatomic, strong) NSMutableData *scratchPcm;
 @end
@@ -195,9 +198,28 @@ static void vt_output_callback(
                 CFRelease(_lastPixelBuf);
             }
             _lastPixelBuf = (CVPixelBufferRef)CFRetain(imgBuf);
+            if (self.cfrTimer && self.frameIntervalNs > 0
+                && !atomic_load_explicit(&_stopped, memory_order_acquire)) {
+                /* Reset one-shot CFR repeat timer relative to this real frame arrival so a
+                 * steady 60Hz SCStream never collides with an out-of-phase periodic repeat. */
+                dispatch_source_set_timer(
+                    self.cfrTimer,
+                    dispatch_time(DISPATCH_TIME_NOW, (int64_t)self.frameIntervalNs),
+                    DISPATCH_TIME_FOREVER,
+                    self.frameIntervalNs / 10
+                );
+            }
         }
         _lastSubmitNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+        if (!CMTIME_IS_VALID(pts)) {
+            pts = CMClockGetTime(CMClockGetHostTimeClock());
+        }
+        if (_hasLastPts && CMTimeCompare(pts, _lastPts) <= 0) {
+            pts = CMTimeAdd(_lastPts, CMTimeMake(1, 1000));
+        }
+        _lastPts = pts;
+        _hasLastPts = YES;
         NSDictionary *frameProps = nil;
         if (atomic_exchange_explicit(&_forceIdrFlag, 0, memory_order_acq_rel)) {
             frameProps = @{ (__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES };
@@ -386,7 +408,7 @@ void *pl_sck_vt_create(
         cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)(fps > 0 ? fps : 60));
         cfg.pixelFormat = hdr10 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         cfg.showsCursor = YES;
-        cfg.queueDepth = 3;
+        cfg.queueDepth = del.constantFps ? 4 : 3;
         if (@available(macOS 13.0, *)) {
             if (audio_cb) {
                 cfg.capturesAudio = YES;
@@ -440,35 +462,54 @@ void *pl_sck_vt_create(
         if (del.constantFps && vt) {
             cfrTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
             if (cfrTimer) {
+                del.cfrTimer = cfrTimer;
                 uint64_t intervalNs = del.frameIntervalNs;
+                /* One-shot resettable timer: armed on each real SCStream frame and re-armed on
+                 * each synthetic repeat so repeats only fire after a full idle frameIntervalNs. */
                 dispatch_source_set_timer(
                     cfrTimer,
                     dispatch_time(DISPATCH_TIME_NOW, (int64_t)intervalNs),
-                    intervalNs,
-                    intervalNs / 8
+                    DISPATCH_TIME_FOREVER,
+                    intervalNs / 10
                 );
                 dispatch_source_set_event_handler(cfrTimer, ^{
                     if (atomic_load_explicit(&del->_stopped, memory_order_acquire)) return;
-                    if (!del.vtSession || !del->_lastPixelBuf) return;
-                    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-                    uint64_t thresholdNs = (del.frameIntervalNs * 85) / 100;
-                    if (nowNs >= del->_lastSubmitNs + thresholdNs) {
-                        del->_lastSubmitNs = nowNs;
-                        CMTime pts = CMClockGetTime(CMClockGetHostTimeClock());
-                        NSDictionary *frameProps = nil;
-                        if (atomic_exchange_explicit(&del->_forceIdrFlag, 0, memory_order_acq_rel)) {
-                            frameProps = @{ (__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES };
-                        }
-                        VTCompressionSessionEncodeFrame(
-                            del.vtSession,
-                            del->_lastPixelBuf,
-                            pts,
-                            kCMTimeInvalid,
-                            (__bridge CFDictionaryRef)frameProps,
-                            NULL,
-                            NULL
+                    if (!del.vtSession || !del->_lastPixelBuf) {
+                        dispatch_source_set_timer(
+                            cfrTimer,
+                            dispatch_time(DISPATCH_TIME_NOW, (int64_t)intervalNs),
+                            DISPATCH_TIME_FOREVER,
+                            intervalNs / 10
                         );
+                        return;
                     }
+                    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    del->_lastSubmitNs = nowNs;
+                    CMTime pts = CMClockGetTime(CMClockGetHostTimeClock());
+                    if (del->_hasLastPts && CMTimeCompare(pts, del->_lastPts) <= 0) {
+                        pts = CMTimeAdd(del->_lastPts, CMTimeMake(1, 1000));
+                    }
+                    del->_lastPts = pts;
+                    del->_hasLastPts = YES;
+                    NSDictionary *frameProps = nil;
+                    if (atomic_exchange_explicit(&del->_forceIdrFlag, 0, memory_order_acq_rel)) {
+                        frameProps = @{ (__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES };
+                    }
+                    VTCompressionSessionEncodeFrame(
+                        del.vtSession,
+                        del->_lastPixelBuf,
+                        pts,
+                        kCMTimeInvalid,
+                        (__bridge CFDictionaryRef)frameProps,
+                        NULL,
+                        NULL
+                    );
+                    dispatch_source_set_timer(
+                        cfrTimer,
+                        dispatch_time(DISPATCH_TIME_NOW, (int64_t)intervalNs),
+                        DISPATCH_TIME_FOREVER,
+                        intervalNs / 10
+                    );
                 });
                 dispatch_resume(cfrTimer);
             }
@@ -531,6 +572,7 @@ void pl_sck_vt_destroy(void *opaque) {
         if (q && del) {
             /* Drain all in-flight SCStream & CFR timer callbacks before releasing vtSession. */
             dispatch_sync(q, ^{
+                del.cfrTimer = nil;
                 del.vtSession = NULL;
                 del.audioCb = NULL;
                 if (del->_lastPixelBuf) {
@@ -540,6 +582,7 @@ void pl_sck_vt_destroy(void *opaque) {
             });
         }
     } else if (del) {
+        del.cfrTimer = nil;
         del.vtSession = NULL;
         del.audioCb = NULL;
         if (del->_lastPixelBuf) {
