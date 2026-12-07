@@ -184,7 +184,15 @@ fn sync_desktop_entries_with_system_check(
             ICON_SVG_BYTES,
         ),
         (png512_dir.join("prismlink.png"), ICON_PNG_512_BYTES),
+        (
+            png512_dir.join("com.crackrammer.prismlink.png"),
+            ICON_PNG_512_BYTES,
+        ),
         (png128_dir.join("prismlink.png"), ICON_PNG_128_BYTES),
+        (
+            png128_dir.join("com.crackrammer.prismlink.png"),
+            ICON_PNG_128_BYTES,
+        ),
     ] {
         if write_if_changed(&p, bytes)? {
             changed = true;

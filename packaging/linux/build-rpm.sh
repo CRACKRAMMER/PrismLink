@@ -56,6 +56,8 @@ mkdir -p "$TOPDIR"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS} \
 install -Dm755 "$UNIFIED_BIN" "$PREBUILT/bin/prismlink"
 install -Dm755 "$ROOT_DIR/target/release/prismlink-relay" "$PREBUILT/bin/prismlink-relay"
 install -Dm644 "$ROOT_DIR/apps/desktop-launcher/src-tauri/icons/128x128.png" "$PREBUILT/icons/128x128.png"
+install -Dm644 "$ROOT_DIR/apps/desktop-launcher/src-tauri/icons/icon.png" "$PREBUILT/icons/512x512.png"
+install -Dm644 "$ROOT_DIR/apps/desktop-launcher/public/favicon.svg" "$PREBUILT/icons/com.crackrammer.prismlink.svg"
 install -Dm644 "$ROOT_DIR/packaging/linux/com.crackrammer.prismlink.desktop" "$PREBUILT/packaging/linux/com.crackrammer.prismlink.desktop"
 install -Dm644 "$ROOT_DIR/packaging/linux/prismlink.service" "$PREBUILT/packaging/linux/prismlink.service"
 install -Dm644 "$ROOT_DIR/packaging/linux/prismlink-greeter.service" "$PREBUILT/packaging/linux/prismlink-greeter.service"

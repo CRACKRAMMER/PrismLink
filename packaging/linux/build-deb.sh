@@ -57,6 +57,14 @@ if [ -f "$ROOT_DIR/apps/desktop-launcher/src-tauri/icons/128x128.png" ]; then
   install -Dm644 "$ROOT_DIR/apps/desktop-launcher/src-tauri/icons/128x128.png" \
     "$STAGE/usr/share/icons/hicolor/128x128/apps/com.crackrammer.prismlink.png"
 fi
+if [ -f "$ROOT_DIR/apps/desktop-launcher/src-tauri/icons/icon.png" ]; then
+  install -Dm644 "$ROOT_DIR/apps/desktop-launcher/src-tauri/icons/icon.png" \
+    "$STAGE/usr/share/icons/hicolor/512x512/apps/com.crackrammer.prismlink.png"
+fi
+if [ -f "$ROOT_DIR/apps/desktop-launcher/public/favicon.svg" ]; then
+  install -Dm644 "$ROOT_DIR/apps/desktop-launcher/public/favicon.svg" \
+    "$STAGE/usr/share/icons/hicolor/scalable/apps/com.crackrammer.prismlink.svg"
+fi
 
 cat >"$STAGE/DEBIAN/control" <<EOF
 Package: prismlink

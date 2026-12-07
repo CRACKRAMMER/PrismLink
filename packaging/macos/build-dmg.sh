@@ -46,6 +46,12 @@ echo "[2/4] Assembling PrismLink.app bundle..."
 rm -rf "$APP_DIR" "$HAL_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$ROOT_DIR/packaging/macos/Info.plist" "$APP_DIR/Contents/Info.plist"
+ICON_ICNS="$ROOT_DIR/apps/desktop-launcher/src-tauri/icons/icon.icns"
+if [ ! -f "$ICON_ICNS" ]; then
+  echo "Error: missing macOS app icon bundle at $ICON_ICNS" >&2
+  exit 1
+fi
+cp "$ICON_ICNS" "$APP_DIR/Contents/Resources/PrismLink.icns"
 cp "$UNIFIED_BIN" "$APP_DIR/Contents/MacOS/prismlink"
 cp "$ROOT_DIR/target/release/prismlink-relay" "$APP_DIR/Contents/MacOS/prismlink-relay"
 if command -v /usr/libexec/PlistBuddy >/dev/null 2>&1; then

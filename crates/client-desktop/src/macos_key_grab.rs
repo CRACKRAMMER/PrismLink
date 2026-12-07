@@ -271,7 +271,8 @@ pub fn classify_macos_cg_event(
             if hotkeys.is_ptt_hid(hid) {
                 out.push(CapturedMacEvent::Ptt(true));
             }
-            if !repeat && let Some(action) = hotkeys.match_action_hid(hid, ctrl, alt, shift, super_key)
+            if !repeat
+                && let Some(action) = hotkeys.match_action_hid(hid, ctrl, alt, shift, super_key)
             {
                 out.push(CapturedMacEvent::Hotkey(action));
                 return (true, out);
@@ -339,15 +340,15 @@ pub fn request_macos_accessibility_permission() -> bool {
 mod macos_impl {
     use std::ffi::c_void;
     use std::process::Command;
-    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     use crossbeam_channel::{Receiver, Sender};
     use tracing::{info, warn};
 
-    use super::{classify_macos_cg_event, CapturedMacEvent, MacosKeyGrabStatus, RawMacKeyKind};
+    use super::{CapturedMacEvent, MacosKeyGrabStatus, RawMacKeyKind, classify_macos_cg_event};
     use crate::hotkeys::HotkeyMatcher;
 
     type CFTypeRef = *const c_void;
@@ -452,7 +453,9 @@ mod macos_impl {
         };
         if !trusted {
             let _ = Command::new("/usr/bin/open")
-                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                .arg(
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                )
                 .spawn();
         }
         trusted
@@ -509,15 +512,12 @@ mod macos_impl {
         }
         let flags = unsafe { CGEventGetFlags(event) };
 
-        let (swallow, events) = classify_macos_cg_event(kind, raw_keycode as u16, flags, &ctx.hotkeys);
+        let (swallow, events) =
+            classify_macos_cg_event(kind, raw_keycode as u16, flags, &ctx.hotkeys);
         for ev in events {
             let _ = ctx.tx.try_send(ev);
         }
-        if swallow {
-            std::ptr::null_mut()
-        } else {
-            event
-        }
+        if swallow { std::ptr::null_mut() } else { event }
     }
 
     pub struct MacosKeyGrabber {
@@ -656,14 +656,21 @@ mod macos_impl {
                     }
                 }) {
                 Ok(handle) => {
-                    if ready_rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false) {
+                    if ready_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap_or(false)
+                    {
                         self.thread = Some(handle);
                         self.status = MacosKeyGrabStatus::Active;
-                        info!("macOS Quartz CGEventTap installed for global system shortcut capture");
+                        info!(
+                            "macOS Quartz CGEventTap installed for global system shortcut capture"
+                        );
                     } else {
                         let _ = handle.join();
                         self.status = MacosKeyGrabStatus::TapUnavailable;
-                        warn!("macOS CGEventTapCreate returned NULL; falling back to SDL3 keyboard grab");
+                        warn!(
+                            "macOS CGEventTapCreate returned NULL; falling back to SDL3 keyboard grab"
+                        );
                     }
                 }
                 Err(e) => {
