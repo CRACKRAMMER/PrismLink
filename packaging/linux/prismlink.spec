@@ -1,4 +1,4 @@
-%{!?pkg_version:%define pkg_version 0.1.0}
+%{!?pkg_version:%define pkg_version 0.1.1}
 %{!?pkg_release:%define pkg_release 1%{?dist}}
 %{!?_unitdir:%define _unitdir /usr/lib/systemd/system}
 %{!?_userunitdir:%define _userunitdir /usr/lib/systemd/user}

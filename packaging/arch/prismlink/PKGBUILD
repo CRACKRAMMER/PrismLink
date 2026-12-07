@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 pkgname=prismlink
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc='Unified cross-platform competitive low-latency remote desktop & game streaming'
 arch=('x86_64' 'aarch64')
