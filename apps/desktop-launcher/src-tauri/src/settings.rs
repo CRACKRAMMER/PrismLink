@@ -244,7 +244,8 @@ pub fn check_macos_accessibility() -> MacosAccessibilityDto {
 
 #[tauri::command]
 pub fn request_macos_accessibility() -> MacosAccessibilityDto {
-    let granted = prismlink_client_desktop::macos_key_grab::request_macos_accessibility_permission();
+    let granted =
+        prismlink_client_desktop::macos_key_grab::request_macos_accessibility_permission();
     MacosAccessibilityDto {
         supported: cfg!(target_os = "macos"),
         granted,

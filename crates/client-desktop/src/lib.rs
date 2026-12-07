@@ -656,10 +656,7 @@ fn resolve_target_display_index(
     if displays.is_empty() {
         return None;
     }
-    let primary_idx = displays
-        .iter()
-        .position(|d| d.is_primary)
-        .unwrap_or(0);
+    let primary_idx = displays.iter().position(|d| d.is_primary).unwrap_or(0);
     let raw = selector.map(str::trim).unwrap_or("");
     if raw.is_empty() || raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("primary") {
         return Some(primary_idx);
@@ -3155,9 +3152,7 @@ where
         for ev in macos_key_grab.try_drain() {
             match ev {
                 CapturedMacEvent::Key { hid_usage, pressed } => {
-                    if can_send_host_input
-                        && let Some(sess) = &active_session
-                    {
+                    if can_send_host_input && let Some(sess) = &active_session {
                         if pressed {
                             macos_pressed_hids.insert(hid_usage);
                         } else {
@@ -5454,11 +5449,8 @@ where
                                 && client_settings.video.resolution_mode
                                     == ResolutionMode::MatchClient
                             {
-                                match_client_resize_pending = Some((
-                                    Instant::now() + Duration::from_millis(250),
-                                    pw,
-                                    ph,
-                                ));
+                                match_client_resize_pending =
+                                    Some((Instant::now() + Duration::from_millis(250), pw, ph));
                             }
                         }
                         ui_dirty = true;
@@ -7037,7 +7029,10 @@ mod tests {
             },
         ];
         assert_eq!(resolve_target_display_index(&displays, None), Some(0));
-        assert_eq!(resolve_target_display_index(&displays, Some("auto")), Some(0));
+        assert_eq!(
+            resolve_target_display_index(&displays, Some("auto")),
+            Some(0)
+        );
         assert_eq!(
             resolve_target_display_index(&displays, Some("primary")),
             Some(0)
