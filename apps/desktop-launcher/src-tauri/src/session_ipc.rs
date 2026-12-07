@@ -228,7 +228,22 @@ pub fn start_session(
     let base_settings = params.settings.clone().unwrap_or_else(|| {
         ClientSettings::load_from_path(&default_client_settings_path()).unwrap_or_default()
     });
-    let resolved_settings = base_settings.resolved_for_host(params.host_id.as_deref());
+    let mut resolved_settings = base_settings.resolved_for_host(params.host_id.as_deref());
+    // When target_display is unset ("auto"), follow the monitor currently hosting the Launcher window
+    // so multi-monitor users get stream windows on the exact screen they clicked Connect from.
+    let target_is_auto = resolved_settings
+        .video
+        .target_display
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(|s| s.is_empty() || s.eq_ignore_ascii_case("auto"));
+    if target_is_auto
+        && let Some(cur) = crate::settings::enumerate_local_monitors(&app)
+            .into_iter()
+            .find(|m| m.is_current)
+    {
+        resolved_settings.video.target_display = Some(cur.id);
+    }
 
     let mut cmd = Command::new(&bin_path);
     cmd.args(&pre_args).arg("--session-ipc");

@@ -607,11 +607,11 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "光标渲染策略" : "Cursor Mode"}</span>
                 <select
                   className="pl-select"
-                  value={v.cursor_mode}
+                  value={v.cursor_mode === "dual_overlay" ? "dual_overlay" : "remote_game"}
                   onChange={(ev) => patchVideo({ cursor_mode: ev.target.value as CursorMode })}
                 >
-                  <option value="remote_game">{zh ? "远端渲染光标" : "Remote Cursor"}</option>
-                  <option value="local_office">{zh ? "本地低延迟光标" : "Local Cursor"}</option>
+                  <option value="remote_game">{zh ? "单光标 · 跟随远端（无重影）" : "Single Remote Cursor"}</option>
+                  <option value="dual_overlay">{zh ? "双光标叠加（高延迟辅助）" : "Dual Cursor Overlay"}</option>
                 </select>
               </label>
             </div>

@@ -51,7 +51,9 @@ import type {
   HudPosition,
   LocalAudioDevicesDto,
   LocalCameraDto,
+  LocalMonitorDto,
   LocaleMode,
+  MacosAccessibilityDto,
   MicInputMode,
   MouseMode,
   NoiseSuppressionLevel,
@@ -72,6 +74,10 @@ export interface UnifiedSettingsCenterProps {
   onChange: (next: ClientSettings) => void;
   audioDevices: LocalAudioDevicesDto;
   cameras: LocalCameraDto[];
+  localMonitors?: LocalMonitorDto[];
+  onRefreshLocalMonitors?: () => void;
+  macosAccessibility?: MacosAccessibilityDto | null;
+  onRequestMacosAccessibility?: () => void;
   initialCategory?: UnifiedSettingsCategory;
   localHostRunning: boolean;
   localHostBusy?: boolean;
@@ -400,6 +406,10 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
   onChange,
   audioDevices,
   cameras,
+  localMonitors = [],
+  onRefreshLocalMonitors,
+  macosAccessibility = null,
+  onRequestMacosAccessibility,
   initialCategory = "general",
   localHostRunning,
   localHostBusy = false,
@@ -1542,6 +1552,51 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   </select>
                 </label>
                 <label style={{ display: "grid", gap: "5px" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" }}>
+                    <span style={{ fontSize: "12.5px", fontWeight: 530 }}>
+                      {zh ? "主控端输出显示器" : "Output Monitor (This Device)"}
+                    </span>
+                    {onRefreshLocalMonitors && (
+                      <button
+                        type="button"
+                        className="pl-btn pl-btn-ghost"
+                        style={{ padding: "1px 6px", fontSize: "11px" }}
+                        onClick={onRefreshLocalMonitors}
+                      >
+                        {zh ? "刷新" : "Refresh"}
+                      </button>
+                    )}
+                  </div>
+                  <select
+                    className="pl-select"
+                    value={v.target_display ?? ""}
+                    onChange={(ev) =>
+                      patchVideo({ target_display: ev.target.value ? ev.target.value : null })
+                    }
+                  >
+                    <option value="">
+                      {zh ? "跟随启动器当前屏幕（自动）" : "Follow Launcher Monitor (Auto)"}
+                    </option>
+                    <option value="primary">
+                      {zh ? "系统主显示器" : "System Primary Display"}
+                    </option>
+                    {localMonitors.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        #{m.index + 1} {m.name} ({m.width}×{m.height}
+                        {m.is_primary ? (zh ? " · 主屏" : " · Primary") : ""}
+                        {m.is_current ? (zh ? " · 当前" : " · Current") : ""})
+                      </option>
+                    ))}
+                    {v.target_display &&
+                      v.target_display !== "primary" &&
+                      !localMonitors.some((m) => m.id === v.target_display) && (
+                        <option value={v.target_display}>
+                          {zh ? `已保存（未连接）: ${v.target_display}` : `Saved (Disconnected): ${v.target_display}`}
+                        </option>
+                      )}
+                  </select>
+                </label>
+                <label style={{ display: "grid", gap: "5px" }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "画面缩放" : "Scaling"}</span>
                   <select
                     className="pl-select"
@@ -1557,11 +1612,15 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "光标渲染" : "Cursor Mode"}</span>
                   <select
                     className="pl-select"
-                    value={v.cursor_mode}
+                    value={v.cursor_mode === "dual_overlay" ? "dual_overlay" : "remote_game"}
                     onChange={(ev) => patchVideo({ cursor_mode: ev.target.value as CursorMode })}
                   >
-                    <option value="remote_game">{zh ? "远端同步（FPS 推荐）" : "Remote Game Cursor"}</option>
-                    <option value="local_office">{zh ? "本地低延迟光标（办公推荐）" : "Local Office Cursor"}</option>
+                    <option value="remote_game">
+                      {zh ? "单光标 · 跟随远端（游戏与办公推荐，无重影）" : "Single Remote Cursor (No Overlap, Recommended)"}
+                    </option>
+                    <option value="dual_overlay">
+                      {zh ? "双光标叠加（高延迟网络定位辅助）" : "Show Local + Remote Cursors (High-Latency Assist)"}
+                    </option>
                   </select>
                 </label>
               </div>
@@ -2119,6 +2178,46 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   </select>
                 </label>
               </div>
+              {macosAccessibility?.supported && inp.capture_system_shortcuts !== "never" && (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "12px",
+                    padding: "9px 12px",
+                    borderRadius: "8px",
+                    border: macosAccessibility.granted
+                      ? "1px solid color-mix(in srgb, var(--accent-success, #22c55e) 35%, transparent)"
+                      : "1px solid color-mix(in srgb, var(--accent-warning, #f59e0b) 45%, transparent)",
+                    background: macosAccessibility.granted
+                      ? "color-mix(in srgb, var(--accent-success, #22c55e) 10%, transparent)"
+                      : "color-mix(in srgb, var(--accent-warning, #f59e0b) 10%, transparent)",
+                    fontSize: "12px",
+                    lineHeight: 1.45,
+                  }}
+                >
+                  <span>
+                    {macosAccessibility.granted
+                      ? zh
+                        ? "已获得 macOS「辅助功能」权限：无边框全屏与独占全屏下均可拦截 Win/Cmd+Space、Cmd+Tab 等系统热键并直传远端。"
+                        : "macOS Accessibility granted: Cmd/Win+Space, Cmd+Tab, and system chords will be intercepted and forwarded in borderless & fullscreen."
+                      : zh
+                        ? "macOS 默认会在系统层拦截 Win/Cmd+Space 与 Cmd+Tab。请授予 PrismLink「辅助功能」权限以启用无边框/全屏系统热键透传。"
+                        : "macOS intercepts Cmd/Win+Space and Cmd+Tab before apps see them. Grant Accessibility permission to PrismLink to capture system shortcuts."}
+                  </span>
+                  {!macosAccessibility.granted && onRequestMacosAccessibility && (
+                    <button
+                      type="button"
+                      className="pl-btn pl-btn-primary"
+                      style={{ whiteSpace: "nowrap", fontSize: "12px", padding: "5px 10px" }}
+                      onClick={onRequestMacosAccessibility}
+                    >
+                      {zh ? "授予辅助功能权限" : "Grant Accessibility"}
+                    </button>
+                  )}
+                </div>
+              )}
               <div>
                 <SwitchRow
                   label={zh ? "翻转滚轮方向（自然滚动）" : "Reverse Scroll Direction"}

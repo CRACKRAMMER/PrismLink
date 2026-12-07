@@ -266,6 +266,9 @@ fn main() {
             settings::reset_client_settings,
             settings::list_local_audio_devices,
             settings::list_local_cameras,
+            settings::list_local_monitors,
+            settings::check_macos_accessibility,
+            settings::request_macos_accessibility,
         ])
         .on_window_event(|win, ev| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = ev {

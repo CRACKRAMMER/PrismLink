@@ -87,9 +87,13 @@ pub enum ScaleMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CursorMode {
+    /// Hide the local OS cursor over the active remote video canvas so only the Host's embedded
+    /// cursor is shown (prevents double-cursor overlap in both FPS and Office modes).
     #[default]
+    #[serde(alias = "local_office")]
     RemoteGame,
-    LocalOffice,
+    /// Keep the local OS cursor visible on top of the remote video stream (high-latency assist).
+    DualOverlay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -164,6 +168,10 @@ pub struct ClientVideoSettings {
     pub chroma: ChromaPreference,
     pub hdr10: bool,
     pub display_mode: DisplayWindowMode,
+    /// Optional local output monitor selector on the controlling machine:
+    /// `None` / `"auto"` follows the launcher window's monitor (or OS default),
+    /// `"primary"` selects the primary display, or `"display:<index>:<name>"` targets a specific monitor.
+    pub target_display: Option<String>,
     pub vsync: bool,
     pub frame_pacing: bool,
     pub scale_mode: ScaleMode,
@@ -188,6 +196,7 @@ impl Default for ClientVideoSettings {
             chroma: ChromaPreference::Yuv420,
             hdr10: false,
             display_mode: DisplayWindowMode::Windowed,
+            target_display: None,
             vsync: false,
             frame_pacing: false,
             scale_mode: ScaleMode::AspectFit,
@@ -675,6 +684,7 @@ pub struct HostOverrideSettings {
     pub render_backend: Option<RenderBackendPreference>,
     pub chroma: Option<ChromaPreference>,
     pub hdr10: Option<bool>,
+    pub target_display: Option<String>,
     pub mute_host_speakers: Option<bool>,
     pub view_only: Option<bool>,
     pub auto_unlock_on_connect: Option<bool>,
@@ -730,7 +740,11 @@ impl ClientSettings {
     }
 
     fn apply_profile_values(&mut self, profile: &ClientProfile) {
+        let prev_target_display = self.video.target_display.clone();
         self.video = profile.video.clone();
+        if self.video.target_display.is_none() {
+            self.video.target_display = prev_target_display;
+        }
         self.video.preset = ClientPresetMode::Custom;
         self.audio.channel_layout = profile.audio_channel_layout.clone();
         self.audio.input_mode = profile.audio_input_mode;
@@ -748,8 +762,10 @@ impl ClientSettings {
         };
         let mut cur_video = self.video.clone();
         cur_video.preset = ClientPresetMode::Custom;
+        cur_video.target_display = None;
         let mut prof_video = profile.video.clone();
         prof_video.preset = ClientPresetMode::Custom;
+        prof_video.target_display = None;
         cur_video != prof_video
             || self.audio.channel_layout != profile.audio_channel_layout
             || self.audio.input_mode != profile.audio_input_mode
@@ -833,7 +849,7 @@ impl ClientSettings {
                 self.video.chroma = ChromaPreference::Yuv444;
                 self.video.vsync = true;
                 self.video.frame_pacing = true;
-                self.video.cursor_mode = CursorMode::LocalOffice;
+                self.video.cursor_mode = CursorMode::RemoteGame;
                 self.input.mouse_mode = MouseMode::AbsoluteDesktop;
                 self.audio.channel_layout = "2.0".to_owned();
                 self.audio.input_mode = MicInputMode::Vad;
@@ -919,6 +935,11 @@ impl ClientSettings {
         }
         if let Some(hdr) = ov.hdr10 {
             out.video.hdr10 = hdr;
+        }
+        if let Some(td) = &ov.target_display
+            && !td.trim().is_empty()
+        {
+            out.video.target_display = Some(td.clone());
         }
         if let Some(m) = ov.mute_host_speakers {
             out.audio.mute_host_speakers = m;
@@ -1183,17 +1204,19 @@ mod tests {
         assert!(cfg.active_profile_id.is_none());
         assert!(cfg.host_overrides["pl-vm-01"].profile_id.is_none());
 
-        // Legacy TOML backward compatibility aliases ("hardware" -> Vaapi, "moonlight_coexist" -> KdeSafe)
+        // Legacy TOML backward compatibility aliases ("hardware" -> Vaapi, "moonlight_coexist" -> KdeSafe, "local_office" -> RemoteGame)
         let legacy_toml = r#"
 [video]
 preset = "fps_competitive"
 decoder_mode = "hardware"
+cursor_mode = "local_office"
 
 [hotkeys]
 profile = "moonlight_coexist"
 "#;
         let parsed_legacy: ClientSettings = toml::from_str(legacy_toml).unwrap();
         assert_eq!(parsed_legacy.video.decoder_mode, DecoderPreference::Vaapi);
+        assert_eq!(parsed_legacy.video.cursor_mode, CursorMode::RemoteGame);
         assert_eq!(parsed_legacy.hotkeys.profile, HotkeyProfile::KdeSafe);
         assert_eq!(
             parsed_legacy.video.render_backend,

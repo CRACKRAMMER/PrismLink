@@ -448,7 +448,7 @@ export type RenderBackendPreference = "auto" | "vulkan" | "compatibility";
 export type ChromaPreference = "yuv420" | "yuv444";
 export type DisplayWindowMode = "windowed" | "borderless" | "fullscreen";
 export type ScaleMode = "aspect_fit" | "native1_to1" | "stretch";
-export type CursorMode = "remote_game" | "local_office";
+export type CursorMode = "remote_game" | "dual_overlay";
 export type ShortcutCaptureScope = "never" | "fullscreen" | "always";
 export type MouseMode = "relative_game" | "absolute_desktop";
 export type MicInputMode = "muted" | "push_to_talk" | "vad" | "open";
@@ -506,6 +506,7 @@ export interface ClientVideoSettings {
   chroma: ChromaPreference;
   hdr10: boolean;
   display_mode: DisplayWindowMode;
+  target_display?: string | null;
   vsync: boolean;
   frame_pacing: boolean;
   scale_mode: ScaleMode;
@@ -629,6 +630,7 @@ export interface HostOverrideSettings {
   render_backend?: RenderBackendPreference | null;
   chroma?: ChromaPreference | null;
   hdr10?: boolean | null;
+  target_display?: string | null;
   mute_host_speakers?: boolean | null;
   view_only?: boolean | null;
   auto_unlock_on_connect?: boolean | null;
@@ -661,6 +663,24 @@ export interface LocalCameraDto {
   id: string;
   name: string;
   synthetic: boolean;
+}
+
+export interface LocalMonitorDto {
+  id: string;
+  index: number;
+  name: string;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  scale_factor: number;
+  is_primary: boolean;
+  is_current: boolean;
+}
+
+export interface MacosAccessibilityDto {
+  supported: boolean;
+  granted: boolean;
 }
 
 export interface FileTransferItemDto {
@@ -764,6 +784,7 @@ export function defaultClientSettings(): ClientSettings {
       chroma: "yuv420",
       hdr10: false,
       display_mode: "windowed",
+      target_display: null,
       vsync: false,
       frame_pacing: false,
       scale_mode: "aspect_fit",

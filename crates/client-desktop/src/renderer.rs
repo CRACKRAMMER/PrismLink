@@ -426,6 +426,32 @@ impl WgpuVideoRenderer {
         (nx, ny)
     }
 
+    /// Returns true if a logical SDL window point `(x, y)` lies strictly inside the rendered video
+    /// rectangle (excluding letterbox/pillarbox black bars). Used to hide the local OS cursor over
+    /// the active remote desktop canvas while restoring it cleanly over margins and HUD areas.
+    pub fn is_logical_point_in_video_rect(
+        &self,
+        x: f32,
+        y: f32,
+        win_w: u32,
+        win_h: u32,
+    ) -> bool {
+        let lw = win_w.max(1) as f32;
+        let lh = win_h.max(1) as f32;
+        if x < 0.0 || y < 0.0 || x > lw || y > lh {
+            return false;
+        }
+        if self.video_width == 0 || self.video_height == 0 {
+            return true;
+        }
+        let (vx, vy, vw, vh) = self.compute_video_viewport();
+        let sx = self.config.width.max(1) as f32 / lw;
+        let sy = self.config.height.max(1) as f32 / lh;
+        let px = x * sx;
+        let py = y * sy;
+        px >= vx && px <= vx + vw && py >= vy && py <= vy + vh
+    }
+
     fn compute_video_viewport(&self) -> (f32, f32, f32, f32) {
         let sw = self.config.width.max(1) as f32;
         let sh = self.config.height.max(1) as f32;

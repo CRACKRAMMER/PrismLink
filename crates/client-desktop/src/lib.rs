@@ -4,6 +4,7 @@ mod fonts;
 mod hotkeys;
 mod hud_snapshot;
 mod ipc;
+pub mod macos_key_grab;
 mod recorder;
 mod renderer;
 mod theme;
@@ -11,6 +12,7 @@ mod ui;
 #[cfg(target_os = "linux")]
 mod vulkan_dmabuf;
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,6 +46,7 @@ use sdl3::joystick::JoystickId;
 use sdl3::keyboard::{Keycode, Mod, Scancode};
 use sdl3::mouse::MouseButton as SdlMouseButton;
 use sdl3::sensor::SensorType;
+use sdl3::video::WindowPos;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
@@ -53,13 +56,14 @@ use crate::decoder::{DecodedVideoFrame, MappedPlanesView, PixelLayout, VideoDeco
 use crate::fonts::BackgroundCjkFontLoader;
 use crate::hotkeys::{HotkeyAction, HotkeyMatcher};
 use crate::ipc::{IpcBridge, IpcCommand, IpcEvent};
+use crate::macos_key_grab::{CapturedMacEvent, MacosKeyGrabStatus, MacosKeyGrabber};
 use crate::renderer::{EguiOverlayFrame, WgpuVideoRenderer};
 use crate::theme::{HudDrawerTab, HudLocale, HudPosition, HudTheme, OsdDisplayMode};
 use crate::ui::{
     ChatUiState, ConnectedGamepadInfo, DashboardState, FileBrowserUiState, FileTransferUiItem,
-    InStreamUiContext, LocalDirEntry, PendingFileOfferUi, PinModalState, ReconnectUiState,
-    UiAction, VoiceInputMode, VoiceTypingState, WhiteboardStroke, WhiteboardUiState,
-    apply_hud_theme_style,
+    InStreamUiContext, LocalDirEntry, LocalDisplayHudItem, PendingFileOfferUi, PinModalState,
+    ReconnectUiState, UiAction, VoiceInputMode, VoiceTypingState, WhiteboardStroke,
+    WhiteboardUiState, apply_hud_theme_style,
 };
 
 type AudioTapRxSlot = Arc<Mutex<Option<crossbeam_channel::Receiver<(bytes::Bytes, u64)>>>>;
@@ -542,6 +546,10 @@ struct ClientCli {
     #[arg(long, default_value = "system")]
     locale: String,
 
+    /// Optional local output monitor selector (`auto`, `primary`, index `0..N`, or `display:<idx>:<name>`).
+    #[arg(long)]
+    target_display: Option<String>,
+
     /// Render offscreen wgpu PNG visual snapshots of all HUD states into `<DIR>` and exit.
     #[arg(long)]
     dump_hud_snapshots: Option<std::path::PathBuf>,
@@ -576,8 +584,7 @@ fn settings_to_dsp_config(s: &ClientSettings) -> AudioDspConfig {
     s.audio.dsp_config()
 }
 
-fn remap_scancode_for_input_settings(sc: Scancode, settings: &ClientSettings) -> u16 {
-    let raw = sc as u16;
+fn remap_hid_for_input_settings(raw: u16, settings: &ClientSettings) -> u16 {
     let mut mapped = raw;
     if settings.input.swap_cmd_ctrl {
         mapped = match mapped {
@@ -596,6 +603,257 @@ fn remap_scancode_for_input_settings(sc: Scancode, settings: &ClientSettings) ->
         };
     }
     mapped
+}
+
+fn remap_scancode_for_input_settings(sc: Scancode, settings: &ClientSettings) -> u16 {
+    remap_hid_for_input_settings(sc as u16, settings)
+}
+
+/// Pure, unit-tested local OS cursor visibility policy.
+///
+/// All PrismLink Hosts embed the remote cursor directly in the captured video frames. Therefore,
+/// when streaming with `CursorMode::RemoteGame` (default for both FPS and Office modes), the local
+/// OS cursor MUST be hidden whenever input is directed to the active video canvas—including in
+/// unlocked `AbsoluteDesktop` (Office) mode—so the user never sees two overlapping cursors.
+/// Moving onto the HUD, letterbox margins, outside the window, losing focus, or opening any modal
+/// immediately restores the local OS cursor.
+#[allow(clippy::too_many_arguments)]
+fn compute_want_show_cursor(
+    streaming: bool,
+    ui_blocks_host_input: bool,
+    window_focused: bool,
+    cursor_mode: CursorMode,
+    mouse_captured: bool,
+    abs_mouse_mode: bool,
+    pointer_in_window: bool,
+    pointer_over_video: bool,
+    pointer_over_hud: bool,
+) -> bool {
+    let hide_local = streaming
+        && !ui_blocks_host_input
+        && window_focused
+        && cursor_mode != CursorMode::DualOverlay
+        && (mouse_captured
+            || (abs_mouse_mode && pointer_in_window && pointer_over_video && !pointer_over_hud));
+    !hide_local
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalDisplaySpec {
+    index: usize,
+    name: String,
+    width: u32,
+    height: u32,
+    is_primary: bool,
+}
+
+/// Resolve a user monitor selector (`None` / `"auto"` / `"primary"` / `"display:<idx>:<name>"` /
+/// raw index / display name substring) against the currently attached local SDL3 displays.
+fn resolve_target_display_index(
+    displays: &[LocalDisplaySpec],
+    selector: Option<&str>,
+) -> Option<usize> {
+    if displays.is_empty() {
+        return None;
+    }
+    let primary_idx = displays
+        .iter()
+        .position(|d| d.is_primary)
+        .unwrap_or(0);
+    let raw = selector.map(str::trim).unwrap_or("");
+    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("primary") {
+        return Some(primary_idx);
+    }
+
+    // Structured form: `display:<index>:<name>` (prefer exact name match in case monitor indices shifted)
+    if let Some(rest) = raw.strip_prefix("display:") {
+        let (idx_part, name_part) = match rest.split_once(':') {
+            Some((i, n)) => (i.trim(), n.trim()),
+            None => (rest.trim(), ""),
+        };
+        let parsed_idx = idx_part.parse::<usize>().ok();
+        if !name_part.is_empty() {
+            // If multiple identical monitors share the same name, prefer the matching index first.
+            if let Some(idx) = parsed_idx
+                && let Some(d) = displays.get(idx)
+                && d.name.eq_ignore_ascii_case(name_part)
+            {
+                return Some(idx);
+            }
+            if let Some(pos) = displays
+                .iter()
+                .position(|d| d.name.eq_ignore_ascii_case(name_part))
+            {
+                return Some(pos);
+            }
+            let lower = name_part.to_ascii_lowercase();
+            if let Some(pos) = displays
+                .iter()
+                .position(|d| d.name.to_ascii_lowercase().contains(&lower))
+            {
+                return Some(pos);
+            }
+        }
+        if let Some(idx) = parsed_idx
+            && idx < displays.len()
+        {
+            return Some(idx);
+        }
+        return Some(primary_idx);
+    }
+
+    if let Ok(idx) = raw.parse::<usize>() {
+        if idx < displays.len() {
+            return Some(idx);
+        }
+        return Some(primary_idx);
+    }
+
+    let lower = raw.to_ascii_lowercase();
+    if let Some(pos) = displays
+        .iter()
+        .position(|d| d.name.eq_ignore_ascii_case(raw))
+    {
+        return Some(pos);
+    }
+    if let Some(pos) = displays
+        .iter()
+        .position(|d| d.name.to_ascii_lowercase().contains(&lower))
+    {
+        return Some(pos);
+    }
+    Some(primary_idx)
+}
+
+struct LocalSdlDisplay {
+    display: sdl3::video::Display,
+    bounds: sdl3::rect::Rect,
+    usable_bounds: sdl3::rect::Rect,
+    spec: LocalDisplaySpec,
+}
+
+fn enumerate_local_sdl_displays(video: &sdl3::VideoSubsystem) -> Vec<LocalSdlDisplay> {
+    let primary_id = video.get_primary_display().ok().map(|d| d.to_ll());
+    let Ok(raw_displays) = video.displays() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(raw_displays.len());
+    for (index, display) in raw_displays.into_iter().enumerate() {
+        let Ok(bounds) = display.get_bounds() else {
+            continue;
+        };
+        let usable_bounds = display.get_usable_bounds().unwrap_or(bounds);
+        let name = display
+            .get_name()
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Display {}", index + 1));
+        let (width, height) = display
+            .get_mode()
+            .map(|m| {
+                let scale = if m.pixel_density > 0.5 {
+                    m.pixel_density
+                } else {
+                    1.0
+                };
+                (
+                    ((m.w.max(1) as f32) * scale).round() as u32,
+                    ((m.h.max(1) as f32) * scale).round() as u32,
+                )
+            })
+            .unwrap_or((bounds.width(), bounds.height()));
+        let is_primary = primary_id == Some(display.to_ll());
+        out.push(LocalSdlDisplay {
+            display,
+            bounds,
+            usable_bounds,
+            spec: LocalDisplaySpec {
+                index,
+                name,
+                width,
+                height,
+                is_primary,
+            },
+        });
+    }
+    out
+}
+
+fn local_displays_to_hud_items(displays: &[LocalSdlDisplay]) -> Vec<LocalDisplayHudItem> {
+    displays
+        .iter()
+        .map(|d| LocalDisplayHudItem {
+            index: d.spec.index,
+            name: d.spec.name.clone(),
+            width: d.spec.width,
+            height: d.spec.height,
+            is_primary: d.spec.is_primary,
+        })
+        .collect()
+}
+
+/// Move `window` onto local monitor `display_idx` and apply `Windowed`, `Borderless` (desktop
+/// fullscreen without exclusive mode switch), or `Fullscreen` (native display mode).
+fn apply_window_display_and_mode(
+    window: &mut sdl3::video::Window,
+    displays: &[LocalSdlDisplay],
+    display_idx: usize,
+    mode: DisplayWindowMode,
+) {
+    let Some(target) = displays.get(display_idx).or_else(|| displays.first()) else {
+        let _ = window.set_fullscreen(matches!(
+            mode,
+            DisplayWindowMode::Borderless | DisplayWindowMode::Fullscreen
+        ));
+        return;
+    };
+    let bounds = target.bounds;
+    let usable = target.usable_bounds;
+
+    match mode {
+        DisplayWindowMode::Windowed => {
+            let _ = window.set_fullscreen(false);
+            let _ = window.set_display_mode(None);
+            let _ = window.set_bordered(true);
+            let target_w = 1280u32.min(usable.width().max(640));
+            let target_h = 800u32.min(usable.height().max(480));
+            let _ = window.set_size(target_w, target_h);
+            let pos_x = usable.x() + ((usable.width() as i32 - target_w as i32) / 2).max(0);
+            let pos_y = usable.y() + ((usable.height() as i32 - target_h as i32) / 2).max(0);
+            let _ = window.set_position(WindowPos::Positioned(pos_x), WindowPos::Positioned(pos_y));
+        }
+        DisplayWindowMode::Borderless => {
+            let _ = window.set_fullscreen(false);
+            let _ = window.set_display_mode(None);
+            let _ = window.set_position(
+                WindowPos::Positioned(bounds.x()),
+                WindowPos::Positioned(bounds.y()),
+            );
+            let _ = window.set_size(bounds.width().max(640), bounds.height().max(480));
+            let _ = window.set_fullscreen(true);
+        }
+        DisplayWindowMode::Fullscreen => {
+            let _ = window.set_fullscreen(false);
+            let _ = window.set_position(
+                WindowPos::Positioned(bounds.x()),
+                WindowPos::Positioned(bounds.y()),
+            );
+            let native_mode = target.display.get_mode().ok();
+            let _ = window.set_display_mode(native_mode);
+            let _ = window.set_fullscreen(true);
+        }
+    }
+    info!(
+        display_idx = target.spec.index,
+        display_name = %target.spec.name,
+        mode = ?mode,
+        bounds_x = bounds.x(),
+        bounds_y = bounds.y(),
+        bounds_w = bounds.width(),
+        bounds_h = bounds.height(),
+        "Applied stream window display placement & mode"
+    );
 }
 
 fn sdl_button_to_wire(btn: SdlMouseButton, swap_lr: bool) -> Option<u8> {
@@ -2464,6 +2722,23 @@ where
         Some("com.crackrammer.prismlink"),
     );
 
+    if let Some(td) = cli.target_display.as_deref().map(str::trim)
+        && !td.is_empty()
+    {
+        client_settings.video.target_display = Some(td.to_owned());
+    }
+
+    // Configure SDL3 keyboard grab & macOS Borderless Fullscreen hints BEFORE sdl3::init():
+    // - Ensure Alt+Tab / Super shortcuts are captured when `set_keyboard_grab(true)` is active.
+    // - In Borderless Fullscreen (and Windowed toggle), disable macOS native Spaces fullscreen so
+    //   borderless windows fill the chosen monitor immediately without blanking other monitors or
+    //   blocking multi-monitor transitions.
+    let _ = sdl3::hint::set("SDL_ALLOW_ALT_TAB_WHILE_GRABBED", "0");
+    let _ = sdl3::hint::set("SDL_GRAB_KEYBOARD", "1");
+    if client_settings.video.display_mode != DisplayWindowMode::Fullscreen {
+        let _ = sdl3::hint::set("SDL_VIDEO_MAC_FULLSCREEN_SPACES", "0");
+    }
+
     // Initialize SDL3 (Video + Multi-Channel Audio + Mic + Multi-Gamepad) + zero-queue wgpu/Vulkan + egui
     let sdl = sdl3::init()?;
     let video = sdl.video()?;
@@ -2497,6 +2772,10 @@ where
     clipboard_bridge.apply_settings(&client_settings.clipboard);
 
     let hotkey_matcher = HotkeyMatcher::new(client_settings.hotkeys.clone());
+    let mut macos_key_grab = MacosKeyGrabber::new(hotkey_matcher.clone());
+    let mut macos_pressed_hids: HashSet<u16> = HashSet::new();
+    let mut macos_tcc_toast_shown = false;
+    let mut pending_hotkeys: Vec<HotkeyAction> = Vec::with_capacity(4);
     let mut camera_pumper = CameraUplinkPumper::new();
     let mut vad_detector =
         VoiceActivityDetector::new(client_settings.audio.vad_threshold_db as f32);
@@ -2504,6 +2783,12 @@ where
     let mut view_only = client_settings.session.view_only;
     let mut host_speakers_muted = client_settings.audio.mute_host_speakers;
     let mut window_focused = true;
+    let mut pointer_in_window = true;
+    let mut last_mouse_logical = (0.0f32, 0.0f32);
+    let fullscreen_pref_mode = match client_settings.video.display_mode {
+        DisplayWindowMode::Fullscreen => DisplayWindowMode::Fullscreen,
+        _ => DisplayWindowMode::Borderless,
+    };
     let mut is_fullscreen = matches!(
         client_settings.video.display_mode,
         DisplayWindowMode::Borderless | DisplayWindowMode::Fullscreen
@@ -2549,13 +2834,38 @@ where
     };
     let mut active_virtual_display_id: Option<u32> = None;
 
+    let mut local_sdl_displays = enumerate_local_sdl_displays(&video);
+    let local_display_specs: Vec<LocalDisplaySpec> =
+        local_sdl_displays.iter().map(|d| d.spec.clone()).collect();
+    let mut active_local_display_idx = resolve_target_display_index(
+        &local_display_specs,
+        client_settings.video.target_display.as_deref(),
+    )
+    .unwrap_or(0);
+    let mut local_displays_hud = local_displays_to_hud_items(&local_sdl_displays);
+
     let mut win_builder = video.window("PrismLink", 1280, 800);
     win_builder.resizable().high_pixel_density();
-    if is_fullscreen {
-        win_builder.fullscreen();
+    if let Some(target) = local_sdl_displays.get(active_local_display_idx) {
+        if is_fullscreen {
+            win_builder.position(target.bounds.x(), target.bounds.y());
+        } else {
+            let u = target.usable_bounds;
+            let init_win_w = 1280i32.min(u.width().max(640) as i32);
+            let init_win_h = 800i32.min(u.height().max(480) as i32);
+            let px = u.x() + ((u.width() as i32 - init_win_w) / 2).max(0);
+            let py = u.y() + ((u.height() as i32 - init_win_h) / 2).max(0);
+            win_builder.position(px, py);
+        }
     }
     let mut window = win_builder.build()?;
     set_sdl_window_icon(&mut window);
+    apply_window_display_and_mode(
+        &mut window,
+        &local_sdl_displays,
+        active_local_display_idx,
+        client_settings.video.display_mode,
+    );
 
     let (init_w, init_h) = window.size_in_pixels();
     let mut renderer = create_wgpu_renderer_for_window(
@@ -2763,18 +3073,41 @@ where
             || osd_mode == OsdDisplayMode::ExpandedControlCenter;
         let abs_mouse_mode = client_settings.input.mouse_mode == MouseMode::AbsoluteDesktop;
         let can_send_host_input = !ui_blocks_host_input && (mouse_captured || abs_mouse_mode);
-        // Apply CursorMode (RemoteGame hides local cursor when streaming; LocalOffice keeps it visible)
-        let want_show_cursor = active_session.is_none()
-            || ui_blocks_host_input
-            || client_settings.video.cursor_mode == CursorMode::LocalOffice
-            || !mouse_captured;
+        // When in unlocked AbsoluteDesktop mode, allow clicking the compact HUD pill/bar/dot
+        // without forwarding those clicks to the remote desktop or hiding the local OS cursor.
+        let pointer_over_hud = !mouse_captured
+            && !ui_blocks_host_input
+            && osd_mode != OsdDisplayMode::Hidden
+            && egui_ctx.is_pointer_over_area();
+        let pointer_over_video = renderer.is_logical_point_in_video_rect(
+            last_mouse_logical.0,
+            last_mouse_logical.1,
+            frame_win_w,
+            frame_win_h,
+        );
+        // Apply CursorMode (single remote cursor hides local OS cursor in BOTH FPS & Office modes
+        // when hovering the active remote video canvas; immediately shows local OS cursor over HUD,
+        // letterbox margins, focus loss, window exit, or modals).
+        let want_show_cursor = compute_want_show_cursor(
+            active_session.is_some(),
+            ui_blocks_host_input,
+            window_focused,
+            client_settings.video.cursor_mode,
+            mouse_captured,
+            abs_mouse_mode,
+            pointer_in_window,
+            pointer_over_video,
+            pointer_over_hud,
+        );
         if last_show_cursor != Some(want_show_cursor) {
             sdl.mouse().show_cursor(want_show_cursor);
             last_show_cursor = Some(want_show_cursor);
         }
-        // Apply ShortcutCaptureScope (Never / Fullscreen / Always)
+        // Apply ShortcutCaptureScope (Never / Fullscreen / Always) — covers both Borderless &
+        // Exclusive Fullscreen, and drives native macOS CGEventTap interception for Cmd+Space/Tab.
         let want_kb_grab = active_session.is_some()
             && !ui_blocks_host_input
+            && window_focused
             && match client_settings.input.capture_system_shortcuts {
                 ShortcutCaptureScope::Never => false,
                 ShortcutCaptureScope::Fullscreen => is_fullscreen,
@@ -2784,12 +3117,77 @@ where
             window.set_keyboard_grab(want_kb_grab);
             last_kb_grab = Some(want_kb_grab);
         }
-        // When in unlocked AbsoluteDesktop mode, allow clicking the compact HUD pill/bar/dot
-        // without forwarding those clicks to the remote desktop.
-        let pointer_over_hud = !mouse_captured
-            && !ui_blocks_host_input
-            && osd_mode != OsdDisplayMode::Hidden
-            && egui_ctx.is_pointer_over_area();
+        macos_key_grab.set_active(want_kb_grab);
+        if !macos_key_grab.is_capturing() && !macos_pressed_hids.is_empty() {
+            if let Some(sess) = &active_session {
+                for raw_hid in macos_pressed_hids.drain() {
+                    sess.send_discrete(DiscreteEventKind::Key {
+                        hid_usage: remap_hid_for_input_settings(raw_hid, &client_settings),
+                        pressed: false,
+                    });
+                }
+            } else {
+                macos_pressed_hids.clear();
+            }
+        }
+        let macos_accessibility_needed = want_kb_grab
+            && macos_key_grab.status() == MacosKeyGrabStatus::NeedsAccessibilityPermission;
+        if macos_accessibility_needed && !macos_tcc_toast_shown {
+            macos_tcc_toast_shown = true;
+            let zh = hud_locale.is_zh();
+            active_toast = Some(ClientHudToast {
+                title: if zh {
+                    "需授予 macOS 辅助功能权限".to_owned()
+                } else {
+                    "macOS Accessibility Permission Needed".to_owned()
+                },
+                body: if zh {
+                    "授予后即可在无边框/全屏下拦截 Win/Cmd+Space、Cmd+Tab 并透传到远端；打开悬浮控制面板可一键授权。".to_owned()
+                } else {
+                    "Grant Accessibility in System Settings to capture Cmd+Space / Cmd+Tab in fullscreen; open the HUD drawer to authorize.".to_owned()
+                },
+                expires_at: Instant::now() + Duration::from_secs(9),
+                open_chat_on_click: false,
+            });
+            ui_dirty = true;
+        }
+        pending_hotkeys.clear();
+        for ev in macos_key_grab.try_drain() {
+            match ev {
+                CapturedMacEvent::Key { hid_usage, pressed } => {
+                    if can_send_host_input
+                        && let Some(sess) = &active_session
+                    {
+                        if pressed {
+                            macos_pressed_hids.insert(hid_usage);
+                        } else {
+                            macos_pressed_hids.remove(&hid_usage);
+                        }
+                        sess.send_discrete(DiscreteEventKind::Key {
+                            hid_usage: remap_hid_for_input_settings(hid_usage, &client_settings),
+                            pressed,
+                        });
+                    }
+                }
+                CapturedMacEvent::Ptt(held) => {
+                    ptt_held = held;
+                }
+                CapturedMacEvent::Hotkey(action) => {
+                    if let Some(sess) = &active_session {
+                        for raw_hid in macos_pressed_hids.drain() {
+                            sess.send_discrete(DiscreteEventKind::Key {
+                                hid_usage: remap_hid_for_input_settings(raw_hid, &client_settings),
+                                pressed: false,
+                            });
+                        }
+                    } else {
+                        macos_pressed_hids.clear();
+                    }
+                    pending_hotkeys.push(action);
+                    ui_dirty = true;
+                }
+            }
+        }
 
         if ui_blocks_host_input && mouse_captured {
             mouse_captured = false;
@@ -2855,16 +3253,65 @@ where
                     }
                 }
                 Event::Window {
+                    window_id,
                     win_event: WindowEvent::FocusLost,
                     ..
                 } => {
-                    window_focused = false;
+                    if window_id == primary_win_id {
+                        window_focused = false;
+                        macos_key_grab.set_active(false);
+                    }
                 }
                 Event::Window {
+                    window_id,
                     win_event: WindowEvent::FocusGained,
                     ..
                 } => {
-                    window_focused = true;
+                    if window_id == primary_win_id {
+                        window_focused = true;
+                    }
+                }
+                Event::Window {
+                    window_id,
+                    win_event: WindowEvent::MouseEnter,
+                    ..
+                } => {
+                    if window_id == primary_win_id {
+                        pointer_in_window = true;
+                    }
+                }
+                Event::Window {
+                    window_id,
+                    win_event: WindowEvent::MouseLeave,
+                    ..
+                } => {
+                    if window_id == primary_win_id {
+                        pointer_in_window = false;
+                        if last_show_cursor != Some(true) {
+                            sdl.mouse().show_cursor(true);
+                            last_show_cursor = Some(true);
+                        }
+                    }
+                }
+                Event::Window {
+                    window_id,
+                    win_event: WindowEvent::DisplayChanged(_),
+                    ..
+                } => {
+                    if window_id == primary_win_id {
+                        local_sdl_displays = enumerate_local_sdl_displays(&video);
+                        local_displays_hud = local_displays_to_hud_items(&local_sdl_displays);
+                        if let Ok(cur_disp) = window.get_display() {
+                            let cur_id = cur_disp.to_ll();
+                            if let Some(pos) = local_sdl_displays
+                                .iter()
+                                .position(|d| d.display.to_ll() == cur_id)
+                            {
+                                active_local_display_idx = pos;
+                                ui_dirty = true;
+                            }
+                        }
+                    }
                 }
                 Event::GamepadAdded { which, .. } => {
                     if let Some(mgr) = &mut gamepad_mgr
@@ -2899,106 +3346,7 @@ where
                         && active_session.is_some()
                         && let Some(hk) = hotkey_matcher.match_action(keycode, keymod)
                     {
-                        match hk {
-                            HotkeyAction::ToggleHud => {
-                                osd_mode = if osd_mode == OsdDisplayMode::ExpandedControlCenter {
-                                    match compact_hud_mode {
-                                        OsdDisplayMode::Hidden => OsdDisplayMode::Hidden,
-                                        other => other,
-                                    }
-                                } else {
-                                    OsdDisplayMode::ExpandedControlCenter
-                                };
-                            }
-                            HotkeyAction::VoiceTyping => {
-                                voice_typing.open = !voice_typing.open;
-                                if !voice_typing.open {
-                                    voice_typing.recording = false;
-                                }
-                            }
-                            HotkeyAction::ToggleMouseLock => {
-                                if osd_mode != OsdDisplayMode::ExpandedControlCenter
-                                    && !voice_typing.open
-                                    && !view_only
-                                {
-                                    mouse_captured = !mouse_captured;
-                                    sdl.mouse().set_relative_mouse_mode(&window, mouse_captured);
-                                }
-                            }
-                            HotkeyAction::ToggleFullscreen => {
-                                is_fullscreen = !is_fullscreen;
-                                let _ = window.set_fullscreen(is_fullscreen);
-                            }
-                            HotkeyAction::ToggleMicMute => {
-                                voice_mode = if voice_mode == VoiceInputMode::Muted {
-                                    VoiceInputMode::OpenMic
-                                } else {
-                                    VoiceInputMode::Muted
-                                };
-                            }
-                            HotkeyAction::SwitchDisplay => {
-                                if let Some(sess) = &active_session {
-                                    let count = sess.negotiated.displays.len().max(1) as u32;
-                                    let cur = sess.active_video_config.read().unwrap().display_id;
-                                    let next_id = sess
-                                        .negotiated
-                                        .displays
-                                        .iter()
-                                        .position(|d| d.display_id == cur)
-                                        .map(|i| {
-                                            sess.negotiated.displays
-                                                [(i + 1) % sess.negotiated.displays.len()]
-                                            .display_id
-                                        })
-                                        .unwrap_or_else(|| cur.wrapping_add(1) % count);
-                                    sess.switch_display(next_id);
-                                    sess.active_video_config.write().unwrap().display_id = next_id;
-                                }
-                            }
-                            HotkeyAction::ForceIdr => {
-                                if let Some(sess) = &active_session {
-                                    sess.request_idr("user-hotkey-force-idr");
-                                }
-                            }
-                            HotkeyAction::ToggleShortcutPassthrough => {
-                                view_only = !view_only;
-                                if view_only && mouse_captured {
-                                    mouse_captured = false;
-                                    sdl.mouse().set_relative_mouse_mode(&window, false);
-                                }
-                            }
-                            HotkeyAction::Disconnect => {
-                                if let Some(job) = inflight_connect.take() {
-                                    job.handle.abort();
-                                }
-                                secondary_windows.clear();
-                                privacy_black_screen = false;
-                                file_browser.open = false;
-                                chat_ui.open = false;
-                                whiteboard_ui.active = false;
-                                recording_started_at = None;
-                                camera_pumper.stop(active_session.as_deref());
-                                disconnect_session(
-                                    &mut active_session,
-                                    &mut active_decoder,
-                                    &mut renderer,
-                                    audio_player.as_mut(),
-                                    mic_recorder.as_mut(),
-                                    &mut clipboard_bridge,
-                                    &mut voice_typing,
-                                    &mut active_virtual_display_id,
-                                    &sdl,
-                                    &window,
-                                    &mut mouse_captured,
-                                );
-                                if ipc_bridge.is_some() {
-                                    IpcBridge::emit(&IpcEvent::Disconnected {
-                                        reason: "hotkey_disconnect".into(),
-                                    });
-                                    break 'main_loop;
-                                }
-                            }
-                        }
+                        pending_hotkeys.push(hk);
                         continue;
                     }
 
@@ -3071,6 +3419,8 @@ where
                         }
                         continue;
                     }
+                    pointer_in_window = true;
+                    last_mouse_logical = (x, y);
                     if !mouse_captured {
                         cursor_pos = egui::pos2(x * egui_scale_x, y * egui_scale_y);
                         egui_events.push(egui::Event::PointerMoved(cursor_pos));
@@ -3296,6 +3646,122 @@ where
                     }
                 }
                 _ => {}
+            }
+        }
+
+        for hk in pending_hotkeys.drain(..) {
+            ui_dirty = true;
+            match hk {
+                HotkeyAction::ToggleHud => {
+                    osd_mode = if osd_mode == OsdDisplayMode::ExpandedControlCenter {
+                        match compact_hud_mode {
+                            OsdDisplayMode::Hidden => OsdDisplayMode::Hidden,
+                            other => other,
+                        }
+                    } else {
+                        OsdDisplayMode::ExpandedControlCenter
+                    };
+                }
+                HotkeyAction::VoiceTyping => {
+                    voice_typing.open = !voice_typing.open;
+                    if !voice_typing.open {
+                        voice_typing.recording = false;
+                    }
+                }
+                HotkeyAction::ToggleMouseLock => {
+                    if osd_mode != OsdDisplayMode::ExpandedControlCenter
+                        && !voice_typing.open
+                        && !view_only
+                    {
+                        mouse_captured = !mouse_captured;
+                        sdl.mouse().set_relative_mouse_mode(&window, mouse_captured);
+                    }
+                }
+                HotkeyAction::ToggleFullscreen => {
+                    is_fullscreen = !is_fullscreen;
+                    local_sdl_displays = enumerate_local_sdl_displays(&video);
+                    local_displays_hud = local_displays_to_hud_items(&local_sdl_displays);
+                    let target_mode = if is_fullscreen {
+                        fullscreen_pref_mode
+                    } else {
+                        DisplayWindowMode::Windowed
+                    };
+                    apply_window_display_and_mode(
+                        &mut window,
+                        &local_sdl_displays,
+                        active_local_display_idx,
+                        target_mode,
+                    );
+                }
+                HotkeyAction::ToggleMicMute => {
+                    voice_mode = if voice_mode == VoiceInputMode::Muted {
+                        VoiceInputMode::OpenMic
+                    } else {
+                        VoiceInputMode::Muted
+                    };
+                }
+                HotkeyAction::SwitchDisplay => {
+                    if let Some(sess) = &active_session {
+                        let count = sess.negotiated.displays.len().max(1) as u32;
+                        let cur = sess.active_video_config.read().unwrap().display_id;
+                        let next_id = sess
+                            .negotiated
+                            .displays
+                            .iter()
+                            .position(|d| d.display_id == cur)
+                            .map(|i| {
+                                sess.negotiated.displays[(i + 1) % sess.negotiated.displays.len()]
+                                    .display_id
+                            })
+                            .unwrap_or_else(|| cur.wrapping_add(1) % count);
+                        sess.switch_display(next_id);
+                        sess.active_video_config.write().unwrap().display_id = next_id;
+                    }
+                }
+                HotkeyAction::ForceIdr => {
+                    if let Some(sess) = &active_session {
+                        sess.request_idr("user-hotkey-force-idr");
+                    }
+                }
+                HotkeyAction::ToggleShortcutPassthrough => {
+                    view_only = !view_only;
+                    if view_only && mouse_captured {
+                        mouse_captured = false;
+                        sdl.mouse().set_relative_mouse_mode(&window, false);
+                    }
+                }
+                HotkeyAction::Disconnect => {
+                    macos_key_grab.set_active(false);
+                    if let Some(job) = inflight_connect.take() {
+                        job.handle.abort();
+                    }
+                    secondary_windows.clear();
+                    privacy_black_screen = false;
+                    file_browser.open = false;
+                    chat_ui.open = false;
+                    whiteboard_ui.active = false;
+                    recording_started_at = None;
+                    camera_pumper.stop(active_session.as_deref());
+                    disconnect_session(
+                        &mut active_session,
+                        &mut active_decoder,
+                        &mut renderer,
+                        audio_player.as_mut(),
+                        mic_recorder.as_mut(),
+                        &mut clipboard_bridge,
+                        &mut voice_typing,
+                        &mut active_virtual_display_id,
+                        &sdl,
+                        &window,
+                        &mut mouse_captured,
+                    );
+                    if ipc_bridge.is_some() {
+                        IpcBridge::emit(&IpcEvent::Disconnected {
+                            reason: "hotkey_disconnect".into(),
+                        });
+                        break 'main_loop;
+                    }
+                }
             }
         }
 
@@ -4337,6 +4803,9 @@ where
                             negotiated_codecs,
                             host_displays: &sess.negotiated.displays,
                             open_secondary_displays: &open_secondary_pairs,
+                            local_displays: &local_displays_hud,
+                            active_local_display_idx,
+                            macos_accessibility_needed,
                             privacy_black_screen,
                             privacy_supported: priv_snap.supported,
                             privacy_status_detail: &priv_snap.detail,
@@ -4961,6 +5430,46 @@ where
                         sess.switch_display(display_id);
                         sess.active_video_config.write().unwrap().display_id = display_id;
                     }
+                }
+                UiAction::MoveToLocalDisplay(target_idx) => {
+                    local_sdl_displays = enumerate_local_sdl_displays(&video);
+                    local_displays_hud = local_displays_to_hud_items(&local_sdl_displays);
+                    if target_idx < local_sdl_displays.len() {
+                        active_local_display_idx = target_idx;
+                        let target_mode = if is_fullscreen {
+                            fullscreen_pref_mode
+                        } else {
+                            DisplayWindowMode::Windowed
+                        };
+                        apply_window_display_and_mode(
+                            &mut window,
+                            &local_sdl_displays,
+                            active_local_display_idx,
+                            target_mode,
+                        );
+                        let (pw, ph) = window.size_in_pixels();
+                        if pw >= 64 && ph >= 64 {
+                            renderer.resize(pw, ph);
+                            if active_session.is_some()
+                                && client_settings.video.resolution_mode
+                                    == ResolutionMode::MatchClient
+                            {
+                                match_client_resize_pending = Some((
+                                    Instant::now() + Duration::from_millis(250),
+                                    pw,
+                                    ph,
+                                ));
+                            }
+                        }
+                        ui_dirty = true;
+                    }
+                }
+                UiAction::RequestMacosAccessibility => {
+                    let granted = macos_key_grab::request_macos_accessibility_permission();
+                    if granted {
+                        macos_key_grab.set_active(want_kb_grab);
+                    }
+                    ui_dirty = true;
                 }
                 UiAction::OpenSecondaryDisplayWindow(display_id) => {
                     if let Some(sess) = &active_session
@@ -6408,5 +6917,159 @@ mod tests {
         // Oversized (> 32 MiB) payload rejected cleanly (C-3 INT_MAX defense)
         let huge = vec![0u8; 33 * 1024 * 1024];
         assert!(dec.decode_packet(&huge, 0, true).is_err());
+    }
+
+    #[test]
+    fn office_mode_hides_local_cursor_over_video_and_restores_on_hud_or_leave() {
+        // Office (AbsoluteDesktop) inside active video area -> hide local OS cursor (no double cursor!)
+        assert!(!compute_want_show_cursor(
+            true,
+            false,
+            true,
+            CursorMode::RemoteGame,
+            false,
+            true,
+            true,
+            true,
+            false
+        ));
+        // Hovering HUD pill in Office mode -> immediately show local OS cursor
+        assert!(compute_want_show_cursor(
+            true,
+            false,
+            true,
+            CursorMode::RemoteGame,
+            false,
+            true,
+            true,
+            true,
+            true
+        ));
+        // Outside letterboxed video rect -> show local OS cursor
+        assert!(compute_want_show_cursor(
+            true,
+            false,
+            true,
+            CursorMode::RemoteGame,
+            false,
+            true,
+            true,
+            false,
+            false
+        ));
+        // Pointer left window -> show local OS cursor
+        assert!(compute_want_show_cursor(
+            true,
+            false,
+            true,
+            CursorMode::RemoteGame,
+            false,
+            true,
+            false,
+            true,
+            false
+        ));
+        // Window lost focus -> show local OS cursor
+        assert!(compute_want_show_cursor(
+            true,
+            false,
+            false,
+            CursorMode::RemoteGame,
+            false,
+            true,
+            true,
+            true,
+            false
+        ));
+        // Explicit DualOverlay keeps local OS cursor visible
+        assert!(compute_want_show_cursor(
+            true,
+            false,
+            true,
+            CursorMode::DualOverlay,
+            false,
+            true,
+            true,
+            true,
+            false
+        ));
+        // FPS relative mode locked -> hidden; unlocked -> shown
+        assert!(!compute_want_show_cursor(
+            true,
+            false,
+            true,
+            CursorMode::RemoteGame,
+            true,
+            false,
+            true,
+            true,
+            false
+        ));
+        assert!(compute_want_show_cursor(
+            true,
+            false,
+            true,
+            CursorMode::RemoteGame,
+            false,
+            false,
+            true,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn target_display_selector_matches_name_index_and_fallbacks() {
+        let displays = vec![
+            LocalDisplaySpec {
+                index: 0,
+                name: "Built-in Retina Display".into(),
+                width: 3024,
+                height: 1964,
+                is_primary: true,
+            },
+            LocalDisplaySpec {
+                index: 1,
+                name: "DELL U2723QE".into(),
+                width: 3840,
+                height: 2160,
+                is_primary: false,
+            },
+        ];
+        assert_eq!(resolve_target_display_index(&displays, None), Some(0));
+        assert_eq!(resolve_target_display_index(&displays, Some("auto")), Some(0));
+        assert_eq!(
+            resolve_target_display_index(&displays, Some("primary")),
+            Some(0)
+        );
+        // Structured selector matches exact name even if index shifted
+        assert_eq!(
+            resolve_target_display_index(&displays, Some("display:1:DELL U2723QE")),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_target_display_index(&displays, Some("display:0:DELL U2723QE")),
+            Some(1)
+        );
+        // Numeric index & substring match
+        assert_eq!(resolve_target_display_index(&displays, Some("1")), Some(1));
+        assert_eq!(
+            resolve_target_display_index(&displays, Some("U2723QE")),
+            Some(1)
+        );
+        // Disconnected monitor gracefully falls back to primary
+        assert_eq!(
+            resolve_target_display_index(&displays, Some("display:3:LG UltraFine")),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn remap_hid_swaps_cmd_ctrl_cleanly() {
+        let mut settings = ClientSettings::default();
+        assert_eq!(remap_hid_for_input_settings(0xE3, &settings), 0xE3);
+        settings.input.swap_cmd_ctrl = true;
+        assert_eq!(remap_hid_for_input_settings(0xE3, &settings), 0xE0);
+        assert_eq!(remap_hid_for_input_settings(0xE0, &settings), 0xE3);
     }
 }

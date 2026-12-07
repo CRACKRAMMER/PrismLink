@@ -53,7 +53,9 @@ import {
   type HumanErrorGuide,
   type LocalAudioDevicesDto,
   type LocalCameraDto,
+  type LocalMonitorDto,
   type LocaleMode,
+  type MacosAccessibilityDto,
   type ParsedPairUri,
   type PinStatusSnapshot,
   type ScenePresetId,
@@ -65,6 +67,7 @@ import {
   type LauncherActiveSessionInfo,
   type LocalHostServiceStatus,
   cancelNativeSession,
+  checkMacosAccessibility,
   createLocalHostAdminAdapter,
   exportClientSettings,
   getClientSettings,
@@ -76,9 +79,11 @@ import {
   listDiscoveredHosts,
   listLocalAudioDevices,
   listLocalCameras,
+  listLocalMonitors,
   listenSessionEvents,
   listenTrayActions,
   removeKnownHost,
+  requestMacosAccessibility,
   resetClientSettings,
   saveClientSettings,
   setHostAutostart as setHostAutostartService,
@@ -205,6 +210,8 @@ export const App: React.FC = () => {
   const [clientSettings, setClientSettings] = useState<ClientSettings>(defaultClientSettings);
   const [audioDevices, setAudioDevices] = useState<LocalAudioDevicesDto>({ outputs: [], inputs: [] });
   const [cameras, setCameras] = useState<LocalCameraDto[]>([]);
+  const [localMonitors, setLocalMonitors] = useState<LocalMonitorDto[]>([]);
+  const [macosAccessibility, setMacosAccessibility] = useState<MacosAccessibilityDto | null>(null);
   const [editingHost, setEditingHost] = useState<UnifiedHostCardDto | null>(null);
 
   const [connectingHostId, setConnectingHostId] = useState<string | null>(null);
@@ -416,6 +423,8 @@ export const App: React.FC = () => {
       });
     void listLocalAudioDevices().then(setAudioDevices).catch(() => {});
     void listLocalCameras().then(setCameras).catch(() => {});
+    void listLocalMonitors().then(setLocalMonitors).catch(() => {});
+    void checkMacosAccessibility().then(setMacosAccessibility).catch(() => {});
     void refreshLocalHost();
     const localTimer = window.setInterval(() => {
       if (document.visibilityState === "visible") {
@@ -2166,6 +2175,23 @@ export const App: React.FC = () => {
               onChange={persistClientSettings}
               audioDevices={audioDevices}
               cameras={cameras}
+              localMonitors={localMonitors}
+              onRefreshLocalMonitors={() => {
+                void listLocalMonitors().then(setLocalMonitors).catch(() => {});
+              }}
+              macosAccessibility={macosAccessibility}
+              onRequestMacosAccessibility={() => {
+                void requestMacosAccessibility()
+                  .then((res) => {
+                    setMacosAccessibility(res);
+                    if (!res.granted) {
+                      window.setTimeout(() => {
+                        void checkMacosAccessibility().then(setMacosAccessibility).catch(() => {});
+                      }, 3000);
+                    }
+                  })
+                  .catch(() => {});
+              }}
               initialCategory={settingsCategory}
               localHostRunning={localHost.running}
               localHostBusy={hostActionBusy}

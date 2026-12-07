@@ -36,6 +36,74 @@ pub struct LocalCameraDto {
     pub synthetic: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalMonitorDto {
+    pub id: String,
+    pub index: usize,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+    pub scale_factor: f64,
+    pub is_primary: bool,
+    pub is_current: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MacosAccessibilityDto {
+    pub supported: bool,
+    pub granted: bool,
+}
+
+pub fn enumerate_local_monitors(app: &tauri::AppHandle) -> Vec<LocalMonitorDto> {
+    let Some(win) = app.get_webview_window("main") else {
+        return Vec::new();
+    };
+    let Ok(monitors) = win.available_monitors() else {
+        return Vec::new();
+    };
+    let primary_key = win
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| (m.name().cloned(), m.position().x, m.position().y));
+    let current_key = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .map(|m| (m.name().cloned(), m.position().x, m.position().y));
+
+    monitors
+        .into_iter()
+        .enumerate()
+        .map(|(index, m)| {
+            let raw_name = m
+                .name()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("Display {}", index + 1));
+            let pos = *m.position();
+            let size = *m.size();
+            let key = (m.name().cloned(), pos.x, pos.y);
+            let is_primary = primary_key.as_ref() == Some(&key);
+            let is_current = current_key.as_ref() == Some(&key);
+            LocalMonitorDto {
+                id: format!("display:{index}:{raw_name}"),
+                index,
+                name: raw_name,
+                width: size.width,
+                height: size.height,
+                x: pos.x,
+                y: pos.y,
+                scale_factor: m.scale_factor(),
+                is_primary,
+                is_current,
+            }
+        })
+        .collect()
+}
+
 #[tauri::command]
 pub fn get_client_settings() -> Result<ClientSettings, String> {
     let path = default_client_settings_path();
@@ -159,4 +227,26 @@ pub fn list_local_cameras() -> Vec<LocalCameraDto> {
         synthetic: true,
     });
     list
+}
+
+#[tauri::command]
+pub fn list_local_monitors(app: tauri::AppHandle) -> Vec<LocalMonitorDto> {
+    enumerate_local_monitors(&app)
+}
+
+#[tauri::command]
+pub fn check_macos_accessibility() -> MacosAccessibilityDto {
+    MacosAccessibilityDto {
+        supported: cfg!(target_os = "macos"),
+        granted: prismlink_client_desktop::macos_key_grab::is_macos_accessibility_trusted(),
+    }
+}
+
+#[tauri::command]
+pub fn request_macos_accessibility() -> MacosAccessibilityDto {
+    let granted = prismlink_client_desktop::macos_key_grab::request_macos_accessibility_permission();
+    MacosAccessibilityDto {
+        supported: cfg!(target_os = "macos"),
+        granted,
+    }
 }

@@ -10,6 +10,8 @@ import {
   type HudDisplayMode,
   type LocalAudioDevicesDto,
   type LocalCameraDto,
+  type LocalMonitorDto,
+  type MacosAccessibilityDto,
   type PendingApprovalInfo,
   type PersistedHostSettings,
   type PinStatusSnapshot,
@@ -359,6 +361,52 @@ export async function listLocalCameras(): Promise<LocalCameraDto[]> {
     ];
   }
   return tauriInvoke<LocalCameraDto[]>("list_local_cameras");
+}
+
+export async function listLocalMonitors(): Promise<LocalMonitorDto[]> {
+  if (!isTauriRuntime()) {
+    return [
+      {
+        id: "display:0:Built-in Retina Display",
+        index: 0,
+        name: "Built-in Retina Display",
+        width: 3024,
+        height: 1964,
+        x: 0,
+        y: 0,
+        scale_factor: 2,
+        is_primary: true,
+        is_current: true,
+      },
+      {
+        id: "display:1:DELL U2723QE",
+        index: 1,
+        name: "DELL U2723QE",
+        width: 3840,
+        height: 2160,
+        x: 1512,
+        y: 0,
+        scale_factor: 2,
+        is_primary: false,
+        is_current: false,
+      },
+    ];
+  }
+  return tauriInvoke<LocalMonitorDto[]>("list_local_monitors");
+}
+
+export async function checkMacosAccessibility(): Promise<MacosAccessibilityDto> {
+  if (!isTauriRuntime()) {
+    return { supported: false, granted: true };
+  }
+  return tauriInvoke<MacosAccessibilityDto>("check_macos_accessibility");
+}
+
+export async function requestMacosAccessibility(): Promise<MacosAccessibilityDto> {
+  if (!isTauriRuntime()) {
+    return { supported: false, granted: true };
+  }
+  return tauriInvoke<MacosAccessibilityDto>("request_macos_accessibility");
 }
 
 let previewLocalHostRunning =

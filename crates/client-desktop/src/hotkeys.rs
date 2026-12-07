@@ -66,6 +66,121 @@ impl HotkeyMatcher {
         };
         key_name_to_sdl(&self.settings.push_to_talk.key) == Some(kc)
     }
+
+    /// Match a non-repeating key-down event specified by USB HID Usage Page 0x07 ID + modifier flags.
+    /// Used by the macOS `CGEventTap` global shortcut grabber so PrismLink's own escape/control
+    /// hotkeys always fire even while system shortcuts (`Cmd+Space`, `Cmd+Tab`) are intercepted.
+    pub fn match_action_hid(
+        &self,
+        hid_usage: u16,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        super_key: bool,
+    ) -> Option<HotkeyAction> {
+        let table: &[(HotkeyAction, &KeyChord)] = &[
+            (HotkeyAction::ToggleHud, &self.settings.toggle_hud),
+            (
+                HotkeyAction::ToggleMouseLock,
+                &self.settings.toggle_mouse_lock,
+            ),
+            (HotkeyAction::Disconnect, &self.settings.disconnect),
+            (HotkeyAction::ToggleMicMute, &self.settings.toggle_mic_mute),
+            (HotkeyAction::VoiceTyping, &self.settings.voice_typing),
+            (
+                HotkeyAction::ToggleFullscreen,
+                &self.settings.toggle_fullscreen,
+            ),
+            (HotkeyAction::SwitchDisplay, &self.settings.switch_display),
+            (HotkeyAction::ForceIdr, &self.settings.force_idr),
+            (
+                HotkeyAction::ToggleShortcutPassthrough,
+                &self.settings.toggle_shortcut_passthrough,
+            ),
+        ];
+        for &(action, chord) in table {
+            if key_name_to_hid(&chord.key) == Some(hid_usage)
+                && ctrl == chord.ctrl
+                && alt == chord.alt
+                && shift == chord.shift
+                && super_key == chord.super_key
+            {
+                return Some(action);
+            }
+        }
+        None
+    }
+
+    /// Returns true if `hid_usage` matches the configured Push-to-Talk hold key.
+    pub fn is_ptt_hid(&self, hid_usage: u16) -> bool {
+        key_name_to_hid(&self.settings.push_to_talk.key) == Some(hid_usage)
+    }
+}
+
+pub fn key_name_to_hid(name: &str) -> Option<u16> {
+    match name.trim().to_ascii_uppercase().as_str() {
+        "A" => Some(0x04),
+        "B" => Some(0x05),
+        "C" => Some(0x06),
+        "D" => Some(0x07),
+        "E" => Some(0x08),
+        "F" => Some(0x09),
+        "G" => Some(0x0A),
+        "H" => Some(0x0B),
+        "I" => Some(0x0C),
+        "J" => Some(0x0D),
+        "K" => Some(0x0E),
+        "L" => Some(0x0F),
+        "M" => Some(0x10),
+        "N" => Some(0x11),
+        "O" => Some(0x12),
+        "P" => Some(0x13),
+        "Q" => Some(0x14),
+        "R" => Some(0x15),
+        "S" => Some(0x16),
+        "T" => Some(0x17),
+        "U" => Some(0x18),
+        "V" => Some(0x19),
+        "W" => Some(0x1A),
+        "X" => Some(0x1B),
+        "Y" => Some(0x1C),
+        "Z" => Some(0x1D),
+        "1" => Some(0x1E),
+        "2" => Some(0x1F),
+        "3" => Some(0x20),
+        "4" => Some(0x21),
+        "5" => Some(0x22),
+        "6" => Some(0x23),
+        "7" => Some(0x24),
+        "8" => Some(0x25),
+        "9" => Some(0x26),
+        "0" => Some(0x27),
+        "ESCAPE" | "ESC" => Some(0x29),
+        "TAB" => Some(0x2B),
+        "SPACE" => Some(0x2C),
+        "BACKQUOTE" | "`" => Some(0x35),
+        "F1" => Some(0x3A),
+        "F2" => Some(0x3B),
+        "F3" => Some(0x3C),
+        "F4" => Some(0x3D),
+        "F5" => Some(0x3E),
+        "F6" => Some(0x3F),
+        "F7" => Some(0x40),
+        "F8" => Some(0x41),
+        "F9" => Some(0x42),
+        "F10" => Some(0x43),
+        "F11" => Some(0x44),
+        "F12" => Some(0x45),
+        "PAUSE" => Some(0x48),
+        "INSERT" => Some(0x49),
+        "HOME" => Some(0x4A),
+        "END" => Some(0x4D),
+        "LEFTCTRL" | "LCTRL" | "CONTROLLEFT" => Some(0xE0),
+        "LEFTALT" | "LALT" | "ALTLEFT" => Some(0xE2),
+        "RIGHTCTRL" | "RCTRL" | "CONTROLRIGHT" => Some(0xE4),
+        "RIGHTALT" | "RALT" | "ALTRIGHT" => Some(0xE6),
+        _ => None,
+    }
 }
 
 pub fn chord_matches_sdl(chord: &KeyChord, keycode: Keycode, keymod: Mod) -> bool {

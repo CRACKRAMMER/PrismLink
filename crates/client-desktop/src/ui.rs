@@ -482,6 +482,16 @@ impl Default for WhiteboardUiState {
     }
 }
 
+/// Local output monitor on the controlling machine (Client) selectable in-stream.
+#[derive(Debug, Clone)]
+pub struct LocalDisplayHudItem {
+    pub index: usize,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+}
+
 /// Live stream state snapshot passed into `draw_in_stream_osd`.
 pub struct InStreamUiContext<'a> {
     pub active_preset: ScenePreset,
@@ -514,6 +524,9 @@ pub struct InStreamUiContext<'a> {
     pub negotiated_codecs: &'a [VideoCodecCapability],
     pub host_displays: &'a [prismlink_protocol::proto::DisplayInfo],
     pub open_secondary_displays: &'a [(u8, u32)],
+    pub local_displays: &'a [LocalDisplayHudItem],
+    pub active_local_display_idx: usize,
+    pub macos_accessibility_needed: bool,
     pub privacy_black_screen: bool,
     pub privacy_supported: bool,
     pub privacy_status_detail: &'a str,
@@ -586,6 +599,8 @@ pub enum UiAction {
     },
     DestroyVirtualDisplay,
     SwitchDisplay(u32),
+    MoveToLocalDisplay(usize),
+    RequestMacosAccessibility,
     OpenSecondaryDisplayWindow(u32),
     CloseSecondaryDisplayWindow(u8),
     TogglePrivacyMode(bool),
@@ -1788,9 +1803,9 @@ pub fn draw_in_stream_osd(
                                                     ui.horizontal_wrapped(|ui| {
                                                         ui.label(
                                                             egui::RichText::new(if zh {
-                                                                "显示器"
+                                                                "远端屏幕"
                                                             } else {
-                                                                "Displays"
+                                                                "Remote Screen"
                                                             })
                                                             .size(12.5)
                                                             .color(c32(pal.text_secondary, 255)),
@@ -1849,6 +1864,78 @@ pub fn draw_in_stream_osd(
                                                                     ),
                                                                 );
                                                             }
+                                                        }
+                                                    });
+                                                }
+
+                                                if stream_ctx.local_displays.len() > 1 {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(if zh {
+                                                                "本机屏幕"
+                                                            } else {
+                                                                "Local Screen"
+                                                            })
+                                                            .size(12.5)
+                                                            .color(c32(pal.text_secondary, 255)),
+                                                        );
+                                                        for disp in stream_ctx.local_displays {
+                                                            let active = stream_ctx.active_local_display_idx
+                                                                == disp.index;
+                                                            let short_name = if disp.is_primary {
+                                                                format!(
+                                                                    "#{} {}×{} ({})",
+                                                                    disp.index + 1,
+                                                                    disp.width,
+                                                                    disp.height,
+                                                                    if zh { "主" } else { "Main" }
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "#{} {}×{}",
+                                                                    disp.index + 1,
+                                                                    disp.width,
+                                                                    disp.height
+                                                                )
+                                                            };
+                                                            if ui
+                                                                .selectable_label(active, short_name)
+                                                                .on_hover_text(&disp.name)
+                                                                .clicked()
+                                                                && !active
+                                                            {
+                                                                actions.push(
+                                                                    UiAction::MoveToLocalDisplay(
+                                                                        disp.index,
+                                                                    ),
+                                                                );
+                                                            }
+                                                        }
+                                                    });
+                                                }
+
+                                                if stream_ctx.macos_accessibility_needed {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(if zh {
+                                                                "macOS 系统快捷键拦截需「辅助功能」权限"
+                                                            } else {
+                                                                "macOS Accessibility required for Cmd+Space / Cmd+Tab capture"
+                                                            })
+                                                            .size(12.0)
+                                                            .color(c32(pal.status_derp, 255)),
+                                                        );
+                                                        if ui
+                                                            .small_button(if zh {
+                                                                "授权辅助功能"
+                                                            } else {
+                                                                "Grant Accessibility"
+                                                            })
+                                                            .clicked()
+                                                        {
+                                                            actions.push(
+                                                                UiAction::RequestMacosAccessibility,
+                                                            );
                                                         }
                                                     });
                                                 }

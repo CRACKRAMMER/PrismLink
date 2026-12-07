@@ -114,7 +114,11 @@ export function selectClientProfile(
   return {
     ...settings,
     active_profile_id: found.id,
-    video: { ...found.video, preset: "custom" },
+    video: {
+      ...found.video,
+      preset: "custom",
+      target_display: found.video.target_display ?? settings.video.target_display ?? null,
+    },
     audio: {
       ...settings.audio,
       channel_layout: found.audio_channel_layout,
