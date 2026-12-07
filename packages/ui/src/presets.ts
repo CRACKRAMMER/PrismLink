@@ -1,4 +1,10 @@
-import type { ClientProfile, ClientSettings } from "./types";
+import type {
+  ClientProfile,
+  ClientSettings,
+  ClientVideoSettings,
+  HostOverrideSettings,
+  LocalMonitorDto,
+} from "./types";
 
 export const MIN_CUSTOM_FPS = 15;
 export const MAX_CUSTOM_FPS = 360;
@@ -150,6 +156,8 @@ export function isActiveProfileModified(settings: ClientSettings): boolean {
     a.width !== b.width ||
     a.height !== b.height ||
     a.fps !== b.fps ||
+    (a.fps_mode ?? "preset") !== (b.fps_mode ?? "preset") ||
+    (a.frame_rate_mode ?? "dynamic_vfr") !== (b.frame_rate_mode ?? "dynamic_vfr") ||
     a.bitrate_kbps !== b.bitrate_kbps ||
     a.unlock_bitrate_limit !== b.unlock_bitrate_limit ||
     a.abr_enabled !== b.abr_enabled ||
@@ -237,19 +245,161 @@ export function deleteClientProfile(
   };
 }
 
+/**
+ * Resolve the active local monitor matching `selector` (`"auto"` / `"primary"` / `"display:idx:name"`
+ * / raw index / name substring), falling back to the window's current monitor or primary monitor.
+ */
+export function resolveEffectiveMonitor(
+  monitors: readonly LocalMonitorDto[] | undefined,
+  selector?: string | null,
+): LocalMonitorDto | null {
+  if (!monitors || monitors.length === 0) return null;
+  const currentOrPrimary =
+    monitors.find((m) => m.is_current) ?? monitors.find((m) => m.is_primary) ?? monitors[0];
+  const raw = (selector ?? "").trim();
+  if (!raw || raw.toLowerCase() === "auto") {
+    return currentOrPrimary;
+  }
+  if (raw.toLowerCase() === "primary") {
+    return monitors.find((m) => m.is_primary) ?? monitors[0];
+  }
+  const exactId = monitors.find((m) => m.id.toLowerCase() === raw.toLowerCase());
+  if (exactId) return exactId;
+
+  if (raw.startsWith("display:")) {
+    const rest = raw.slice("display:".length);
+    const colon = rest.indexOf(":");
+    const idxPart = (colon >= 0 ? rest.slice(0, colon) : rest).trim();
+    const namePart = (colon >= 0 ? rest.slice(colon + 1) : "").trim();
+    const parsedIdx = /^\d+$/.test(idxPart) ? Number(idxPart) : null;
+    if (namePart) {
+      if (parsedIdx !== null && monitors[parsedIdx]?.name.toLowerCase() === namePart.toLowerCase()) {
+        return monitors[parsedIdx];
+      }
+      const byExact = monitors.find((m) => m.name.toLowerCase() === namePart.toLowerCase());
+      if (byExact) return byExact;
+      const bySub = monitors.find((m) => m.name.toLowerCase().includes(namePart.toLowerCase()));
+      if (bySub) return bySub;
+    }
+    if (parsedIdx !== null && monitors[parsedIdx]) {
+      return monitors[parsedIdx];
+    }
+    return currentOrPrimary;
+  }
+
+  if (/^\d+$/.test(raw)) {
+    const idx = Number(raw);
+    if (monitors[idx]) return monitors[idx];
+  }
+  const lower = raw.toLowerCase();
+  return (
+    monitors.find((m) => m.name.toLowerCase() === lower) ??
+    monitors.find((m) => m.name.toLowerCase().includes(lower)) ??
+    currentOrPrimary
+  );
+}
+
+export interface EffectiveVideoTargets {
+  width: number;
+  height: number;
+  fps: number;
+  chroma: "yuv420" | "yuv444";
+  matchedResolution: boolean;
+  matchedRefreshRate: boolean;
+  constantFps: boolean;
+  monitor: LocalMonitorDto | null;
+}
+
+/**
+ * Compute the real stream width, height, FPS, and pacing mode that will be negotiated with a Host,
+ * resolving `resolution_mode === "match_client"` and `fps_mode === "match_display"` against the
+ * selected local monitor instead of displaying stale 1080p/60fps fallback defaults.
+ */
+export function resolveEffectiveVideoTargets(
+  baseVideo: Pick<
+    ClientVideoSettings,
+    | "resolution_mode"
+    | "width"
+    | "height"
+    | "fps"
+    | "fps_mode"
+    | "frame_rate_mode"
+    | "chroma"
+    | "target_display"
+  >,
+  override?: HostOverrideSettings | null,
+  monitors?: readonly LocalMonitorDto[],
+): EffectiveVideoTargets {
+  const monitor = resolveEffectiveMonitor(monitors, override?.target_display ?? baseVideo.target_display);
+  const hasExplicitResOverride = Boolean(override?.width && override?.height);
+  const matchedResolution = !hasExplicitResOverride && baseVideo.resolution_mode === "match_client";
+
+  let width = override?.width ?? baseVideo.width;
+  let height = override?.height ?? baseVideo.height;
+  if (matchedResolution && monitor && monitor.width >= 640 && monitor.height >= 480) {
+    width = monitor.width;
+    height = monitor.height;
+  }
+
+  const effectiveFpsMode = override?.fps_mode ?? (override?.fps ? "custom" : baseVideo.fps_mode ?? "preset");
+  const matchedRefreshRate = effectiveFpsMode === "match_display";
+  let fps = override?.fps ?? baseVideo.fps;
+  if (matchedRefreshRate && monitor?.refresh_rate_hz && monitor.refresh_rate_hz >= 15) {
+    fps = monitor.refresh_rate_hz;
+  }
+
+  const effectiveFrameRateMode = override?.frame_rate_mode ?? baseVideo.frame_rate_mode ?? "dynamic_vfr";
+  return {
+    width,
+    height,
+    fps,
+    chroma: override?.chroma ?? baseVideo.chroma,
+    matchedResolution,
+    matchedRefreshRate,
+    constantFps: effectiveFrameRateMode === "fixed_cfr",
+    monitor,
+  };
+}
+
+export function formatResolutionTag(width: number, height: number): string {
+  if (height === 2160 && width === 3840) return "4K";
+  if (height === 1440 && width === 2560) return "1440p";
+  if (height === 1080 && width === 1920) return "1080p";
+  if (height === 720 && width === 1280) return "720p";
+  return `${width}×${height}`;
+}
+
 export function formatVideoSpecSummary(
-  video: Pick<ClientSettings["video"], "width" | "height" | "fps" | "chroma" | "bitrate_kbps" | "resolution_mode">,
+  video: Pick<
+    ClientSettings["video"],
+    | "width"
+    | "height"
+    | "fps"
+    | "fps_mode"
+    | "frame_rate_mode"
+    | "chroma"
+    | "bitrate_kbps"
+    | "resolution_mode"
+    | "target_display"
+  >,
   zh: boolean,
+  monitors?: readonly LocalMonitorDto[],
 ): string {
-  const res =
-    video.resolution_mode === "match_client"
-      ? zh
+  const eff = resolveEffectiveVideoTargets(video, null, monitors);
+  const res = eff.matchedResolution
+    ? eff.monitor
+      ? `${eff.width}×${eff.height} (${zh ? "跟随屏幕" : "Match"})`
+      : zh
         ? "跟随显示器"
         : "Match Display"
-      : `${video.width}×${video.height}`;
-  const chroma = video.chroma === "yuv444" ? "4:4:4" : "4:2:0";
+    : `${eff.width}×${eff.height}`;
+  const fpsPart = eff.matchedRefreshRate
+    ? `${eff.fps} FPS (${zh ? "跟随刷新率" : "Display Hz"})`
+    : `${eff.fps} FPS`;
+  const pacing = eff.constantFps ? "CFR" : "VFR";
+  const chroma = eff.chroma === "yuv444" ? "4:4:4" : "4:2:0";
   const mbps = Math.round(video.bitrate_kbps / 1000);
-  return `${res} · ${video.fps} FPS · ${chroma} · ${mbps} Mbps`;
+  return `${res} · ${fpsPart} ${pacing} · ${chroma} · ${mbps} Mbps`;
 }
 
 export function formatShortVideoBadge(
@@ -257,16 +407,12 @@ export function formatShortVideoBadge(
   height: number,
   fps: number,
   chroma: "yuv420" | "yuv444",
+  opts?: { matchedDisplay?: boolean; constantFps?: boolean; zh?: boolean },
 ): string {
-  const resTag =
-    height === 2160
-      ? "4K"
-      : height === 1440 && width === 2560
-        ? "1440p"
-        : height === 1080 && width === 1920
-          ? "1080p"
-          : height === 720 && width === 1280
-            ? "720p"
-            : `${width}×${height}`;
-  return chroma === "yuv444" ? `${resTag} ${fps}fps · 4:4:4` : `${resTag} ${fps}fps`;
+  const resTag = formatResolutionTag(width, height);
+  const parts: string[] = [`${resTag} ${fps}fps`];
+  if (opts?.constantFps) parts.push("CFR");
+  if (chroma === "yuv444") parts.push("4:4:4");
+  if (opts?.matchedDisplay) parts.push(opts.zh ? "跟随屏幕" : "Match");
+  return parts.join(" · ");
 }

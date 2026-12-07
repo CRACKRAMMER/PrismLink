@@ -202,6 +202,7 @@ export interface UpdateKnownHostPayload {
   tcpPort?: number;
   udpPort?: number;
   wolMac?: string | null;
+  preferredIp?: string;
 }
 
 export async function updateKnownHost(
@@ -223,6 +224,10 @@ export async function updateKnownHost(
                 : h.primaryTcpAddr,
             udpPort: params.udpPort || h.udpPort,
             wolMac: params.wolMac !== undefined ? params.wolMac || undefined : h.wolMac,
+            preferredIp:
+              params.preferredIp !== undefined
+                ? params.preferredIp.trim() || null
+                : h.preferredIp,
           }
         : h,
     );
@@ -363,6 +368,21 @@ export async function listLocalCameras(): Promise<LocalCameraDto[]> {
   return tauriInvoke<LocalCameraDto[]>("list_local_cameras");
 }
 
+export async function getAppVersion(): Promise<string> {
+  const fallback = typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.2";
+  if (!isTauriRuntime()) {
+    return fallback;
+  }
+  try {
+    const mod = await import("@tauri-apps/api/app");
+    const ver = await mod.getVersion();
+    if (ver && ver.trim().length > 0) return ver.trim();
+  } catch {
+    // Fall back to build-time package.json version
+  }
+  return fallback;
+}
+
 export async function listLocalMonitors(): Promise<LocalMonitorDto[]> {
   if (!isTauriRuntime()) {
     return [
@@ -372,6 +392,7 @@ export async function listLocalMonitors(): Promise<LocalMonitorDto[]> {
         name: "Built-in Retina Display",
         width: 3024,
         height: 1964,
+        refresh_rate_hz: 120,
         x: 0,
         y: 0,
         scale_factor: 2,
@@ -384,6 +405,7 @@ export async function listLocalMonitors(): Promise<LocalMonitorDto[]> {
         name: "DELL U2723QE",
         width: 3840,
         height: 2160,
+        refresh_rate_hz: 60,
         x: 1512,
         y: 0,
         scale_factor: 2,

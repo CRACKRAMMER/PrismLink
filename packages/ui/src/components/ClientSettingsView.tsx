@@ -34,6 +34,8 @@ import type {
   DecoderPreference,
   DisplayWindowMode,
   FileReceiveMode,
+  FpsMode,
+  FrameRateMode,
   HudDisplayMode,
   HudPosition,
   LocalAudioDevicesDto,
@@ -448,14 +450,20 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                     min={MIN_CUSTOM_FPS}
                     max={MAX_CUSTOM_FPS}
                     step={1}
+                    disabled={v.fps_mode === "match_display"}
                     value={v.fps}
                     onChange={(ev) => {
                       const raw = Number(ev.target.value);
                       if (Number.isFinite(raw) && raw >= 1) {
-                        patchVideo({ fps: raw });
+                        patchVideo({ fps: raw, fps_mode: "custom" as FpsMode });
                       }
                     }}
-                    onBlur={() => patchVideo({ fps: clampFps(v.fps) })}
+                    onBlur={() =>
+                      patchVideo({
+                        fps: clampFps(v.fps),
+                        fps_mode: FPS_PRESETS.includes(clampFps(v.fps)) ? "preset" : "custom",
+                      })
+                    }
                     style={{ inlineSize: "84px", textAlign: "end" }}
                   />
                   <span className="font-mono" style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
@@ -464,18 +472,52 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                 </div>
               </div>
               <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                <button
+                  type="button"
+                  className="pl-btn"
+                  aria-pressed={v.fps_mode === "match_display"}
+                  onClick={() => patchVideo({ fps_mode: "match_display" as FpsMode })}
+                  style={{ padding: "4px 10px", minBlockSize: "28px", fontSize: "12px" }}
+                >
+                  {zh ? "跟随屏幕刷新率" : "Match Display Hz"}
+                </button>
                 {FPS_PRESETS.map((f) => (
                   <button
                     key={f}
                     type="button"
                     className="pl-btn font-mono"
-                    aria-pressed={v.fps === f}
-                    onClick={() => patchVideo({ fps: f })}
+                    aria-pressed={v.fps_mode !== "match_display" && v.fps === f}
+                    onClick={() => patchVideo({ fps: f, fps_mode: "preset" as FpsMode })}
                     style={{ padding: "4px 10px", minBlockSize: "28px", fontSize: "12px" }}
                   >
                     {f} FPS
                   </button>
                 ))}
+              </div>
+              <div style={{ display: "grid", gap: "6px", marginTop: "6px" }}>
+                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
+                  {zh ? "帧率输出模式" : "Frame Rate Mode"}
+                </span>
+                <div className="pl-segmented" role="group" aria-label={zh ? "帧率输出模式" : "Frame Rate Mode"}>
+                  <button
+                    type="button"
+                    className="pl-segmented-btn"
+                    style={{ flex: 1 }}
+                    aria-pressed={(v.frame_rate_mode ?? "dynamic_vfr") === "dynamic_vfr"}
+                    onClick={() => patchVideo({ frame_rate_mode: "dynamic_vfr" as FrameRateMode })}
+                  >
+                    <span>{zh ? "动态节能 (VFR)" : "Dynamic (VFR)"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="pl-segmented-btn"
+                    style={{ flex: 1 }}
+                    aria-pressed={v.frame_rate_mode === "fixed_cfr"}
+                    onClick={() => patchVideo({ frame_rate_mode: "fixed_cfr" as FrameRateMode })}
+                  >
+                    <span>{zh ? "固定恒定 (CFR)" : "Fixed (CFR)"}</span>
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -980,6 +1022,32 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
               checked={inp.reverse_scroll}
               onChange={(val) => patchInput({ reverse_scroll: val })}
             />
+            <label style={{ display: "grid", gap: "6px", padding: "6px 0" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12.5px", fontWeight: 540 }}>
+                <span>{zh ? "鼠标滚轮灵敏度" : "Mouse Scroll Sensitivity"}</span>
+                <span className="font-mono" style={{ color: "var(--accent-primary)", fontWeight: 600 }}>
+                  {inp.scroll_sensitivity_percent ?? 100}%
+                </span>
+              </div>
+              <input
+                type="range"
+                className="pl-range"
+                min={50}
+                max={300}
+                step={10}
+                value={inp.scroll_sensitivity_percent ?? 100}
+                onChange={(ev) =>
+                  patchInput({ scroll_sensitivity_percent: Number(ev.target.value) })
+                }
+                style={
+                  {
+                    "--range-val": inp.scroll_sensitivity_percent ?? 100,
+                    "--range-min": 50,
+                    "--range-max": 300,
+                  } as React.CSSProperties
+                }
+              />
+            </label>
             <SwitchRow
               label={zh ? "跨平台按键重映射：交换 Cmd/Super ↔ Ctrl" : "Swap Cmd/Super ↔ Ctrl"}
               checked={inp.swap_cmd_ctrl}

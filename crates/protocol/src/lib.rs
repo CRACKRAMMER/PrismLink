@@ -33,9 +33,9 @@ pub use packet::{
     AEAD_TAG_LEN, AUDIO_INNER_HEADER_LEN, AudioInnerHeader, COMMON_UDP_OVERHEAD,
     DISCRETE_INPUT_INNER_HEADER_LEN, DiscreteInputInnerHeader, HAPTICS_INNER_HEADER_LEN,
     HIGH_FREQ_INPUT_INNER_HEADER_LEN, HapticsInnerHeader, HighFreqInputInnerHeader,
-    OUTER_HEADER_LEN, OuterHeader, PROTOCOL_VERSION, ProbePacket, UdpPacketType,
-    VIDEO_INNER_HEADER_LEN, VIDEO_TOTAL_OVERHEAD, VideoInnerHeader, audio_flags, outer_flags,
-    video_flags,
+    OUTER_HEADER_LEN, OuterHeader, PROBE_DISCOVERY_MAX_REPLY_LEN, PROBE_DISCOVERY_REQUEST_LEN,
+    PROTOCOL_VERSION, ProbeHostInfo, ProbePacket, UdpPacketType, VIDEO_INNER_HEADER_LEN,
+    VIDEO_TOTAL_OVERHEAD, VideoInnerHeader, audio_flags, outer_flags, video_flags,
 };
 pub use pair_uri::{
     MAX_PAIR_URI_ADDRS, PairUriPayload, encode_node_id_b64url, parse_compact_or_full_node_id,
@@ -574,9 +574,11 @@ mod tests {
             supports_whiteboard: true,
             supports_session_resume: true,
             supports_relay_roaming: true,
+            supports_high_res_scroll: true,
+            supports_constant_fps: true,
         };
 
-        // Older/macOS host: no AV1, no gamepad, smaller clipboard chunk
+        // Older/macOS host: no AV1, no gamepad, smaller clipboard chunk, legacy scroll/VFR
         let host_caps = Capabilities {
             min_protocol_version: 1,
             max_protocol_version: 1,
@@ -615,6 +617,8 @@ mod tests {
             supports_whiteboard: false,
             supports_session_resume: true,
             supports_relay_roaming: false,
+            supports_high_res_scroll: false,
+            supports_constant_fps: true,
         };
 
         // Protobuf encode/decode round-trip
@@ -795,5 +799,62 @@ mod tests {
             let hdr = OuterHeader::new(ty, outer_flags::PATH_MIGRATION, 0xCAFE_BABE, 7);
             assert_eq!(OuterHeader::decode(&hdr.encode()).unwrap(), hdr);
         }
+    }
+
+    #[test]
+    fn probe_discovery_host_info_roundtrip_and_anti_amplification() {
+        let ping = ProbePacket::encode_discovery_ping(0x1234_5678, 999);
+        assert_eq!(ping.len(), PROBE_DISCOVERY_REQUEST_LEN);
+        assert!(ProbePacket::requests_host_info(&ping));
+        let decoded_ping = ProbePacket::decode(&ping).unwrap();
+        assert_eq!(decoded_ping.pkt_type, UdpPacketType::ProbePing);
+        assert_eq!(decoded_ping.probe_nonce, 0x1234_5678);
+
+        // Short pings MUST NOT trigger host-info replies (anti-amplification <= 1.0x).
+        let short_ping = ProbePacket {
+            pkt_type: UdpPacketType::ProbePing,
+            probe_nonce: 1,
+            sent_at_us: 2,
+            target_payload_bytes: ProbePacket::MIN_LEN as u16,
+        }
+        .encode_padded();
+        assert!(!ProbePacket::requests_host_info(&short_ping));
+
+        let host_id = IdentityKeypair::from_seed([0xAB; 32]).node_id();
+        let long_name = "PrismLink-中文主机名称-".repeat(6);
+        let info = ProbeHostInfo {
+            host_id,
+            tcp_port: 48989,
+            platform_os: "linux".into(),
+            display_name: long_name,
+        };
+        let pong = info.encode_pong(0x1234_5678, 999);
+        assert!(
+            pong.len() <= PROBE_DISCOVERY_MAX_REPLY_LEN,
+            "pong {}B must not exceed {}B request ceiling",
+            pong.len(),
+            PROBE_DISCOVERY_MAX_REPLY_LEN
+        );
+        // Legacy ProbePacket::decode still works transparently on the first 38 bytes.
+        let base_pong = ProbePacket::decode(&pong).unwrap();
+        assert_eq!(base_pong.pkt_type, UdpPacketType::ProbePong);
+        assert_eq!(base_pong.probe_nonce, 0x1234_5678);
+
+        let parsed = ProbeHostInfo::decode_from_pong(&pong).expect("host info trailer");
+        assert_eq!(parsed.host_id, host_id);
+        assert_eq!(parsed.tcp_port, 48989);
+        assert_eq!(parsed.platform_os, "linux");
+        assert!(parsed.display_name.len() <= 64);
+        assert!(!parsed.display_name.is_empty());
+
+        // Standard 38B legacy ProbePong cleanly yields None without error.
+        let legacy_pong = ProbePacket {
+            pkt_type: UdpPacketType::ProbePong,
+            probe_nonce: 1,
+            sent_at_us: 2,
+            target_payload_bytes: ProbePacket::MIN_LEN as u16,
+        }
+        .encode_padded();
+        assert!(ProbeHostInfo::decode_from_pong(&legacy_pong).is_none());
     }
 }

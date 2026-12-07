@@ -46,6 +46,10 @@ message Capabilities {
   bool supports_whiteboard = 26;
   bool supports_session_resume = 27;
   bool supports_relay_roaming = 28;
+  // High-resolution v120 scroll deltas (`120` = 1 standard wheel detent).
+  bool supports_high_res_scroll = 29;
+  // Explicit Constant Frame Rate (CFR) stream pacing support.
+  bool supports_constant_fps = 30;
 }
 
 message ClientAuthClaim {

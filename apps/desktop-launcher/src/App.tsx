@@ -43,6 +43,7 @@ import {
   hasUrlLocaleOverride,
   hasUrlThemeOverride,
   parsePairUri,
+  resolveEffectiveVideoTargets,
   translateErrorToGuide,
   usePrismUi,
   type AdminOverviewResponse,
@@ -70,6 +71,7 @@ import {
   checkMacosAccessibility,
   createLocalHostAdminAdapter,
   exportClientSettings,
+  getAppVersion,
   getClientSettings,
   getHostAutostart,
   getLocalHostStatus,
@@ -211,6 +213,9 @@ export const App: React.FC = () => {
   const [audioDevices, setAudioDevices] = useState<LocalAudioDevicesDto>({ outputs: [], inputs: [] });
   const [cameras, setCameras] = useState<LocalCameraDto[]>([]);
   const [localMonitors, setLocalMonitors] = useState<LocalMonitorDto[]>([]);
+  const [appVersion, setAppVersion] = useState<string>(
+    typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.2",
+  );
   const [macosAccessibility, setMacosAccessibility] = useState<MacosAccessibilityDto | null>(null);
   const [editingHost, setEditingHost] = useState<UnifiedHostCardDto | null>(null);
 
@@ -424,8 +429,13 @@ export const App: React.FC = () => {
     void listLocalAudioDevices().then(setAudioDevices).catch(() => {});
     void listLocalCameras().then(setCameras).catch(() => {});
     void listLocalMonitors().then(setLocalMonitors).catch(() => {});
+    void getAppVersion().then(setAppVersion).catch(() => {});
     void checkMacosAccessibility().then(setMacosAccessibility).catch(() => {});
     void refreshLocalHost();
+    const onWinFocus = () => {
+      void listLocalMonitors().then(setLocalMonitors).catch(() => {});
+    };
+    window.addEventListener("focus", onWinFocus);
     const localTimer = window.setInterval(() => {
       if (document.visibilityState === "visible") {
         void refreshLocalHost();
@@ -437,6 +447,7 @@ export const App: React.FC = () => {
       }
     }, 8000);
     return () => {
+      window.removeEventListener("focus", onWinFocus);
       window.clearInterval(localTimer);
       window.clearInterval(hostsTimer);
     };
@@ -939,7 +950,7 @@ export const App: React.FC = () => {
                     PrismLink
                   </div>
                   <div className="font-mono" style={{ fontSize: "10.5px", color: "var(--text-muted)" }}>
-                    v0.1.0
+                    v{appVersion}
                   </div>
                 </div>
               )}
@@ -1971,15 +1982,19 @@ export const App: React.FC = () => {
                     ? (clientSettings.profiles ?? []).find((p) => p.id === ov.profile_id) ?? null
                     : null;
                   const baseVid = boundProfile?.video ?? clientSettings.video;
-                  const effW = ov?.width ?? baseVid.width;
-                  const effH = ov?.height ?? baseVid.height;
-                  const effFps = ov?.fps ?? baseVid.fps;
-                  const effChroma = ov?.chroma ?? baseVid.chroma;
+                  const eff = resolveEffectiveVideoTargets(baseVid, ov, localMonitors);
+                  const hasPerHostVideoOv = Boolean(
+                    ov?.width || ov?.fps || ov?.fps_mode || ov?.frame_rate_mode || ov?.chroma,
+                  );
                   const cardBadge = boundProfile
                     ? boundProfile.name
-                    : !ov?.width && !ov?.fps && !ov?.chroma && activeProfile
+                    : !hasPerHostVideoOv && activeProfile
                       ? activeProfile.name
-                      : formatShortVideoBadge(effW, effH, effFps, effChroma);
+                      : formatShortVideoBadge(eff.width, eff.height, eff.fps, eff.chroma, {
+                          matchedDisplay: eff.matchedResolution,
+                          constantFps: eff.constantFps,
+                          zh,
+                        });
                   return (
                     <HostCard
                       key={host.hostId}
@@ -2279,6 +2294,7 @@ export const App: React.FC = () => {
             tcpPort: patch.tcpPort,
             udpPort: patch.udpPort,
             wolMac: patch.wolMac || null,
+            preferredIp: patch.preferredIp,
           });
           setHosts(updated);
           const refreshed = updated.find((h) => h.hostId === patch.hostId) ?? null;

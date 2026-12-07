@@ -1,7 +1,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use prismlink_protocol::{LinkProfile, ProbePacket, UdpPacketType};
+use prismlink_protocol::{LinkProfile, ProbeHostInfo, ProbePacket, UdpPacketType};
 use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
 
@@ -54,6 +54,12 @@ pub fn resolve_link_profile(
                 // Hard lock: Tailscale P2P NEVER exceeds 1180B payload (strict MTU 1280 WireGuard rule).
                 (LinkProfile::tailscale_p2p(), None)
             }
+        }
+        EndpointSource::ZeroTier => {
+            // ZeroTier overlay virtual Ethernet encapsulates traffic over WAN UDP: cap at the
+            // safe P2P 1180B payload ceiling to prevent outer-UDP fragmentation while keeping
+            // full 20-60 Mbps P2P throughput (physical LAN still wins tier 0 when both exist).
+            (LinkProfile::tailscale_p2p(), None)
         }
         EndpointSource::LanMdns => {
             if probed_mtu_payload >= LinkProfile::LAN_MAX_UDP_PAYLOAD as u16 {
@@ -191,7 +197,7 @@ async fn probe_single_endpoint(
 
     // Stepped Path MTU probe targets matching the 3 locked LinkProfile ceilings.
     let probe_sizes: &[u16] = match endpoint.source {
-        EndpointSource::Tailscale => &[
+        EndpointSource::Tailscale | EndpointSource::ZeroTier => &[
             LinkProfile::TAILSCALE_P2P_MAX_UDP_PAYLOAD as u16,
             LinkProfile::TAILSCALE_DERP_MAX_UDP_PAYLOAD as u16,
         ],
@@ -276,11 +282,29 @@ pub async fn handle_probe_datagram(
     datagram: &[u8],
     from: SocketAddr,
 ) -> Result<bool, NetError> {
+    handle_probe_datagram_with_info(sock, datagram, from, None).await
+}
+
+/// Host-side UDP probe responder that optionally attaches public discovery metadata (`ProbeHostInfo`)
+/// when the client sent an anti-amplification discovery ping (`>= 192B`, `PROBE_REQUEST_HOST_INFO`).
+pub async fn handle_probe_datagram_with_info(
+    sock: &UdpSocket,
+    datagram: &[u8],
+    from: SocketAddr,
+    host_info: Option<&ProbeHostInfo>,
+) -> Result<bool, NetError> {
     let Ok(ping) = ProbePacket::decode(datagram) else {
         return Ok(false);
     };
     if ping.pkt_type != UdpPacketType::ProbePing {
         return Ok(false);
+    }
+    if let Some(info) = host_info
+        && ProbePacket::requests_host_info(datagram)
+    {
+        let reply = info.encode_pong(ping.probe_nonce, ping.sent_at_us);
+        sock.send_to(&reply, from).await?;
+        return Ok(true);
     }
     let pong = ProbePacket {
         pkt_type: UdpPacketType::ProbePong,
@@ -290,6 +314,41 @@ pub async fn handle_probe_datagram(
     };
     sock.send_to(&pong.encode_padded(), from).await?;
     Ok(true)
+}
+
+/// Single-RTT UDP discovery probe returning `(Option<ProbeHostInfo>, rtt_ms)`.
+///
+/// Works seamlessly against both newer Hosts (returns `Some(ProbeHostInfo)` with the true Ed25519
+/// `HostID` for multi-IP deduplication) and legacy v0.1.0/v0.1.1 Hosts (returns `None` + RTT).
+pub async fn probe_udp_host_info(
+    udp_addr: SocketAddr,
+    timeout: Duration,
+) -> Option<(Option<ProbeHostInfo>, f32)> {
+    if crate::discovery::is_unscoped_ipv6_link_local(udp_addr) {
+        return None;
+    }
+    let bind_addr: SocketAddr = match udp_addr {
+        SocketAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
+        SocketAddr::V6(_) => "[::]:0".parse().unwrap(),
+    };
+    let sock = UdpSocket::bind(bind_addr).await.ok()?;
+    sock.connect(udp_addr).await.ok()?;
+    let nonce = rand::random::<u64>();
+    let wire = ProbePacket::encode_discovery_ping(nonce, 0);
+    let start = Instant::now();
+    sock.send(&wire).await.ok()?;
+    let mut buf = [0u8; 512];
+    let n = tokio::time::timeout(timeout, sock.recv(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    let pkt = ProbePacket::decode(&buf[..n]).ok()?;
+    if pkt.pkt_type != UdpPacketType::ProbePong || pkt.probe_nonce != nonce {
+        return None;
+    }
+    let rtt_ms = start.elapsed().as_secs_f32() * 1000.0;
+    let info = ProbeHostInfo::decode_from_pong(&buf[..n]);
+    Some((info, rtt_ms))
 }
 
 pub fn is_tailscale_cgnat_ip(ip: IpAddr) -> bool {

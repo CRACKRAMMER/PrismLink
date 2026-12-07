@@ -275,24 +275,124 @@ fn verify_local_host_pid(pid: u32) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-        let tasklist = PathBuf::from(&sys_root)
-            .join("System32")
-            .join("tasklist.exe");
-        let bin = if tasklist.exists() {
-            tasklist
-        } else {
-            PathBuf::from("tasklist.exe")
-        };
-        let out = Command::new(bin)
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .output()
-            .map_err(|e| format!("Failed verifying local Host PID {pid}: {e}"))?;
-        let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-        let needle = format!("\"{pid}\"");
-        if !text.contains(&needle) || !text.contains("prismlink") {
+        use std::ffi::c_void;
+
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const TOKEN_QUERY: u32 = 0x0008;
+        const TOKEN_USER: u32 = 1;
+
+        #[repr(C)]
+        struct SidAndAttributes {
+            sid: *mut c_void,
+            _attributes: u32,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit_handle: i32, pid: u32) -> *mut c_void;
+            fn GetCurrentProcess() -> *mut c_void;
+            fn QueryFullProcessImageNameW(
+                process: *mut c_void,
+                flags: u32,
+                exe_name: *mut u16,
+                size: *mut u32,
+            ) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn OpenProcessToken(
+                process: *mut c_void,
+                desired_access: u32,
+                token_handle: *mut *mut c_void,
+            ) -> i32;
+            fn GetTokenInformation(
+                token_handle: *mut c_void,
+                token_info_class: u32,
+                token_info: *mut c_void,
+                token_info_len: u32,
+                return_len: *mut u32,
+            ) -> i32;
+            fn EqualSid(sid1: *mut c_void, sid2: *mut c_void) -> i32;
+        }
+
+        struct OwnedHandle(*mut c_void);
+        impl Drop for OwnedHandle {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        fn read_token_user_buf(proc_handle: *mut c_void) -> Result<Vec<usize>, String> {
+            let mut tok: *mut c_void = std::ptr::null_mut();
+            if unsafe { OpenProcessToken(proc_handle, TOKEN_QUERY, &mut tok) } == 0 || tok.is_null()
+            {
+                return Err("OpenProcessToken failed".to_owned());
+            }
+            let _tok_guard = OwnedHandle(tok);
+            let mut needed: u32 = 0;
+            unsafe {
+                GetTokenInformation(tok, TOKEN_USER, std::ptr::null_mut(), 0, &mut needed);
+            }
+            if needed == 0 || needed > 65_536 {
+                return Err("GetTokenInformation size query failed".to_owned());
+            }
+            let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+            let mut buf = vec![0usize; words];
+            if unsafe {
+                GetTokenInformation(
+                    tok,
+                    TOKEN_USER,
+                    buf.as_mut_ptr() as *mut c_void,
+                    needed,
+                    &mut needed,
+                )
+            } == 0
+            {
+                return Err("GetTokenInformation(TokenUser) failed".to_owned());
+            }
+            Ok(buf)
+        }
+
+        let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if proc_handle.is_null() {
             return Err(format!(
-                "Local PrismLink Host process (pid {pid}) is no longer running"
+                "Local PrismLink Host process (pid {pid}) is no longer running or inaccessible"
+            ));
+        }
+        let _proc_guard = OwnedHandle(proc_handle);
+
+        let mut img_buf = [0u16; 1024];
+        let mut img_len = img_buf.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(proc_handle, 0, img_buf.as_mut_ptr(), &mut img_len) }
+            == 0
+        {
+            return Err(format!("Failed querying executable path for pid {pid}"));
+        }
+        let exe_path = String::from_utf16_lossy(&img_buf[..img_len as usize]).to_ascii_lowercase();
+        let basename = exe_path.rsplit(['\\', '/']).next().unwrap_or("");
+        if !basename.contains("prismlink") {
+            return Err(format!(
+                "Refusing to send admin token to pid {pid}: executable '{basename}' is not prismlink"
+            ));
+        }
+
+        let target_buf = read_token_user_buf(proc_handle)
+            .map_err(|e| format!("Failed verifying owner SID of pid {pid}: {e}"))?;
+        let self_buf = read_token_user_buf(unsafe { GetCurrentProcess() })
+            .map_err(|e| format!("Failed reading current user SID: {e}"))?;
+        let target_sid = unsafe { (*(target_buf.as_ptr() as *const SidAndAttributes)).sid };
+        let self_sid = unsafe { (*(self_buf.as_ptr() as *const SidAndAttributes)).sid };
+        if target_sid.is_null()
+            || self_sid.is_null()
+            || unsafe { EqualSid(target_sid, self_sid) } == 0
+        {
+            return Err(format!(
+                "Refusing to send admin token to pid {pid}: process owner SID does not match current user"
             ));
         }
     }
@@ -480,6 +580,12 @@ pub async fn start_local_host_inner(
             .stderr(Stdio::inherit());
         #[cfg(not(target_os = "linux"))]
         cmd.arg("--no-tray");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         let child = cmd
             .spawn()
             .map_err(|e| format!("Failed to launch prismlink host ({}): {e}", bin.display()))?;
@@ -518,7 +624,24 @@ pub async fn stop_local_host_inner(
         let _ = proxy_admin_http("POST", "/admin/api/shutdown", Some("{}")).await;
         let maybe_child = mgr.spawned_child.lock().unwrap().take();
         if let Some(mut child) = maybe_child {
-            let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                // Bounded graceful wait (3s) so a wedged child can never hang UI shutdown forever.
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        _ => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                    }
+                }
+            })
+            .await;
         }
     }
     tokio::time::sleep(Duration::from_millis(200)).await;

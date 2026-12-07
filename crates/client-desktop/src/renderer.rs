@@ -999,13 +999,33 @@ impl WgpuVideoRenderer {
     /// Render the current video frame (if streaming) and optional `egui` overlay pass.
     /// When `egui_overlay` is `None`, zero `egui` GPU work is performed!
     pub fn render_frame(&mut self, egui_overlay: Option<EguiOverlayFrame>) {
+        // Apply one-shot `egui` font/image texture updates BEFORE acquiring the swapchain surface
+        // so `SurfaceError::Outdated` / `Lost` (e.g. during window resize or fullscreen switch)
+        // NEVER drops pending texture deltas and corrupts subsequent HUD frames.
+        if let Some(overlay) = &egui_overlay {
+            for (id, image_delta) in &overlay.textures_delta.set {
+                self.egui_renderer
+                    .update_texture(&self.device, &self.queue, *id, image_delta);
+            }
+        }
+
         let output = match self.surface.get_current_texture() {
             Ok(tex) => tex,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                if let Some(overlay) = egui_overlay {
+                    for id in overlay.textures_delta.free {
+                        self.egui_renderer.free_texture(&id);
+                    }
+                }
                 self.surface.configure(&self.device, &self.config);
                 return;
             }
             Err(e) => {
+                if let Some(overlay) = egui_overlay {
+                    for id in overlay.textures_delta.free {
+                        self.egui_renderer.free_texture(&id);
+                    }
+                }
                 warn!(error = %e, "wgpu surface acquire error");
                 return;
             }
@@ -1058,10 +1078,6 @@ impl WgpuVideoRenderer {
         // Pass 2: Optional Precision Telemetry Dark egui pass (COMPLETELY SKIPPED when hidden!)
         let mut free_textures = Vec::new();
         if let Some(overlay) = egui_overlay {
-            for (id, image_delta) in &overlay.textures_delta.set {
-                self.egui_renderer
-                    .update_texture(&self.device, &self.queue, *id, image_delta);
-            }
             self.egui_renderer.update_buffers(
                 &self.device,
                 &self.queue,

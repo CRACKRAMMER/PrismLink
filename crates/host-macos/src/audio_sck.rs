@@ -117,6 +117,7 @@ impl AudioBackend for MacOsSckAudioBackend {
                         500,
                         1,
                         0,
+                        0,
                         None,
                         ptr::null_mut(),
                         Some(on_sck_audio_pcm),

@@ -20,6 +20,7 @@ pub const DEFAULT_UDP_PORT: u16 = 48990;
 pub enum EndpointSource {
     LanMdns,
     Tailscale,
+    ZeroTier,
     RelayP2p,
     RelayTunnel,
     StaticManual,
@@ -87,9 +88,15 @@ impl DiscoveryAggregator {
     /// Run all providers concurrently and merge endpoints sharing the same `HostID`.
     pub async fn discover_all(&self) -> Vec<DiscoveredHost> {
         let mut by_host: BTreeMap<NodeId, DiscoveredHost> = BTreeMap::new();
+        let mut join_set = tokio::task::JoinSet::new();
 
         for provider in &self.providers {
-            if let Ok(records) = provider.discover().await {
+            let p = Arc::clone(provider);
+            join_set.spawn(async move { p.discover().await });
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Ok(records)) = res {
                 Self::merge_records(&mut by_host, records);
             }
         }

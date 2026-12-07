@@ -89,6 +89,7 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
         target_bitrate_kbps: 50_000,
         intra_refresh: true,
         static_frame_downclock: false,
+        constant_fps: false,
     };
     let negotiated_codecs = vec![
         VideoCodecCapability {
@@ -454,6 +455,8 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
                     open_secondary_displays: &[],
                     local_displays: &[],
                     active_local_display_idx: 0,
+                    supports_constant_fps: true,
+                    scroll_sensitivity_percent: 100,
                     macos_accessibility_needed: false,
                     privacy_black_screen: false,
                     privacy_supported: true,

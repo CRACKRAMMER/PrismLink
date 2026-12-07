@@ -356,6 +356,8 @@ pub struct StreamVideoConfig {
     pub target_bitrate_kbps: u32,
     pub intra_refresh: bool,
     pub static_frame_downclock: bool,
+    #[serde(default)]
+    pub constant_fps: bool,
 }
 
 /// Platform-agnostic hardware-encoded bitstream packet emitted from a platform `VideoPipeline`
@@ -410,6 +412,7 @@ impl ScenePreset {
                     .clamp(profile.min_bitrate_kbps, profile.max_bitrate_kbps),
                 intra_refresh: true,
                 static_frame_downclock: false,
+                constant_fps: false,
             },
             Self::Studio444 => StreamVideoConfig {
                 display_id,
@@ -423,6 +426,7 @@ impl ScenePreset {
                     .clamp(profile.min_bitrate_kbps, profile.max_bitrate_kbps),
                 intra_refresh: false,
                 static_frame_downclock: true,
+                constant_fps: false,
             },
             Self::MobileEco => StreamVideoConfig {
                 display_id,
@@ -436,6 +440,7 @@ impl ScenePreset {
                     .clamp(profile.min_bitrate_kbps, profile.max_bitrate_kbps),
                 intra_refresh: true,
                 static_frame_downclock: true,
+                constant_fps: false,
             },
         }
     }

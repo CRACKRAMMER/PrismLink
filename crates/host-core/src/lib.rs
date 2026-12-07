@@ -157,6 +157,7 @@ mod tests {
             target_bitrate_kbps: 60_000,
             intra_refresh: true,
             static_frame_downclock: false,
+            constant_fps: false,
         };
 
         let (handle, rx) = spawn_video_media_thread(Arc::new(MockFactory), cfg).unwrap();

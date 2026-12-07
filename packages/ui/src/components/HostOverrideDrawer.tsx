@@ -14,6 +14,8 @@ import type {
   ClientProfile,
   CodecPreference,
   DecoderPreference,
+  FpsMode,
+  FrameRateMode,
   HostOverrideSettings,
   HotkeyProfile,
   MouseMode,
@@ -32,6 +34,8 @@ export interface HostConnectionUpdate {
   tcpPort: number;
   udpPort: number;
   wolMac: string;
+  /** `""` clears pinned IP back to automatic Happy Eyeballs; non-empty pins a specific IP. */
+  preferredIp?: string;
 }
 
 export interface HostOverrideDrawerProps {
@@ -93,6 +97,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
   const [connTcpPort, setConnTcpPort] = useState("48989");
   const [connUdpPort, setConnUdpPort] = useState("48990");
   const [connWolMac, setConnWolMac] = useState("");
+  const [connPreferredIp, setConnPreferredIp] = useState("");
   const [connBusy, setConnBusy] = useState(false);
   const [connFeedback, setConnFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
@@ -109,6 +114,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
     setConnTcpPort(String(tcpPort));
     setConnUdpPort(String(host.udpPort || 48990));
     setConnWolMac(host.wolMac ?? "");
+    setConnPreferredIp(host.preferredIp ?? "");
     setConnFeedback(null);
     setConfirmRemove(false);
     setDrawerTab("overrides");
@@ -121,6 +127,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
     host?.favorite,
     host?.notes,
     host?.wolMac,
+    host?.preferredIp,
   ]);
 
   useEffect(() => {
@@ -304,6 +311,124 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                   />
                 </label>
 
+                {host.endpoints && host.endpoints.length > 0 && (
+                  <div
+                    style={{
+                      display: "grid",
+                      gap: "7px",
+                      padding: "10px 12px",
+                      borderRadius: "var(--radius-md)",
+                      border: "1px solid var(--border-subtle)",
+                      background: "var(--bg-elevated)",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                      <span style={{ fontSize: "12px", fontWeight: 550, color: "var(--text-secondary)" }}>
+                        {zh
+                          ? `多网卡路径选择（共 ${host.endpoints.length} 条）`
+                          : `Multi-IP Path Routing (${host.endpoints.length})`}
+                      </span>
+                      <span style={{ fontSize: "11px", color: "var(--text-muted)" }}>
+                        {connPreferredIp
+                          ? zh
+                            ? "已锁定指定 IP"
+                            : "Pinned IP"
+                          : zh
+                            ? "自动 Happy Eyeballs 择优"
+                            : "Auto Happy Eyeballs"}
+                      </span>
+                    </div>
+                    <div style={{ display: "grid", gap: "5px" }}>
+                      <button
+                        type="button"
+                        className="pl-btn"
+                        aria-pressed={connPreferredIp === ""}
+                        onClick={() => setConnPreferredIp("")}
+                        style={{
+                          justifyContent: "space-between",
+                          padding: "6px 10px",
+                          fontSize: "12px",
+                          borderColor: connPreferredIp === "" ? "var(--accent-primary)" : undefined,
+                          background: connPreferredIp === "" ? "var(--accent-soft)" : undefined,
+                        }}
+                      >
+                        <span>{zh ? "自动择优（LAN > P2P > ZeroTier > 中继）" : "Auto Best Path (LAN > P2P > ZeroTier)"}</span>
+                        {connPreferredIp === "" && <Check size={13} aria-hidden="true" />}
+                      </button>
+                      {host.endpoints.map((ep) => {
+                        const selected = connPreferredIp === ep.ip;
+                        const srcLabel =
+                          ep.source === "lan"
+                            ? "LAN"
+                            : ep.source === "tailscale_p2p"
+                              ? "Tailscale"
+                              : ep.source === "zerotier"
+                                ? "ZeroTier"
+                                : ep.source === "tailscale_derp"
+                                  ? "DERP"
+                                  : zh
+                                    ? "手动"
+                                    : "Manual";
+                        return (
+                          <button
+                            key={`${ep.ip}:${ep.tcpPort}`}
+                            type="button"
+                            className="pl-btn"
+                            aria-pressed={selected}
+                            onClick={() => {
+                              setConnPreferredIp(ep.ip);
+                              setConnAddress(ep.ip);
+                              setConnTcpPort(String(ep.tcpPort));
+                              setConnUdpPort(String(ep.udpPort));
+                            }}
+                            style={{
+                              justifyContent: "space-between",
+                              padding: "6px 10px",
+                              fontSize: "12px",
+                              borderColor: selected ? "var(--accent-primary)" : undefined,
+                              background: selected ? "var(--accent-soft)" : undefined,
+                            }}
+                          >
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: "7px" }}>
+                              <span
+                                className="font-mono"
+                                style={{ fontWeight: 560 }}
+                              >
+                                {ep.ip}:{ep.tcpPort}
+                              </span>
+                              <span
+                                style={{
+                                  fontSize: "10.5px",
+                                  padding: "1px 6px",
+                                  borderRadius: "999px",
+                                  background: "var(--bg-surface)",
+                                  border: "1px solid var(--border-subtle)",
+                                  color: "var(--text-secondary)",
+                                }}
+                              >
+                                {srcLabel}
+                              </span>
+                            </span>
+                            <span
+                              className="font-mono"
+                              style={{
+                                fontSize: "11px",
+                                color: ep.reachable ? "var(--status-lan)" : "var(--text-muted)",
+                              }}
+                            >
+                              {ep.reachable && typeof ep.rttMs === "number"
+                                ? `${ep.rttMs < 1 ? ep.rttMs.toFixed(1) : Math.round(ep.rttMs)} ms`
+                                : zh
+                                  ? "不可达"
+                                  : "Offline"}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 <div className="pl-grid-2">
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
@@ -446,6 +571,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                           tcpPort: tcp,
                           udpPort: udp,
                           wolMac: connWolMac.trim(),
+                          preferredIp: connPreferredIp.trim(),
                         });
                         setConnFeedback({
                           kind: "ok",
@@ -545,28 +671,36 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                       <select
                         className="pl-select"
                         value={
-                          value.fps && FPS_PRESETS.includes(value.fps)
-                            ? String(value.fps)
-                            : value.fps
-                              ? "custom"
-                              : ""
+                          value.fps_mode === "match_display"
+                            ? "match_display"
+                            : value.fps && FPS_PRESETS.includes(value.fps)
+                              ? String(value.fps)
+                              : value.fps
+                                ? "custom"
+                                : ""
                         }
                         onChange={(ev) => {
                           if (!ev.target.value) {
-                            patchControlled({ fps: null });
+                            patchControlled({ fps: null, fps_mode: null });
+                          } else if (ev.target.value === "match_display") {
+                            patchControlled({ fps: null, fps_mode: "match_display" as FpsMode });
                           } else if (ev.target.value !== "custom") {
-                            patchControlled({ fps: Number(ev.target.value) });
+                            patchControlled({
+                              fps: Number(ev.target.value),
+                              fps_mode: "preset" as FpsMode,
+                            });
                           }
                         }}
                         style={{ flex: 1 }}
                       >
                         <option value="">{zh ? "跟随全局" : "Global"}</option>
+                        <option value="match_display">{zh ? "跟随显示器刷新率" : "Match Display Hz"}</option>
                         {FPS_PRESETS.map((f) => (
                           <option key={f} value={f}>
                             {f} FPS
                           </option>
                         ))}
-                        {value.fps && !FPS_PRESETS.includes(value.fps) && (
+                        {value.fps && !FPS_PRESETS.includes(value.fps) && value.fps_mode !== "match_display" && (
                           <option value="custom">{value.fps} FPS</option>
                         )}
                       </select>
@@ -577,15 +711,16 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                         placeholder="FPS"
                         min={MIN_CUSTOM_FPS}
                         max={MAX_CUSTOM_FPS}
+                        disabled={value.fps_mode === "match_display"}
                         value={value.fps ?? ""}
                         onChange={(ev) => {
                           if (!ev.target.value.trim()) {
-                            patchControlled({ fps: null });
+                            patchControlled({ fps: null, fps_mode: null });
                             return;
                           }
                           const raw = Number(ev.target.value);
                           if (Number.isFinite(raw) && raw >= 1) {
-                            patchControlled({ fps: raw });
+                            patchControlled({ fps: raw, fps_mode: "custom" as FpsMode });
                           }
                         }}
                         onBlur={() => {
@@ -598,6 +733,25 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                     </div>
                   </label>
                 </div>
+
+                <label style={{ display: "grid", gap: "5px" }}>
+                  <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
+                    {zh ? "帧率输出模式" : "Frame Rate Mode"}
+                  </span>
+                  <select
+                    className="pl-select"
+                    value={value.frame_rate_mode ?? ""}
+                    onChange={(ev) =>
+                      patchControlled({
+                        frame_rate_mode: (ev.target.value || null) as FrameRateMode | null,
+                      })
+                    }
+                  >
+                    <option value="">{zh ? "跟随全局设置" : "Follow Global"}</option>
+                    <option value="dynamic_vfr">{zh ? "动态节能 (VFR)" : "Dynamic (VFR)"}</option>
+                    <option value="fixed_cfr">{zh ? "固定恒定帧率 (CFR)" : "Fixed Constant (CFR)"}</option>
+                  </select>
+                </label>
 
                 <label style={{ display: "grid", gap: "6px" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12.5px", fontWeight: 500 }}>

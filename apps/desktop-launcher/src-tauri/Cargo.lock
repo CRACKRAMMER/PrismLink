@@ -4127,7 +4127,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-client-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "bytes",
@@ -4148,7 +4148,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-client-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ash",
  "bytemuck",
@@ -4179,7 +4179,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-host-bin"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "clap",
  "prismlink-host-core",
@@ -4193,7 +4193,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-host-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "argon2",
  "async-trait",
@@ -4220,7 +4220,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-host-linux"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4245,7 +4245,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-host-macos"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4264,7 +4264,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-host-windows"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4280,8 +4280,9 @@ dependencies = [
 
 [[package]]
 name = "prismlink-launcher"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
+ "libc",
  "prismlink-client-core",
  "prismlink-client-desktop",
  "prismlink-host-bin",
@@ -4300,7 +4301,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-media-common"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytes",
  "cc",
@@ -4315,7 +4316,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-net"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4340,7 +4341,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aes-gcm",
  "blake3",

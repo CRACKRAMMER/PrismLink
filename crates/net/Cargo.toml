@@ -25,5 +25,5 @@ tracing.workspace = true
 x509-parser.workspace = true
 zeroize.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"

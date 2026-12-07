@@ -30,6 +30,7 @@ struct CachedTopology {
 #[derive(Debug, Default)]
 pub struct WindowsInputInjector {
     topology_cache: Mutex<Option<CachedTopology>>,
+    scroll_v120_acc: Mutex<(f32, f32)>,
 }
 
 impl WindowsInputInjector {
@@ -175,14 +176,33 @@ impl InputInjector for WindowsInputInjector {
     }
 
     fn mouse_scroll(&self, delta_x: f32, delta_y: f32) -> Result<(), HostError> {
-        if delta_y.abs() > f32::EPSILON {
+        if !delta_x.is_finite() || !delta_y.is_finite() {
+            return Ok(());
+        }
+        let (step_x, step_y) = {
+            let mut acc = self.scroll_v120_acc.lock().unwrap();
+            if (delta_x > 0.0 && acc.0 < 0.0) || (delta_x < 0.0 && acc.0 > 0.0) {
+                acc.0 = 0.0;
+            }
+            if (delta_y > 0.0 && acc.1 < 0.0) || (delta_y < 0.0 && acc.1 > 0.0) {
+                acc.1 = 0.0;
+            }
+            acc.0 += delta_x * 120.0;
+            acc.1 += delta_y * 120.0;
+            let sx = (acc.0.trunc() as i32).clamp(-12_000, 12_000);
+            let sy = (acc.1.trunc() as i32).clamp(-12_000, 12_000);
+            acc.0 -= sx as f32;
+            acc.1 -= sy as f32;
+            (sx, sy)
+        };
+        if step_y != 0 {
             let input = INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
                     mi: MOUSEINPUT {
                         dx: 0,
                         dy: 0,
-                        mouseData: (delta_y * 120.0) as i32 as u32,
+                        mouseData: step_y as u32,
                         dwFlags: MOUSEEVENTF_WHEEL,
                         time: 0,
                         dwExtraInfo: 0,
@@ -191,14 +211,14 @@ impl InputInjector for WindowsInputInjector {
             };
             Self::send_single(input)?;
         }
-        if delta_x.abs() > f32::EPSILON {
+        if step_x != 0 {
             let input = INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
                     mi: MOUSEINPUT {
                         dx: 0,
                         dy: 0,
-                        mouseData: (delta_x * 120.0) as i32 as u32,
+                        mouseData: step_x as u32,
                         dwFlags: MOUSEEVENTF_HWHEEL,
                         time: 0,
                         dwExtraInfo: 0,

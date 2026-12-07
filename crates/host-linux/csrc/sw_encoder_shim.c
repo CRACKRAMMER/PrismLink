@@ -76,6 +76,7 @@ typedef struct PlSwEncoder {
     uint32_t vbv_ms;
     int is_nvenc;
     int test_initialized;
+    int has_encoded_frame;
     char backend_name[64];
 } PlSwEncoder;
 
@@ -965,6 +966,7 @@ int pl_sw_enc_encode_frame(
         *out_convert_us = (uint32_t)(t_enc_start - t_conv_start);
     }
 
+    enc->has_encoded_frame = 1;
     int rc = pl_sw_submit_and_receive(
         enc,
         pts_us,
@@ -976,6 +978,43 @@ int pl_sw_enc_encode_frame(
         err_cap
     );
 
+    uint64_t t_enc_end = pl_sw_now_us();
+    if (out_encode_us) {
+        *out_encode_us = (uint32_t)(t_enc_end - t_enc_start);
+    }
+    return rc;
+}
+
+/* Constant Frame Rate (CFR) idle repeat for SW/NVENC encoders using the last prepared YUV frame. */
+int pl_sw_enc_repeat_last_frame(
+    PlSwEncoder *enc,
+    int64_t pts_us,
+    int force_idr,
+    const uint8_t **out_data,
+    size_t *out_len,
+    int *out_is_idr,
+    uint32_t *out_encode_us,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!enc || !enc->has_encoded_frame || !enc->yuv_frame) {
+        *out_data = NULL;
+        *out_len = 0;
+        *out_is_idr = 0;
+        if (out_encode_us) *out_encode_us = 0;
+        return 0;
+    }
+    uint64_t t_enc_start = pl_sw_now_us();
+    int rc = pl_sw_submit_and_receive(
+        enc,
+        pts_us,
+        force_idr,
+        out_data,
+        out_len,
+        out_is_idr,
+        err_buf,
+        err_cap
+    );
     uint64_t t_enc_end = pl_sw_now_us();
     if (out_encode_us) {
         *out_encode_us = (uint32_t)(t_enc_end - t_enc_start);

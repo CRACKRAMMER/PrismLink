@@ -230,7 +230,30 @@ pub mod linux_impl {
                             Ok(running) => {
                                 if config.issue_pin_on_start {
                                     let pin = running.issue_pin();
-                                    info!(pin = %pin.pin, "System greeter startup PIN issued");
+                                    // Never emit plaintext pairing PINs to system journald (Audit #3).
+                                    // Write the active greeter PIN strictly to a 0600 file in `data_dir`.
+                                    let pin_path = config.data_dir.join("greeter_pin.txt");
+                                    if let Some(parent) = pin_path.parent() {
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                    {
+                                        use std::io::Write;
+                                        use std::os::unix::fs::OpenOptionsExt;
+                                        let _ = std::fs::remove_file(&pin_path);
+                                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                                            .create_new(true)
+                                            .write(true)
+                                            .mode(0o600)
+                                            .open(&pin_path)
+                                        {
+                                            let _ = writeln!(f, "{}", pin.pin);
+                                        }
+                                    }
+                                    info!(
+                                        ttl_secs = pin.expires_at.saturating_duration_since(std::time::Instant::now()).as_secs(),
+                                        pin_file = %pin_path.display(),
+                                        "System greeter startup PIN issued (written to 0600 runtime file; redacted from journald)"
+                                    );
                                 }
                                 info!(
                                     host_id = %running.host_id,

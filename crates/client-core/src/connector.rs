@@ -223,6 +223,9 @@ pub struct ConnectOptions {
     pub target_width: u32,
     pub target_height: u32,
     pub target_fps: u32,
+    /// Constant frame rate (CFR): when true, Host emits frames at a steady `1/target_fps` cadence
+    /// even when the desktop is static (disabling static-frame downclocking).
+    pub constant_fps: bool,
     pub bitrate_kbps: Option<u32>,
     pub preferred_audio_layout: AudioChannelLayout,
     pub prefer_hdr10: bool,
@@ -269,6 +272,7 @@ impl ConnectOptions {
             target_width: 2560,
             target_height: 1440,
             target_fps: 120,
+            constant_fps: false,
             bitrate_kbps: None,
             preferred_audio_layout: AudioChannelLayout::Stereo20,
             prefer_hdr10: false,
@@ -1192,6 +1196,22 @@ impl ActiveClientSession {
             .cloned()
     }
 
+    /// True if both Client and Host negotiated high-resolution `v120` scroll ticks (`120` = 1 detent).
+    pub fn supports_high_res_scroll(&self) -> bool {
+        self.negotiated
+            .effective_capabilities
+            .as_ref()
+            .is_some_and(|c| c.supports_high_res_scroll)
+    }
+
+    /// True if both Client and Host negotiated explicit Constant Frame Rate (CFR) pacing.
+    pub fn supports_constant_fps(&self) -> bool {
+        self.negotiated
+            .effective_capabilities
+            .as_ref()
+            .is_some_and(|c| c.supports_constant_fps)
+    }
+
     pub fn reconfigure_stream(
         &self,
         preset: ScenePreset,
@@ -1714,6 +1734,10 @@ pub async fn connect_to_host_with_progress(
     video_cfg.width = options.target_width;
     video_cfg.height = options.target_height;
     video_cfg.fps = options.target_fps;
+    video_cfg.constant_fps = options.constant_fps;
+    if options.constant_fps {
+        video_cfg.static_frame_downclock = false;
+    }
     video_cfg.codec = negotiated_codec;
     if let Some(br) = options.bitrate_kbps {
         video_cfg.target_bitrate_kbps = br.clamp(1_000, 200_000);
@@ -4182,12 +4206,19 @@ fn clamp_video_cfg_to_negotiated(negotiated: &NegotiatedSession, video: &mut Str
     else {
         return;
     };
+    if vc.max_fps > 0 {
+        video.fps = video.fps.clamp(15, vc.max_fps.max(15));
+    }
+    if video.constant_fps {
+        video.static_frame_downclock = false;
+    }
     if video.chroma == ChromaSubsampling::Yuv444 {
         if vc.supports_yuv444 {
             // Hardware 4:4:4 supported
         } else if vc.supports_sw_yuv444 {
             // SW 4:4:4 ("Sharp Text") guardrail: force static-frame downclock & <= 60fps cap
             video.static_frame_downclock = true;
+            video.constant_fps = false;
             video.fps = video.fps.min(60);
         } else {
             video.chroma = ChromaSubsampling::Yuv420;
@@ -4313,6 +4344,8 @@ fn default_client_capabilities() -> Capabilities {
         supports_whiteboard: true,
         supports_session_resume: true,
         supports_relay_roaming: true,
+        supports_high_res_scroll: true,
+        supports_constant_fps: true,
     }
 }
 
@@ -4380,6 +4413,7 @@ fn video_cfg_to_proto(cfg: &StreamVideoConfig) -> proto::VideoStreamConfig {
         target_bitrate_kbps: cfg.target_bitrate_kbps,
         intra_refresh: cfg.intra_refresh,
         static_frame_downclock: cfg.static_frame_downclock,
+        constant_fps: cfg.constant_fps,
     }
 }
 

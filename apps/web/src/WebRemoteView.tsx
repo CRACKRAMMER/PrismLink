@@ -472,6 +472,22 @@ const WebRemoteView: React.FC = () => {
     longPressed: false,
   });
   const lastDirectMoveMsRef = useRef(0);
+  const pressedKeysRef = useRef<Set<string>>(new Set());
+  const pressedButtonsRef = useRef<Set<number>>(new Set());
+
+  const releaseAllHeldWebInputs = useCallback(() => {
+    const sess = sessionRef.current;
+    if (sess) {
+      for (const code of pressedKeysRef.current) {
+        sess.sendControl({ type: "key", code, pressed: false });
+      }
+      for (const btn of pressedButtonsRef.current) {
+        sess.sendControl({ type: "mouse_btn", button: btn, pressed: false });
+      }
+    }
+    pressedKeysRef.current.clear();
+    pressedButtonsRef.current.clear();
+  }, []);
 
   const effectiveViewOnly = viewOnly || hostPerms.view_only || !hostPerms.allow_keyboard_mouse;
   const [liveStatus, setLiveStatus] = useState("");
@@ -760,11 +776,19 @@ const WebRemoteView: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    if (effectiveViewOnly || whiteboardActive || connState !== "connected") {
+      releaseAllHeldWebInputs();
+    }
+  }, [connState, effectiveViewOnly, releaseAllHeldWebInputs, whiteboardActive]);
+
+  useEffect(() => {
     const onPointerLock = () => {
       const locked = document.pointerLockElement === videoRef.current;
       setPointerLocked(locked);
       if (locked) {
         setInputMode("lock");
+      } else {
+        releaseAllHeldWebInputs();
       }
       announce(
         locked
@@ -777,6 +801,10 @@ const WebRemoteView: React.FC = () => {
       );
     };
     const onFullscreen = () => setFullscreen(Boolean(document.fullscreenElement));
+    const onWindowBlur = () => releaseAllHeldWebInputs();
+    const onVisibilityChange = () => {
+      if (document.hidden) releaseAllHeldWebInputs();
+    };
     const isTypingInUi = (target: EventTarget | null) => {
       if (!(target instanceof HTMLElement)) return false;
       const tag = target.tagName;
@@ -792,27 +820,33 @@ const WebRemoteView: React.FC = () => {
       const directActive = !locked && inputMode === "direct" && connState === "connected" && !isTypingInUi(ev.target);
       if (!locked && !directActive) return;
       ev.preventDefault();
+      pressedKeysRef.current.add(ev.code);
       sessionRef.current?.sendControl({ type: "key", code: ev.code, pressed: true });
     };
     const onKeyUp = (ev: KeyboardEvent) => {
-      if (effectiveViewOnly) return;
+      const wasHeld = pressedKeysRef.current.delete(ev.code);
+      if (effectiveViewOnly && !wasHeld) return;
       const locked = document.pointerLockElement === videoRef.current;
       const directActive = !locked && inputMode === "direct" && connState === "connected" && !isTypingInUi(ev.target);
-      if (!locked && !directActive) return;
+      if (!locked && !directActive && !wasHeld) return;
       ev.preventDefault();
       sessionRef.current?.sendControl({ type: "key", code: ev.code, pressed: false });
     };
     document.addEventListener("pointerlockchange", onPointerLock);
     document.addEventListener("fullscreenchange", onFullscreen);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("blur", onWindowBlur);
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
     return () => {
       document.removeEventListener("pointerlockchange", onPointerLock);
       document.removeEventListener("fullscreenchange", onFullscreen);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("blur", onWindowBlur);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [announce, connState, effectiveViewOnly, inputMode]);
+  }, [announce, connState, effectiveViewOnly, inputMode, releaseAllHeldWebInputs]);
 
   // 60Hz browser Gamepad API polling -> `prismlink-input-fast`
   useEffect(() => {
@@ -1067,17 +1101,21 @@ const WebRemoteView: React.FC = () => {
               display_id: activeDisplayId,
             });
           }
+          const btn = ev.button + 1;
+          pressedButtonsRef.current.add(btn);
           sessionRef.current?.sendControl({
             type: "mouse_btn",
-            button: ev.button + 1,
+            button: btn,
             pressed: true,
           });
         }}
         onMouseUp={(ev) => {
-          if (effectiveViewOnly || whiteboardActive) return;
+          const btn = ev.button + 1;
+          const wasHeld = pressedButtonsRef.current.delete(btn);
+          if ((effectiveViewOnly || whiteboardActive) && !wasHeld) return;
           sessionRef.current?.sendControl({
             type: "mouse_btn",
-            button: ev.button + 1,
+            button: btn,
             pressed: false,
           });
         }}
@@ -1087,11 +1125,17 @@ const WebRemoteView: React.FC = () => {
           if (!vid) return;
           if (document.pointerLockElement === vid || (inputMode === "direct" && connState === "connected")) {
             ev.preventDefault();
-            sessionRef.current?.sendControl({
-              type: "mouse_scroll",
-              dx: Math.sign(ev.deltaX),
-              dy: -Math.sign(ev.deltaY),
-            });
+            // Normalize pixel/line/page wheel deltas to smooth fractional wheel detents
+            const scale = ev.deltaMode === 1 ? 1 / 3 : ev.deltaMode === 2 ? 3 : 1 / 100;
+            const dx = Math.max(-20, Math.min(20, ev.deltaX * scale));
+            const dy = Math.max(-20, Math.min(20, -ev.deltaY * scale));
+            if (Math.abs(dx) > 1e-4 || Math.abs(dy) > 1e-4) {
+              sessionRef.current?.sendControl({
+                type: "mouse_scroll",
+                dx,
+                dy,
+              });
+            }
           }
         }}
         onTouchStart={(ev) => {

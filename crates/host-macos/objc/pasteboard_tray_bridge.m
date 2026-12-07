@@ -68,40 +68,66 @@ void pl_macos_pasteboard_clear_provider(void) {
     if ([NSThread isMainThread]) {
         work();
     } else {
-        dispatch_sync(dispatch_get_main_queue(), work);
+        /* Async clear prevents shutdown deadlock if main thread is tearing down (Audit #14). */
+        dispatch_async(dispatch_get_main_queue(), work);
     }
 }
 
 int64_t pl_macos_pasteboard_change_count(void) {
-    @autoreleasepool {
-        return (int64_t)[[NSPasteboard generalPasteboard] changeCount];
+    __block int64_t count = 0;
+    void (^work)(void) = ^{
+        @autoreleasepool {
+            count = (int64_t)[[NSPasteboard generalPasteboard] changeCount];
+        }
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), work);
     }
+    return count;
 }
 
-/* Read local UTF-8 text or PNG bytes from NSPasteboard. Caller frees returned buffer with free(). */
+/* Read local UTF-8 text or PNG bytes from NSPasteboard on the main thread (thread-safe AppKit).
+ * Caller frees returned buffer with free(). */
 int pl_macos_pasteboard_read(const char *mime_type, uint8_t **out_data, size_t *out_len) {
     if (!mime_type || !out_data || !out_len) return -1;
     *out_data = NULL;
     *out_len = 0;
-    @autoreleasepool {
-        NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        NSData *data = nil;
-        if (strcmp(mime_type, "image/png") == 0) {
-            data = [pb dataForType:NSPasteboardTypePNG];
-        } else {
-            NSString *str = [pb stringForType:NSPasteboardTypeString];
-            if (str) {
-                data = [str dataUsingEncoding:NSUTF8StringEncoding];
+    __block int rc = -1;
+    __block uint8_t *copyOut = NULL;
+    __block size_t lenOut = 0;
+    void (^work)(void) = ^{
+        @autoreleasepool {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            NSData *data = nil;
+            if (strcmp(mime_type, "image/png") == 0) {
+                data = [pb dataForType:NSPasteboardTypePNG];
+            } else {
+                NSString *str = [pb stringForType:NSPasteboardTypeString];
+                if (str) {
+                    data = [str dataUsingEncoding:NSUTF8StringEncoding];
+                }
             }
+            if (!data || data.length == 0) return;
+            uint8_t *copy = (uint8_t *)malloc(data.length);
+            if (!copy) return;
+            memcpy(copy, data.bytes, data.length);
+            copyOut = copy;
+            lenOut = data.length;
+            rc = 0;
         }
-        if (!data || data.length == 0) return -1;
-        uint8_t *copy = (uint8_t *)malloc(data.length);
-        if (!copy) return -1;
-        memcpy(copy, data.bytes, data.length);
-        *out_data = copy;
-        *out_len = data.length;
-        return 0;
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), work);
     }
+    if (rc == 0) {
+        *out_data = copyOut;
+        *out_len = lenOut;
+    }
+    return rc;
 }
 
 /* Register delayed-rendering NSPasteboardItemDataProvider on the main thread (zero payload until paste). */

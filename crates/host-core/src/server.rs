@@ -22,10 +22,10 @@ use prismlink_net::{
     TailscaleLocalApi, bind_tuned_udp_socket, build_tls13_server_config, clone_std_udp_socket,
     compute_relay_hmac_hex, decode_hex, decode_relay_challenge, detect_primary_lan_mac, encode_hex,
     encode_relay_response, export_udp_session_secrets, extract_peer_ed25519_identity,
-    handle_probe_datagram, read_line_unbuffered, read_tcp_mux_frame, read_tcp_mux_frame_limited,
-    relay_accept_tunnel_signing_bytes, relay_register_canonical_digest, resolve_relay_addr,
-    send_host_udp_keepalive, send_udp_batch_std, unwrap_relay_udp_packet, wrap_relay_udp_packet,
-    wrap_relay_udp_packet_into, write_tcp_mux_frame,
+    handle_probe_datagram_with_info, read_line_unbuffered, read_tcp_mux_frame,
+    read_tcp_mux_frame_limited, relay_accept_tunnel_signing_bytes, relay_register_canonical_digest,
+    resolve_relay_addr, send_host_udp_keepalive, send_udp_batch_std, unwrap_relay_udp_packet,
+    wrap_relay_udp_packet, wrap_relay_udp_packet_into, write_tcp_mux_frame,
 };
 use prismlink_protocol::proto::{
     self, AuthStatus, Capabilities, ClientHello, ControlEnvelope, HostHello, NegotiatedSession,
@@ -33,9 +33,9 @@ use prismlink_protocol::proto::{
 };
 use prismlink_protocol::{
     ChannelId, DiscreteEventKind, DiscreteInputReceiver, IdentityKeypair, LinkProfile,
-    LinkProfileKind, NodeId, OuterHeader, PROTOCOL_VERSION, SessionRole, StatefulFecEncoder,
-    TcpMuxFrame, UdpCipherSession, UdpPacketType, UdpTxCipher, negotiate_capabilities, outer_flags,
-    video_flags,
+    LinkProfileKind, NodeId, OuterHeader, PROTOCOL_VERSION, ProbeHostInfo, SessionRole,
+    StatefulFecEncoder, TcpMuxFrame, UdpCipherSession, UdpPacketType, UdpTxCipher,
+    negotiate_capabilities, outer_flags, video_flags,
 };
 use prost::Message;
 use rand::RngCore;
@@ -387,12 +387,19 @@ impl HostServer {
         let sessions: SessionRegistry = Arc::new(RwLock::new(HashMap::new()));
         let active_relay_addr: Arc<RwLock<Option<SocketAddr>>> = Arc::new(RwLock::new(None));
         let active_relay_tickets: RelayTicketMap = Arc::new(RwLock::new(HashMap::new()));
+        let probe_host_info: Arc<RwLock<ProbeHostInfo>> = Arc::new(RwLock::new(ProbeHostInfo {
+            host_id,
+            tcp_port: tcp_addr.port(),
+            platform_os: os_label.to_owned(),
+            display_name: self.config.host_name.clone(),
+        }));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let spawn_udp_demux = |sock: Arc<UdpSocket>,
                                udp_sessions: SessionRegistry,
                                relay_addr_slot: Arc<RwLock<Option<SocketAddr>>>,
                                relay_tickets: RelayTicketMap,
+                               probe_info_slot: Arc<RwLock<ProbeHostInfo>>,
                                mut stop_rx: watch::Receiver<bool>| {
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 2048];
@@ -467,7 +474,14 @@ impl HostServer {
                             let Ok(outer) = OuterHeader::decode(pkt) else { continue };
                             match outer.pkt_type {
                                 UdpPacketType::ProbePing => {
-                                    let _ = handle_probe_datagram(&sock, pkt, from).await;
+                                    let info = probe_info_slot.read().unwrap().clone();
+                                    let _ = handle_probe_datagram_with_info(
+                                        &sock,
+                                        pkt,
+                                        from,
+                                        Some(&info),
+                                    )
+                                    .await;
                                 }
                                 UdpPacketType::EncryptedData
                                 | UdpPacketType::EncryptedKeepalive
@@ -494,6 +508,7 @@ impl HostServer {
             sessions.clone(),
             active_relay_addr.clone(),
             active_relay_tickets.clone(),
+            probe_host_info.clone(),
             udp_demux_stop_rx,
         );
 
@@ -730,6 +745,7 @@ impl HostServer {
                                         shared.sessions.clone(),
                                         shared.active_relay_addr.clone(),
                                         shared.active_relay_tickets.clone(),
+                                        probe_host_info.clone(),
                                         new_stop_rx,
                                     );
                                     *shared.udp_sock.write().unwrap() = new_u;
@@ -753,6 +769,11 @@ impl HostServer {
                                 .local_addr()
                                 .map(|a| a.port())
                                 .unwrap_or(req.tcp_port);
+                            {
+                                let mut pi = probe_host_info.write().unwrap();
+                                pi.tcp_port = actual_tcp;
+                                pi.display_name = req.host_name.clone();
+                            }
                             let actual_udp = shared
                                 .udp_sock
                                 .read()
@@ -1615,35 +1636,7 @@ async fn handle_client_connection(
                 // Apply Host transport overrides (Link Profile / MTU / Max Bitrate / Manual FEC floor)
                 {
                     let hset = shared.admin_state.settings.read().unwrap();
-                    match hset.link_profile_override.as_str() {
-                        "lan" => profile = LinkProfile::lan_direct(),
-                        "tailscale_p2p" => profile = LinkProfile::tailscale_p2p(),
-                        "tailscale_derp" => {
-                            profile = LinkProfile::tailscale_derp(profile.derp_region.clone());
-                        }
-                        "relay_p2p" => profile = LinkProfile::relay_p2p(),
-                        "relay_tunnel" => {
-                            profile = LinkProfile::relay_tunnel(profile.derp_region.clone());
-                        }
-                        _ => {}
-                    }
-                    if let Some(mtu) = hset.mtu_override {
-                        let clamped = usize::from(mtu).min(profile.max_udp_payload_bytes);
-                        profile.set_max_udp_payload_bytes(clamped);
-                    }
-                    if profile.kind == LinkProfileKind::LanDirect {
-                        profile.max_bitrate_kbps = hset.max_bitrate_kbps.clamp(1_000, 200_000);
-                    } else {
-                        profile.max_bitrate_kbps = profile
-                            .max_bitrate_kbps
-                            .min(hset.max_bitrate_kbps.clamp(1_000, 200_000));
-                    }
-                    if hset.fec_mode == "manual" {
-                        let min_permille = (hset.fec_min_parity_percent.clamp(0, 50) * 10) as u16;
-                        profile.base_fec_ratio_permille = min_permille;
-                        profile.max_fec_ratio_permille =
-                            profile.max_fec_ratio_permille.max(min_permille);
-                    }
+                    apply_host_link_policy(&mut profile, &hset);
                 }
 
                 let apps_proto: Vec<proto::HostAppDescriptor> = {
@@ -1773,6 +1766,10 @@ async fn handle_client_connection(
         rand::rngs::OsRng.fill_bytes(&mut session_resume_token);
     }
 
+    let negotiated_high_res_scroll = negotiated_session
+        .as_ref()
+        .and_then(|s| s.effective_capabilities.as_ref())
+        .is_some_and(|c| c.supports_high_res_scroll);
     let host_hello = HostHello {
         protocol_version: u32::from(PROTOCOL_VERSION),
         host_id: Bytes::copy_from_slice(shared.identity.node_id().as_bytes()),
@@ -2119,8 +2116,12 @@ async fn handle_client_connection(
                                 }
                                 HighFreqInputRecord::MouseScroll { dx, dy } => {
                                     if allow_km {
-                                        let _ = input_injector
-                                            .mouse_scroll(f32::from(dx), f32::from(dy));
+                                        let (sdx, sdy) = if negotiated_high_res_scroll {
+                                            (f32::from(dx) / 120.0, f32::from(dy) / 120.0)
+                                        } else {
+                                            (f32::from(dx), f32::from(dy))
+                                        };
+                                        let _ = input_injector.mouse_scroll(sdx, sdy);
                                     }
                                 }
                                 HighFreqInputRecord::GamepadAnalog {
@@ -3474,7 +3475,23 @@ async fn handle_client_connection(
                     Some(control_envelope::Payload::FileChunk(chunk)) => {
                         let tid = chunk.transfer_id;
                         let mut early_err: Option<String> = None;
-                        if let Some(recv_arc) = incoming_files.get(&tid).cloned() {
+                        // Re-verify live file-transfer permission & view-only status on every chunk
+                        // so revoking permissions mid-upload immediately aborts and deletes `.part` files!
+                        let live_ft_allowed = permissions_rx.borrow().can_file_transfer()
+                            && shared
+                                .admin_state
+                                .settings
+                                .read()
+                                .unwrap()
+                                .file_transfer_enabled;
+                        if !live_ft_allowed {
+                            if incoming_files.remove(&tid).is_some() {
+                                early_err = Some(
+                                    "file transfer permission revoked by host during upload"
+                                        .to_owned(),
+                                );
+                            }
+                        } else if let Some(recv_arc) = incoming_files.get(&tid).cloned() {
                             let offset = chunk.offset;
                             let data = chunk.data;
                             let write_res = tokio::task::spawn_blocking(move || {
@@ -4376,6 +4393,12 @@ async fn handle_client_connection(
                             let clamped = (offer.probed_mtu_payload as usize)
                                 .min(new_prof.max_udp_payload_bytes);
                             new_prof.set_max_udp_payload_bytes(clamped);
+                        }
+                        // Enforce Host admin transport policy overrides on mid-session migration too
+                        // so a client can NEVER escalate bitrate/MTU/FEC/profile past admin bounds.
+                        {
+                            let hset = shared.admin_state.settings.read().unwrap();
+                            apply_host_link_policy(&mut new_prof, &hset);
                         }
                         let new_label = match new_prof.kind {
                             LinkProfileKind::LanDirect => "LanDirect",
@@ -5349,6 +5372,42 @@ fn build_host_capabilities(shared: &ServerShared) -> Capabilities {
         supports_whiteboard: true,
         supports_session_resume: true,
         supports_relay_roaming: true,
+        supports_high_res_scroll: true,
+        supports_constant_fps: true,
+    }
+}
+
+/// Enforce Host administrator link overrides (`link_profile_override`, `mtu_override`,
+/// `max_bitrate_kbps`, manual FEC parity floor) on both initial handshakes and mid-session
+/// `PathMigrationOffer` updates.
+pub(crate) fn apply_host_link_policy(profile: &mut LinkProfile, hset: &PersistedHostSettings) {
+    match hset.link_profile_override.as_str() {
+        "lan" => *profile = LinkProfile::lan_direct(),
+        "tailscale_p2p" => *profile = LinkProfile::tailscale_p2p(),
+        "tailscale_derp" => {
+            *profile = LinkProfile::tailscale_derp(profile.derp_region.clone());
+        }
+        "relay_p2p" => *profile = LinkProfile::relay_p2p(),
+        "relay_tunnel" => {
+            *profile = LinkProfile::relay_tunnel(profile.derp_region.clone());
+        }
+        _ => {}
+    }
+    if let Some(mtu) = hset.mtu_override {
+        let clamped = usize::from(mtu).min(profile.max_udp_payload_bytes);
+        profile.set_max_udp_payload_bytes(clamped);
+    }
+    if profile.kind == LinkProfileKind::LanDirect {
+        profile.max_bitrate_kbps = hset.max_bitrate_kbps.clamp(1_000, 200_000);
+    } else {
+        profile.max_bitrate_kbps = profile
+            .max_bitrate_kbps
+            .min(hset.max_bitrate_kbps.clamp(1_000, 200_000));
+    }
+    if hset.fec_mode == "manual" {
+        let min_permille = (hset.fec_min_parity_percent.clamp(0, 50) * 10) as u16;
+        profile.base_fec_ratio_permille = min_permille;
+        profile.max_fec_ratio_permille = profile.max_fec_ratio_permille.max(min_permille);
     }
 }
 
@@ -5502,7 +5561,12 @@ fn video_cfg_from_proto(
             .target_bitrate_kbps
             .clamp(profile.min_bitrate_kbps, profile.max_bitrate_kbps),
         intra_refresh: p.intra_refresh,
-        static_frame_downclock: p.static_frame_downclock,
+        static_frame_downclock: if p.constant_fps {
+            false
+        } else {
+            p.static_frame_downclock
+        },
+        constant_fps: p.constant_fps,
     }
 }
 
@@ -5561,5 +5625,25 @@ mod auto_unlock_tests {
         let unlocker = CountingUnlocker(AtomicUsize::new(0));
         assert!(unlocker.unlock_active_session().unwrap());
         assert_eq!(unlocker.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn host_link_policy_clamps_path_migration_profile_mtu_bitrate_and_fec() {
+        let hset = PersistedHostSettings {
+            link_profile_override: "tailscale_p2p".to_owned(),
+            mtu_override: Some(1150),
+            max_bitrate_kbps: 25_000,
+            fec_mode: "manual".to_owned(),
+            fec_min_parity_percent: 20,
+            ..PersistedHostSettings::default()
+        };
+
+        // Client attempts to escalate to 150 Mbps LAN Direct via PathMigrationOffer.
+        let mut prof = LinkProfile::lan_direct();
+        apply_host_link_policy(&mut prof, &hset);
+        assert_eq!(prof.kind, LinkProfileKind::TailscaleP2p);
+        assert_eq!(prof.max_udp_payload_bytes, 1150);
+        assert_eq!(prof.max_bitrate_kbps, 25_000);
+        assert_eq!(prof.base_fec_ratio_permille, 200);
     }
 }

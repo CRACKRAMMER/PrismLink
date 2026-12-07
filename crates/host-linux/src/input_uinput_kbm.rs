@@ -114,6 +114,7 @@ pub(crate) fn norm_to_uinput_abs(norm: f32) -> i32 {
     (norm.clamp(0.0, 1.0) * (ABS_MAX as f32)).round() as i32
 }
 
+#[cfg(test)]
 pub(crate) fn quantize_scroll_ticks(delta: f32) -> i32 {
     if !delta.is_finite() || delta.abs() < 0.01 {
         return 0;
@@ -132,6 +133,10 @@ struct UinputDevice {
     file: File,
     rel_acc_x: f32,
     rel_acc_y: f32,
+    scroll_v120_acc_x: f32,
+    scroll_v120_acc_y: f32,
+    scroll_detent_acc_x: f32,
+    scroll_detent_acc_y: f32,
 }
 
 impl UinputDevice {
@@ -155,7 +160,16 @@ impl UinputDevice {
             }
             let _ = libc::ioctl(fd, UI_SET_PROPBIT as _, INPUT_PROP_POINTER);
 
-            for rel in [REL_X, REL_Y, REL_WHEEL, REL_HWHEEL] {
+            const REL_WHEEL_HI_RES: u16 = 0x0b;
+            const REL_HWHEEL_HI_RES: u16 = 0x0c;
+            for rel in [
+                REL_X,
+                REL_Y,
+                REL_WHEEL,
+                REL_HWHEEL,
+                REL_WHEEL_HI_RES,
+                REL_HWHEEL_HI_RES,
+            ] {
                 if libc::ioctl(fd, UI_SET_RELBIT as _, libc::c_int::from(rel)) < 0 {
                     return Err(HostError::Input(format!("UI_SET_RELBIT({rel}) failed")));
                 }
@@ -218,6 +232,10 @@ impl UinputDevice {
             file,
             rel_acc_x: 0.0,
             rel_acc_y: 0.0,
+            scroll_v120_acc_x: 0.0,
+            scroll_v120_acc_y: 0.0,
+            scroll_detent_acc_x: 0.0,
+            scroll_detent_acc_y: 0.0,
         })
     }
 
@@ -325,18 +343,41 @@ impl InputInjector for UinputKbmInjector {
     }
 
     fn mouse_scroll(&self, delta_x: f32, delta_y: f32) -> Result<(), HostError> {
-        let vx = quantize_scroll_ticks(delta_x);
-        let vy = quantize_scroll_ticks(delta_y);
-        if vx == 0 && vy == 0 {
+        const REL_WHEEL_HI_RES: u16 = 0x0b;
+        const REL_HWHEEL_HI_RES: u16 = 0x0c;
+        if !delta_x.is_finite() || !delta_y.is_finite() {
             return Ok(());
         }
         let mut dev = self.dev.lock().unwrap();
-        let mut evs = Vec::with_capacity(2);
-        if vy != 0 {
-            evs.push((EV_REL, REL_WHEEL, vy));
+        dev.scroll_v120_acc_x += delta_x * 120.0;
+        dev.scroll_v120_acc_y += delta_y * 120.0;
+        let hi_x = (dev.scroll_v120_acc_x.trunc() as i32).clamp(-2400, 2400);
+        let hi_y = (dev.scroll_v120_acc_y.trunc() as i32).clamp(-2400, 2400);
+        dev.scroll_v120_acc_x -= hi_x as f32;
+        dev.scroll_v120_acc_y -= hi_y as f32;
+
+        dev.scroll_detent_acc_x += delta_x;
+        dev.scroll_detent_acc_y += delta_y;
+        let det_x = (dev.scroll_detent_acc_x.trunc() as i32).clamp(-20, 20);
+        let det_y = (dev.scroll_detent_acc_y.trunc() as i32).clamp(-20, 20);
+        dev.scroll_detent_acc_x -= det_x as f32;
+        dev.scroll_detent_acc_y -= det_y as f32;
+
+        let mut evs = Vec::with_capacity(4);
+        if hi_y != 0 {
+            evs.push((EV_REL, REL_WHEEL_HI_RES, hi_y));
         }
-        if vx != 0 {
-            evs.push((EV_REL, REL_HWHEEL, vx));
+        if det_y != 0 {
+            evs.push((EV_REL, REL_WHEEL, det_y));
+        }
+        if hi_x != 0 {
+            evs.push((EV_REL, REL_HWHEEL_HI_RES, hi_x));
+        }
+        if det_x != 0 {
+            evs.push((EV_REL, REL_HWHEEL, det_x));
+        }
+        if evs.is_empty() {
+            return Ok(());
         }
         dev.emit_batch(&evs)
     }

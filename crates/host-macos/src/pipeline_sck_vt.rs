@@ -39,6 +39,7 @@ unsafe extern "C" {
         bitrate_kbps: u32,
         codec_id: u32,
         hdr10: i32,
+        constant_fps: i32,
         video_cb: Option<PlMacVideoCallback>,
         video_userdata: *mut c_void,
         audio_cb: Option<PlMacAudioCallback>,
@@ -210,6 +211,7 @@ impl MacOsSckVtPipeline {
             VideoCodec::Av1 => 3,
         };
         let hdr10 = i32::from(config.color_space == ColorSpace::Bt2020Hdr10);
+        let constant_fps = i32::from(config.constant_fps);
         let raw = unsafe {
             pl_sck_vt_create(
                 config.display_id,
@@ -219,6 +221,7 @@ impl MacOsSckVtPipeline {
                 config.target_bitrate_kbps.clamp(1_000, 200_000),
                 codec_id,
                 hdr10,
+                constant_fps,
                 Some(on_mac_encoded_video),
                 (&mut *cb_ctx as *mut VideoCbCtx).cast::<c_void>(),
                 None,

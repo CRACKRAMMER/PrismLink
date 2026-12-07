@@ -31,6 +31,7 @@ import {
   RESOLUTION_GROUPS,
   clampFps,
   isStandardResolution,
+  resolveEffectiveMonitor,
 } from "../presets";
 import type {
   AdminHealthItem,
@@ -45,6 +46,8 @@ import type {
   DisplayWindowMode,
   FileReceiveMode,
   ForcedEncoder,
+  FpsMode,
+  FrameRateMode,
   HostAdminAdapter,
   HostAppConfig,
   HudDisplayMode,
@@ -1427,6 +1430,34 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   </label>
                 )}
 
+                {v.resolution_mode === "match_client" && (() => {
+                  const effMon = resolveEffectiveMonitor(localMonitors, v.target_display);
+                  return (
+                    <div
+                      style={{
+                        display: "grid",
+                        gap: "4px",
+                        alignContent: "center",
+                        padding: "8px 12px",
+                        borderRadius: "var(--radius-sm)",
+                        background: "var(--bg-elevated)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <span style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
+                        {zh ? "当前匹配屏幕规格" : "Matched Local Monitor"}
+                      </span>
+                      <span className="font-mono" style={{ fontSize: "13px", fontWeight: 600 }}>
+                        {effMon
+                          ? `${effMon.width}×${effMon.height}${effMon.refresh_rate_hz ? ` @ ${effMon.refresh_rate_hz} Hz` : ""} · ${effMon.name}`
+                          : zh
+                            ? "启动串流时按目标窗口像素自动协商"
+                            : "Negotiates target window pixel size on connect"}
+                      </span>
+                    </div>
+                  );
+                })()}
+
                 {v.resolution_mode === "custom" && (
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
                     <label style={{ display: "grid", gap: "5px" }}>
@@ -1465,43 +1496,113 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                 <label style={{ display: "grid", gap: "5px" }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "目标帧率 (FPS)" : "Target FPS"}</span>
                   <div style={{ display: "flex", gap: "6px" }}>
-                    <select
-                      className="pl-select"
-                      style={{ flex: 1 }}
-                      value={FPS_PRESETS.includes(v.fps) ? String(v.fps) : "custom"}
-                      onChange={(ev) => {
-                        if (ev.target.value !== "custom") patchVideo({ fps: Number(ev.target.value) });
-                      }}
-                    >
-                      {FPS_PRESETS.map((f) => (
-                        <option key={f} value={f}>
-                          {f} FPS
-                        </option>
-                      ))}
-                      {!FPS_PRESETS.includes(v.fps) && <option value="custom">{v.fps} FPS</option>}
-                    </select>
-                    <input
-                      type="number"
-                      className="pl-input font-mono"
-                      style={{ inlineSize: "76px", textAlign: "end" }}
-                      min={MIN_CUSTOM_FPS}
-                      max={MAX_CUSTOM_FPS}
-                      value={customFpsDraft}
-                      onChange={(ev) => {
-                        setCustomFpsDraft(ev.target.value);
-                        const n = Number(ev.target.value);
-                        if (Number.isFinite(n) && n >= MIN_CUSTOM_FPS && n <= MAX_CUSTOM_FPS) {
-                          patchVideo({ fps: Math.round(n) });
-                        }
-                      }}
-                      onBlur={() => {
-                        const c = clampFps(Number(customFpsDraft) || v.fps);
-                        setCustomFpsDraft(String(c));
-                        patchVideo({ fps: c });
-                      }}
-                    />
+                    {(() => {
+                      const effMon = resolveEffectiveMonitor(localMonitors, v.target_display);
+                      const fpsMode = v.fps_mode ?? "preset";
+                      const selectVal =
+                        fpsMode === "match_display"
+                          ? "match_display"
+                          : FPS_PRESETS.includes(v.fps)
+                            ? String(v.fps)
+                            : "custom";
+                      return (
+                        <>
+                          <select
+                            className="pl-select"
+                            style={{ flex: 1 }}
+                            value={selectVal}
+                            onChange={(ev) => {
+                              if (ev.target.value === "match_display") {
+                                patchVideo({
+                                  fps_mode: "match_display" as FpsMode,
+                                  ...(effMon?.refresh_rate_hz ? { fps: effMon.refresh_rate_hz } : {}),
+                                });
+                              } else if (ev.target.value !== "custom") {
+                                const nextFps = Number(ev.target.value);
+                                setCustomFpsDraft(String(nextFps));
+                                patchVideo({ fps: nextFps, fps_mode: "preset" as FpsMode });
+                              }
+                            }}
+                          >
+                            <option value="match_display">
+                              {effMon?.refresh_rate_hz
+                                ? zh
+                                  ? `跟随本机屏幕刷新率 (${effMon.refresh_rate_hz} Hz)`
+                                  : `Match Display Refresh (${effMon.refresh_rate_hz} Hz)`
+                                : zh
+                                  ? "跟随本机屏幕刷新率"
+                                  : "Match Display Refresh"}
+                            </option>
+                            {FPS_PRESETS.map((f) => (
+                              <option key={f} value={f}>
+                                {f} FPS
+                              </option>
+                            ))}
+                            {fpsMode !== "match_display" && !FPS_PRESETS.includes(v.fps) && (
+                              <option value="custom">{v.fps} FPS</option>
+                            )}
+                          </select>
+                          <input
+                            type="number"
+                            className="pl-input font-mono"
+                            style={{ inlineSize: "76px", textAlign: "end" }}
+                            min={MIN_CUSTOM_FPS}
+                            max={MAX_CUSTOM_FPS}
+                            disabled={fpsMode === "match_display"}
+                            value={fpsMode === "match_display" && effMon?.refresh_rate_hz ? String(effMon.refresh_rate_hz) : customFpsDraft}
+                            onChange={(ev) => {
+                              setCustomFpsDraft(ev.target.value);
+                              const n = Number(ev.target.value);
+                              if (Number.isFinite(n) && n >= MIN_CUSTOM_FPS && n <= MAX_CUSTOM_FPS) {
+                                patchVideo({ fps: Math.round(n), fps_mode: "custom" as FpsMode });
+                              }
+                            }}
+                            onBlur={() => {
+                              const c = clampFps(Number(customFpsDraft) || v.fps);
+                              setCustomFpsDraft(String(c));
+                              patchVideo({ fps: c, fps_mode: FPS_PRESETS.includes(c) ? "preset" : "custom" });
+                            }}
+                          />
+                        </>
+                      );
+                    })()}
                   </div>
                 </label>
+
+                <div style={{ display: "grid", gap: "5px" }}>
+                  <span style={{ fontSize: "12.5px", fontWeight: 530 }}>
+                    {zh ? "帧率输出模式" : "Frame Rate Mode"}
+                  </span>
+                  <div className="pl-segmented" role="group" aria-label={zh ? "帧率输出模式" : "Frame Rate Mode"}>
+                    <button
+                      type="button"
+                      className="pl-segmented-btn"
+                      style={{ flex: 1 }}
+                      aria-pressed={(v.frame_rate_mode ?? "dynamic_vfr") === "dynamic_vfr"}
+                      onClick={() => patchVideo({ frame_rate_mode: "dynamic_vfr" as FrameRateMode })}
+                    >
+                      <span>{zh ? "动态节能 (VFR)" : "Dynamic (VFR)"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="pl-segmented-btn"
+                      style={{ flex: 1 }}
+                      aria-pressed={v.frame_rate_mode === "fixed_cfr"}
+                      onClick={() => patchVideo({ frame_rate_mode: "fixed_cfr" as FrameRateMode })}
+                    >
+                      <span>{zh ? "固定恒定 (CFR)" : "Fixed (CFR)"}</span>
+                    </button>
+                  </div>
+                  <span style={{ fontSize: "11px", color: "var(--text-muted)" }}>
+                    {v.frame_rate_mode === "fixed_cfr"
+                      ? zh
+                        ? "静止画面按目标刷新率复用显存补帧，保证帧时间恒定流畅（略增编解码功耗与码率）。"
+                        : "Repeats GPU frames at exact target Hz for steady pacing (slightly higher GPU & bitrate)."
+                      : zh
+                        ? "仅在画面更新时编码发送，静止办公省电低带宽，游戏全速运行时仍满帧输出。"
+                        : "Encodes only on screen damage to save GPU & bandwidth while running full speed in motion."}
+                  </span>
+                </div>
 
                 <label style={{ display: "grid", gap: "5px" }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "视频编码偏好" : "Video Codec"}</span>
@@ -1583,6 +1684,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     {localMonitors.map((m) => (
                       <option key={m.id} value={m.id}>
                         #{m.index + 1} {m.name} ({m.width}×{m.height}
+                        {m.refresh_rate_hz ? ` @ ${m.refresh_rate_hz}Hz` : ""}
                         {m.is_primary ? (zh ? " · 主屏" : " · Primary") : ""}
                         {m.is_current ? (zh ? " · 当前" : " · Current") : ""})
                       </option>
@@ -2224,6 +2326,32 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   checked={inp.reverse_scroll}
                   onChange={(val) => patchInput({ reverse_scroll: val })}
                 />
+                <label style={{ display: "grid", gap: "6px", padding: "8px 0" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12.5px", fontWeight: 530 }}>
+                    <span>{zh ? "鼠标滚轮灵敏度" : "Mouse Scroll Sensitivity"}</span>
+                    <span className="font-mono" style={{ color: "var(--accent-primary)", fontWeight: 600 }}>
+                      {inp.scroll_sensitivity_percent ?? 100}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    className="pl-range"
+                    min={50}
+                    max={300}
+                    step={10}
+                    value={inp.scroll_sensitivity_percent ?? 100}
+                    onChange={(ev) =>
+                      patchInput({ scroll_sensitivity_percent: Number(ev.target.value) })
+                    }
+                    style={
+                      {
+                        "--range-val": inp.scroll_sensitivity_percent ?? 100,
+                        "--range-min": 50,
+                        "--range-max": 300,
+                      } as React.CSSProperties
+                    }
+                  />
+                </label>
                 <SwitchRow
                   label={zh ? "互换左右鼠标按键" : "Swap Primary / Secondary Mouse Buttons"}
                   checked={inp.swap_mouse_buttons}

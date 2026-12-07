@@ -194,61 +194,102 @@ export function mapBrowserGamepadToWire(
   };
 }
 
-/** Pure-JS FIPS 180-4 SHA-256 fallback for non-HTTPS LAN origins where `crypto.subtle` is absent. */
-export function sha256FallbackHex(data: Uint8Array): string {
-  const K = new Uint32Array([
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+/** Browser-safe memory ceiling for in-memory WebRTC file downloads (512 MiB). */
+const MAX_WEB_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+
+/** Streaming FIPS 180-4 SHA-256 hasher (constant ~320B working memory, zero full-file copies). */
+export class IncrementalSha256 {
+  private readonly h = new Uint32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
   ]);
-  let h0 = 0x6a09e667;
-  let h1 = 0xbb67ae85;
-  let h2 = 0x3c6ef372;
-  let h3 = 0xa54ff53a;
-  let h4 = 0x510e527f;
-  let h5 = 0x9b05688c;
-  let h6 = 0x1f83d9ab;
-  let h7 = 0x5be0cd19;
+  private readonly block = new Uint8Array(64);
+  private readonly blockView = new DataView(this.block.buffer);
+  private readonly w = new Uint32Array(64);
+  private blockLen = 0;
+  private totalBytes = 0;
 
-  const bitLen = data.length * 8;
-  const paddedLen = Math.ceil((data.length + 9) / 64) * 64;
-  const padded = new Uint8Array(paddedLen);
-  padded.set(data);
-  padded[data.length] = 0x80;
-  const view = new DataView(padded.buffer);
-  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
-  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
-
-  const w = new Uint32Array(64);
-  for (let off = 0; off < paddedLen; off += 64) {
-    for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4, false);
+  private compress(): void {
+    const { w, h, blockView } = this;
+    for (let i = 0; i < 16; i++) w[i] = blockView.getUint32(i * 4, false);
     for (let i = 16; i < 64; i++) {
       const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
       const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
       w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
     }
-    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
     for (let i = 0; i < 64; i++) {
       const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
       const ch = (e & f) ^ (~e & g);
-      const t1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
+      const t1 = (hh + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
       const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
       const maj = (a & b) ^ (a & c) ^ (b & c);
       const t2 = (S0 + maj) >>> 0;
-      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      hh = g; g = f; f = e; e = (d + t1) >>> 0;
       d = c; c = b; b = a; a = (t1 + t2) >>> 0;
     }
-    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
-    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+    h[0] = (h[0] + a) >>> 0; h[1] = (h[1] + b) >>> 0; h[2] = (h[2] + c) >>> 0; h[3] = (h[3] + d) >>> 0;
+    h[4] = (h[4] + e) >>> 0; h[5] = (h[5] + f) >>> 0; h[6] = (h[6] + g) >>> 0; h[7] = (h[7] + hh) >>> 0;
   }
-  return [h0, h1, h2, h3, h4, h5, h6, h7]
-    .map((x) => x.toString(16).padStart(8, "0"))
-    .join("");
+
+  update(data: Uint8Array): void {
+    let offset = 0;
+    this.totalBytes += data.length;
+    if (this.blockLen > 0) {
+      const take = Math.min(64 - this.blockLen, data.length);
+      this.block.set(data.subarray(0, take), this.blockLen);
+      this.blockLen += take;
+      offset += take;
+      if (this.blockLen === 64) {
+        this.compress();
+        this.blockLen = 0;
+      }
+    }
+    while (offset + 64 <= data.length) {
+      this.block.set(data.subarray(offset, offset + 64), 0);
+      this.compress();
+      offset += 64;
+    }
+    if (offset < data.length) {
+      this.block.set(data.subarray(offset), 0);
+      this.blockLen = data.length - offset;
+    }
+  }
+
+  digestHex(): string {
+    const bitLen = this.totalBytes * 8;
+    this.block[this.blockLen++] = 0x80;
+    if (this.blockLen > 56) {
+      this.block.fill(0, this.blockLen, 64);
+      this.compress();
+      this.blockLen = 0;
+    }
+    this.block.fill(0, this.blockLen, 56);
+    this.blockView.setUint32(56, Math.floor(bitLen / 0x100000000), false);
+    this.blockView.setUint32(60, bitLen >>> 0, false);
+    this.compress();
+    return Array.from(this.h)
+      .map((x) => x.toString(16).padStart(8, "0"))
+      .join("");
+  }
+}
+
+/** Pure-JS FIPS 180-4 SHA-256 fallback for non-HTTPS LAN origins where `crypto.subtle` is absent. */
+export function sha256FallbackHex(data: Uint8Array): string {
+  const hasher = new IncrementalSha256();
+  hasher.update(data);
+  return hasher.digestHex();
 }
 
 async function computeSha256Hex(buf: ArrayBuffer): Promise<string> {
@@ -328,7 +369,14 @@ export class PrismLinkWebRtcSession {
   private browserResolvers = new Map<number, (res: WebFileBrowserResponse) => void>();
   private activeDownloads = new Map<
     number,
-    { filename: string; totalBytes: number; expectedShaHex: string; chunks: Uint8Array[]; received: number }
+    {
+      filename: string;
+      totalBytes: number;
+      expectedShaHex: string;
+      chunks: Uint8Array[];
+      received: number;
+      hasher: IncrementalSha256;
+    }
   >();
 
   constructor(private readonly callbacks: WebRtcCallbacks) {}
@@ -541,12 +589,26 @@ export class PrismLinkWebRtcSession {
           const filename = typeof msg.filename === "string" ? msg.filename : "download.bin";
           const totalBytes = Number(msg.total_bytes ?? 0);
           const expectedShaHex = typeof msg.sha256_hex === "string" ? msg.sha256_hex : "";
+          if (totalBytes > MAX_WEB_DOWNLOAD_BYTES) {
+            this.sendControl({ type: "file_download_cancel", request_id: reqId });
+            this.callbacks.onFileTransferUpdate?.({
+              transferId: 100_000 + reqId,
+              filename,
+              direction: "download",
+              bytesTransferred: 0,
+              totalBytes,
+              status: "failed",
+              detail: "File exceeds browser 512 MiB download limit; use native desktop client",
+            });
+            return;
+          }
           this.activeDownloads.set(reqId, {
             filename,
             totalBytes,
             expectedShaHex,
             chunks: [],
             received: 0,
+            hasher: new IncrementalSha256(),
           });
           this.callbacks.onFileTransferUpdate?.({
             transferId: 100_000 + reqId,
@@ -562,7 +624,22 @@ export class PrismLinkWebRtcSession {
           const dl = this.activeDownloads.get(reqId);
           if (dl && typeof msg.data_b64 === "string") {
             const bytes = base64ToUint8(msg.data_b64);
+            if (dl.received + bytes.length > MAX_WEB_DOWNLOAD_BYTES) {
+              this.activeDownloads.delete(reqId);
+              this.sendControl({ type: "file_download_cancel", request_id: reqId });
+              this.callbacks.onFileTransferUpdate?.({
+                transferId: 100_000 + reqId,
+                filename: dl.filename,
+                direction: "download",
+                bytesTransferred: dl.received,
+                totalBytes: dl.totalBytes,
+                status: "failed",
+                detail: "Download exceeded browser 512 MiB safety limit",
+              });
+              return;
+            }
             dl.chunks.push(bytes);
+            dl.hasher.update(bytes);
             dl.received += bytes.length;
             const isLast = Boolean(msg.is_last);
             this.callbacks.onFileTransferUpdate?.({
@@ -575,46 +652,41 @@ export class PrismLinkWebRtcSession {
             });
             if (isLast) {
               this.activeDownloads.delete(reqId);
-              const full = new Uint8Array(dl.received);
-              let off = 0;
-              for (const c of dl.chunks) {
-                full.set(c, off);
-                off += c.length;
+              const actualHex = dl.hasher.digestHex();
+              const ok = !dl.expectedShaHex || actualHex.toLowerCase() === dl.expectedShaHex.toLowerCase();
+              if (ok) {
+                const blob = new Blob(dl.chunks as BlobPart[]);
+                dl.chunks.length = 0;
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = dl.filename;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+                this.callbacks.onFileTransferUpdate?.({
+                  transferId: 100_000 + reqId,
+                  filename: dl.filename,
+                  direction: "download",
+                  bytesTransferred: dl.totalBytes,
+                  totalBytes: dl.totalBytes,
+                  status: "completed",
+                  sha256Verified: true,
+                  detail: "SHA-256 Verified · Downloaded",
+                });
+              } else {
+                dl.chunks.length = 0;
+                this.callbacks.onFileTransferUpdate?.({
+                  transferId: 100_000 + reqId,
+                  filename: dl.filename,
+                  direction: "download",
+                  bytesTransferred: dl.received,
+                  totalBytes: dl.totalBytes,
+                  status: "failed",
+                  detail: "SHA-256 mismatch on download",
+                });
               }
-              void computeSha256Hex(full.buffer).then((actualHex) => {
-                const ok = !dl.expectedShaHex || actualHex.toLowerCase() === dl.expectedShaHex.toLowerCase();
-                if (ok) {
-                  const blob = new Blob([full]);
-                  const url = URL.createObjectURL(blob);
-                  const a = document.createElement("a");
-                  a.href = url;
-                  a.download = dl.filename;
-                  document.body.appendChild(a);
-                  a.click();
-                  a.remove();
-                  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-                  this.callbacks.onFileTransferUpdate?.({
-                    transferId: 100_000 + reqId,
-                    filename: dl.filename,
-                    direction: "download",
-                    bytesTransferred: dl.totalBytes,
-                    totalBytes: dl.totalBytes,
-                    status: "completed",
-                    sha256Verified: true,
-                    detail: "SHA-256 Verified · Downloaded",
-                  });
-                } else {
-                  this.callbacks.onFileTransferUpdate?.({
-                    transferId: 100_000 + reqId,
-                    filename: dl.filename,
-                    direction: "download",
-                    bytesTransferred: dl.received,
-                    totalBytes: dl.totalBytes,
-                    status: "failed",
-                    detail: "SHA-256 mismatch on download",
-                  });
-                }
-              });
             }
           }
         }

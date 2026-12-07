@@ -26,9 +26,9 @@ use prismlink_client_core::{
     ActiveClientSession, ChromaPreference, ClientAnnotationAction, ClientClipboardEvent,
     ClientError, ClientFileBrowserOp, ClientFileTransferEvent, ClientSessionPermissions,
     ClientSettings, ClipboardDirection, CodecPreference, ConnectOptions, ConnectOutcome,
-    ConnectProgressEvent, CursorMode, DecoderPreference, DisplayWindowMode, KnownHostStore,
-    MicInputMode, MouseMode, RenderBackendPreference, ResolutionMode, ShortcutCaptureScope,
-    TelemetryHudModel, connect_to_host, connect_to_host_with_progress,
+    ConnectProgressEvent, CursorMode, DecoderPreference, DisplayWindowMode, FpsMode, FrameRateMode,
+    KnownHostStore, MicInputMode, MouseMode, RenderBackendPreference, ResolutionMode,
+    ShortcutCaptureScope, TelemetryHudModel, connect_to_host, connect_to_host_with_progress,
     default_client_settings_path, discover_unified_hosts, wake_host_wol,
 };
 use prismlink_media_common::{
@@ -585,24 +585,137 @@ fn settings_to_dsp_config(s: &ClientSettings) -> AudioDspConfig {
 }
 
 fn remap_hid_for_input_settings(raw: u16, settings: &ClientSettings) -> u16 {
-    let mut mapped = raw;
-    if settings.input.swap_cmd_ctrl {
-        mapped = match mapped {
-            0xE0 => 0xE3, // LCtrl -> LGui
-            0xE3 => 0xE0, // LGui -> LCtrl
-            0xE4 => 0xE7, // RCtrl -> RGui
-            0xE7 => 0xE4, // RGui -> RCtrl
+    // Bijective single-pass modifier remap across all 4 `(swap_cmd_ctrl, swap_opt_alt)` modes so
+    // enabling either or both toggles never collapses two physical keys onto the same HID usage.
+    match (settings.input.swap_cmd_ctrl, settings.input.swap_opt_alt) {
+        (false, false) => raw,
+        (true, false) => match raw {
+            0xE0 => 0xE3, // LCtrl <-> LGui
+            0xE3 => 0xE0,
+            0xE4 => 0xE7, // RCtrl <-> RGui
+            0xE7 => 0xE4,
             other => other,
-        };
-    }
-    if settings.input.swap_opt_alt {
-        mapped = match mapped {
-            0xE2 => 0xE3, // LAlt -> LGui
-            0xE6 => 0xE7, // RAlt -> RGui
+        },
+        (false, true) => match raw {
+            0xE2 => 0xE3, // LAlt/Opt <-> LGui/Win
+            0xE3 => 0xE2,
+            0xE6 => 0xE7, // RAlt/Opt <-> RGui/Win
+            0xE7 => 0xE6,
             other => other,
-        };
+        },
+        (true, true) => match raw {
+            // Physical Cmd -> Ctrl, Physical Opt/Alt -> Win/Gui, Physical Ctrl -> Alt (3-cycle)
+            0xE3 => 0xE0,
+            0xE2 => 0xE3,
+            0xE0 => 0xE2,
+            0xE7 => 0xE4,
+            0xE6 => 0xE7,
+            0xE4 => 0xE6,
+            other => other,
+        },
     }
-    mapped
+}
+
+/// Fractional scroll accumulator supporting both high-resolution `v120` protocol (120 units = 1
+/// wheel detent) and legacy integer-detent hosts, with direction-reversal & idle reset so
+/// trackpads and high-resolution wheels never silently truncate small swipes to zero.
+#[derive(Debug, Default)]
+struct ScrollAccumulator {
+    rem_x: f32,
+    rem_y: f32,
+    last_event_at: Option<Instant>,
+}
+
+impl ScrollAccumulator {
+    fn reset(&mut self) {
+        self.rem_x = 0.0;
+        self.rem_y = 0.0;
+        self.last_event_at = None;
+    }
+
+    fn accumulate(
+        &mut self,
+        raw_x: f32,
+        raw_y: f32,
+        now: Instant,
+        reverse: bool,
+        sensitivity_percent: u32,
+        high_res_v120: bool,
+    ) -> Option<(i16, i16)> {
+        if let Some(prev) = self.last_event_at
+            && now.saturating_duration_since(prev) > Duration::from_millis(250)
+        {
+            self.rem_x = 0.0;
+            self.rem_y = 0.0;
+        }
+        self.last_event_at = Some(now);
+
+        let dir = if reverse { -1.0f32 } else { 1.0f32 };
+        let sens = (sensitivity_percent.clamp(50, 300) as f32) / 100.0;
+        let unit_scale = if high_res_v120 { 120.0f32 } else { 1.0f32 };
+
+        let sx = raw_x * dir * sens * unit_scale;
+        let sy = raw_y * dir * sens * unit_scale;
+
+        if sx != 0.0 && self.rem_x != 0.0 && sx.signum() != self.rem_x.signum() {
+            self.rem_x = 0.0;
+        }
+        if sy != 0.0 && self.rem_y != 0.0 && sy.signum() != self.rem_y.signum() {
+            self.rem_y = 0.0;
+        }
+
+        let total_x = self.rem_x + sx;
+        let total_y = self.rem_y + sy;
+        let emit_x = total_x
+            .trunc()
+            .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        let emit_y = total_y
+            .trunc()
+            .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        self.rem_x = total_x - f32::from(emit_x);
+        self.rem_y = total_y - f32::from(emit_y);
+
+        if emit_x != 0 || emit_y != 0 {
+            Some((emit_x, emit_y))
+        } else {
+            None
+        }
+    }
+}
+
+/// Synthesize release events for every remote key and mouse button currently held so focus loss,
+/// hotkey capture, HUD open, or view-only transitions can never leave stuck inputs on the Host.
+fn release_all_held_remote_inputs(
+    sess: Option<&ActiveClientSession>,
+    settings: &ClientSettings,
+    sdl_pressed_hids: &mut HashSet<u16>,
+    macos_pressed_hids: &mut HashSet<u16>,
+    pressed_mouse_buttons: &mut HashSet<u8>,
+) {
+    if let Some(sess) = sess {
+        for raw_hid in sdl_pressed_hids.drain() {
+            sess.send_discrete(DiscreteEventKind::Key {
+                hid_usage: remap_hid_for_input_settings(raw_hid, settings),
+                pressed: false,
+            });
+        }
+        for raw_hid in macos_pressed_hids.drain() {
+            sess.send_discrete(DiscreteEventKind::Key {
+                hid_usage: remap_hid_for_input_settings(raw_hid, settings),
+                pressed: false,
+            });
+        }
+        for btn in pressed_mouse_buttons.drain() {
+            sess.send_discrete(DiscreteEventKind::MouseButton {
+                button: btn,
+                pressed: false,
+            });
+        }
+    } else {
+        sdl_pressed_hids.clear();
+        macos_pressed_hids.clear();
+        pressed_mouse_buttons.clear();
+    }
 }
 
 fn remap_scancode_for_input_settings(sc: Scancode, settings: &ClientSettings) -> u16 {
@@ -644,7 +757,45 @@ struct LocalDisplaySpec {
     name: String,
     width: u32,
     height: u32,
+    refresh_rate_hz: u32,
     is_primary: bool,
+}
+
+/// Pre-resolve `(width, height, fps, constant_fps)` against the selected local monitor before the
+/// initial handshake so `MatchClient` and `MatchDisplay` negotiate natively at 2K/4K and monitor
+/// refresh rate without booting at a stale 1080p/60fps fallback.
+fn resolve_video_targets_for_display(
+    settings: &ClientSettings,
+    displays: &[LocalDisplaySpec],
+    active_idx: usize,
+    fallback_w: u32,
+    fallback_h: u32,
+    fallback_fps: u32,
+) -> (u32, u32, u32, bool) {
+    let target_disp = displays.get(active_idx).or_else(|| displays.first());
+    let (w, h) = if settings.video.resolution_mode == ResolutionMode::MatchClient
+        && let Some(d) = target_disp
+    {
+        (
+            d.width.clamp(640, 7680) & !1,
+            d.height.clamp(480, 4320) & !1,
+        )
+    } else {
+        (
+            fallback_w.clamp(640, 7680) & !1,
+            fallback_h.clamp(480, 4320) & !1,
+        )
+    };
+    let fps = if settings.video.fps_mode == FpsMode::MatchDisplay
+        && let Some(d) = target_disp
+        && d.refresh_rate_hz >= 15
+    {
+        d.refresh_rate_hz.clamp(15, 360)
+    } else {
+        fallback_fps.clamp(15, 360)
+    };
+    let constant_fps = settings.video.frame_rate_mode == FrameRateMode::FixedCfr;
+    (w, h, fps, constant_fps)
 }
 
 /// Resolve a user monitor selector (`None` / `"auto"` / `"primary"` / `"display:<idx>:<name>"` /
@@ -746,7 +897,7 @@ fn enumerate_local_sdl_displays(video: &sdl3::VideoSubsystem) -> Vec<LocalSdlDis
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("Display {}", index + 1));
-        let (width, height) = display
+        let (width, height, refresh_rate_hz) = display
             .get_mode()
             .map(|m| {
                 let scale = if m.pixel_density > 0.5 {
@@ -754,12 +905,18 @@ fn enumerate_local_sdl_displays(video: &sdl3::VideoSubsystem) -> Vec<LocalSdlDis
                 } else {
                     1.0
                 };
+                let hz = if m.refresh_rate > 1.0 {
+                    (m.refresh_rate.round() as u32).clamp(15, 360)
+                } else {
+                    60
+                };
                 (
                     ((m.w.max(1) as f32) * scale).round() as u32,
                     ((m.h.max(1) as f32) * scale).round() as u32,
+                    hz,
                 )
             })
-            .unwrap_or((bounds.width(), bounds.height()));
+            .unwrap_or((bounds.width(), bounds.height(), 60));
         let is_primary = primary_id == Some(display.to_ll());
         out.push(LocalSdlDisplay {
             display,
@@ -770,6 +927,7 @@ fn enumerate_local_sdl_displays(video: &sdl3::VideoSubsystem) -> Vec<LocalSdlDis
                 name,
                 width,
                 height,
+                refresh_rate_hz,
                 is_primary,
             },
         });
@@ -785,6 +943,7 @@ fn local_displays_to_hud_items(displays: &[LocalSdlDisplay]) -> Vec<LocalDisplay
             name: d.spec.name.clone(),
             width: d.spec.width,
             height: d.spec.height,
+            refresh_rate_hz: d.spec.refresh_rate_hz,
             is_primary: d.spec.is_primary,
         })
         .collect()
@@ -2275,9 +2434,11 @@ where
                     };
                     let want_444 = client_settings.video.chroma == ChromaPreference::Yuv444
                         || initial_preset == ScenePreset::Studio444;
-                    let res_w = client_settings.video.width.clamp(640, 7680);
-                    let res_h = client_settings.video.height.clamp(480, 4320);
+                    let res_w = client_settings.video.width.clamp(640, 7680) & !1;
+                    let res_h = client_settings.video.height.clamp(480, 4320) & !1;
                     let target_fps = client_settings.video.fps.clamp(15, 360);
+                    let constant_fps =
+                        client_settings.video.frame_rate_mode == FrameRateMode::FixedCfr;
                     let (pref_codec, auto_codec) = match client_settings.video.codec {
                         CodecPreference::Auto => (VideoCodec::Hevc, true),
                         CodecPreference::H264 => (VideoCodec::H264, false),
@@ -2351,6 +2512,7 @@ where
                         target_width: res_w,
                         target_height: res_h,
                         target_fps,
+                        constant_fps,
                         bitrate_kbps: Some(client_settings.video.bitrate_kbps),
                         mute_host_speakers: client_settings.audio.mute_host_speakers,
                         request_auto_unlock: client_settings.session.auto_unlock_on_connect,
@@ -2771,6 +2933,10 @@ where
     let hotkey_matcher = HotkeyMatcher::new(client_settings.hotkeys.clone());
     let mut macos_key_grab = MacosKeyGrabber::new(hotkey_matcher.clone());
     let mut macos_pressed_hids: HashSet<u16> = HashSet::new();
+    let mut sdl_pressed_hids: HashSet<u16> = HashSet::new();
+    let mut pressed_mouse_buttons: HashSet<u8> = HashSet::new();
+    let mut scroll_acc = ScrollAccumulator::default();
+    let mut prev_can_send_host_input = false;
     let mut macos_tcc_toast_shown = false;
     let mut pending_hotkeys: Vec<HotkeyAction> = Vec::with_capacity(4);
     let mut camera_pumper = CameraUplinkPumper::new();
@@ -2968,14 +3134,31 @@ where
         let abs_mode = client_settings.input.mouse_mode == MouseMode::AbsoluteDesktop;
         mouse_captured = !view_only && !abs_mode;
         sdl.mouse().set_relative_mouse_mode(&window, mouse_captured);
-        if client_settings.video.resolution_mode == ResolutionMode::MatchClient {
-            let (pw, ph) = window.size_in_pixels();
-            let target_w = pw.clamp(640, 7680) & !1;
-            let target_h = ph.clamp(480, 4320) & !1;
+        if client_settings.video.resolution_mode == ResolutionMode::MatchClient
+            || client_settings.video.fps_mode == FpsMode::MatchDisplay
+        {
             let mut vcfg = sess.active_video_config.read().unwrap().clone();
-            if vcfg.width != target_w || vcfg.height != target_h {
-                vcfg.width = target_w;
-                vcfg.height = target_h;
+            let mut changed = false;
+            if client_settings.video.resolution_mode == ResolutionMode::MatchClient {
+                let (pw, ph) = window.size_in_pixels();
+                let target_w = pw.clamp(640, 7680) & !1;
+                let target_h = ph.clamp(480, 4320) & !1;
+                if vcfg.width != target_w || vcfg.height != target_h {
+                    vcfg.width = target_w;
+                    vcfg.height = target_h;
+                    changed = true;
+                }
+            }
+            if client_settings.video.fps_mode == FpsMode::MatchDisplay
+                && let Some(disp) = local_sdl_displays.get(active_local_display_idx)
+            {
+                let target_fps = disp.spec.refresh_rate_hz.clamp(15, 360);
+                if vcfg.fps != target_fps {
+                    vcfg.fps = target_fps;
+                    changed = true;
+                }
+            }
+            if changed {
                 sess.reconfigure_stream(active_preset, vcfg, None);
             }
         }
@@ -2985,15 +3168,26 @@ where
     if let Some(addr_str) = &cli.connect {
         match addr_str.parse::<SocketAddr>() {
             Ok(tcp_addr) => {
+                let local_specs: Vec<LocalDisplaySpec> =
+                    local_sdl_displays.iter().map(|d| d.spec.clone()).collect();
+                let (res_w, res_h, target_fps, constant_fps) = resolve_video_targets_for_display(
+                    &client_settings,
+                    &local_specs,
+                    active_local_display_idx,
+                    cli.width,
+                    cli.height,
+                    cli.fps,
+                );
                 let mut opts = ConnectOptions::direct_lan(tcp_addr, cli.udp_port, initial_preset);
                 opts.preferred_codec = initial_codec;
                 opts.prefer_auto_codec = initial_auto_codec;
                 opts.preferred_audio_layout = initial_audio_layout;
                 opts.prefer_hdr10 = cli.hdr10;
                 opts.prefer_yuv444 = initial_yuv444;
-                opts.target_width = cli.width;
-                opts.target_height = cli.height;
-                opts.target_fps = cli.fps;
+                opts.target_width = res_w;
+                opts.target_height = res_h;
+                opts.target_fps = target_fps;
+                opts.constant_fps = constant_fps;
                 opts.bitrate_kbps = cli.bitrate_kbps;
                 opts.mute_host_speakers =
                     cli.mute_host_speakers || client_settings.audio.mute_host_speakers;
@@ -3070,6 +3264,17 @@ where
             || osd_mode == OsdDisplayMode::ExpandedControlCenter;
         let abs_mouse_mode = client_settings.input.mouse_mode == MouseMode::AbsoluteDesktop;
         let can_send_host_input = !ui_blocks_host_input && (mouse_captured || abs_mouse_mode);
+        if (prev_can_send_host_input && !can_send_host_input) || active_session.is_none() {
+            release_all_held_remote_inputs(
+                active_session.as_deref(),
+                &client_settings,
+                &mut sdl_pressed_hids,
+                &mut macos_pressed_hids,
+                &mut pressed_mouse_buttons,
+            );
+            scroll_acc.reset();
+        }
+        prev_can_send_host_input = can_send_host_input;
         // When in unlocked AbsoluteDesktop mode, allow clicking the compact HUD pill/bar/dot
         // without forwarding those clicks to the remote desktop or hiding the local OS cursor.
         let pointer_over_hud = !mouse_captured
@@ -3256,6 +3461,14 @@ where
                         window_focused = false;
                         macos_key_grab.set_active(false);
                     }
+                    release_all_held_remote_inputs(
+                        active_session.as_deref(),
+                        &client_settings,
+                        &mut sdl_pressed_hids,
+                        &mut macos_pressed_hids,
+                        &mut pressed_mouse_buttons,
+                    );
+                    scroll_acc.reset();
                 }
                 Event::Window {
                     window_id,
@@ -3303,6 +3516,17 @@ where
                                 .position(|d| d.display.to_ll() == cur_id)
                             {
                                 active_local_display_idx = pos;
+                                if client_settings.video.fps_mode == FpsMode::MatchDisplay
+                                    && let Some(sess) = &active_session
+                                {
+                                    let hz =
+                                        local_sdl_displays[pos].spec.refresh_rate_hz.clamp(15, 360);
+                                    let mut vcfg = sess.active_video_config.read().unwrap().clone();
+                                    if vcfg.fps != hz {
+                                        vcfg.fps = hz;
+                                        sess.reconfigure_stream(active_preset, vcfg, None);
+                                    }
+                                }
                                 ui_dirty = true;
                             }
                         }
@@ -3341,12 +3565,20 @@ where
                         && active_session.is_some()
                         && let Some(hk) = hotkey_matcher.match_action(keycode, keymod)
                     {
+                        release_all_held_remote_inputs(
+                            active_session.as_deref(),
+                            &client_settings,
+                            &mut sdl_pressed_hids,
+                            &mut macos_pressed_hids,
+                            &mut pressed_mouse_buttons,
+                        );
                         pending_hotkeys.push(hk);
                         continue;
                     }
 
                     if can_send_host_input {
                         if let (Some(sess), Some(sc)) = (&active_session, scancode) {
+                            sdl_pressed_hids.insert(sc as u16);
                             sess.send_discrete(DiscreteEventKind::Key {
                                 hid_usage: remap_scancode_for_input_settings(sc, &client_settings),
                                 pressed: true,
@@ -3372,7 +3604,8 @@ where
                     if hotkey_matcher.is_ptt_key(keycode) {
                         ptt_held = false;
                     }
-                    if can_send_host_input {
+                    let was_held = scancode.is_some_and(|sc| sdl_pressed_hids.remove(&(sc as u16)));
+                    if can_send_host_input || was_held {
                         if let (Some(sess), Some(sc)) = (&active_session, scancode) {
                             sess.send_discrete(DiscreteEventKind::Key {
                                 hid_usage: remap_scancode_for_input_settings(sc, &client_settings),
@@ -3464,6 +3697,7 @@ where
                             let (nx, ny) =
                                 sw.renderer.map_logical_point_to_video_norm(x, y, ww, wh);
                             sess.send_absolute_mouse(nx, ny, sw.display_id as u8);
+                            pressed_mouse_buttons.insert(btn);
                             sess.send_discrete(DiscreteEventKind::MouseButton {
                                 button: btn,
                                 pressed: true,
@@ -3486,6 +3720,7 @@ where
                                 let did = sess.active_video_config.read().unwrap().display_id as u8;
                                 sess.send_absolute_mouse(nx, ny, did);
                             }
+                            pressed_mouse_buttons.insert(btn);
                             sess.send_discrete(DiscreteEventKind::MouseButton {
                                 button: btn,
                                 pressed: true,
@@ -3516,15 +3751,12 @@ where
                     mouse_btn,
                     ..
                 } => {
+                    let wire_btn =
+                        sdl_button_to_wire(mouse_btn, client_settings.input.swap_mouse_buttons);
+                    let was_held = wire_btn.is_some_and(|b| pressed_mouse_buttons.remove(&b));
                     if window_id != primary_win_id {
-                        if !ui_blocks_host_input
-                            && let (Some(sess), Some(btn)) = (
-                                &active_session,
-                                sdl_button_to_wire(
-                                    mouse_btn,
-                                    client_settings.input.swap_mouse_buttons,
-                                ),
-                            )
+                        if (!ui_blocks_host_input || was_held)
+                            && let (Some(sess), Some(btn)) = (&active_session, wire_btn)
                         {
                             sess.send_discrete(DiscreteEventKind::MouseButton {
                                 button: btn,
@@ -3536,11 +3768,8 @@ where
                     if !mouse_captured {
                         cursor_pos = egui::pos2(x * egui_scale_x, y * egui_scale_y);
                     }
-                    if can_send_host_input && !pointer_over_hud {
-                        if let (Some(sess), Some(btn)) = (
-                            &active_session,
-                            sdl_button_to_wire(mouse_btn, client_settings.input.swap_mouse_buttons),
-                        ) {
+                    if (can_send_host_input && !pointer_over_hud) || was_held {
+                        if let (Some(sess), Some(btn)) = (&active_session, wire_btn) {
                             sess.send_discrete(DiscreteEventKind::MouseButton {
                                 button: btn,
                                 pressed: false,
@@ -3564,13 +3793,17 @@ where
                     if (can_send_host_input && !pointer_over_hud)
                         || (on_secondary && !view_only && !host_forces_view_only)
                     {
-                        if let Some(sess) = &active_session {
-                            let dir = if client_settings.input.reverse_scroll {
-                                -1.0
-                            } else {
-                                1.0
-                            };
-                            sess.send_scroll((x * dir).round() as i16, (y * dir).round() as i16);
+                        if let Some(sess) = &active_session
+                            && let Some((dx, dy)) = scroll_acc.accumulate(
+                                x,
+                                y,
+                                Instant::now(),
+                                client_settings.input.reverse_scroll,
+                                client_settings.input.scroll_sensitivity_percent,
+                                sess.supports_high_res_scroll(),
+                            )
+                        {
+                            sess.send_scroll(dx, dy);
                         }
                     } else if window_id == primary_win_id {
                         egui_events.push(egui::Event::MouseWheel {
@@ -4800,6 +5033,10 @@ where
                             open_secondary_displays: &open_secondary_pairs,
                             local_displays: &local_displays_hud,
                             active_local_display_idx,
+                            supports_constant_fps: sess.supports_constant_fps(),
+                            scroll_sensitivity_percent: client_settings
+                                .input
+                                .scroll_sensitivity_percent,
                             macos_accessibility_needed,
                             privacy_black_screen,
                             privacy_supported: priv_snap.supported,
@@ -4965,15 +5202,27 @@ where
                     prefer_yuv444,
                 } => match addr.parse::<SocketAddr>() {
                     Ok(tcp_addr) => {
+                        let local_specs: Vec<LocalDisplaySpec> =
+                            local_sdl_displays.iter().map(|d| d.spec.clone()).collect();
+                        let (res_w, res_h, target_fps, constant_fps) =
+                            resolve_video_targets_for_display(
+                                &client_settings,
+                                &local_specs,
+                                active_local_display_idx,
+                                cli.width,
+                                cli.height,
+                                cli.fps,
+                            );
                         let mut opts = ConnectOptions::direct_lan(tcp_addr, udp_port, preset);
                         opts.require_pinned_host_for_password = true;
                         opts.preferred_codec = codec;
                         opts.preferred_audio_layout = audio_layout;
                         opts.prefer_hdr10 = prefer_hdr10;
                         opts.prefer_yuv444 = prefer_yuv444;
-                        opts.target_width = cli.width;
-                        opts.target_height = cli.height;
-                        opts.target_fps = cli.fps;
+                        opts.target_width = res_w;
+                        opts.target_height = res_h;
+                        opts.target_fps = target_fps;
+                        opts.constant_fps = constant_fps;
                         opts.file_transfer_enabled = client_settings.file_transfer.enabled;
                         opts.file_receive_mode = client_settings.file_transfer.receive_mode;
                         opts.app_id = cli.app_id.clone();
@@ -5003,6 +5252,17 @@ where
                     prefer_hdr10,
                     prefer_yuv444,
                 } => {
+                    let local_specs: Vec<LocalDisplaySpec> =
+                        local_sdl_displays.iter().map(|d| d.spec.clone()).collect();
+                    let (res_w, res_h, target_fps, constant_fps) =
+                        resolve_video_targets_for_display(
+                            &client_settings,
+                            &local_specs,
+                            active_local_display_idx,
+                            cli.width,
+                            cli.height,
+                            cli.fps,
+                        );
                     let opts = ConnectOptions {
                         client_name: "PrismLink-Desktop".into(),
                         candidates: card.endpoints.clone(),
@@ -5020,9 +5280,10 @@ where
                         preferred_audio_layout: audio_layout,
                         prefer_hdr10,
                         prefer_yuv444,
-                        target_width: cli.width,
-                        target_height: cli.height,
-                        target_fps: cli.fps,
+                        target_width: res_w,
+                        target_height: res_h,
+                        target_fps,
+                        constant_fps,
                         bitrate_kbps: Some(client_settings.video.bitrate_kbps),
                         mute_host_speakers: client_settings.audio.mute_host_speakers,
                         request_auto_unlock: client_settings.session.auto_unlock_on_connect,
@@ -5180,6 +5441,21 @@ where
                         video.static_frame_downclock = enable;
                         sess.reconfigure_stream(active_preset, video, None);
                     }
+                }
+                UiAction::ToggleConstantFps(enable) => {
+                    client_settings.video.frame_rate_mode = if enable {
+                        FrameRateMode::FixedCfr
+                    } else {
+                        FrameRateMode::DynamicVfr
+                    };
+                    if let Some(sess) = &active_session {
+                        let mut video = sess.active_video_config.read().unwrap().clone();
+                        video.constant_fps = enable && sess.supports_constant_fps();
+                        sess.reconfigure_stream(active_preset, video, None);
+                    }
+                }
+                UiAction::SetScrollSensitivityPercent(pct) => {
+                    client_settings.input.scroll_sensitivity_percent = pct.clamp(50, 300);
                 }
                 UiAction::SwitchAudioLayout(layout) => {
                     if let Some(sess) = &active_session {
@@ -5451,6 +5727,19 @@ where
                             {
                                 match_client_resize_pending =
                                     Some((Instant::now() + Duration::from_millis(250), pw, ph));
+                            }
+                        }
+                        if client_settings.video.fps_mode == FpsMode::MatchDisplay
+                            && let Some(sess) = &active_session
+                        {
+                            let hz = local_sdl_displays[active_local_display_idx]
+                                .spec
+                                .refresh_rate_hz
+                                .clamp(15, 360);
+                            let mut vcfg = sess.active_video_config.read().unwrap().clone();
+                            if vcfg.fps != hz {
+                                vcfg.fps = hz;
+                                sess.reconfigure_stream(active_preset, vcfg, None);
                             }
                         }
                         ui_dirty = true;
@@ -6719,13 +7008,7 @@ fn sample_plane_stats(planes: &MappedPlanesView<'_>) -> (u8, u8, u8, u8, u8, u8,
 }
 
 fn load_or_create_client_identity() -> Result<IdentityKeypair, Box<dyn std::error::Error>> {
-    let dir = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = std::env::var_os("HOME").unwrap_or_else(|| ".".into());
-            std::path::PathBuf::from(home).join(".config")
-        })
-        .join("prismlink");
+    let dir = prismlink_client_core::default_client_config_dir();
     let key_path = dir.join("client_identity.key");
     if key_path.exists() {
         let raw = Zeroizing::new(std::fs::read(&key_path)?);
@@ -7018,6 +7301,7 @@ mod tests {
                 name: "Built-in Retina Display".into(),
                 width: 3024,
                 height: 1964,
+                refresh_rate_hz: 120,
                 is_primary: true,
             },
             LocalDisplaySpec {
@@ -7025,6 +7309,7 @@ mod tests {
                 name: "DELL U2723QE".into(),
                 width: 3840,
                 height: 2160,
+                refresh_rate_hz: 60,
                 is_primary: false,
             },
         ];
@@ -7060,11 +7345,113 @@ mod tests {
     }
 
     #[test]
-    fn remap_hid_swaps_cmd_ctrl_cleanly() {
+    fn resolve_video_targets_applies_match_client_match_display_and_cfr() {
+        let displays = vec![
+            LocalDisplaySpec {
+                index: 0,
+                name: "Primary 2K".into(),
+                width: 2560,
+                height: 1440,
+                refresh_rate_hz: 144,
+                is_primary: true,
+            },
+            LocalDisplaySpec {
+                index: 1,
+                name: "Secondary 4K".into(),
+                width: 3840,
+                height: 2160,
+                refresh_rate_hz: 60,
+                is_primary: false,
+            },
+        ];
         let mut settings = ClientSettings::default();
-        assert_eq!(remap_hid_for_input_settings(0xE3, &settings), 0xE3);
-        settings.input.swap_cmd_ctrl = true;
-        assert_eq!(remap_hid_for_input_settings(0xE3, &settings), 0xE0);
-        assert_eq!(remap_hid_for_input_settings(0xE0, &settings), 0xE3);
+        settings.video.resolution_mode = ResolutionMode::MatchClient;
+        settings.video.fps_mode = FpsMode::MatchDisplay;
+        settings.video.frame_rate_mode = FrameRateMode::FixedCfr;
+
+        assert_eq!(
+            resolve_video_targets_for_display(&settings, &displays, 0, 1920, 1080, 60),
+            (2560, 1440, 144, true)
+        );
+        assert_eq!(
+            resolve_video_targets_for_display(&settings, &displays, 1, 1920, 1080, 60),
+            (3840, 2160, 60, true)
+        );
+    }
+
+    #[test]
+    fn remap_hid_is_bijective_across_all_swap_combinations() {
+        let mods = [0xE0u16, 0xE2, 0xE3, 0xE4, 0xE6, 0xE7];
+        for swap_cmd_ctrl in [false, true] {
+            for swap_opt_alt in [false, true] {
+                let mut settings = ClientSettings::default();
+                settings.input.swap_cmd_ctrl = swap_cmd_ctrl;
+                settings.input.swap_opt_alt = swap_opt_alt;
+                let mapped: HashSet<u16> = mods
+                    .iter()
+                    .map(|&m| remap_hid_for_input_settings(m, &settings))
+                    .collect();
+                assert_eq!(
+                    mapped.len(),
+                    mods.len(),
+                    "collision for swap_cmd_ctrl={swap_cmd_ctrl}, swap_opt_alt={swap_opt_alt}"
+                );
+            }
+        }
+        // Symmetric swap_opt_alt swaps LAlt <-> LGui
+        let mut opt_only = ClientSettings::default();
+        opt_only.input.swap_opt_alt = true;
+        assert_eq!(remap_hid_for_input_settings(0xE2, &opt_only), 0xE3);
+        assert_eq!(remap_hid_for_input_settings(0xE3, &opt_only), 0xE2);
+    }
+
+    #[test]
+    fn scroll_accumulator_handles_high_res_v120_and_legacy_fallback() {
+        let mut acc = ScrollAccumulator::default();
+        let t0 = Instant::now();
+
+        // High-res v120: 1 detent @ 100% = 120; 0.1 trackpad swipe @ 150% = 18
+        assert_eq!(
+            acc.accumulate(0.0, 1.0, t0, false, 100, true),
+            Some((0, 120))
+        );
+        assert_eq!(
+            acc.accumulate(0.0, 0.1, t0 + Duration::from_millis(16), false, 150, true),
+            Some((0, 18))
+        );
+        // Zero delta never emits a packet
+        assert_eq!(
+            acc.accumulate(0.0, 0.0, t0 + Duration::from_millis(32), false, 100, true),
+            None
+        );
+
+        // Legacy host (non-high-res): sub-unit trackpad swipes accumulate instead of truncating to 0
+        acc.reset();
+        assert_eq!(acc.accumulate(0.0, 0.4, t0, false, 100, false), None);
+        assert_eq!(
+            acc.accumulate(0.0, 0.4, t0 + Duration::from_millis(20), false, 100, false),
+            None
+        );
+        assert_eq!(
+            acc.accumulate(0.0, 0.4, t0 + Duration::from_millis(40), false, 100, false),
+            Some((0, 1))
+        );
+        // Reversal resets fractional remainder
+        assert_eq!(
+            acc.accumulate(0.0, -0.5, t0 + Duration::from_millis(60), false, 100, false),
+            None
+        );
+        // Idle > 250ms resets remainder
+        assert_eq!(
+            acc.accumulate(
+                0.0,
+                -0.6,
+                t0 + Duration::from_millis(400),
+                false,
+                100,
+                false
+            ),
+            None
+        );
     }
 }

@@ -5,7 +5,9 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use prismlink_client_core::{ClientSettings, default_client_settings_path};
+use prismlink_client_core::{
+    ClientSettings, FpsMode, ResolutionMode, default_client_settings_path,
+};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tracing::{info, warn};
@@ -88,31 +90,44 @@ struct ActiveChild {
     stdin: ChildStdin,
 }
 
-/// Concurrent multi-session native client manager keyed by unique `session_id` (fixes R2-M2 PID race
-/// and enables simultaneous connections to multiple Hosts from Desktop Launcher).
+#[derive(Default)]
+struct SessionRegistry {
+    sessions: HashMap<String, ActiveChild>,
+    last_session_id: Option<String>,
+}
+
+/// Concurrent multi-session native client manager keyed by unique `session_id`.
+/// Uses a single lock (`SessionRegistry`) so `kill_session` and stdout reader threads can NEVER
+/// enter an AB-BA lock-ordering deadlock, and always kills/waits child processes outside the lock.
 #[derive(Default)]
 pub struct SessionIpcState {
-    sessions: Arc<Mutex<HashMap<String, ActiveChild>>>,
-    last_session_id: Arc<Mutex<Option<String>>>,
+    registry: Arc<Mutex<SessionRegistry>>,
     next_seq: AtomicU64,
 }
 
+fn terminate_active_child(mut active: ActiveChild) {
+    if let Ok(line) = serde_json::to_string(&WireIpcCommand::Disconnect) {
+        let _ = writeln!(active.stdin, "{line}");
+        let _ = active.stdin.flush();
+    }
+    let _ = active.child.kill();
+    let _ = active.child.wait();
+}
+
 impl SessionIpcState {
-    fn resolve_target_id(&self, session_id: Option<&str>) -> Option<String> {
-        if let Some(id) = session_id
+    fn write_cmd(&self, session_id: Option<&str>, cmd: &WireIpcCommand<'_>) -> Result<(), String> {
+        let mut reg = self.registry.lock().unwrap();
+        let target_id = if let Some(id) = session_id
             && !id.trim().is_empty()
         {
-            return Some(id.to_owned());
-        }
-        self.last_session_id.lock().unwrap().clone()
-    }
-
-    fn write_cmd(&self, session_id: Option<&str>, cmd: &WireIpcCommand<'_>) -> Result<(), String> {
-        let target_id = self
-            .resolve_target_id(session_id)
-            .ok_or_else(|| "No active native client session".to_owned())?;
-        let mut guard = self.sessions.lock().unwrap();
-        let active = guard
+            id.to_owned()
+        } else {
+            reg.last_session_id
+                .clone()
+                .ok_or_else(|| "No active native client session".to_owned())?
+        };
+        let active = reg
+            .sessions
             .get_mut(&target_id)
             .ok_or_else(|| format!("Active native client session '{target_id}' not found"))?;
         let line = serde_json::to_string(cmd).map_err(|e| e.to_string())?;
@@ -121,44 +136,45 @@ impl SessionIpcState {
     }
 
     pub fn kill_session(&self, session_id: Option<&str>) {
-        let Some(target_id) = self.resolve_target_id(session_id) else {
-            return;
-        };
-        let removed = self.sessions.lock().unwrap().remove(&target_id);
-        if let Some(mut active) = removed {
-            if let Ok(line) = serde_json::to_string(&WireIpcCommand::Disconnect) {
-                let _ = writeln!(active.stdin, "{line}");
-                let _ = active.stdin.flush();
+        let removed = {
+            let mut reg = self.registry.lock().unwrap();
+            let target_id = if let Some(id) = session_id
+                && !id.trim().is_empty()
+            {
+                id.to_owned()
+            } else {
+                let Some(last) = reg.last_session_id.clone() else {
+                    return;
+                };
+                last
+            };
+            let removed = reg.sessions.remove(&target_id);
+            if reg.last_session_id.as_deref() == Some(target_id.as_str()) {
+                reg.last_session_id = reg.sessions.keys().next().cloned();
             }
-            let _ = active.child.kill();
-            let _ = active.child.wait();
-        }
-        let mut last = self.last_session_id.lock().unwrap();
-        if last.as_deref() == Some(target_id.as_str()) {
-            *last = self.sessions.lock().unwrap().keys().next().cloned();
+            removed
+        };
+        if let Some(active) = removed {
+            terminate_active_child(active);
         }
     }
 
     pub fn kill_all(&self) {
         let drained: Vec<ActiveChild> = {
-            let mut guard = self.sessions.lock().unwrap();
-            guard.drain().map(|(_, v)| v).collect()
+            let mut reg = self.registry.lock().unwrap();
+            reg.last_session_id = None;
+            reg.sessions.drain().map(|(_, v)| v).collect()
         };
-        *self.last_session_id.lock().unwrap() = None;
-        for mut active in drained {
-            if let Ok(line) = serde_json::to_string(&WireIpcCommand::Disconnect) {
-                let _ = writeln!(active.stdin, "{line}");
-                let _ = active.stdin.flush();
-            }
-            let _ = active.child.kill();
-            let _ = active.child.wait();
+        for active in drained {
+            terminate_active_child(active);
         }
     }
 
     pub fn list_active(&self) -> Vec<LauncherActiveSessionInfo> {
-        self.sessions
+        self.registry
             .lock()
             .unwrap()
+            .sessions
             .iter()
             .map(|(sid, c)| LauncherActiveSessionInfo {
                 session_id: sid.clone(),
@@ -229,20 +245,34 @@ pub fn start_session(
         ClientSettings::load_from_path(&default_client_settings_path()).unwrap_or_default()
     });
     let mut resolved_settings = base_settings.resolved_for_host(params.host_id.as_deref());
-    // When target_display is unset ("auto"), follow the monitor currently hosting the Launcher window
-    // so multi-monitor users get stream windows on the exact screen they clicked Connect from.
+    // Resolve target monitor BEFORE handshake so `MatchClient` (e.g. 2560x1440) and
+    // `MatchDisplay` (e.g. 144 Hz) negotiate natively on the very first handshake packet.
+    let local_monitors = crate::settings::enumerate_local_monitors(&app);
     let target_is_auto = resolved_settings
         .video
         .target_display
         .as_deref()
         .map(str::trim)
         .is_none_or(|s| s.is_empty() || s.eq_ignore_ascii_case("auto"));
-    if target_is_auto
-        && let Some(cur) = crate::settings::enumerate_local_monitors(&app)
-            .into_iter()
-            .find(|m| m.is_current)
-    {
-        resolved_settings.video.target_display = Some(cur.id);
+    if target_is_auto && let Some(cur) = local_monitors.iter().find(|m| m.is_current) {
+        resolved_settings.video.target_display = Some(cur.id.clone());
+    }
+    if let Some(target_mon) = crate::settings::resolve_monitor_for_selector(
+        &local_monitors,
+        resolved_settings.video.target_display.as_deref(),
+    ) {
+        if resolved_settings.video.resolution_mode == ResolutionMode::MatchClient
+            && target_mon.width >= 640
+            && target_mon.height >= 480
+        {
+            resolved_settings.video.width = target_mon.width.clamp(640, 7680) & !1;
+            resolved_settings.video.height = target_mon.height.clamp(480, 4320) & !1;
+        }
+        if resolved_settings.video.fps_mode == FpsMode::MatchDisplay
+            && let Some(hz) = target_mon.refresh_rate_hz
+        {
+            resolved_settings.video.fps = hz.clamp(15, 360);
+        }
     }
 
     let mut cmd = Command::new(&bin_path);
@@ -287,19 +317,25 @@ pub fn start_session(
         .host_name
         .clone()
         .unwrap_or_else(|| params.target.clone());
-    state.sessions.lock().unwrap().insert(
-        session_id.clone(),
-        ActiveChild {
-            host_name: host_label,
-            target: params.target.clone(),
-            child,
-            stdin,
-        },
-    );
-    *state.last_session_id.lock().unwrap() = Some(session_id.clone());
+    let replaced = {
+        let mut reg = state.registry.lock().unwrap();
+        let prev = reg.sessions.insert(
+            session_id.clone(),
+            ActiveChild {
+                host_name: host_label,
+                target: params.target.clone(),
+                child,
+                stdin,
+            },
+        );
+        reg.last_session_id = Some(session_id.clone());
+        prev
+    };
+    if let Some(old) = replaced {
+        terminate_active_child(old);
+    }
 
-    let sessions_arc = state.sessions.clone();
-    let last_id_arc = state.last_session_id.clone();
+    let registry_arc = state.registry.clone();
     let sid_reader = session_id.clone();
     let keep_open = params.keep_launcher_open;
 
@@ -324,12 +360,12 @@ pub fn start_session(
                         let ev_type = val.get("ev").and_then(|v| v.as_str()).unwrap_or("");
                         if ev_type == "handshake_accepted"
                             && !keep_open
-                            && sessions_arc.lock().unwrap().len() <= 1
+                            && registry_arc.lock().unwrap().sessions.len() <= 1
                             && let Some(win) = app.get_webview_window("main")
                         {
                             let _ = win.hide();
                         } else if ev_type == "disconnected"
-                            && sessions_arc.lock().unwrap().len() <= 1
+                            && registry_arc.lock().unwrap().sessions.len() <= 1
                             && let Some(win) = app.get_webview_window("main")
                         {
                             let _ = win.show();
@@ -344,18 +380,18 @@ pub fn start_session(
                 }
             }
 
-            // Reap ONLY this exact session_id entry so concurrent/newer sessions are never touched (R2-M2).
-            let remaining = {
-                let mut guard = sessions_arc.lock().unwrap();
-                if let Some(mut active) = guard.remove(&sid_reader) {
-                    let _ = active.child.wait();
+            // Reap ONLY this exact session_id entry; call `child.wait()` OUTSIDE the mutex.
+            let (removed, remaining) = {
+                let mut reg = registry_arc.lock().unwrap();
+                let removed = reg.sessions.remove(&sid_reader);
+                if reg.last_session_id.as_deref() == Some(sid_reader.as_str()) {
+                    reg.last_session_id = reg.sessions.keys().next().cloned();
                 }
-                let mut last = last_id_arc.lock().unwrap();
-                if last.as_deref() == Some(sid_reader.as_str()) {
-                    *last = guard.keys().next().cloned();
-                }
-                guard.len()
+                (removed, reg.sessions.len())
             };
+            if let Some(mut active) = removed {
+                let _ = active.child.wait();
+            }
             if remaining == 0
                 && let Some(win) = app.get_webview_window("main")
             {

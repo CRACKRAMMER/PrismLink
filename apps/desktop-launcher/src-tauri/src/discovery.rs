@@ -23,6 +23,17 @@ pub struct HostAppWire {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HostEndpointWire {
+    pub ip: String,
+    pub tcp_port: u16,
+    pub udp_port: u16,
+    pub source: String,
+    pub rtt_ms: Option<f32>,
+    pub reachable: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HostCardWire {
     pub host_id: String,
     pub host_id_synthetic: bool,
@@ -42,6 +53,8 @@ pub struct HostCardWire {
     pub primary_tcp_addr: Option<String>,
     pub udp_port: u16,
     pub candidate_addrs: Vec<String>,
+    pub endpoints: Vec<HostEndpointWire>,
+    pub preferred_ip: Option<String>,
     pub wol_mac: Option<String>,
     pub online: bool,
     pub paired: bool,
@@ -81,6 +94,9 @@ pub struct UpdateKnownHostParams {
     #[serde(default)]
     pub udp_port: u16,
     pub wol_mac: Option<String>,
+    /// `None` = unchanged; `Some("")` = clear to automatic Happy Eyeballs; `Some("<ip>")` = pin IP.
+    #[serde(default)]
+    pub preferred_ip: Option<String>,
 }
 
 fn read_identity_node_id_from_key_file(path: &Path) -> Option<NodeId> {
@@ -102,15 +118,15 @@ fn collect_local_host_ids() -> HashSet<NodeId> {
     {
         ids.insert(parsed);
     }
-    let key_path = default_host_data_dir().join("identity_ed25519.key");
+    let key_path = default_host_data_dir().join("host_identity.key");
     if let Some(id) = read_identity_node_id_from_key_file(&key_path) {
         ids.insert(id);
     }
     ids
 }
 
-/// Collect local interface IP addresses (plus Tailscale self IPs) so synthetic/mDNS cards pointing
-/// exclusively at this machine are also recognized as local host entries.
+/// Collect local interface IP addresses (plus Tailscale & ZeroTier self IPs) so synthetic/mDNS
+/// cards pointing exclusively at this machine are also recognized as local host entries.
 async fn collect_local_interface_ips() -> HashSet<IpAddr> {
     let mut ips = HashSet::new();
     for target in [
@@ -131,6 +147,9 @@ async fn collect_local_interface_ips() -> HashSet<IpAddr> {
         for ip in ts.self_ips {
             ips.insert(ip);
         }
+    }
+    for ip in prismlink_net::collect_local_zerotier_ips().await {
+        ips.insert(ip);
     }
     ips
 }
@@ -185,21 +204,58 @@ pub async fn list_hosts(
                 return None;
             }
             let primary_ep = card.endpoints.first();
-            let derp_region = card
-                .endpoints
-                .iter()
-                .find_map(|e| e.tailscale_derp_region.clone());
+            let derp_region = primary_ep
+                .and_then(|e| e.tailscale_derp_region.clone())
+                .or_else(|| {
+                    card.endpoints
+                        .iter()
+                        .find_map(|e| e.tailscale_derp_region.clone())
+                });
             let link_kind = if !card.online {
                 "offline"
-            } else if derp_region.is_some() {
+            } else if primary_ep
+                .and_then(|e| e.tailscale_derp_region.as_ref())
+                .is_some()
+            {
                 "tailscale_derp"
-            } else if card.endpoints.iter().any(|e| {
-                e.source == EndpointSource::LanMdns || e.source == EndpointSource::StaticManual
-            }) {
-                "lan"
             } else {
-                "tailscale_p2p"
+                match primary_ep.map(|e| e.source) {
+                    Some(EndpointSource::LanMdns | EndpointSource::StaticManual) => "lan",
+                    Some(EndpointSource::ZeroTier) => "zerotier",
+                    Some(EndpointSource::Tailscale) => "tailscale_p2p",
+                    Some(EndpointSource::RelayP2p) => "relay_p2p",
+                    Some(EndpointSource::RelayTunnel) => "relay_tunnel",
+                    None => "lan",
+                }
             };
+            let endpoints_wire: Vec<HostEndpointWire> = card
+                .endpoints
+                .iter()
+                .map(|ep| {
+                    let ip_str = ep.tcp_addr.ip().to_string();
+                    let ep_rtt = card.endpoint_rtts.get(&ep.tcp_addr.ip()).copied();
+                    let source = if ep.tailscale_derp_region.is_some() {
+                        "tailscale_derp"
+                    } else {
+                        match ep.source {
+                            EndpointSource::LanMdns => "lan",
+                            EndpointSource::Tailscale => "tailscale_p2p",
+                            EndpointSource::ZeroTier => "zerotier",
+                            EndpointSource::RelayP2p => "relay_p2p",
+                            EndpointSource::RelayTunnel => "relay_tunnel",
+                            EndpointSource::StaticManual => "manual",
+                        }
+                    };
+                    HostEndpointWire {
+                        ip: ip_str,
+                        tcp_port: ep.tcp_addr.port(),
+                        udp_port: ep.udp_addr.port(),
+                        source: source.to_owned(),
+                        rtt_ms: ep_rtt,
+                        reachable: ep_rtt.is_some(),
+                    }
+                })
+                .collect();
             let os_norm = match card.platform_os.to_ascii_lowercase().as_str() {
                 s if s.contains("linux") => "linux",
                 s if s.contains("win") => "windows",
@@ -236,6 +292,8 @@ pub async fn list_hosts(
                     .iter()
                     .map(|e| e.tcp_addr.ip().to_string())
                     .collect(),
+                endpoints: endpoints_wire,
+                preferred_ip: card.preferred_ip.map(|ip| ip.to_string()),
                 wol_mac: card.wol_mac.map(format_mac),
                 online: card.online,
                 paired: store
@@ -352,6 +410,18 @@ pub async fn update_known_host(params: UpdateKnownHostParams) -> Result<Vec<Host
         params.favorite,
         params.notes,
     );
+    if let Some(pref_raw) = params.preferred_ip {
+        let trimmed = pref_raw.trim();
+        let pref = if trimmed.is_empty() {
+            None
+        } else {
+            let parsed_ip: IpAddr = trimmed
+                .parse()
+                .map_err(|_| format!("Invalid preferred IP address '{trimmed}'"))?;
+            Some(parsed_ip)
+        };
+        let _ = store.set_preferred_ip(host_id, pref);
+    }
     let _ = DEFAULT_TCP_PORT;
     store.save(&path).map_err(|e| e.to_string())?;
     list_hosts(None, None).await

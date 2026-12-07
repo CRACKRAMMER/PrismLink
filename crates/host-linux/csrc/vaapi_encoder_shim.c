@@ -916,6 +916,37 @@ int pl_vaapi_enc_encode_dmabuf(
     );
 }
 
+/* Constant Frame Rate (CFR) idle repeat: re-submits the GPU-resident VA-API surface already in
+ * `enc->work_frame` with a fresh timestamp (zero copy, zero PipeWire buffer retention). */
+int pl_vaapi_enc_repeat_last_frame(
+    PlVaapiEncoder *enc,
+    int64_t pts_us,
+    int force_idr,
+    const uint8_t **out_data,
+    size_t *out_len,
+    int *out_is_idr,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!enc || !enc->work_frame || !enc->work_frame->buf[0]) {
+        *out_data = NULL;
+        *out_len = 0;
+        *out_is_idr = 0;
+        return 0;
+    }
+    return pl_submit_and_receive(
+        enc,
+        enc->work_frame,
+        pts_us,
+        force_idr,
+        out_data,
+        out_len,
+        out_is_idr,
+        err_buf,
+        err_cap
+    );
+}
+
 /* Hardware benchmark & headless CI helper: reuses a single pre-allocated BT.709 NV12 frame,
  * updates a fast moving motion bar, uploads into a borrowed AVHWFramesContext surface and runs
  * real GPU VA-API hardware encode. */

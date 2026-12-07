@@ -11,9 +11,10 @@ pub use client_settings::{
     ClientFileTransferSettings, ClientHotkeySettings, ClientInputSettings,
     ClientNotificationSettings, ClientPresetMode, ClientProfile, ClientSessionSettings,
     ClientSettings, ClientUiSettings, ClientVideoSettings, ClipboardDirection, CodecPreference,
-    CursorMode, DecoderPreference, DisplayWindowMode, FileReceiveMode, HostOverrideSettings,
-    HotkeyProfile, KeyChord, MicInputMode, MouseMode, RenderBackendPreference, ResolutionMode,
-    ScaleMode, ShortcutCaptureScope, default_client_settings_path, default_downloads_dir,
+    CursorMode, DecoderPreference, DisplayWindowMode, FileReceiveMode, FpsMode, FrameRateMode,
+    HostOverrideSettings, HotkeyProfile, KeyChord, MicInputMode, MouseMode,
+    RenderBackendPreference, ResolutionMode, ScaleMode, ShortcutCaptureScope,
+    default_client_config_dir, default_client_settings_path, default_downloads_dir,
 };
 
 pub use connector::{
@@ -26,7 +27,7 @@ pub use connector::{
 pub use error::ClientError;
 pub use ffi::{FfiClientSummary, client_core_summary};
 pub use known_hosts::{
-    KnownHostEntry, KnownHostStore, UnifiedHostCard, discover_unified_hosts,
+    KnownHostEntry, KnownHostStore, SavedHostEndpoint, UnifiedHostCard, discover_unified_hosts,
     discover_unified_hosts_with_options, wake_host_wol,
 };
 pub use session::{

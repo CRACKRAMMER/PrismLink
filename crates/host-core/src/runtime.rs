@@ -93,6 +93,8 @@ pub fn spawn_video_media_thread_for_stream(
     let join = thread::Builder::new()
         .name(format!("prismlink-video-media-{stream_id}"))
         .spawn(move || -> Result<(), HostError> {
+            let mut active_fps = initial_config.fps.clamp(15, 360);
+            let mut active_cfr = initial_config.constant_fps;
             let mut pipeline = match factory
                 .create_pipeline_for_display(initial_config.display_id, initial_config)
             {
@@ -105,10 +107,20 @@ pub fn spawn_video_media_thread_for_stream(
             info!(
                 stream_id,
                 backend = pipeline.backend_name(),
+                fps = active_fps,
+                constant_fps = active_cfr,
                 "started dedicated OS video media thread"
             );
 
-            let step_timeout = Duration::from_millis(16);
+            let compute_step_timeout = |fps: u32, cfr: bool| -> Duration {
+                if cfr {
+                    let us = (1_000_000u64 / u64::from(fps.clamp(15, 360))).clamp(2_000, 16_000);
+                    Duration::from_micros(us)
+                } else {
+                    Duration::from_millis(16)
+                }
+            };
+            let mut step_timeout = compute_step_timeout(active_fps, active_cfr);
             let mut last_idr_emitted: Option<Instant> = None;
             let mut last_pli_idr_emitted: Option<Instant> = None;
             let mut eviction_idr_pending = false;
@@ -116,9 +128,14 @@ pub fn spawn_video_media_thread_for_stream(
             while !stop_clone.load(Ordering::Acquire) {
                 let maybe_reconf = reconf_clone.lock().unwrap().take();
                 if let Some(new_cfg) = maybe_reconf {
+                    let next_fps = new_cfg.fps.clamp(15, 360);
+                    let next_cfr = new_cfg.constant_fps;
                     if let Err(e) = pipeline.reconfigure(new_cfg) {
                         warn!(error = %e, "failed to reconfigure live video pipeline");
                     } else {
+                        active_fps = next_fps;
+                        active_cfr = next_cfr;
+                        step_timeout = compute_step_timeout(active_fps, active_cfr);
                         idr_clone.store(true, Ordering::Release);
                         urgent_idr = true;
                     }

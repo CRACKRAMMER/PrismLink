@@ -87,18 +87,32 @@ struct GuiTrayLockGuard(std::sync::Mutex<Option<std::fs::File>>);
 
 #[cfg(target_os = "linux")]
 fn acquire_linux_gui_tray_lock() -> Option<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
     let lock_path = if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
         && !dir.is_empty()
     {
         std::path::PathBuf::from(dir).join("prismlink-gui-tray.lock")
+    } else if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        let cache_dir = std::path::PathBuf::from(home)
+            .join(".cache")
+            .join("prismlink");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let _ = std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700));
+        cache_dir.join("prismlink-gui-tray.lock")
     } else {
-        std::env::temp_dir().join("prismlink-gui-tray.lock")
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir().join(format!("prismlink-gui-tray-{uid}.lock"))
     };
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&lock_path)
         .ok()?;
     file.try_lock().ok()?;

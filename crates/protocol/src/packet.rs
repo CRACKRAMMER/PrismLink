@@ -28,6 +28,8 @@ pub mod outer_flags {
     pub const IS_KEYFRAME: u16 = 1 << 2;
     pub const END_OF_FRAME: u16 = 1 << 3;
     pub const PATH_MIGRATION: u16 = 1 << 4;
+    /// Request public discovery identity trailer (`ProbeHostInfo`) on `ProbePong`.
+    pub const PROBE_REQUEST_HOST_INFO: u16 = 1 << 5;
 }
 
 /// Video inner header flag bitmask constants.
@@ -338,6 +340,121 @@ impl HapticsInnerHeader {
     }
 }
 
+/// Minimum padded UDP payload size for a discovery `ProbePing` requesting `ProbeHostInfo`.
+/// Strictly >= `PROBE_DISCOVERY_MAX_REPLY_LEN` so UDP amplification factor is mathematically <= 1.0x.
+pub const PROBE_DISCOVERY_REQUEST_LEN: usize = 192;
+/// Hard ceiling for any `ProbePong` carrying a `ProbeHostInfo` trailer.
+pub const PROBE_DISCOVERY_MAX_REPLY_LEN: usize = 192;
+const PROBE_INFO_MAGIC: [u8; 4] = *b"PLHI";
+const PROBE_INFO_MAX_NAME_BYTES: usize = 64;
+
+/// Optional public host identity trailer appended after byte 38 of `ProbePong` when the client
+/// sends a discovery `ProbePing` with `outer_flags::PROBE_REQUEST_HOST_INFO`.
+///
+/// Older clients ignore bytes beyond offset 38; older hosts ignore unknown flags and reply with
+/// standard 38-byte `ProbePong`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeHostInfo {
+    pub host_id: crate::NodeId,
+    pub tcp_port: u16,
+    pub platform_os: String,
+    pub display_name: String,
+}
+
+impl ProbeHostInfo {
+    fn platform_tag(os: &str) -> u8 {
+        let low = os.to_ascii_lowercase();
+        if low.contains("linux") {
+            1
+        } else if low.contains("win") {
+            2
+        } else if low.contains("mac") || low.contains("darwin") {
+            3
+        } else if low.contains("android") {
+            4
+        } else {
+            0
+        }
+    }
+
+    fn platform_str(tag: u8) -> &'static str {
+        match tag {
+            1 => "linux",
+            2 => "windows",
+            3 => "macos",
+            4 => "android",
+            _ => "unknown",
+        }
+    }
+
+    /// Encode a `ProbePong` carrying this public discovery identity trailer (strictly <= 192 bytes).
+    pub fn encode_pong(&self, probe_nonce: u64, sent_at_us: u64) -> Bytes {
+        let mut name_bytes = self.display_name.as_bytes();
+        if name_bytes.len() > PROBE_INFO_MAX_NAME_BYTES {
+            let mut end = PROBE_INFO_MAX_NAME_BYTES;
+            while end > 0 && !self.display_name.is_char_boundary(end) {
+                end -= 1;
+            }
+            name_bytes = &name_bytes[..end];
+        }
+        // 38 (ProbePacket) + 4 (magic) + 16 (NodeId) + 2 (tcp_port) + 1 (os) + 1 (name_len) + name
+        let total_len =
+            ProbePacket::MIN_LEN + 4 + crate::NodeId::LEN + 2 + 1 + 1 + name_bytes.len();
+        debug_assert!(total_len <= PROBE_DISCOVERY_MAX_REPLY_LEN);
+        let mut buf = BytesMut::with_capacity(total_len);
+        let outer = OuterHeader::new(
+            UdpPacketType::ProbePong,
+            outer_flags::PROBE_REQUEST_HOST_INFO,
+            0,
+            probe_nonce,
+        );
+        buf.extend_from_slice(&outer.encode());
+        buf.put_u64(probe_nonce);
+        buf.put_u64(sent_at_us);
+        buf.put_u16(ProbePacket::MIN_LEN as u16);
+        buf.extend_from_slice(&PROBE_INFO_MAGIC);
+        buf.extend_from_slice(self.host_id.as_bytes());
+        buf.put_u16(self.tcp_port);
+        buf.put_u8(Self::platform_tag(&self.platform_os));
+        buf.put_u8(name_bytes.len() as u8);
+        buf.extend_from_slice(name_bytes);
+        buf.freeze()
+    }
+
+    /// Parse optional `ProbeHostInfo` trailer from a received `ProbePong` datagram.
+    pub fn decode_from_pong(bytes: &[u8]) -> Option<Self> {
+        let min_trailer = ProbePacket::MIN_LEN + 4 + crate::NodeId::LEN + 2 + 1 + 1;
+        if bytes.len() < min_trailer {
+            return None;
+        }
+        let outer = OuterHeader::decode(bytes).ok()?;
+        if outer.pkt_type != UdpPacketType::ProbePong {
+            return None;
+        }
+        let t = &bytes[ProbePacket::MIN_LEN..];
+        if t[0..4] != PROBE_INFO_MAGIC {
+            return None;
+        }
+        let id_end = 4 + crate::NodeId::LEN;
+        let host_id = crate::NodeId::try_from_slice(&t[4..id_end]).ok()?;
+        let tcp_port = u16::from_be_bytes([t[id_end], t[id_end + 1]]);
+        let os_tag = t[id_end + 2];
+        let name_len = usize::from(t[id_end + 3]).min(PROBE_INFO_MAX_NAME_BYTES);
+        let name_start = id_end + 4;
+        if t.len() < name_start + name_len {
+            return None;
+        }
+        let display_name =
+            String::from_utf8_lossy(&t[name_start..name_start + name_len]).into_owned();
+        Some(Self {
+            host_id,
+            tcp_port,
+            platform_os: Self::platform_str(os_tag).to_owned(),
+            display_name,
+        })
+    }
+}
+
 /// Unencrypted Happy Eyeballs RTT & Path MTU probe packet (padded to requested target UDP payload size).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbePacket {
@@ -362,6 +479,35 @@ impl ProbePacket {
             buf.resize(total, 0);
         }
         buf.freeze()
+    }
+
+    /// Encode a padded discovery `ProbePing` requesting `ProbeHostInfo` (strictly >= 192B to prevent amplification).
+    pub fn encode_discovery_ping(probe_nonce: u64, sent_at_us: u64) -> Bytes {
+        let mut buf = BytesMut::with_capacity(PROBE_DISCOVERY_REQUEST_LEN);
+        let outer = OuterHeader::new(
+            UdpPacketType::ProbePing,
+            outer_flags::PROBE_REQUEST_HOST_INFO,
+            0,
+            probe_nonce,
+        );
+        buf.extend_from_slice(&outer.encode());
+        buf.put_u64(probe_nonce);
+        buf.put_u64(sent_at_us);
+        buf.put_u16(PROBE_DISCOVERY_REQUEST_LEN as u16);
+        buf.resize(PROBE_DISCOVERY_REQUEST_LEN, 0);
+        buf.freeze()
+    }
+
+    /// Returns `true` if a raw `ProbePing` datagram explicitly requested a `ProbeHostInfo` reply
+    /// AND meets the anti-amplification minimum request length (>= 192 bytes).
+    pub fn requests_host_info(bytes: &[u8]) -> bool {
+        if bytes.len() < PROBE_DISCOVERY_REQUEST_LEN {
+            return false;
+        }
+        OuterHeader::decode(bytes).is_ok_and(|outer| {
+            outer.pkt_type == UdpPacketType::ProbePing
+                && (outer.flags & outer_flags::PROBE_REQUEST_HOST_INFO) != 0
+        })
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {

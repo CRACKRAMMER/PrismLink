@@ -91,6 +91,17 @@ unsafe extern "C" {
         err_cap: usize,
     ) -> c_int;
 
+    fn pl_vaapi_enc_repeat_last_frame(
+        enc: *mut PlVaapiEncoderOpaque,
+        pts_us: i64,
+        force_idr: c_int,
+        out_data: *mut *const u8,
+        out_len: *mut usize,
+        out_is_idr: *mut c_int,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+
     fn pl_vaapi_enc_encode_test_frame(
         enc: *mut PlVaapiEncoderOpaque,
         frame_index: u32,
@@ -137,6 +148,18 @@ unsafe extern "C" {
         err_cap: usize,
     ) -> c_int;
 
+    fn pl_sw_enc_repeat_last_frame(
+        enc: *mut PlSwEncoderOpaque,
+        pts_us: i64,
+        force_idr: c_int,
+        out_data: *mut *const u8,
+        out_len: *mut usize,
+        out_is_idr: *mut c_int,
+        out_encode_us: *mut u32,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+
     fn pl_sw_enc_encode_test_frame(
         enc: *mut PlSwEncoderOpaque,
         frame_index: u32,
@@ -168,6 +191,13 @@ pub trait LinuxGpuEncoder {
     fn encode_dmabuf(
         &mut self,
         desc: &PlDmaBufDesc,
+        frame_id: u32,
+        capture_ts_us: u64,
+        force_idr: bool,
+    ) -> Result<Option<EncodedPacket>, HostError>;
+    /// Re-submit the encoder's already-converted GPU/YUV frame at a fresh timestamp for CFR pacing.
+    fn repeat_last_frame(
+        &mut self,
         frame_id: u32,
         capture_ts_us: u64,
         force_idr: bool,
@@ -377,6 +407,56 @@ impl LinuxGpuEncoder for VaapiDmaBufEncoder {
         }))
     }
 
+    fn repeat_last_frame(
+        &mut self,
+        frame_id: u32,
+        capture_ts_us: u64,
+        force_idr: bool,
+    ) -> Result<Option<EncodedPacket>, HostError> {
+        let mut out_ptr: *const u8 = ptr::null();
+        let mut out_len: usize = 0;
+        let mut out_is_idr: c_int = 0;
+        let mut err_buf = [0 as c_char; 512];
+        let t0 = Instant::now();
+        let rc = unsafe {
+            pl_vaapi_enc_repeat_last_frame(
+                self.raw,
+                capture_ts_us as i64,
+                c_int::from(force_idr),
+                &mut out_ptr,
+                &mut out_len,
+                &mut out_is_idr,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        let encode_duration_us = t0.elapsed().as_micros() as u32;
+        if rc < 0 {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(HostError::Encoder(msg));
+        }
+        if rc == 0 || out_ptr.is_null() || out_len == 0 {
+            return Ok(None);
+        }
+        let bytes = unsafe { slice::from_raw_parts(out_ptr, out_len) };
+        let is_idr = out_is_idr != 0;
+        Ok(Some(EncodedPacket {
+            stream_id: 0,
+            frame_id,
+            capture_ts_us,
+            capture_duration_us: 0,
+            convert_duration_us: 0,
+            encode_duration_us,
+            is_software_encoder: false,
+            codec: self.codec,
+            is_idr,
+            has_codec_config: is_idr,
+            payload: Bytes::copy_from_slice(bytes),
+        }))
+    }
+
     fn update_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), HostError> {
         unsafe { pl_vaapi_enc_update_bitrate(self.raw, bitrate_kbps) };
         Ok(())
@@ -406,6 +486,7 @@ pub fn probe_vaapi_capabilities() -> Vec<EncoderCapability> {
             target_bitrate_kbps: 10_000,
             intra_refresh: false,
             static_frame_downclock: false,
+            constant_fps: false,
         };
         if let Ok(enc) = VaapiDmaBufEncoder::new(&probe_cfg, None) {
             let cid = codec_to_id(codec);
@@ -444,6 +525,7 @@ fn probe_sw_444_available(codec: VideoCodec) -> bool {
         target_bitrate_kbps: 4_000,
         intra_refresh: false,
         static_frame_downclock: true,
+        constant_fps: false,
     };
     SwFallbackEncoder::new(&cfg).is_ok()
 }
@@ -641,6 +723,62 @@ impl LinuxGpuEncoder for SwFallbackEncoder {
         }))
     }
 
+    fn repeat_last_frame(
+        &mut self,
+        frame_id: u32,
+        capture_ts_us: u64,
+        force_idr: bool,
+    ) -> Result<Option<EncodedPacket>, HostError> {
+        let mut out_ptr: *const u8 = ptr::null();
+        let mut out_len: usize = 0;
+        let mut out_is_idr: c_int = 0;
+        let mut out_encode_us: u32 = 0;
+        let mut err_buf = [0 as c_char; 512];
+        let t0 = Instant::now();
+        let rc = unsafe {
+            pl_sw_enc_repeat_last_frame(
+                self.raw,
+                capture_ts_us as i64,
+                c_int::from(force_idr),
+                &mut out_ptr,
+                &mut out_len,
+                &mut out_is_idr,
+                &mut out_encode_us,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        let total_us = t0.elapsed().as_micros() as u32;
+        if rc < 0 {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(HostError::Encoder(msg));
+        }
+        if rc == 0 || out_ptr.is_null() || out_len == 0 {
+            return Ok(None);
+        }
+        let bytes = unsafe { slice::from_raw_parts(out_ptr, out_len) };
+        let is_idr = out_is_idr != 0;
+        Ok(Some(EncodedPacket {
+            stream_id: 0,
+            frame_id,
+            capture_ts_us,
+            capture_duration_us: 0,
+            convert_duration_us: 0,
+            encode_duration_us: if out_encode_us > 0 {
+                out_encode_us
+            } else {
+                total_us
+            },
+            is_software_encoder: true,
+            codec: self.codec,
+            is_idr,
+            has_codec_config: is_idr,
+            payload: Bytes::copy_from_slice(bytes),
+        }))
+    }
+
     fn update_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), HostError> {
         unsafe { pl_sw_enc_update_bitrate(self.raw, bitrate_kbps) };
         Ok(())
@@ -821,6 +959,62 @@ impl LinuxGpuEncoder for NvencEncoder {
         }))
     }
 
+    fn repeat_last_frame(
+        &mut self,
+        frame_id: u32,
+        capture_ts_us: u64,
+        force_idr: bool,
+    ) -> Result<Option<EncodedPacket>, HostError> {
+        let mut out_ptr: *const u8 = ptr::null();
+        let mut out_len: usize = 0;
+        let mut out_is_idr: c_int = 0;
+        let mut out_encode_us: u32 = 0;
+        let mut err_buf = [0 as c_char; 512];
+        let t0 = Instant::now();
+        let rc = unsafe {
+            pl_sw_enc_repeat_last_frame(
+                self.raw,
+                capture_ts_us as i64,
+                c_int::from(force_idr),
+                &mut out_ptr,
+                &mut out_len,
+                &mut out_is_idr,
+                &mut out_encode_us,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        let total_us = t0.elapsed().as_micros() as u32;
+        if rc < 0 {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            return Err(HostError::Encoder(msg));
+        }
+        if rc == 0 || out_ptr.is_null() || out_len == 0 {
+            return Ok(None);
+        }
+        let bytes = unsafe { slice::from_raw_parts(out_ptr, out_len) };
+        let is_idr = out_is_idr != 0;
+        Ok(Some(EncodedPacket {
+            stream_id: 0,
+            frame_id,
+            capture_ts_us,
+            capture_duration_us: 0,
+            convert_duration_us: 0,
+            encode_duration_us: if out_encode_us > 0 {
+                out_encode_us
+            } else {
+                total_us
+            },
+            is_software_encoder: false,
+            codec: self.codec,
+            is_idr,
+            has_codec_config: is_idr,
+            payload: Bytes::copy_from_slice(bytes),
+        }))
+    }
+
     fn update_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), HostError> {
         unsafe { pl_sw_enc_update_bitrate(self.raw, bitrate_kbps) };
         Ok(())
@@ -883,6 +1077,7 @@ pub fn probe_sw_capabilities() -> Vec<EncoderCapability> {
             target_bitrate_kbps: 10_000,
             intra_refresh: false,
             static_frame_downclock: false,
+            constant_fps: false,
         };
         if let Ok(enc) = SwFallbackEncoder::new(&probe_cfg) {
             let sw_444 = probe_sw_444_available(codec);
@@ -924,6 +1119,7 @@ mod tests {
             target_bitrate_kbps: 60_000,
             intra_refresh: false,
             static_frame_downclock: false,
+            constant_fps: false,
         };
         let mut enc = VaapiDmaBufEncoder::new(&cfg, None).expect("VA-API HEVC encoder init");
         assert!(enc.render_node().starts_with("/dev/dri/renderD"));
@@ -968,6 +1164,7 @@ mod tests {
             target_bitrate_kbps: 5_000,
             intra_refresh: false,
             static_frame_downclock: false,
+            constant_fps: false,
         };
         let mut enc = SwFallbackEncoder::new(&cfg).expect("libx264 sw encoder init");
         // Fill a 640x360 BGRX buffer with bright blue-white pixels
@@ -1004,6 +1201,12 @@ mod tests {
             .unwrap()
             .expect("zerolatency libx264 must emit frame 2 immediately");
         assert!(!p2.is_idr);
+        let p3 = enc
+            .repeat_last_frame(3, 33_333, false)
+            .unwrap()
+            .expect("CFR repeat_last_frame must re-encode cached YUV frame immediately");
+        assert_eq!(p3.frame_id, 3);
+        assert!(!p3.payload.is_empty());
 
         // Also verify manual libx265 (HEVC) tuned with superfast + CRF works cleanly for no-GPU VMs!
         let hevc_cfg = StreamVideoConfig {
@@ -1048,6 +1251,7 @@ mod tests {
             target_bitrate_kbps: 8_000,
             intra_refresh: false,
             static_frame_downclock: true,
+            constant_fps: false,
         };
         let mut sw444 = SwFallbackEncoder::new(&sw444_cfg).expect("SW 4:4:4 high444 init");
         assert!(sw444.render_node().contains("sw-444-sharp"));
@@ -1078,6 +1282,7 @@ mod tests {
                     target_bitrate_kbps: 40_000,
                     intra_refresh: false,
                     static_frame_downclock: false,
+                    constant_fps: false,
                 };
                 let mut hdr_enc =
                     VaapiDmaBufEncoder::new(&hdr_cfg, None).expect("VA-API HEVC Main10 HDR10 init");
@@ -1100,6 +1305,7 @@ mod tests {
                 target_bitrate_kbps: 30_000,
                 intra_refresh: false,
                 static_frame_downclock: false,
+                constant_fps: false,
             };
             let mut av1_enc = VaapiDmaBufEncoder::new(&av1_cfg, None).expect("VA-API AV1 init");
             let pkt = av1_enc

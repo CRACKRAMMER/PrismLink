@@ -11,6 +11,7 @@ export type ClientPresetMode = ScenePresetId | "custom";
 export type LinkBadgeKind =
   | "lan"
   | "tailscale_p2p"
+  | "zerotier"
   | "tailscale_derp"
   | "relay_p2p"
   | "relay_tunnel"
@@ -21,6 +22,15 @@ export type HostOsKind = "linux" | "windows" | "macos" | "unknown";
 export interface HostAppSummaryDto {
   id: string;
   name: string;
+}
+
+export interface HostEndpointDto {
+  ip: string;
+  tcpPort: number;
+  udpPort: number;
+  source: string;
+  rttMs?: number | null;
+  reachable: boolean;
 }
 
 export interface UnifiedHostCardDto {
@@ -42,6 +52,8 @@ export interface UnifiedHostCardDto {
   primaryTcpAddr?: string | null;
   udpPort: number;
   candidateAddrs: string[];
+  endpoints?: HostEndpointDto[];
+  preferredIp?: string | null;
   wolMac?: string | null;
   online: boolean;
   paired: boolean;
@@ -442,6 +454,8 @@ export interface HostAdminAdapter {
 // ============================================================================
 
 export type ResolutionMode = "preset" | "match_client" | "custom";
+export type FpsMode = "preset" | "match_display" | "custom";
+export type FrameRateMode = "dynamic_vfr" | "fixed_cfr";
 export type CodecPreference = "auto" | "h264" | "hevc" | "av1";
 export type DecoderPreference = "auto" | "vaapi" | "vulkan" | "software";
 export type RenderBackendPreference = "auto" | "vulkan" | "compatibility";
@@ -497,6 +511,8 @@ export interface ClientVideoSettings {
   width: number;
   height: number;
   fps: number;
+  fps_mode?: FpsMode;
+  frame_rate_mode?: FrameRateMode;
   bitrate_kbps: number;
   unlock_bitrate_limit: boolean;
   abr_enabled: boolean;
@@ -573,6 +589,7 @@ export interface ClientInputSettings {
   touchscreen_trackpad: boolean;
   swap_mouse_buttons: boolean;
   reverse_scroll: boolean;
+  scroll_sensitivity_percent?: number;
   swap_cmd_ctrl: boolean;
   swap_opt_alt: boolean;
   gamepad_swap_ab_xy: boolean;
@@ -623,6 +640,8 @@ export interface HostOverrideSettings {
   width?: number | null;
   height?: number | null;
   fps?: number | null;
+  fps_mode?: FpsMode | null;
+  frame_rate_mode?: FrameRateMode | null;
   bitrate_kbps?: number | null;
   abr_enabled?: boolean | null;
   codec?: CodecPreference | null;
@@ -671,6 +690,7 @@ export interface LocalMonitorDto {
   name: string;
   width: number;
   height: number;
+  refresh_rate_hz?: number | null;
   x: number;
   y: number;
   scale_factor: number;
@@ -775,6 +795,8 @@ export function defaultClientSettings(): ClientSettings {
       width: 1920,
       height: 1080,
       fps: 120,
+      fps_mode: "preset",
+      frame_rate_mode: "dynamic_vfr",
       bitrate_kbps: 50000,
       unlock_bitrate_limit: false,
       abr_enabled: true,
@@ -845,6 +867,7 @@ export function defaultClientSettings(): ClientSettings {
       touchscreen_trackpad: false,
       swap_mouse_buttons: false,
       reverse_scroll: false,
+      scroll_sensitivity_percent: 100,
       swap_cmd_ctrl: false,
       swap_opt_alt: false,
       gamepad_swap_ab_xy: false,

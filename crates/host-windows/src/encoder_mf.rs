@@ -1,5 +1,5 @@
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -37,7 +37,9 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1,
     MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Com::{
+    COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface};
 
@@ -53,18 +55,39 @@ const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: GUID =
 const MFSAMPLE_EXTENSION_CLEAN_POINT: GUID =
     GUID::from_u128(0x9cdf01d8_a0f0_43ba_b077_eaa06cbd728a);
 
-static MF_STARTED: AtomicBool = AtomicBool::new(false);
+struct ThreadComGuard {
+    should_uninit: bool,
+}
+
+impl Drop for ThreadComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+thread_local! {
+    /// Per-thread COM apartment guard ensuring every dedicated OS media / probe thread
+    /// initializes COM cleanly before invoking Media Foundation / DXGI COM APIs (Audit #9).
+    static THREAD_COM_INIT: ThreadComGuard = {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        ThreadComGuard {
+            should_uninit: hr.is_ok(),
+        }
+    };
+}
+
+static MF_STARTED: OnceLock<Result<(), String>> = OnceLock::new();
 
 fn ensure_mf_started() -> Result<(), HostError> {
-    if !MF_STARTED.load(Ordering::Acquire) {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
-                .map_err(|e| HostError::Encoder(format!("MFStartup failed: {e}")))?;
-        }
-        MF_STARTED.store(true, Ordering::Release);
+    THREAD_COM_INIT.with(|_| {});
+    match MF_STARTED.get_or_init(|| unsafe {
+        MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).map_err(|e| format!("MFStartup failed: {e}"))
+    }) {
+        Ok(()) => Ok(()),
+        Err(msg) => Err(HostError::Encoder(msg.clone())),
     }
-    Ok(())
 }
 
 fn codec_to_mf_guid(codec: VideoCodec) -> GUID {
@@ -142,6 +165,8 @@ impl VideoPipelineFactory for WindowsVideoPipelineFactory {
             config: initial,
             frame_id: 0,
             epoch: Instant::now(),
+            last_gpu_tex: None,
+            next_cfr_slot: None,
         }))
     }
 
@@ -826,6 +851,9 @@ struct WindowsZeroCopyPipeline {
     config: StreamVideoConfig,
     frame_id: u32,
     epoch: Instant,
+    /// Retained GPU-resident `ID3D11Texture2D` (COM AddRef only, zero copy) for CFR idle pacing.
+    last_gpu_tex: Option<ID3D11Texture2D>,
+    next_cfr_slot: Option<Instant>,
 }
 
 impl VideoPipeline for WindowsZeroCopyPipeline {
@@ -844,6 +872,7 @@ impl VideoPipeline for WindowsZeroCopyPipeline {
     fn reconfigure(&mut self, config: StreamVideoConfig) -> Result<(), HostError> {
         if config.display_id != self.config.display_id {
             self.capture = DxgiCaptureSource::new(config.display_id)?;
+            self.last_gpu_tex = None;
         }
         self.encoder = D3d11MfEncoder::new(
             self.capture.d3d11_device().clone(),
@@ -851,14 +880,27 @@ impl VideoPipeline for WindowsZeroCopyPipeline {
             &config,
         )?;
         self.config = config;
+        self.next_cfr_slot = None;
         Ok(())
     }
 
     fn step(&mut self, timeout: Duration, force_idr: bool) -> Result<PipelineStep, HostError> {
         let t_cap = Instant::now();
-        match self.capture.acquire_frame(timeout)? {
+        let target_fps = self.config.fps.clamp(15, 360);
+        let frame_interval = Duration::from_secs_f64(1.0 / f64::from(target_fps));
+        let wait_timeout = if self.config.constant_fps && self.last_gpu_tex.is_some() {
+            self.next_cfr_slot
+                .map(|slot| slot.saturating_duration_since(Instant::now()).min(timeout))
+                .unwrap_or_else(|| timeout.min(frame_interval))
+        } else {
+            timeout
+        };
+        match self.capture.acquire_frame(wait_timeout)? {
             CaptureEvent::Frame(gpu_tex) => {
                 let cap_us = t_cap.elapsed().as_micros() as u32;
+                let now = Instant::now();
+                self.last_gpu_tex = Some(gpu_tex.clone());
+                self.next_cfr_slot = Some(now + frame_interval);
                 self.frame_id = self.frame_id.wrapping_add(1).max(1);
                 let ts_us = self.epoch.elapsed().as_micros() as u64;
                 let idr = force_idr || self.frame_id == 1;
@@ -873,9 +915,36 @@ impl VideoPipeline for WindowsZeroCopyPipeline {
                     None => Ok(PipelineStep::Idle),
                 }
             }
-            CaptureEvent::Timeout => Ok(PipelineStep::Idle),
-            CaptureEvent::ModeChanged(d) => Ok(PipelineStep::TopologyChanged(d)),
-            CaptureEvent::SourceLost => Ok(PipelineStep::RecoverableReset),
+            CaptureEvent::Timeout => {
+                if self.config.constant_fps
+                    && let Some(ref tex) = self.last_gpu_tex
+                {
+                    let now = Instant::now();
+                    if force_idr || self.next_cfr_slot.is_none_or(|slot| now >= slot) {
+                        self.frame_id = self.frame_id.wrapping_add(1).max(1);
+                        let ts_us = self.epoch.elapsed().as_micros() as u64;
+                        self.next_cfr_slot = Some(match self.next_cfr_slot {
+                            Some(prev) if prev + frame_interval > now => prev + frame_interval,
+                            _ => now + frame_interval,
+                        });
+                        if let Some(pkt) =
+                            self.encoder
+                                .encode_texture(tex, self.frame_id, ts_us, force_idr)?
+                        {
+                            return Ok(PipelineStep::Encoded(pkt));
+                        }
+                    }
+                }
+                Ok(PipelineStep::Idle)
+            }
+            CaptureEvent::ModeChanged(d) => {
+                self.last_gpu_tex = None;
+                Ok(PipelineStep::TopologyChanged(d))
+            }
+            CaptureEvent::SourceLost => {
+                self.last_gpu_tex = None;
+                Ok(PipelineStep::RecoverableReset)
+            }
         }
     }
 

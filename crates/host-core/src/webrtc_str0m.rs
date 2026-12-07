@@ -504,6 +504,7 @@ impl Str0mWebRtcGateway {
             target_bitrate_kbps: max_bitrate_kbps.clamp(2_000, 45_000),
             intra_refresh: true,
             static_frame_downclock: true,
+            constant_fps: false,
         };
 
         let video_pump_stop = Arc::new(AtomicBool::new(false));
@@ -2208,8 +2209,22 @@ async fn handle_web_control_json_async(
             state.pending_downloads.retain(|d| d.request_id != req_id);
             replies
         }
-        "file_chunk" if hset.file_transfer_enabled => {
+        "file_chunk" => {
             let tid = val.get("transfer_id").and_then(|v| v.as_u64()).unwrap_or(0);
+            if !hset.file_transfer_enabled || !state.host_perms.can_file_transfer() {
+                if state.incoming_files.remove(&tid).is_some() {
+                    replies.push(
+                        serde_json::json!({
+                            "type": "file_complete",
+                            "transfer_id": tid,
+                            "ok": false,
+                            "detail": "file transfer permission revoked by host during upload",
+                        })
+                        .to_string(),
+                    );
+                }
+                return replies;
+            }
             let offset = val.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
             let is_last = val
                 .get("is_last")
@@ -2869,8 +2884,22 @@ fn handle_web_control_json(
                 }
             }
         }
-        "file_chunk" if hset.file_transfer_enabled => {
+        "file_chunk" => {
             let tid = val.get("transfer_id").and_then(|v| v.as_u64()).unwrap_or(0);
+            if !hset.file_transfer_enabled || !state.host_perms.can_file_transfer() {
+                if state.incoming_files.remove(&tid).is_some() {
+                    replies.push(
+                        serde_json::json!({
+                            "type": "file_complete",
+                            "transfer_id": tid,
+                            "ok": false,
+                            "detail": "file transfer permission revoked by host during upload",
+                        })
+                        .to_string(),
+                    );
+                }
+                return replies;
+            }
             let offset = val.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
             let is_last = val
                 .get("is_last")

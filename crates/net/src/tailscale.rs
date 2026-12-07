@@ -230,14 +230,31 @@ impl TailscaleLocalApi {
     }
 
     pub async fn status(&self) -> Result<TailscaleStatus, NetError> {
-        let body = self.get_localapi("/localapi/v0/status").await?;
-        parse_status_json(&body)
+        #[cfg(unix)]
+        if let Ok(body) = self.get_localapi("/localapi/v0/status").await
+            && let Ok(parsed) = parse_status_json(&body)
+        {
+            return Ok(parsed);
+        }
+        // Cross-platform fallback (primary path on macOS App Store / Standalone & Windows):
+        // invoke local `tailscale status --json` with bounded timeout & no console flash.
+        let cli_body = run_tailscale_cli(&["status", "--json"]).await?;
+        parse_status_json(&cli_body)
     }
 
     pub async fn whois(&self, peer_addr: SocketAddr) -> Result<TailscaleWhoIs, NetError> {
-        let path = format!("/localapi/v0/whois?addr={peer_addr}");
-        let body = self.get_localapi(&path).await?;
-        parse_whois_json(&body)
+        #[cfg(unix)]
+        {
+            let path = format!("/localapi/v0/whois?addr={peer_addr}");
+            if let Ok(body) = self.get_localapi(&path).await
+                && let Ok(parsed) = parse_whois_json(&body)
+            {
+                return Ok(parsed);
+            }
+        }
+        let addr_str = peer_addr.to_string();
+        let cli_body = run_tailscale_cli(&["whois", "--json", &addr_str]).await?;
+        parse_whois_json(&cli_body)
     }
 
     #[cfg(unix)]
@@ -283,17 +300,98 @@ impl TailscaleLocalApi {
     }
 
     #[cfg(not(unix))]
+    #[allow(dead_code)]
     async fn get_localapi(&self, _path: &str) -> Result<String, NetError> {
         Err(NetError::TailscaleApi(
-            "Windows Named Pipe LocalAPI transport will be wired in Phase 2".into(),
+            "Unix domain socket LocalAPI unavailable on non-Unix; using CLI fallback".into(),
         ))
     }
 }
 
+/// Candidate `tailscale` CLI executable paths across macOS (App Store / Standalone / Homebrew),
+/// Windows (`%ProgramFiles%\Tailscale`), and Linux (`PATH`).
+pub(crate) fn candidate_tailscale_cli_bins() -> Vec<String> {
+    let mut bins = Vec::new();
+    if let Ok(custom) = std::env::var("PRISMLINK_TAILSCALE_BIN")
+        && !custom.trim().is_empty()
+    {
+        bins.push(custom.trim().to_owned());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        bins.push("/Applications/Tailscale.app/Contents/MacOS/Tailscale".to_owned());
+        bins.push("/opt/homebrew/bin/tailscale".to_owned());
+        bins.push("/usr/local/bin/tailscale".to_owned());
+        bins.push("tailscale".to_owned());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            bins.push(format!("{pf}\\Tailscale\\tailscale.exe"));
+        }
+        if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+            bins.push(format!("{pf86}\\Tailscale\\tailscale.exe"));
+        }
+        bins.push("tailscale.exe".to_owned());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        bins.push("/usr/bin/tailscale".to_owned());
+        bins.push("/usr/local/bin/tailscale".to_owned());
+        bins.push("tailscale".to_owned());
+    }
+    bins
+}
+
+async fn run_tailscale_cli(args: &[&str]) -> Result<String, NetError> {
+    use std::time::Duration;
+    const CLI_TIMEOUT: Duration = Duration::from_millis(1500);
+    const MAX_CLI_BYTES: usize = 512 * 1024;
+
+    let args_owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let mut last_err = String::from("tailscale CLI not found");
+
+    for bin in candidate_tailscale_cli_bins() {
+        let mut cmd = tokio::process::Command::new(&bin);
+        cmd.args(&args_owned)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let Ok(child) = cmd.spawn() else {
+            continue;
+        };
+        match tokio::time::timeout(CLI_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(out)) if out.status.success() && !out.stdout.is_empty() => {
+                if out.stdout.len() > MAX_CLI_BYTES {
+                    return Err(NetError::TailscaleApi(
+                        "tailscale CLI JSON exceeded 512 KiB cap".into(),
+                    ));
+                }
+                return String::from_utf8(out.stdout).map_err(|e| {
+                    NetError::TailscaleApi(format!("non-utf8 tailscale CLI JSON: {e}"))
+                });
+            }
+            Ok(Ok(out)) => {
+                last_err = format!("tailscale CLI ({bin}) exited with {}", out.status);
+            }
+            Ok(Err(e)) => {
+                last_err = format!("tailscale CLI ({bin}) failed: {e}");
+            }
+            Err(_) => {
+                last_err = format!("tailscale CLI ({bin}) timed out");
+            }
+        }
+    }
+    Err(NetError::TailscaleApi(last_err))
+}
+
 /// Minimal HTTP/1.1 response parser supporting both Content-Length and chunked transfer encoding
-/// returned by `tailscaled` LocalAPI over Unix domain sockets.
-#[cfg(any(unix, test))]
-#[cfg_attr(not(unix), allow(dead_code))]
+/// returned by local loopback / Unix domain socket APIs (`tailscaled` & `zerotier-one`).
 pub(crate) fn parse_http_response_body(raw: &[u8]) -> Result<String, NetError> {
     let split = raw
         .windows(4)
@@ -325,8 +423,6 @@ pub(crate) fn parse_http_response_body(raw: &[u8]) -> Result<String, NetError> {
         .map_err(|e| NetError::TailscaleApi(format!("non-utf8 tailscaled JSON body: {e}")))
 }
 
-#[cfg(any(unix, test))]
-#[cfg_attr(not(unix), allow(dead_code))]
 fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, NetError> {
     let mut out = Vec::new();
     loop {

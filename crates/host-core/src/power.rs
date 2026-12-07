@@ -385,14 +385,9 @@ pub fn sync_host_autostart(enabled: bool, start_minimized_tray: bool) {
             .ok()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "prismlink-host".to_owned());
-        let escaped_exe = exe.replace('\\', "\\\\").replace('"', "\\\"");
-        let tray_flag = if start_minimized_tray {
-            ""
-        } else {
-            " --no-tray"
-        };
+        let exec_line = format_linux_autostart_exec(&exe, start_minimized_tray);
         let desktop = format!(
-            "[Desktop Entry]\nType=Application\nName=PrismLink Host\nExec=\"{escaped_exe}\"{tray_flag}\nX-GNOME-Autostart-enabled=true\nTerminal=false\n"
+            "[Desktop Entry]\nType=Application\nName=PrismLink Host\nExec={exec_line}\nX-GNOME-Autostart-enabled=true\nTerminal=false\n"
         );
         if let Some(parent) = autostart_file.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -415,12 +410,7 @@ pub fn sync_host_autostart(enabled: bool, start_minimized_tray: bool) {
             .ok()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "prismlink-host.exe".to_owned());
-        let tray_flag = if start_minimized_tray {
-            ""
-        } else {
-            " --no-tray"
-        };
-        let val = format!("\"{exe}\"{tray_flag}");
+        let val = format_windows_autostart_cmd(&exe, start_minimized_tray);
         if let Err(e) = Command::new(&reg)
             .args([
                 "add",
@@ -498,6 +488,48 @@ pub fn sync_host_autostart(enabled: bool, start_minimized_tray: bool) {
     }
 }
 
+/// Returns true if `exe` points to a standalone `prismlink-host(.exe)` binary rather than
+/// the unified `prismlink(.exe)` binary that requires the `host` subcommand.
+fn is_standalone_host_binary(exe: &str) -> bool {
+    let fname = exe
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(exe)
+        .to_ascii_lowercase();
+    fname == "prismlink-host" || fname == "prismlink-host.exe"
+}
+
+/// Format Linux XDG autostart `Exec=` value, automatically inserting `host` for unified `prismlink` binaries.
+pub fn format_linux_autostart_exec(exe: &str, start_minimized_tray: bool) -> String {
+    let escaped_exe = exe.replace('\\', "\\\\").replace('"', "\\\"");
+    let subcmd = if is_standalone_host_binary(exe) {
+        ""
+    } else {
+        " host"
+    };
+    let tray_flag = if start_minimized_tray {
+        ""
+    } else {
+        " --no-tray"
+    };
+    format!("\"{escaped_exe}\"{subcmd}{tray_flag}")
+}
+
+/// Format Windows HKCU Run autostart command line, automatically inserting `host` for unified `prismlink.exe`.
+pub fn format_windows_autostart_cmd(exe: &str, start_minimized_tray: bool) -> String {
+    let subcmd = if is_standalone_host_binary(exe) {
+        ""
+    } else {
+        " host"
+    };
+    let tray_flag = if start_minimized_tray {
+        ""
+    } else {
+        " --no-tray"
+    };
+    format!("\"{exe}\"{subcmd}{tray_flag}")
+}
+
 /// Escape XML special characters before embedding paths into macOS LaunchAgent plists (L-3).
 pub fn xml_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -535,6 +567,34 @@ mod tests {
         assert_eq!(
             xml_escape(r#"/Users/O'Brien & <Team>/"PrismLink""#),
             "/Users/O&apos;Brien &amp; &lt;Team&gt;/&quot;PrismLink&quot;"
+        );
+    }
+
+    #[test]
+    fn autostart_commands_insert_host_subcommand_for_unified_binary() {
+        assert_eq!(
+            format_linux_autostart_exec("/usr/bin/prismlink", true),
+            "\"/usr/bin/prismlink\" host"
+        );
+        assert_eq!(
+            format_linux_autostart_exec("/usr/bin/prismlink", false),
+            "\"/usr/bin/prismlink\" host --no-tray"
+        );
+        assert_eq!(
+            format_linux_autostart_exec("/usr/bin/prismlink-host", true),
+            "\"/usr/bin/prismlink-host\""
+        );
+        assert_eq!(
+            format_windows_autostart_cmd(r"C:\Program Files\PrismLink\prismlink.exe", true),
+            "\"C:\\Program Files\\PrismLink\\prismlink.exe\" host"
+        );
+        assert_eq!(
+            format_windows_autostart_cmd(r"C:\Program Files\PrismLink\prismlink.exe", false),
+            "\"C:\\Program Files\\PrismLink\\prismlink.exe\" host --no-tray"
+        );
+        assert_eq!(
+            format_windows_autostart_cmd(r"C:\Program Files\PrismLink\prismlink-host.exe", true),
+            "\"C:\\Program Files\\PrismLink\\prismlink-host.exe\""
         );
     }
 }

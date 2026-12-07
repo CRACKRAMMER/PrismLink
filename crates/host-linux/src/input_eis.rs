@@ -70,6 +70,8 @@ struct EisState {
     last_abs_norm: Option<(f32, f32)>,
     fallback_width: u32,
     fallback_height: u32,
+    scroll_v120_acc_x: f32,
+    scroll_v120_acc_y: f32,
     warned_missing_kbd: bool,
     serial: u32,
     epoch: Instant,
@@ -392,8 +394,18 @@ impl EisState {
                         && let Some(scroll) = dev.interface::<ei::Scroll>()
                     {
                         self.ensure_emulating(&dev);
-                        scroll.scroll(dx * 15.0, -dy * 15.0);
-                        mark_touched(&mut touched_devs, &dev);
+                        // High-resolution Wayland/libei `v120` discrete scroll (1 standard detent = 120,
+                        // typically ~3 lines in GTK/Qt/Chromium/terminals vs the previous tiny 15px).
+                        self.scroll_v120_acc_x += dx * 120.0;
+                        self.scroll_v120_acc_y += -dy * 120.0;
+                        let step_x = self.scroll_v120_acc_x.trunc() as i32;
+                        let step_y = self.scroll_v120_acc_y.trunc() as i32;
+                        self.scroll_v120_acc_x -= step_x as f32;
+                        self.scroll_v120_acc_y -= step_y as f32;
+                        if step_x != 0 || step_y != 0 {
+                            scroll.scroll_discrete(step_x, step_y);
+                            mark_touched(&mut touched_devs, &dev);
+                        }
                     }
                 }
                 EisCmd::Key(evdev_code, pressed) => {
@@ -522,6 +534,8 @@ impl EisInputInjector {
                         last_abs_norm: None,
                         fallback_width: fallback_width.max(1),
                         fallback_height: fallback_height.max(1),
+                        scroll_v120_acc_x: 0.0,
+                        scroll_v120_acc_y: 0.0,
                         warned_missing_kbd: false,
                         serial: 1,
                         epoch: Instant::now(),

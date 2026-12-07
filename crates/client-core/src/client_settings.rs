@@ -27,6 +27,26 @@ pub enum ResolutionMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum FpsMode {
+    #[default]
+    Preset,
+    /// Match the physical refresh rate of the target local monitor (clamped by Host encoder max_fps).
+    MatchDisplay,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameRateMode {
+    /// Dynamic variable frame rate (VFR): Host skips redundant frames on static desktop to save power/bandwidth.
+    #[default]
+    DynamicVfr,
+    /// Constant frame rate (CFR): Host emits frames at a steady `1/fps` cadence even when desktop is idle.
+    FixedCfr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CodecPreference {
     #[default]
     Auto,
@@ -158,6 +178,8 @@ pub struct ClientVideoSettings {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub fps_mode: FpsMode,
+    pub frame_rate_mode: FrameRateMode,
     /// Continuous bitrate target in kbps (`1_000..=200_000`).
     pub bitrate_kbps: u32,
     pub unlock_bitrate_limit: bool,
@@ -187,6 +209,8 @@ impl Default for ClientVideoSettings {
             width: 1920,
             height: 1080,
             fps: 120,
+            fps_mode: FpsMode::Preset,
+            frame_rate_mode: FrameRateMode::DynamicVfr,
             bitrate_kbps: 50_000,
             unlock_bitrate_limit: false,
             abr_enabled: true,
@@ -379,6 +403,8 @@ pub struct ClientInputSettings {
     pub touchscreen_trackpad: bool,
     pub swap_mouse_buttons: bool,
     pub reverse_scroll: bool,
+    /// Scroll wheel sensitivity percentage (`50..=300`, `100` = 1.0x native speed).
+    pub scroll_sensitivity_percent: u32,
     pub swap_cmd_ctrl: bool,
     pub swap_opt_alt: bool,
     pub gamepad_swap_ab_xy: bool,
@@ -399,6 +425,7 @@ impl Default for ClientInputSettings {
             touchscreen_trackpad: false,
             swap_mouse_buttons: false,
             reverse_scroll: false,
+            scroll_sensitivity_percent: 100,
             swap_cmd_ctrl: false,
             swap_opt_alt: false,
             gamepad_swap_ab_xy: false,
@@ -677,6 +704,8 @@ pub struct HostOverrideSettings {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub fps: Option<u32>,
+    pub fps_mode: Option<FpsMode>,
+    pub frame_rate_mode: Option<FrameRateMode>,
     pub bitrate_kbps: Option<u32>,
     pub abr_enabled: Option<bool>,
     pub codec: Option<CodecPreference>,
@@ -914,6 +943,15 @@ impl ClientSettings {
         }
         if let Some(fps) = ov.fps {
             out.video.fps = fps.clamp(15, 360);
+            if ov.fps_mode.is_none() {
+                out.video.fps_mode = FpsMode::Preset;
+            }
+        }
+        if let Some(fm) = ov.fps_mode {
+            out.video.fps_mode = fm;
+        }
+        if let Some(frm) = ov.frame_rate_mode {
+            out.video.frame_rate_mode = frm;
         }
         if let Some(br) = ov.bitrate_kbps {
             out.video.bitrate_kbps = br.clamp(1_000, 200_000);
@@ -1034,29 +1072,54 @@ impl ClientSettings {
     }
 }
 
-pub fn default_client_settings_path() -> PathBuf {
+/// Unified cross-platform client configuration directory shared by `client.toml`,
+/// `known_hosts.toml`, and `client_identity.key`.
+///
+/// - Windows: `%APPDATA%\PrismLink` (fallback `%USERPROFILE%\.config\prismlink`)
+/// - Unix/macOS: `$XDG_CONFIG_HOME/prismlink` (fallback `$HOME/.config/prismlink`)
+pub fn default_client_config_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("PrismLink").join("client.toml");
+        if let Some(appdata) = std::env::var_os("APPDATA")
+            && !appdata.is_empty()
+        {
+            return PathBuf::from(appdata).join("PrismLink");
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE")
+            && !profile.is_empty()
+        {
+            return PathBuf::from(profile).join(".config").join("prismlink");
         }
     }
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
         && !xdg.is_empty()
     {
-        return PathBuf::from(xdg).join("prismlink").join("client.toml");
+        return PathBuf::from(xdg).join("prismlink");
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home)
-            .join(".config")
-            .join("prismlink")
-            .join("client.toml");
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(".config").join("prismlink");
     }
-    PathBuf::from(".prismlink-client").join("client.toml")
+    PathBuf::from(".prismlink-client")
+}
+
+pub fn default_client_settings_path() -> PathBuf {
+    default_client_config_dir().join("client.toml")
 }
 
 pub fn default_downloads_dir() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME") {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE")
+            && !profile.is_empty()
+        {
+            return PathBuf::from(profile).join("Downloads").join("PrismLink");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
         return PathBuf::from(home).join("Downloads").join("PrismLink");
     }
     #[cfg(target_os = "windows")]

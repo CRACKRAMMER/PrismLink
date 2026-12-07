@@ -120,7 +120,7 @@ pub mod macos_impl {
             } else {
                 Arc::new(MacOsVideoPipelineFactory)
             };
-            let input = Arc::new(MacOsInputInjector);
+            let input = Arc::new(MacOsInputInjector::default());
             let server = HostServer::new(config, PlatformOs::Macos, video_factory, input)?
                 .with_audio(Arc::new(MacOsSckAudioBackend))
                 .with_gamepad(Arc::new(MacOsUnsupportedGamepadInjector))
@@ -253,7 +253,23 @@ pub mod macos_impl {
             }
         }
 
-        rt.block_on(running.shutdown());
+        // Pump AppKit NSRunLoop while async shutdown runs on the Tokio runtime so any in-flight
+        // `NSPasteboard` main-queue dispatch during teardown can NEVER deadlock (Audit #14).
+        let shutdown_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown_done_bg = shutdown_done.clone();
+        let shutdown_handle = rt.spawn(async move {
+            running.shutdown().await;
+            shutdown_done_bg.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let shutdown_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !shutdown_done.load(std::sync::atomic::Ordering::Acquire)
+            && std::time::Instant::now() < shutdown_deadline
+        {
+            unsafe { crate::clipboard_macos::pl_macos_pump_runloop_once(0.01) };
+        }
+        if !shutdown_done.load(std::sync::atomic::Ordering::Acquire) {
+            shutdown_handle.abort();
+        }
         Ok(())
     }
 }

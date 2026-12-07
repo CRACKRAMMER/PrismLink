@@ -176,7 +176,18 @@ pub fn cg_keycode_to_hid_usage(cg_keycode: u16) -> Option<u16> {
 /// Determine whether a `kCGEventFlagsChanged` modifier keycode transitioned to pressed (`true`)
 /// or released (`false`) using device-dependent left/right modifier bits with generic fallback.
 pub fn resolve_modifier_pressed(cg_keycode: u16, flags: u64) -> Option<bool> {
-    let has_device_bits = (flags & 0xFFFF) != 0;
+    // Only test genuine device-dependent left/right modifier bits; exclude non-modifier flags
+    // in the low 16 bits such as `NX_NONCOALESCEDMASK` (0x0100) so synthetic/accessibility events
+    // with 0x0100 set do not falsely look like released left/right keys.
+    const NX_DEVICE_MOD_MASK: u64 = NX_DEVICE_LCTL
+        | NX_DEVICE_LSHIFT
+        | NX_DEVICE_RSHIFT
+        | NX_DEVICE_LCMD
+        | NX_DEVICE_RCMD
+        | NX_DEVICE_LALT
+        | NX_DEVICE_RALT
+        | NX_DEVICE_RCTL;
+    let has_device_bits = (flags & NX_DEVICE_MOD_MASK) != 0;
     let pressed = match cg_keycode {
         0x3B => {
             if has_device_bits {
@@ -388,6 +399,7 @@ mod macos_impl {
 
     unsafe extern "C" {
         static kCFRunLoopCommonModes: CFStringRef;
+        static kCFRunLoopDefaultMode: CFStringRef;
         static kCFBooleanTrue: CFBooleanRef;
         static kCFTypeDictionaryKeyCallBacks: u8;
         static kCFTypeDictionaryValueCallBacks: u8;
@@ -413,7 +425,11 @@ mod macos_impl {
         fn CFRunLoopGetCurrent() -> CFRunLoopRef;
         fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
         fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
-        fn CFRunLoopRun();
+        fn CFRunLoopRunInMode(
+            mode: CFStringRef,
+            seconds: f64,
+            return_after_source_handled: u8,
+        ) -> i32;
         fn CFRunLoopStop(rl: CFRunLoopRef);
         fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
         fn CFRelease(cf: CFTypeRef);
@@ -520,12 +536,16 @@ mod macos_impl {
         if swallow { std::ptr::null_mut() } else { event }
     }
 
+    struct SendRunLoop(CFRunLoopRef);
+    unsafe impl Send for SendRunLoop {}
+
     pub struct MacosKeyGrabber {
         active: Arc<AtomicBool>,
+        stop_requested: Arc<AtomicBool>,
         rx: Receiver<CapturedMacEvent>,
         tx: Sender<CapturedMacEvent>,
         hotkeys: HotkeyMatcher,
-        runloop: Arc<AtomicPtr<c_void>>,
+        runloop: Arc<std::sync::Mutex<Option<SendRunLoop>>>,
         thread: Option<JoinHandle<()>>,
         status: MacosKeyGrabStatus,
         last_retry_at: Option<Instant>,
@@ -536,10 +556,11 @@ mod macos_impl {
             let (tx, rx) = crossbeam_channel::bounded(512);
             let mut grabber = Self {
                 active: Arc::new(AtomicBool::new(false)),
+                stop_requested: Arc::new(AtomicBool::new(false)),
                 rx,
                 tx,
                 hotkeys,
-                runloop: Arc::new(AtomicPtr::new(std::ptr::null_mut())),
+                runloop: Arc::new(std::sync::Mutex::new(None)),
                 thread: None,
                 status: MacosKeyGrabStatus::NeedsAccessibilityPermission,
                 last_retry_at: None,
@@ -583,7 +604,9 @@ mod macos_impl {
                 return;
             }
 
+            self.stop_requested.store(false, Ordering::Release);
             let active = Arc::clone(&self.active);
+            let stop_requested = Arc::clone(&self.stop_requested);
             let runloop_slot = Arc::clone(&self.runloop);
             let tx = self.tx.clone();
             let hotkeys = self.hotkeys.clone();
@@ -637,20 +660,31 @@ mod macos_impl {
                     let rl = unsafe { CFRunLoopGetCurrent() };
                     unsafe {
                         let _ = CFRetain(rl as CFTypeRef);
-                        runloop_slot.store(rl, Ordering::Release);
+                        if let Ok(mut guard) = runloop_slot.lock() {
+                            *guard = Some(SendRunLoop(rl));
+                        }
                         CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
                         CGEventTapEnable(tap, true);
                     }
                     let _ = ready_tx.send(true);
 
+                    // Bounded-slice runloop prevents any startup/shutdown race where `CFRunLoopStop`
+                    // arrives before `CFRunLoopRun` starts or after a `recv_timeout` abort.
+                    while !stop_requested.load(Ordering::Acquire) {
+                        unsafe {
+                            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0);
+                        }
+                    }
+
                     unsafe {
-                        CFRunLoopRun();
                         CGEventTapEnable(tap, false);
                         CFRunLoopRemoveSource(rl, source, kCFRunLoopCommonModes);
                         CFMachPortInvalidate(tap);
                         CFRelease(source as CFTypeRef);
                         CFRelease(tap as CFTypeRef);
-                        runloop_slot.store(std::ptr::null_mut(), Ordering::Release);
+                        if let Ok(mut guard) = runloop_slot.lock() {
+                            *guard = None;
+                        }
                         CFRelease(rl as CFTypeRef);
                         drop(Box::from_raw(ctx_ptr));
                     }
@@ -666,6 +700,12 @@ mod macos_impl {
                             "macOS Quartz CGEventTap installed for global system shortcut capture"
                         );
                     } else {
+                        self.stop_requested.store(true, Ordering::Release);
+                        if let Ok(guard) = self.runloop.lock()
+                            && let Some(rl) = guard.as_ref()
+                        {
+                            unsafe { CFRunLoopStop(rl.0) };
+                        }
                         let _ = handle.join();
                         self.status = MacosKeyGrabStatus::TapUnavailable;
                         warn!(
@@ -684,9 +724,11 @@ mod macos_impl {
     impl Drop for MacosKeyGrabber {
         fn drop(&mut self) {
             self.active.store(false, Ordering::Release);
-            let rl = self.runloop.load(Ordering::Acquire);
-            if !rl.is_null() {
-                unsafe { CFRunLoopStop(rl) };
+            self.stop_requested.store(true, Ordering::Release);
+            if let Ok(guard) = self.runloop.lock()
+                && let Some(rl) = guard.as_ref()
+            {
+                unsafe { CFRunLoopStop(rl.0) };
             }
             if let Some(handle) = self.thread.take() {
                 let _ = handle.join();
@@ -809,6 +851,26 @@ mod tests {
                     pressed: true
                 }
             ]
+        );
+    }
+
+    #[test]
+    fn resolve_modifier_ignores_non_coalesced_low_flag() {
+        // `NX_NONCOALESCEDMASK = 0x0100` appears in real macOS Quartz events even without any
+        // device-dependent modifier bit. It must fall back to the generic `CG_FLAG_COMMAND` bit.
+        const NX_NONCOALESCEDMASK: u64 = 0x0100;
+        assert_eq!(
+            resolve_modifier_pressed(0x37, CG_FLAG_COMMAND | NX_NONCOALESCEDMASK),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_modifier_pressed(0x37, NX_NONCOALESCEDMASK),
+            Some(false)
+        );
+        // When a genuine device bit IS present (e.g. RCMD), LCMD correctly resolves to released.
+        assert_eq!(
+            resolve_modifier_pressed(0x37, CG_FLAG_COMMAND | NX_DEVICE_RCMD | NX_NONCOALESCEDMASK),
+            Some(false)
         );
     }
 }

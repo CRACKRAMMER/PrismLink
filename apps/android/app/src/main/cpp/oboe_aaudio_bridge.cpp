@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <thread>
@@ -91,7 +92,7 @@ private:
     float buf_[CapacityPow2]{};
 };
 
-struct AAudioBridgeState {
+struct AAudioBridgeState : public std::enable_shared_from_this<AAudioBridgeState> {
     std::mutex stream_mu;
     AAudioStream* out_stream{nullptr};
     AAudioStream* in_stream{nullptr};
@@ -99,19 +100,27 @@ struct AAudioBridgeState {
     std::atomic<bool> mic_enabled{false};
     std::atomic<bool> mic_opened{false};
     std::atomic<bool> shutting_down{false};
-    std::atomic<int> active_reopen_threads{0};
     std::atomic<uint64_t> playback_underruns{0};
     std::atomic<uint64_t> capture_overruns{0};
     SpscAudioRing<kPlaybackRingSamples> playback_ring;
     SpscAudioRing<kCaptureRingSamples> capture_ring;
 };
 
+using BridgeHandle = std::shared_ptr<AAudioBridgeState>;
+
+inline AAudioBridgeState* state_from_handle(jlong handle) noexcept {
+    auto* holder = reinterpret_cast<BridgeHandle*>(handle);
+    return (holder != nullptr) ? holder->get() : nullptr;
+}
+
 void close_stream(AAudioStream*& stream) noexcept;
 bool open_output_stream_locked(AAudioBridgeState* state) noexcept;
 bool open_mic_stream_locked(AAudioBridgeState* state) noexcept;
 
 // Called by AAudio when audio route changes (Bluetooth headset connect/disconnect, USB DAC, etc.).
-// MUST NOT close/reopen on the callback thread -> dispatch asynchronously on a short-lived worker.
+// MUST NOT close/reopen on the callback thread -> dispatch asynchronously holding a strong
+// `shared_ptr<AAudioBridgeState>` so `nativeStop` can never cause a use-after-free even if
+// AudioFlinger stalls a rebuild beyond shutdown.
 void playback_error_callback(AAudioStream* /*stream*/, void* user_data, aaudio_result_t error) {
     auto* state = static_cast<AAudioBridgeState*>(user_data);
     if (state == nullptr || state->shutting_down.load(std::memory_order_acquire)) {
@@ -120,16 +129,15 @@ void playback_error_callback(AAudioStream* /*stream*/, void* user_data, aaudio_r
     if (error == AAUDIO_ERROR_DISCONNECTED) {
         __android_log_print(
             ANDROID_LOG_WARN, kLogTag, "AAudio output disconnected; scheduling stream rebuild");
-        state->active_reopen_threads.fetch_add(1, std::memory_order_acq_rel);
-        std::thread([state]() {
-            if (!state->shutting_down.load(std::memory_order_acquire)) {
-                std::lock_guard<std::mutex> lock(state->stream_mu);
-                if (!state->shutting_down.load(std::memory_order_acquire)) {
-                    close_stream(state->out_stream);
-                    open_output_stream_locked(state);
+        std::shared_ptr<AAudioBridgeState> self = state->shared_from_this();
+        std::thread([self = std::move(self)]() {
+            if (!self->shutting_down.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lock(self->stream_mu);
+                if (!self->shutting_down.load(std::memory_order_acquire)) {
+                    close_stream(self->out_stream);
+                    open_output_stream_locked(self.get());
                 }
             }
-            state->active_reopen_threads.fetch_sub(1, std::memory_order_acq_rel);
         }).detach();
     }
 }
@@ -142,17 +150,16 @@ void capture_error_callback(AAudioStream* /*stream*/, void* user_data, aaudio_re
     if (error == AAUDIO_ERROR_DISCONNECTED) {
         __android_log_print(
             ANDROID_LOG_WARN, kLogTag, "AAudio mic disconnected; scheduling stream rebuild");
-        state->active_reopen_threads.fetch_add(1, std::memory_order_acq_rel);
-        std::thread([state]() {
-            if (!state->shutting_down.load(std::memory_order_acquire)) {
-                std::lock_guard<std::mutex> lock(state->stream_mu);
-                if (!state->shutting_down.load(std::memory_order_acquire) &&
-                    state->mic_opened.load(std::memory_order_acquire)) {
-                    close_stream(state->in_stream);
-                    open_mic_stream_locked(state);
+        std::shared_ptr<AAudioBridgeState> self = state->shared_from_this();
+        std::thread([self = std::move(self)]() {
+            if (!self->shutting_down.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lock(self->stream_mu);
+                if (!self->shutting_down.load(std::memory_order_acquire) &&
+                    self->mic_opened.load(std::memory_order_acquire)) {
+                    close_stream(self->in_stream);
+                    open_mic_stream_locked(self.get());
                 }
             }
-            state->active_reopen_threads.fetch_sub(1, std::memory_order_acq_rel);
         }).detach();
     }
 }
@@ -300,23 +307,25 @@ Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeStart(
     jobject /*thiz*/,
     jint out_channels,
     jboolean open_mic) {
-    auto* state = new (std::nothrow) AAudioBridgeState();
-    if (state == nullptr) {
+    auto state = std::make_shared<AAudioBridgeState>();
+    auto* holder = new (std::nothrow) BridgeHandle(std::move(state));
+    if (holder == nullptr) {
         return 0;
     }
-    state->out_channels = (out_channels >= 1 && out_channels <= 8) ? out_channels : 2;
-    state->playback_ring.reset();
-    state->capture_ring.reset();
+    AAudioBridgeState* raw = holder->get();
+    raw->out_channels = (out_channels >= 1 && out_channels <= 8) ? out_channels : 2;
+    raw->playback_ring.reset();
+    raw->capture_ring.reset();
 
     {
-        std::lock_guard<std::mutex> lock(state->stream_mu);
-        open_output_stream_locked(state);
+        std::lock_guard<std::mutex> lock(raw->stream_mu);
+        open_output_stream_locked(raw);
         if (open_mic == JNI_TRUE) {
-            open_mic_stream_locked(state);
+            open_mic_stream_locked(raw);
         }
     }
 
-    return reinterpret_cast<jlong>(state);
+    return reinterpret_cast<jlong>(holder);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -324,8 +333,7 @@ Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeOpenMicIfNeeded(
     JNIEnv* /*env*/,
     jobject /*thiz*/,
     jlong handle) {
-    auto* state = reinterpret_cast<AAudioBridgeState*>(handle);
-    return open_mic_stream_if_needed(state) ? JNI_TRUE : JNI_FALSE;
+    return open_mic_stream_if_needed(state_from_handle(handle)) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -334,7 +342,7 @@ Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeSetMicEnabled(
     jobject /*thiz*/,
     jlong handle,
     jboolean enabled) {
-    auto* state = reinterpret_cast<AAudioBridgeState*>(handle);
+    auto* state = state_from_handle(handle);
     if (state != nullptr) {
         state->mic_enabled.store(enabled == JNI_TRUE, std::memory_order_release);
     }
@@ -347,7 +355,7 @@ Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeWritePlaybackPcm(
     jlong handle,
     jfloatArray pcm_array,
     jint sample_count) {
-    auto* state = reinterpret_cast<AAudioBridgeState*>(handle);
+    auto* state = state_from_handle(handle);
     if (state == nullptr || pcm_array == nullptr || sample_count <= 0) {
         return 0;
     }
@@ -370,7 +378,7 @@ Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeWritePlaybackPcmBytes
     jlong handle,
     jbyteArray pcm_bytes,
     jint byte_count) {
-    auto* state = reinterpret_cast<AAudioBridgeState*>(handle);
+    auto* state = state_from_handle(handle);
     if (state == nullptr || pcm_bytes == nullptr || byte_count < 4) {
         return 0;
     }
@@ -415,7 +423,7 @@ Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeReadMicPcm(
     jlong handle,
     jfloatArray out_array,
     jint max_samples) {
-    auto* state = reinterpret_cast<AAudioBridgeState*>(handle);
+    auto* state = state_from_handle(handle);
     if (state == nullptr || out_array == nullptr || max_samples <= 0) {
         return 0;
     }
@@ -437,7 +445,7 @@ Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeReadMicPcmBytes(
     jlong handle,
     jbyteArray out_bytes,
     jint max_bytes) {
-    auto* state = reinterpret_cast<AAudioBridgeState*>(handle);
+    auto* state = state_from_handle(handle);
     if (state == nullptr || out_bytes == nullptr || max_bytes < 4) {
         return 0;
     }
@@ -476,7 +484,7 @@ Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativePlaybackBufferedMs(
     JNIEnv* /*env*/,
     jobject /*thiz*/,
     jlong handle) {
-    auto* state = reinterpret_cast<AAudioBridgeState*>(handle);
+    auto* state = state_from_handle(handle);
     if (state == nullptr || state->out_channels <= 0) {
         return 0.0f;
     }
@@ -489,19 +497,17 @@ Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeStop(
     JNIEnv* /*env*/,
     jobject /*thiz*/,
     jlong handle) {
-    auto* state = reinterpret_cast<AAudioBridgeState*>(handle);
-    if (state == nullptr) {
+    auto* holder = reinterpret_cast<BridgeHandle*>(handle);
+    if (holder == nullptr) {
         return;
     }
-    state->shutting_down.store(true, std::memory_order_release);
-    {
+    if (AAudioBridgeState* state = holder->get(); state != nullptr) {
+        state->shutting_down.store(true, std::memory_order_release);
         std::lock_guard<std::mutex> lock(state->stream_mu);
         close_stream(state->out_stream);
         close_stream(state->in_stream);
     }
-    // Drain any in-flight route-rebuild threads before freeing state
-    for (int i = 0; i < 200 && state->active_reopen_threads.load(std::memory_order_acquire) > 0; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    delete state;
+    // Releasing the owner handle drops our strong refcount; any still-running detached reopen
+    // thread keeps its own `shared_ptr<AAudioBridgeState>` alive until it wakes and exits cleanly.
+    delete holder;
 }

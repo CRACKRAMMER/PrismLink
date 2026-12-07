@@ -76,6 +76,9 @@ message VideoStreamConfig {
   uint32 target_bitrate_kbps = 8;
   bool intra_refresh = 9;
   bool static_frame_downclock = 10;
+  // Constant frame rate (CFR) pacing: when true, Host repeats the latest GPU frame at target `fps`
+  // during static desktop periods instead of dropping to 0 FPS (VFR).
+  bool constant_fps = 11;
 }
 
 message AudioStreamConfig {

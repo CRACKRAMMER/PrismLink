@@ -83,6 +83,8 @@ pub fn negotiate_capabilities(
         supports_whiteboard: client.supports_whiteboard && host.supports_whiteboard,
         supports_session_resume: client.supports_session_resume && host.supports_session_resume,
         supports_relay_roaming: client.supports_relay_roaming && host.supports_relay_roaming,
+        supports_high_res_scroll: client.supports_high_res_scroll && host.supports_high_res_scroll,
+        supports_constant_fps: client.supports_constant_fps && host.supports_constant_fps,
     };
 
     Ok((max_v, effective))

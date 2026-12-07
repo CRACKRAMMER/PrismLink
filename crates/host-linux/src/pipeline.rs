@@ -129,6 +129,7 @@ fn resolve_linux_pipeline_modes(
     if want_sw_444 {
         // Power guardrail for SW 4:4:4 ("Sharp Text"): enforce static-frame downclock & <= 60fps cap
         config.static_frame_downclock = true;
+        config.constant_fps = false;
         config.fps = config.fps.min(SW_444_MAX_FPS);
     }
     (sw_mode, nvenc_mode)
@@ -357,7 +358,45 @@ impl VideoPipeline for LinuxZeroCopyVideoPipeline {
 
     fn step(&mut self, timeout: Duration, force_idr: bool) -> Result<PipelineStep, HostError> {
         let t_cap = Instant::now();
-        let Some(borrowed) = self.capture.poll_frame(timeout)? else {
+        let target_fps = if self.use_sw_fallback && self.config.chroma == ChromaSubsampling::Yuv444
+        {
+            self.config.fps.clamp(15, SW_444_MAX_FPS)
+        } else {
+            self.config.fps.clamp(15, 360)
+        };
+        let frame_interval = Duration::from_secs_f64(1.0 / target_fps as f64);
+        let poll_timeout = if self.config.constant_fps && self.frame_id > 0 {
+            if let Some(slot) = self.next_frame_slot {
+                slot.saturating_duration_since(Instant::now()).min(timeout)
+            } else {
+                timeout.min(frame_interval)
+            }
+        } else {
+            timeout
+        };
+        let Some(borrowed) = self.capture.poll_frame(poll_timeout)? else {
+            // Constant Frame Rate (CFR) pacing: when PipeWire delivers no new damage frame within
+            // the target frame interval, re-encode the GPU-resident last frame at steady cadence.
+            if self.config.constant_fps
+                && self.frame_id > 0
+                && let Some(enc) = self.encoder.as_mut()
+            {
+                let now = Instant::now();
+                let due = self.next_frame_slot.is_none_or(|slot| now >= slot);
+                if due || force_idr {
+                    self.frame_id = self.frame_id.wrapping_add(1).max(1);
+                    let ts_us = self.epoch.elapsed().as_micros() as u64;
+                    let pkt_opt = enc.repeat_last_frame(self.frame_id, ts_us, force_idr)?;
+                    self.last_encoded_at = Some(now);
+                    self.next_frame_slot = Some(match self.next_frame_slot {
+                        Some(prev) if prev + frame_interval > now => prev + frame_interval,
+                        _ => now + frame_interval,
+                    });
+                    if let Some(pkt) = pkt_opt {
+                        return Ok(PipelineStep::Encoded(pkt));
+                    }
+                }
+            }
             return Ok(PipelineStep::Idle);
         };
         let capture_us = t_cap.elapsed().as_micros().min(50_000) as u32;
@@ -369,13 +408,7 @@ impl VideoPipeline for LinuxZeroCopyVideoPipeline {
         // cleanly to deliver 60.0 FPS instead of aliasing down to 25 FPS!).
         if !force_idr && self.frame_id > 0 {
             let tuning_snap = *self.tuning.read().unwrap();
-            let target_fps =
-                if self.use_sw_fallback && self.config.chroma == ChromaSubsampling::Yuv444 {
-                    self.config.fps.clamp(15, SW_444_MAX_FPS)
-                } else {
-                    self.config.fps.clamp(15, 360)
-                };
-            let interval = Duration::from_secs_f64(1.0 / target_fps as f64);
+            let interval = frame_interval;
             // Allow 2ms jitter slack so slightly early compositor vblanks are never needlessly skipped
             let slack = Duration::from_millis(2);
             if let Some(slot) = self.next_frame_slot
@@ -397,8 +430,9 @@ impl VideoPipeline for LinuxZeroCopyVideoPipeline {
                 None => frame_arrived_at + interval,
             };
 
-            let allow_static_downclock = self.config.static_frame_downclock
-                || (self.use_sw_fallback && tuning_snap.static_frame_downclock);
+            let allow_static_downclock = !self.config.constant_fps
+                && (self.config.static_frame_downclock
+                    || (self.use_sw_fallback && tuning_snap.static_frame_downclock));
             if self.use_sw_fallback
                 && allow_static_downclock
                 && !desc.cpu_ptr.is_null()

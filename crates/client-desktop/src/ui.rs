@@ -489,6 +489,7 @@ pub struct LocalDisplayHudItem {
     pub name: String,
     pub width: u32,
     pub height: u32,
+    pub refresh_rate_hz: u32,
     pub is_primary: bool,
 }
 
@@ -526,6 +527,8 @@ pub struct InStreamUiContext<'a> {
     pub open_secondary_displays: &'a [(u8, u32)],
     pub local_displays: &'a [LocalDisplayHudItem],
     pub active_local_display_idx: usize,
+    pub supports_constant_fps: bool,
+    pub scroll_sensitivity_percent: u32,
     pub macos_accessibility_needed: bool,
     pub privacy_black_screen: bool,
     pub privacy_supported: bool,
@@ -581,6 +584,8 @@ pub enum UiAction {
     SetBitrateKbps(u32),
     ToggleHdr10(bool),
     ToggleYuv444(bool),
+    ToggleConstantFps(bool),
+    SetScrollSensitivityPercent(u32),
     SwitchAudioLayout(AudioChannelLayout),
     SetAudioMuted(bool),
     SetAudioVolume(f32),
@@ -1882,20 +1887,27 @@ pub fn draw_in_stream_osd(
                                                         for disp in stream_ctx.local_displays {
                                                             let active = stream_ctx.active_local_display_idx
                                                                 == disp.index;
+                                                            let hz_suffix = if disp.refresh_rate_hz > 0 {
+                                                                format!("@{}Hz", disp.refresh_rate_hz)
+                                                            } else {
+                                                                String::new()
+                                                            };
                                                             let short_name = if disp.is_primary {
                                                                 format!(
-                                                                    "#{} {}×{} ({})",
+                                                                    "#{} {}×{}{} ({})",
                                                                     disp.index + 1,
                                                                     disp.width,
                                                                     disp.height,
+                                                                    hz_suffix,
                                                                     if zh { "主" } else { "Main" }
                                                                 )
                                                             } else {
                                                                 format!(
-                                                                    "#{} {}×{}",
+                                                                    "#{} {}×{}{}",
                                                                     disp.index + 1,
                                                                     disp.width,
-                                                                    disp.height
+                                                                    disp.height,
+                                                                    hz_suffix
                                                                 )
                                                             };
                                                             if ui
@@ -3043,6 +3055,68 @@ pub fn draw_in_stream_osd(
                                         .changed()
                                         {
                                             actions.push(UiAction::ToggleYuv444(yuv444));
+                                        }
+                                    });
+
+                                    ui.add_space(4.0);
+                                    // Orthogonal frame pacing mode: Dynamic VFR vs Fixed CFR
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(if zh { "帧率:" } else { "Pacing:" });
+                                        let is_cfr = stream_ctx.active_video.constant_fps;
+                                        if ui
+                                            .selectable_label(
+                                                !is_cfr,
+                                                if zh { "动态 VFR" } else { "Dynamic VFR" },
+                                            )
+                                            .on_hover_text(if zh {
+                                                "画面静止时按需降频编码，省电低带宽"
+                                            } else {
+                                                "Encodes on screen updates to save GPU & bandwidth"
+                                            })
+                                            .clicked()
+                                            && is_cfr
+                                        {
+                                            actions.push(UiAction::ToggleConstantFps(false));
+                                        }
+                                        let cfr_btn = ui.add_enabled(
+                                            stream_ctx.supports_constant_fps,
+                                            egui::Button::selectable(
+                                                is_cfr,
+                                                if zh { "固定 CFR" } else { "Fixed CFR" },
+                                            ),
+                                        );
+                                        let cfr_tip = if !stream_ctx.supports_constant_fps {
+                                            if zh {
+                                                "被控端版本较旧，不支持固定恒定帧率 (CFR)"
+                                            } else {
+                                                "Upgrade Host to enable constant frame rate (CFR)"
+                                            }
+                                        } else if zh {
+                                            "恒定目标刷新率输出，静止画面补帧保顺滑（略增功耗）"
+                                        } else {
+                                            "Steady target refresh pacing by repeating GPU frames"
+                                        };
+                                        if cfr_btn.on_hover_text(cfr_tip).clicked() && !is_cfr {
+                                            actions.push(UiAction::ToggleConstantFps(true));
+                                        }
+                                    });
+
+                                    ui.add_space(4.0);
+                                    // Scroll sensitivity slider (50% - 300%)
+                                    ui.horizontal(|ui| {
+                                        ui.label(if zh { "滚轮:" } else { "Scroll:" });
+                                        let mut pct = stream_ctx
+                                            .scroll_sensitivity_percent
+                                            .clamp(50, 300) as f32;
+                                        let resp = ui.add(
+                                            egui::Slider::new(&mut pct, 50.0..=300.0)
+                                                .suffix("%")
+                                                .step_by(10.0),
+                                        );
+                                        if resp.changed() {
+                                            actions.push(UiAction::SetScrollSensitivityPercent(
+                                                pct.round() as u32,
+                                            ));
                                         }
                                     });
 

@@ -8,15 +8,71 @@ use prismlink_media_common::ScenePreset;
 use prismlink_net::{
     CandidateEndpoint, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, DiscoveredHost, DiscoveredRecord,
     DiscoveryAggregator, EndpointSource, MdnsDiscoveryProvider, TailscaleDiscoveryProvider,
-    TailscaleLocalApi, TailscalePeer, format_mac, parse_mac, send_wol_magic_packet,
+    TailscaleLocalApi, TailscalePeer, ZeroTierDiscoveryProvider, format_mac, parse_mac,
+    probe_udp_host_info, send_wol_magic_packet,
 };
-use prismlink_protocol::NodeId;
+use prismlink_protocol::{NodeId, ProbeHostInfo};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 
 use crate::ClientError;
 
-/// Persistent record of a previously paired or manually added PrismLink Host (supports offline Wake-on-LAN
+const MAX_SAVED_ENDPOINTS_PER_HOST: usize = 16;
+
+/// Persisted multi-IP endpoint entry for a Host (LAN, Tailscale, ZeroTier, or manual static IP).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedHostEndpoint {
+    pub ip: IpAddr,
+    #[serde(default = "default_saved_tcp_port")]
+    pub tcp_port: u16,
+    #[serde(default = "default_saved_udp_port")]
+    pub udp_port: u16,
+    /// `"lan"` | `"tailscale"` | `"zerotier"` | `"manual"`
+    #[serde(default = "default_saved_source")]
+    pub source: String,
+    #[serde(default)]
+    pub last_seen_unix: u64,
+}
+
+fn default_saved_tcp_port() -> u16 {
+    DEFAULT_TCP_PORT
+}
+
+fn default_saved_udp_port() -> u16 {
+    DEFAULT_UDP_PORT
+}
+
+fn default_saved_source() -> String {
+    "manual".to_owned()
+}
+
+pub(crate) fn endpoint_source_tag(source: EndpointSource) -> &'static str {
+    match source {
+        EndpointSource::LanMdns => "lan",
+        EndpointSource::Tailscale => "tailscale",
+        EndpointSource::ZeroTier => "zerotier",
+        EndpointSource::RelayP2p | EndpointSource::RelayTunnel => "relay",
+        EndpointSource::StaticManual => "manual",
+    }
+}
+
+pub(crate) fn endpoint_source_from_tag(tag: &str, ip: IpAddr) -> EndpointSource {
+    match tag.trim().to_ascii_lowercase().as_str() {
+        "lan" => EndpointSource::LanMdns,
+        "tailscale" => EndpointSource::Tailscale,
+        "zerotier" => EndpointSource::ZeroTier,
+        _ => {
+            if prismlink_net::prober::is_tailscale_cgnat_ip(ip) {
+                EndpointSource::Tailscale
+            } else {
+                EndpointSource::StaticManual
+            }
+        }
+    }
+}
+
+/// Persistent record of a previously paired or manually added PrismLink Host (supports offline Wake-on-LAN,
+/// multi-IP endpoint persistence across LAN/Tailscale/ZeroTier, optional manual IP pinning,
 /// and Address Book Pro metadata: custom alias, tags, favorites, notes, recents & cached app catalog).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnownHostEntry {
@@ -45,6 +101,13 @@ pub struct KnownHostEntry {
     /// Cached `(app_id, app_name)` catalog advertised by this Host during `NegotiatedSession`.
     #[serde(default)]
     pub cached_apps: Vec<(String, String)>,
+    /// All known IP endpoints for this Host (LAN, secondary NICs, Tailscale, ZeroTier, manual).
+    #[serde(default)]
+    pub known_endpoints: Vec<SavedHostEndpoint>,
+    /// Optional manually pinned preferred IP selected in the Host Configuration Drawer.
+    /// `None` means automatic Happy Eyeballs best-path selection (LAN > P2P > Relay).
+    #[serde(default)]
+    pub preferred_ip: Option<IpAddr>,
 }
 
 impl KnownHostEntry {
@@ -63,6 +126,96 @@ impl KnownHostEntry {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.display_name)
+    }
+
+    /// Record or refresh a multi-IP endpoint on this host (deduplicated by IP, capped at 16 entries).
+    pub fn record_endpoint(&mut self, tcp_addr: SocketAddr, udp_port: u16, source: EndpointSource) {
+        let ip = tcp_addr.ip();
+        if ip.is_unspecified() {
+            return;
+        }
+        let now = unix_now_secs();
+        let udp = if udp_port > 0 {
+            udp_port
+        } else {
+            DEFAULT_UDP_PORT
+        };
+        let src_tag = endpoint_source_tag(source).to_owned();
+        if let Some(existing) = self.known_endpoints.iter_mut().find(|e| e.ip == ip) {
+            existing.tcp_port = tcp_addr.port();
+            existing.udp_port = udp;
+            if existing.source == "manual" || source != EndpointSource::StaticManual {
+                existing.source = src_tag;
+            }
+            existing.last_seen_unix = now;
+        } else {
+            self.known_endpoints.push(SavedHostEndpoint {
+                ip,
+                tcp_port: tcp_addr.port(),
+                udp_port: udp,
+                source: src_tag,
+                last_seen_unix: now,
+            });
+            if self.known_endpoints.len() > MAX_SAVED_ENDPOINTS_PER_HOST {
+                self.known_endpoints
+                    .sort_by(|a, b| b.last_seen_unix.cmp(&a.last_seen_unix));
+                self.known_endpoints.truncate(MAX_SAVED_ENDPOINTS_PER_HOST);
+            }
+        }
+    }
+
+    /// Materialize all persisted candidate endpoints (migrating legacy `last_lan_tcp` & `tailscale_ip`
+    /// seamlessly alongside `known_endpoints`).
+    pub fn all_candidate_endpoints(&self) -> Vec<CandidateEndpoint> {
+        let saved_udp = if self.last_lan_udp_port > 0 {
+            self.last_lan_udp_port
+        } else {
+            DEFAULT_UDP_PORT
+        };
+        let saved_tcp_port = self
+            .last_lan_tcp
+            .map(|a| a.port())
+            .unwrap_or(DEFAULT_TCP_PORT);
+
+        let mut out: Vec<CandidateEndpoint> = Vec::new();
+        for ep in &self.known_endpoints {
+            let tcp_addr = SocketAddr::new(ep.ip, ep.tcp_port);
+            let udp_addr = SocketAddr::new(ep.ip, ep.udp_port);
+            if !out.iter().any(|x| x.tcp_addr.ip() == ep.ip) {
+                out.push(CandidateEndpoint {
+                    source: endpoint_source_from_tag(&ep.source, ep.ip),
+                    tcp_addr,
+                    udp_addr,
+                    tailscale_derp_region: None,
+                });
+            }
+        }
+        if let Some(tcp_addr) = self.last_lan_tcp
+            && !out.iter().any(|x| x.tcp_addr.ip() == tcp_addr.ip())
+        {
+            let source = if prismlink_net::prober::is_tailscale_cgnat_ip(tcp_addr.ip()) {
+                EndpointSource::Tailscale
+            } else {
+                EndpointSource::StaticManual
+            };
+            out.push(CandidateEndpoint {
+                source,
+                tcp_addr,
+                udp_addr: SocketAddr::new(tcp_addr.ip(), saved_udp),
+                tailscale_derp_region: None,
+            });
+        }
+        if let Some(ts_ip) = self.tailscale_ip
+            && !out.iter().any(|x| x.tcp_addr.ip() == ts_ip)
+        {
+            out.push(CandidateEndpoint {
+                source: EndpointSource::Tailscale,
+                tcp_addr: SocketAddr::new(ts_ip, saved_tcp_port),
+                udp_addr: SocketAddr::new(ts_ip, saved_udp),
+                tailscale_derp_region: None,
+            });
+        }
+        out
     }
 }
 
@@ -88,13 +241,7 @@ pub struct KnownHostStore {
 
 impl KnownHostStore {
     pub fn default_path() -> PathBuf {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let home = std::env::var_os("HOME").unwrap_or_else(|| ".".into());
-                PathBuf::from(home).join(".config")
-            });
-        base.join("prismlink").join("known_hosts.toml")
+        crate::default_client_config_dir().join("known_hosts.toml")
     }
 
     pub fn load(path: &Path) -> Self {
@@ -199,6 +346,8 @@ impl KnownHostStore {
                 last_connected_unix: 0,
                 connect_count: 0,
                 cached_apps: Vec::new(),
+                known_endpoints: Vec::new(),
+                preferred_ip: None,
             });
 
         if !host.display_name.is_empty() {
@@ -216,6 +365,9 @@ impl KnownHostStore {
         }
         if let Some(ep) = ts_ep {
             entry.tailscale_ip = Some(ep.tcp_addr.ip());
+        }
+        for ep in &host.endpoints {
+            entry.record_endpoint(ep.tcp_addr, ep.udp_addr.port(), ep.source);
         }
         entry.preferred_preset = preset;
     }
@@ -250,6 +402,8 @@ impl KnownHostStore {
                 last_connected_unix: 0,
                 connect_count: 0,
                 cached_apps: Vec::new(),
+                known_endpoints: Vec::new(),
+                preferred_ip: None,
             });
         entry.display_name = host_name.to_owned();
         if !platform_os.is_empty() {
@@ -257,13 +411,36 @@ impl KnownHostStore {
         }
         if is_ts {
             entry.tailscale_ip = Some(tcp_addr.ip());
+            entry.record_endpoint(tcp_addr, udp_port, EndpointSource::Tailscale);
         } else {
             entry.last_lan_tcp = Some(tcp_addr);
             entry.last_lan_udp_port = udp_port;
+            entry.record_endpoint(tcp_addr, udp_port, EndpointSource::StaticManual);
         }
         entry.preferred_preset = preset;
         entry.last_connected_unix = unix_now_secs();
         entry.connect_count = entry.connect_count.saturating_add(1);
+    }
+
+    /// Record additional discovered endpoints for an already-saved host (e.g. ZeroTier, secondary NIC, Tailscale).
+    pub fn record_host_endpoints(&mut self, host_id: NodeId, endpoints: &[CandidateEndpoint]) {
+        if let Some(entry) = self.entries.get_mut(&host_id) {
+            for ep in endpoints {
+                entry.record_endpoint(ep.tcp_addr, ep.udp_addr.port(), ep.source);
+                if ep.source == EndpointSource::Tailscale && entry.tailscale_ip.is_none() {
+                    entry.tailscale_ip = Some(ep.tcp_addr.ip());
+                }
+            }
+        }
+    }
+
+    /// Pin or clear the user's preferred IP address for a saved host (`None` = auto Happy Eyeballs).
+    pub fn set_preferred_ip(&mut self, host_id: NodeId, preferred_ip: Option<IpAddr>) -> bool {
+        let Some(entry) = self.entries.get_mut(&host_id) else {
+            return false;
+        };
+        entry.preferred_ip = preferred_ip;
+        true
     }
 
     /// Record a completed handshake's advertised Host App Catalog without clobbering `custom_alias`.
@@ -350,11 +527,16 @@ impl KnownHostStore {
             }
         }
         if let Some(addr) = tcp_addr {
+            let eff_udp = udp_port
+                .filter(|&p| p > 0)
+                .unwrap_or(entry.last_lan_udp_port);
             if prismlink_net::prober::is_tailscale_cgnat_ip(addr.ip()) {
                 entry.tailscale_ip = Some(addr.ip());
                 entry.last_lan_tcp = Some(addr);
+                entry.record_endpoint(addr, eff_udp, EndpointSource::Tailscale);
             } else {
                 entry.last_lan_tcp = Some(addr);
+                entry.record_endpoint(addr, eff_udp, EndpointSource::StaticManual);
             }
         }
         if let Some(port) = udp_port
@@ -381,7 +563,7 @@ impl KnownHostStore {
     }
 }
 
-/// Unified host card model combining live mDNS, live Tailscale LocalAPI, and TCP-probed Known Hosts.
+/// Unified host card model combining live mDNS, Tailscale, ZeroTier, and concurrently-probed Known Hosts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnifiedHostCard {
     pub host_id: NodeId,
@@ -398,8 +580,13 @@ pub struct UnifiedHostCard {
     pub rtt_ms: Option<f32>,
     pub wol_mac: Option<[u8; 6]>,
     pub endpoints: Vec<CandidateEndpoint>,
+    /// Measured RTT (in ms) per reachable endpoint IP (for Host drawer display & smart ordering).
+    pub endpoint_rtts: BTreeMap<IpAddr, f32>,
+    /// Optional manually pinned preferred IP from `KnownHostEntry::preferred_ip`.
+    pub preferred_ip: Option<IpAddr>,
     pub has_lan: bool,
     pub has_tailscale_p2p: bool,
+    pub has_zerotier: bool,
     pub derp_region: Option<String>,
     pub preferred_preset: ScenePreset,
     /// True ONLY for unpaired Tailscale peers whose temporary `NodeId` was synthesized from DNS name
@@ -419,57 +606,67 @@ async fn probe_tcp_rtt(addr: SocketAddr, timeout: Duration) -> Option<f32> {
     }
 }
 
+/// Concurrently probe ALL saved endpoints of ALL known hosts in parallel so a stale LAN IP
+/// never blocks or stalls Tailscale/ZeroTier/secondary-NIC reachability detection.
 async fn probe_known_hosts_concurrently(
     known: &KnownHostStore,
     timeout: Duration,
-) -> BTreeMap<NodeId, (SocketAddr, f32)> {
+) -> BTreeMap<NodeId, BTreeMap<IpAddr, (SocketAddr, f32)>> {
     let mut join_set = tokio::task::JoinSet::new();
     for (id, entry) in &known.entries {
         let host_id = *id;
-        let mut targets = Vec::new();
-        if let Some(lan_tcp) = entry.last_lan_tcp {
-            targets.push(lan_tcp);
+        for ep in entry.all_candidate_endpoints() {
+            let tcp_addr = ep.tcp_addr;
+            let udp_addr = ep.udp_addr;
+            join_set.spawn(async move {
+                // Race TCP connect & 1-RTT UDP probe concurrently for fastest reachability check.
+                let (tcp_res, udp_res) = tokio::join!(
+                    probe_tcp_rtt(tcp_addr, timeout),
+                    probe_udp_host_info(udp_addr, timeout),
+                );
+                let best_rtt = match (tcp_res, udp_res) {
+                    (Some(t), Some((_, u))) => Some(t.min(u)),
+                    (Some(t), None) => Some(t),
+                    (None, Some((_, u))) => Some(u),
+                    (None, None) => None,
+                };
+                best_rtt.map(|rtt_ms| (host_id, tcp_addr, rtt_ms))
+            });
         }
-        if let Some(ts_ip) = entry.tailscale_ip {
-            let port = entry
-                .last_lan_tcp
-                .map(|a| a.port())
-                .unwrap_or(DEFAULT_TCP_PORT);
-            let ts_addr = SocketAddr::new(ts_ip, port);
-            if !targets.contains(&ts_addr) {
-                targets.push(ts_addr);
-            }
-        }
-        if targets.is_empty() {
-            continue;
-        }
-        join_set.spawn(async move {
-            for addr in targets {
-                if let Some(rtt_ms) = probe_tcp_rtt(addr, timeout).await {
-                    return Some((host_id, addr, rtt_ms));
-                }
-            }
-            None
-        });
     }
 
-    let mut reachable = BTreeMap::new();
+    let mut reachable: BTreeMap<NodeId, BTreeMap<IpAddr, (SocketAddr, f32)>> = BTreeMap::new();
     while let Some(res) = join_set.join_next().await {
         if let Ok(Some((id, addr, rtt_ms))) = res {
-            reachable.insert(id, (addr, rtt_ms));
+            reachable
+                .entry(id)
+                .or_default()
+                .insert(addr.ip(), (addr, rtt_ms));
         }
     }
     reachable
 }
 
-/// Probe unpaired Tailscale peers on `tcp_port` so mobile/client devices (e.g. Android/iOS) or
-/// desktops not running `prismlink-host` are never falsely advertised as online hosts.
+/// Normalize a host/DNS label for heuristic duplicate folding when talking to legacy v0.1.0/v0.1.1
+/// hosts that do not attach `ProbeHostInfo` to `ProbePong`.
+fn normalize_host_label(name: &str) -> String {
+    name.trim()
+        .trim_end_matches('.')
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// Probe unpaired Tailscale peers concurrently on both UDP discovery (`ProbeHostInfo`) and TCP
+/// so mobile/client devices or stopped daemons are never falsely shown online, AND newer Hosts
+/// return their true Ed25519 `HostID` to merge seamlessly with LAN mDNS / ZeroTier cards!
 async fn probe_unpaired_tailscale_peers(
     peers: Vec<TailscalePeer>,
     existing_ips: &HashSet<IpAddr>,
     tcp_port: u16,
     timeout: Duration,
-) -> Vec<(TailscalePeer, SocketAddr, f32)> {
+) -> Vec<(TailscalePeer, SocketAddr, f32, Option<ProbeHostInfo>)> {
     let mut join_set = tokio::task::JoinSet::new();
     for peer in peers {
         if !peer.online
@@ -485,13 +682,52 @@ async fn probe_unpaired_tailscale_peers(
         let mut ips = peer.tailscale_ips.clone();
         ips.sort_by_key(|ip| !ip.is_ipv4());
         join_set.spawn(async move {
+            let mut per_ip = tokio::task::JoinSet::new();
             for ip in ips {
-                let addr = SocketAddr::new(ip, tcp_port);
-                if let Some(rtt_ms) = probe_tcp_rtt(addr, timeout).await {
-                    return Some((peer, addr, rtt_ms));
+                per_ip.spawn(async move {
+                    let tcp_addr = SocketAddr::new(ip, tcp_port);
+                    let udp_addr = SocketAddr::new(ip, DEFAULT_UDP_PORT);
+                    let (tcp_res, udp_res) = tokio::join!(
+                        probe_tcp_rtt(tcp_addr, timeout),
+                        probe_udp_host_info(udp_addr, timeout),
+                    );
+                    match (tcp_res, udp_res) {
+                        (Some(t), Some((info, u))) => {
+                            let port = info
+                                .as_ref()
+                                .map(|i| i.tcp_port)
+                                .filter(|&p| p > 0)
+                                .unwrap_or(tcp_port);
+                            Some((SocketAddr::new(ip, port), t.min(u), info))
+                        }
+                        (Some(t), None) => Some((tcp_addr, t, None)),
+                        (None, Some((Some(info), u))) => {
+                            let port = if info.tcp_port > 0 {
+                                info.tcp_port
+                            } else {
+                                tcp_port
+                            };
+                            Some((SocketAddr::new(ip, port), u, Some(info)))
+                        }
+                        _ => None,
+                    }
+                });
+            }
+            let mut best: Option<(SocketAddr, f32, Option<ProbeHostInfo>)> = None;
+            while let Some(joined) = per_ip.join_next().await {
+                if let Ok(Some(cand)) = joined {
+                    let replace = match &best {
+                        None => true,
+                        Some((_, cur_rtt, cur_info)) => {
+                            (cand.2.is_some() && cur_info.is_none()) || cand.1 < *cur_rtt
+                        }
+                    };
+                    if replace {
+                        best = Some(cand);
+                    }
                 }
             }
-            None
+            best.map(|(addr, rtt, info)| (peer, addr, rtt, info))
         });
     }
 
@@ -504,9 +740,66 @@ async fn probe_unpaired_tailscale_peers(
     reachable
 }
 
-/// Run mDNS + Tailscale LocalAPI discovery concurrently with fast TCP reachability probes on
-/// all saved `KnownHostStore` endpoints so hosts behind bridges/VLANs (where mDNS multicast is
-/// blocked) still show as live online cards with real RTT.
+fn endpoint_link_tier(ep: &CandidateEndpoint) -> u8 {
+    match ep.source {
+        EndpointSource::LanMdns | EndpointSource::StaticManual => {
+            if prismlink_net::prober::is_tailscale_cgnat_ip(ep.tcp_addr.ip()) {
+                if ep.tailscale_derp_region.is_some() {
+                    3
+                } else {
+                    1
+                }
+            } else {
+                0
+            }
+        }
+        EndpointSource::Tailscale => {
+            if ep.tailscale_derp_region.is_some() {
+                3
+            } else {
+                1
+            }
+        }
+        EndpointSource::ZeroTier => 1,
+        EndpointSource::RelayP2p => 2,
+        EndpointSource::RelayTunnel => 3,
+    }
+}
+
+/// Deterministically order a host's candidate endpoints:
+/// 1. User-pinned `preferred_ip` (if present) always comes first.
+/// 2. Reachable endpoints beat unreachable ones.
+/// 3. Physical LAN (tier 0) beats Tailscale/ZeroTier P2P (tier 1) beats Relay/DERP (tier 2–3).
+/// 4. Lowest measured RTT wins within the same tier.
+pub fn sort_host_endpoints(
+    endpoints: &mut [CandidateEndpoint],
+    endpoint_rtts: &BTreeMap<IpAddr, f32>,
+    preferred_ip: Option<IpAddr>,
+) {
+    endpoints.sort_by(|a, b| {
+        let a_pin = preferred_ip == Some(a.tcp_addr.ip());
+        let b_pin = preferred_ip == Some(b.tcp_addr.ip());
+        let a_rtt = endpoint_rtts.get(&a.tcp_addr.ip()).copied();
+        let b_rtt = endpoint_rtts.get(&b.tcp_addr.ip()).copied();
+        b_pin
+            .cmp(&a_pin)
+            .then(b_rtt.is_some().cmp(&a_rtt.is_some()))
+            .then(endpoint_link_tier(a).cmp(&endpoint_link_tier(b)))
+            .then(
+                a_rtt
+                    .unwrap_or(f32::MAX)
+                    .total_cmp(&b_rtt.unwrap_or(f32::MAX)),
+            )
+            .then(
+                prismlink_net::mdns_ip_sort_key(a.tcp_addr.ip())
+                    .cmp(&prismlink_net::mdns_ip_sort_key(b.tcp_addr.ip())),
+            )
+    });
+}
+
+/// Run mDNS + Tailscale + ZeroTier discovery concurrently with parallel reachability probes on
+/// all saved `KnownHostStore` endpoints so hosts behind bridges/VLANs/overlays show as single
+/// deduplicated cards with per-IP RTT.
 pub async fn discover_unified_hosts(
     known: &KnownHostStore,
     mdns_timeout: Duration,
@@ -515,7 +808,7 @@ pub async fn discover_unified_hosts(
 }
 
 /// Variant of [`discover_unified_hosts`] that lets callers honor `ClientUiSettings::auto_discover_lan`
-/// by optionally skipping LAN mDNS probing while still keeping Tailscale and saved-host TCP probes active.
+/// by optionally skipping LAN mDNS probing while keeping Tailscale, ZeroTier, and saved-host probes active.
 pub async fn discover_unified_hosts_with_options(
     known: &KnownHostStore,
     mdns_timeout: Duration,
@@ -525,6 +818,7 @@ pub async fn discover_unified_hosts_with_options(
     if enable_mdns {
         agg.add_provider(Arc::new(MdnsDiscoveryProvider::new(mdns_timeout)));
     }
+    agg.add_provider(Arc::new(ZeroTierDiscoveryProvider::new(mdns_timeout)));
 
     // Map known paired hosts into TailscaleDiscoveryProvider so Tailscale peers merge by HostID
     let mut ts_provider = TailscaleDiscoveryProvider::new(TailscaleLocalApi::default());
@@ -538,10 +832,10 @@ pub async fn discover_unified_hosts_with_options(
     }
     agg.add_provider(Arc::new(ts_provider));
 
-    // Run mDNS/Tailscale discovery and TCP reachability probes for saved hosts in parallel
+    // Run mDNS/Tailscale/ZeroTier discovery and concurrent per-IP probes for saved hosts in parallel
     let tcp_probe_timeout =
         mdns_timeout.clamp(Duration::from_millis(250), Duration::from_millis(500));
-    let (discovered_hosts, known_tcp_probes) = tokio::join!(
+    let (discovered_hosts, known_endpoint_probes) = tokio::join!(
         agg.discover_all(),
         probe_known_hosts_concurrently(known, tcp_probe_timeout)
     );
@@ -551,13 +845,20 @@ pub async fn discover_unified_hosts_with_options(
         live_by_id.insert(host.host_id, host);
     }
 
-    // Tailscale-only known peers (no LAN mDNS/static hit) must prove Host TCP reachability before
-    // showing online so stopped Host daemons show as offline rather than staying permanently green.
-    let mut tailscale_probed_rtts: BTreeMap<NodeId, f32> = BTreeMap::new();
+    let mut per_host_rtts: BTreeMap<NodeId, BTreeMap<IpAddr, f32>> = BTreeMap::new();
+    for (id, map) in &known_endpoint_probes {
+        let entry = per_host_rtts.entry(*id).or_default();
+        for (&ip, &(_, rtt)) in map {
+            entry.insert(ip, rtt);
+        }
+    }
+
+    // Tailscale-only known peers (no LAN mDNS/ZeroTier/static hit) must prove Host reachability
+    // before showing online so stopped Host daemons show as offline rather than staying green.
     let ts_only_ids: Vec<NodeId> = live_by_id
         .iter()
         .filter(|(id, h)| {
-            !known_tcp_probes.contains_key(id)
+            !known_endpoint_probes.contains_key(id)
                 && !h.endpoints.is_empty()
                 && h.endpoints
                     .iter()
@@ -569,29 +870,46 @@ pub async fn discover_unified_hosts_with_options(
         let mut verify_set = tokio::task::JoinSet::new();
         for id in ts_only_ids {
             if let Some(h) = live_by_id.get(&id) {
-                let addrs: Vec<SocketAddr> = h.endpoints.iter().map(|e| e.tcp_addr).collect();
-                verify_set.spawn(async move {
-                    for addr in addrs {
-                        if let Some(rtt_ms) = probe_tcp_rtt(addr, tcp_probe_timeout).await {
-                            return (id, Some(rtt_ms));
-                        }
-                    }
-                    (id, None)
-                });
+                for ep in &h.endpoints {
+                    let tcp_addr = ep.tcp_addr;
+                    let udp_addr = ep.udp_addr;
+                    verify_set.spawn(async move {
+                        let (t, u) = tokio::join!(
+                            probe_tcp_rtt(tcp_addr, tcp_probe_timeout),
+                            probe_udp_host_info(udp_addr, tcp_probe_timeout),
+                        );
+                        let rtt = match (t, u) {
+                            (Some(tr), Some((_, ur))) => Some(tr.min(ur)),
+                            (Some(tr), None) => Some(tr),
+                            (None, Some((_, ur))) => Some(ur),
+                            (None, None) => None,
+                        };
+                        (id, tcp_addr.ip(), rtt)
+                    });
+                }
             }
         }
+        let mut verified_ts: HashSet<NodeId> = HashSet::new();
+        let mut checked_ts: HashSet<NodeId> = HashSet::new();
         while let Some(res) = verify_set.join_next().await {
-            if let Ok((id, hit)) = res {
+            if let Ok((id, ip, hit)) = res {
+                checked_ts.insert(id);
                 if let Some(rtt) = hit {
-                    tailscale_probed_rtts.insert(id, rtt);
-                } else {
-                    live_by_id.remove(&id);
+                    verified_ts.insert(id);
+                    per_host_rtts.entry(id).or_default().insert(ip, rtt);
                 }
+            }
+        }
+        for id in checked_ts {
+            if !verified_ts.contains(&id) {
+                live_by_id.remove(&id);
             }
         }
     }
 
-    // Merge unpaired Tailscale peers ONLY when non-mobile OS + actively listening on PrismLink TCP.
+    // Merge unpaired Tailscale peers ONLY when non-mobile OS + actively listening on PrismLink.
+    // When ProbeHostInfo returns the real Ed25519 HostID, merge directly into the existing LAN/ZeroTier
+    // host card so multi-IP unpaired machines never duplicate!
     let mut synthetic_ts_ids: HashSet<NodeId> = HashSet::new();
     if let Ok(ts_status) = TailscaleLocalApi::default().status().await {
         let existing_ips: HashSet<IpAddr> = live_by_id
@@ -606,11 +924,7 @@ pub async fn discover_unified_hosts_with_options(
         )
         .await;
 
-        for (peer, hit_addr, rtt_ms) in probed_peers {
-            let synth_id =
-                NodeId::from_ed25519_pubkey(blake3::hash(peer.dns_name.as_bytes()).as_bytes());
-            synthetic_ts_ids.insert(synth_id);
-            tailscale_probed_rtts.insert(synth_id, rtt_ms);
+        for (peer, hit_addr, rtt_ms, probe_info) in probed_peers {
             let derp = peer.active_derp_region();
             let mut endpoints = vec![CandidateEndpoint {
                 source: EndpointSource::Tailscale,
@@ -618,26 +932,64 @@ pub async fn discover_unified_hosts_with_options(
                 udp_addr: SocketAddr::new(hit_addr.ip(), DEFAULT_UDP_PORT),
                 tailscale_derp_region: derp.clone(),
             }];
-            for ip in peer.tailscale_ips {
-                if ip != hit_addr.ip() {
+            for ip in &peer.tailscale_ips {
+                if *ip != hit_addr.ip() {
                     endpoints.push(CandidateEndpoint {
                         source: EndpointSource::Tailscale,
-                        tcp_addr: SocketAddr::new(ip, DEFAULT_TCP_PORT),
-                        udp_addr: SocketAddr::new(ip, DEFAULT_UDP_PORT),
+                        tcp_addr: SocketAddr::new(*ip, hit_addr.port()),
+                        udp_addr: SocketAddr::new(*ip, DEFAULT_UDP_PORT),
                         tailscale_derp_region: derp.clone(),
                     });
                 }
             }
-            let platform_os = if peer.os.trim().is_empty() {
-                "tailscale".to_owned()
+
+            let target_id = if let Some(ref info) = probe_info {
+                info.host_id
             } else {
-                peer.os
+                // Legacy host without ProbeHostInfo: check if a live LAN/ZeroTier host shares the
+                // exact normalized hostname before falling back to a synthetic DNS-derived NodeId.
+                let peer_label = normalize_host_label(&peer.host_name);
+                if !peer_label.is_empty()
+                    && let Some((&matched_id, _)) = live_by_id
+                        .iter()
+                        .find(|(_, h)| normalize_host_label(&h.display_name) == peer_label)
+                {
+                    matched_id
+                } else {
+                    let synth_id = NodeId::from_ed25519_pubkey(
+                        blake3::hash(peer.dns_name.as_bytes()).as_bytes(),
+                    );
+                    synthetic_ts_ids.insert(synth_id);
+                    synth_id
+                }
             };
+
+            per_host_rtts
+                .entry(target_id)
+                .or_default()
+                .insert(hit_addr.ip(), rtt_ms);
+            let display_name = probe_info
+                .as_ref()
+                .map(|i| i.display_name.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| peer.host_name.clone());
+            let platform_os = probe_info
+                .as_ref()
+                .map(|i| i.platform_os.clone())
+                .filter(|s| !s.trim().is_empty() && s != "unknown")
+                .unwrap_or_else(|| {
+                    if peer.os.trim().is_empty() {
+                        "tailscale".to_owned()
+                    } else {
+                        peer.os.clone()
+                    }
+                });
+
             DiscoveryAggregator::merge_records(
                 &mut live_by_id,
                 vec![DiscoveredRecord {
-                    host_id: synth_id,
-                    display_name: peer.host_name,
+                    host_id: target_id,
+                    display_name,
                     platform_os,
                     wol_mac: None,
                     endpoints,
@@ -647,26 +999,48 @@ pub async fn discover_unified_hosts_with_options(
     }
 
     let mut cards: BTreeMap<NodeId, UnifiedHostCard> = BTreeMap::new();
-    for (id, h) in live_by_id {
+    for (id, mut h) in live_by_id {
         let known_entry = known.entries.get(&id);
+        // Merge persisted endpoints from KnownHostStore (so offline/other-subnet IPs stay visible in Host drawer).
+        if let Some(entry) = known_entry {
+            for saved_ep in entry.all_candidate_endpoints() {
+                if !h
+                    .endpoints
+                    .iter()
+                    .any(|e| e.tcp_addr.ip() == saved_ep.tcp_addr.ip())
+                {
+                    h.endpoints.push(saved_ep);
+                }
+            }
+        }
+        let endpoint_rtts = per_host_rtts.remove(&id).unwrap_or_default();
+        let preferred_ip = known_entry.and_then(|e| e.preferred_ip);
+        sort_host_endpoints(&mut h.endpoints, &endpoint_rtts, preferred_ip);
+
         let wol_mac = h
             .wol_mac
             .or_else(|| known_entry.and_then(KnownHostEntry::parsed_wol_mac));
         let has_lan = h.endpoints.iter().any(|e| {
-            e.source == EndpointSource::LanMdns || e.source == EndpointSource::StaticManual
+            (e.source == EndpointSource::LanMdns || e.source == EndpointSource::StaticManual)
+                && !prismlink_net::prober::is_tailscale_cgnat_ip(e.tcp_addr.ip())
         });
         let has_tailscale_p2p = h
             .endpoints
             .iter()
             .any(|e| e.source == EndpointSource::Tailscale && e.tailscale_derp_region.is_none());
+        let has_zerotier = h
+            .endpoints
+            .iter()
+            .any(|e| e.source == EndpointSource::ZeroTier);
         let derp_region = h
             .endpoints
             .iter()
             .find_map(|e| e.tailscale_derp_region.clone());
-        let probed_rtt = known_tcp_probes
-            .get(&id)
-            .map(|(_, rtt)| *rtt)
-            .or_else(|| tailscale_probed_rtts.get(&id).copied());
+        let probed_rtt = h
+            .endpoints
+            .first()
+            .and_then(|e| endpoint_rtts.get(&e.tcp_addr.ip()).copied())
+            .or_else(|| endpoint_rtts.values().copied().reduce(f32::min));
 
         cards.insert(
             id,
@@ -693,8 +1067,11 @@ pub async fn discover_unified_hosts_with_options(
                 rtt_ms: probed_rtt,
                 wol_mac,
                 endpoints: h.endpoints,
+                endpoint_rtts,
+                preferred_ip,
                 has_lan,
                 has_tailscale_p2p,
+                has_zerotier,
                 derp_region,
                 preferred_preset: known_entry
                     .map(|e| e.preferred_preset)
@@ -703,65 +1080,37 @@ pub async fn discover_unified_hosts_with_options(
         );
     }
 
-    // Append saved known hosts (online via direct TCP probe when mDNS multicast is unavailable,
-    // or offline with saved MAC for one-click Wake-on-LAN)
+    // Append saved known hosts (online via direct concurrent TCP/UDP probe when mDNS/ZeroTier
+    // broadcast is unavailable, or offline with saved MAC for one-click Wake-on-LAN)
     for (id, entry) in &known.entries {
         if cards.contains_key(id) {
             continue;
         }
-        let saved_udp = if entry.last_lan_udp_port > 0 {
-            entry.last_lan_udp_port
-        } else {
-            DEFAULT_UDP_PORT
-        };
-        let saved_tcp_port = entry
-            .last_lan_tcp
-            .map(|a| a.port())
-            .unwrap_or(DEFAULT_TCP_PORT);
+        let mut endpoints = entry.all_candidate_endpoints();
+        let endpoint_rtts = per_host_rtts.remove(id).unwrap_or_default();
+        let online = !endpoint_rtts.is_empty();
+        sort_host_endpoints(&mut endpoints, &endpoint_rtts, entry.preferred_ip);
 
-        let mut endpoints = Vec::new();
-        if let Some(tcp_addr) = entry.last_lan_tcp {
-            let source = if prismlink_net::prober::is_tailscale_cgnat_ip(tcp_addr.ip()) {
-                EndpointSource::Tailscale
-            } else {
-                EndpointSource::StaticManual
-            };
-            endpoints.push(CandidateEndpoint {
-                source,
-                tcp_addr,
-                udp_addr: SocketAddr::new(tcp_addr.ip(), saved_udp),
-                tailscale_derp_region: None,
-            });
-        }
-        if let Some(ts_ip) = entry.tailscale_ip {
-            let ts_tcp = SocketAddr::new(ts_ip, saved_tcp_port);
-            if !endpoints.iter().any(|e| e.tcp_addr == ts_tcp) {
-                endpoints.push(CandidateEndpoint {
-                    source: EndpointSource::Tailscale,
-                    tcp_addr: ts_tcp,
-                    udp_addr: SocketAddr::new(ts_ip, saved_udp),
-                    tailscale_derp_region: None,
-                });
-            }
-        }
-
-        let probe_hit = known_tcp_probes.get(id).copied();
-        let online = probe_hit.is_some();
-        let rtt_ms = probe_hit.map(|(_, rtt)| rtt);
-        if let Some((hit_addr, _)) = probe_hit
-            && let Some(idx) = endpoints.iter().position(|e| e.tcp_addr == hit_addr)
-            && idx > 0
-        {
-            endpoints.swap(0, idx);
-        }
+        let rtt_ms = endpoints
+            .first()
+            .and_then(|e| endpoint_rtts.get(&e.tcp_addr.ip()).copied())
+            .or_else(|| endpoint_rtts.values().copied().reduce(f32::min));
         let has_lan = endpoints.iter().any(|e| {
-            e.source == EndpointSource::LanMdns || e.source == EndpointSource::StaticManual
+            (e.source == EndpointSource::LanMdns || e.source == EndpointSource::StaticManual)
+                && !prismlink_net::prober::is_tailscale_cgnat_ip(e.tcp_addr.ip())
+                && (!online || endpoint_rtts.contains_key(&e.tcp_addr.ip()))
+        });
+        let has_zerotier = endpoints.iter().any(|e| {
+            e.source == EndpointSource::ZeroTier
+                && (!online || endpoint_rtts.contains_key(&e.tcp_addr.ip()))
         });
         let has_tailscale_p2p = online
             && !has_lan
-            && endpoints
-                .iter()
-                .any(|e| e.source == EndpointSource::Tailscale);
+            && !has_zerotier
+            && endpoints.iter().any(|e| {
+                e.source == EndpointSource::Tailscale
+                    && endpoint_rtts.contains_key(&e.tcp_addr.ip())
+            });
 
         cards.insert(
             *id,
@@ -780,8 +1129,11 @@ pub async fn discover_unified_hosts_with_options(
                 rtt_ms,
                 wol_mac: entry.parsed_wol_mac(),
                 endpoints,
+                endpoint_rtts,
+                preferred_ip: entry.preferred_ip,
                 has_lan,
                 has_tailscale_p2p,
+                has_zerotier,
                 derp_region: None,
                 preferred_preset: entry.preferred_preset,
                 host_id_synthetic: false,
@@ -978,5 +1330,72 @@ mod tests {
             closed_hits.is_empty(),
             "desktop without listening host port must not appear online"
         );
+    }
+
+    #[test]
+    fn multi_ip_persistence_and_preferred_ip_ordering() {
+        let host_id = IdentityKeypair::generate().node_id();
+        let mut store = KnownHostStore::default();
+        store.upsert_connected(
+            host_id,
+            "MultiNic-Host",
+            "linux",
+            "192.168.1.50:48989".parse().unwrap(),
+            48990,
+            ScenePreset::FpsEsports,
+        );
+        store.record_host_endpoints(
+            host_id,
+            &[
+                CandidateEndpoint {
+                    source: EndpointSource::Tailscale,
+                    tcp_addr: "100.64.10.20:48989".parse().unwrap(),
+                    udp_addr: "100.64.10.20:48990".parse().unwrap(),
+                    tailscale_derp_region: None,
+                },
+                CandidateEndpoint {
+                    source: EndpointSource::ZeroTier,
+                    tcp_addr: "10.147.20.42:48989".parse().unwrap(),
+                    udp_addr: "10.147.20.42:48990".parse().unwrap(),
+                    tailscale_derp_region: None,
+                },
+            ],
+        );
+        let zt_ip: IpAddr = "10.147.20.42".parse().unwrap();
+        assert!(store.set_preferred_ip(host_id, Some(zt_ip)));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "prismlink-multi-ip-test-{}.toml",
+            std::process::id()
+        ));
+        store.save(&tmp).unwrap();
+        let reloaded = KnownHostStore::load(&tmp);
+        let entry = reloaded.get(&host_id).unwrap();
+        assert_eq!(entry.preferred_ip, Some(zt_ip));
+        let mut eps = entry.all_candidate_endpoints();
+        assert_eq!(eps.len(), 3);
+
+        let mut rtts = BTreeMap::new();
+        rtts.insert("192.168.1.50".parse().unwrap(), 1.2);
+        rtts.insert("100.64.10.20".parse().unwrap(), 8.5);
+        rtts.insert(zt_ip, 6.1);
+
+        // With pinned ZeroTier IP, ZeroTier must sort first.
+        sort_host_endpoints(&mut eps, &rtts, entry.preferred_ip);
+        assert_eq!(eps[0].tcp_addr.ip(), zt_ip);
+
+        // Without pin (auto Happy Eyeballs), physical LAN wins over ZeroTier & Tailscale.
+        sort_host_endpoints(&mut eps, &rtts, None);
+        assert_eq!(
+            eps[0].tcp_addr.ip(),
+            "192.168.1.50".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(eps[1].tcp_addr.ip(), zt_ip);
+        assert_eq!(
+            eps[2].tcp_addr.ip(),
+            "100.64.10.20".parse::<IpAddr>().unwrap()
+        );
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

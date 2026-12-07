@@ -6,6 +6,7 @@ pub mod socket;
 pub mod tailscale;
 pub mod tls;
 pub mod transport;
+pub mod zerotier;
 
 pub use discovery::{
     CandidateEndpoint, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, DiscoveredHost, DiscoveredRecord,
@@ -17,7 +18,7 @@ pub use discovery::{
 pub use error::NetError;
 pub use prober::{
     LinkWarning, PathProbeResult, PathProber, SelectedPath, handle_probe_datagram,
-    resolve_link_profile, select_best_path,
+    handle_probe_datagram_with_info, probe_udp_host_info, resolve_link_profile, select_best_path,
 };
 pub use relay_client::{
     RelayDiscoveryProvider, RelayHostLookup, RelayUdpTicket, compute_relay_hmac_hex,
@@ -46,6 +47,11 @@ pub use tls::{
 pub use transport::{
     NativeTransport, Transport, TransportEvent, read_tcp_mux_frame, read_tcp_mux_frame_limited,
     write_tcp_mux_frame,
+};
+pub use zerotier::{
+    ZeroTierDiscoveryProvider, ZeroTierLocalNetwork, collect_local_zerotier_ips,
+    compute_ipv4_broadcast, detect_local_zerotier_networks, ipv4_in_cidr,
+    parse_linux_proc_arp_for_zerotier, parse_zerotier_networks_json,
 };
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 [package]
 name = "prismlink-launcher"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MPL-2.0"
 default-run = "prismlink"
@@ -27,6 +27,9 @@ tauri = { version = "2", features = ["image-png", "tray-icon"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
 # Embed `../dist` by default so plain `cargo build --release` produces a standalone binary
