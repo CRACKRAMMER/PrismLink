@@ -158,7 +158,7 @@ impl KnownHostEntry {
             });
             if self.known_endpoints.len() > MAX_SAVED_ENDPOINTS_PER_HOST {
                 self.known_endpoints
-                    .sort_by(|a, b| b.last_seen_unix.cmp(&a.last_seen_unix));
+                    .sort_by_key(|a| std::cmp::Reverse(a.last_seen_unix));
                 self.known_endpoints.truncate(MAX_SAVED_ENDPOINTS_PER_HOST);
             }
         }
