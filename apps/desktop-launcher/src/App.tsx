@@ -220,7 +220,10 @@ export const App: React.FC = () => {
   const [macosAccessibility, setMacosAccessibility] = useState<MacosAccessibilityDto | null>(null);
   const [editingHost, setEditingHost] = useState<UnifiedHostCardDto | null>(null);
 
-  const [connectingHostId, setConnectingHostId] = useState<string | null>(null);
+  const [connectingKeys, setConnectingKeys] = useState<string[]>([]);
+  const connectingKeysRef = useRef<Set<string>>(new Set());
+  const sessionToHostKeyRef = useRef<Map<string, string>>(new Map());
+  const activeSessionsRef = useRef<LauncherActiveSessionInfo[]>([]);
   const [errorGuide, setErrorGuide] = useState<HumanErrorGuide | null>(null);
   const [localHost, setLocalHost] = useState<LocalHostServiceStatus>({
     running: false,
@@ -269,7 +272,43 @@ export const App: React.FC = () => {
     hostName: string;
   } | null>(null);
   const [activeSessions, setActiveSessions] = useState<LauncherActiveSessionInfo[]>([]);
+  activeSessionsRef.current = activeSessions;
   const [keepLauncherOpen, setKeepLauncherOpen] = useState(false);
+
+  const canonicalHostSessionKey = useCallback(
+    (hostId: string | null | undefined, target: string): string => {
+      const hid = hostId?.trim();
+      if (hid) return `id:${hid.toLowerCase()}`;
+      return `target:${target.trim().toLowerCase()}`;
+    },
+    [],
+  );
+
+  const markConnectingKey = useCallback((key: string) => {
+    connectingKeysRef.current.add(key);
+    setConnectingKeys(Array.from(connectingKeysRef.current));
+  }, []);
+
+  const unmarkConnectingKey = useCallback((key: string) => {
+    if (connectingKeysRef.current.delete(key)) {
+      setConnectingKeys(Array.from(connectingKeysRef.current));
+    }
+  }, []);
+
+  const releaseConnectingBySession = useCallback((sessionId?: string) => {
+    if (sessionId) {
+      const key = sessionToHostKeyRef.current.get(sessionId);
+      sessionToHostKeyRef.current.delete(sessionId);
+      if (key) {
+        connectingKeysRef.current.delete(key);
+        setConnectingKeys(Array.from(connectingKeysRef.current));
+      }
+    } else if (connectingKeysRef.current.size > 0) {
+      connectingKeysRef.current.clear();
+      sessionToHostKeyRef.current.clear();
+      setConnectingKeys([]);
+    }
+  }, []);
 
   const [quickInput, setQuickInput] = useState("");
   const [quickUdpPort, setQuickUdpPort] = useState("48990");
@@ -501,9 +540,15 @@ export const App: React.FC = () => {
 
   // Subscribe to JSON-Lines session events forwarded from Tauri Rust backend
   useEffect(() => {
+    let cancelled = false;
     let cleanup = () => {};
-    void listActiveSessions().then(setActiveSessions).catch(() => {});
+    void listActiveSessions()
+      .then((list) => {
+        if (!cancelled) setActiveSessions(list);
+      })
+      .catch(() => {});
     void listenSessionEvents((ev) => {
+      if (cancelled) return;
       if (ev.ev === "pin_required") {
         setPinBusy(false);
         setPendingApproval(null);
@@ -546,18 +591,27 @@ export const App: React.FC = () => {
         });
       } else if (ev.ev === "approval_denied") {
         setPinBusy(false);
-        setPendingApproval(null);
-        setConnectingHostId(null);
+        setPendingApproval((prev) =>
+          prev && ev.session_id && prev.sessionId !== ev.session_id ? prev : null,
+        );
+        releaseConnectingBySession(ev.session_id);
+        if (ev.session_id) {
+          setActiveSessions((prev) => prev.filter((s) => s.sessionId !== ev.session_id));
+        }
         pinDialogRef.current?.close();
         setErrorGuide(translateErrorToGuide(`approval_denied ${ev.reason ?? ""}`, locale));
         void listActiveSessions().then(setActiveSessions).catch(() => {});
       } else if (ev.ev === "handshake_accepted") {
         setPinBusy(false);
-        setPendingApproval(null);
-        setPinChallenge(null);
+        setPendingApproval((prev) =>
+          prev && ev.session_id && prev.sessionId !== ev.session_id ? prev : null,
+        );
+        setPinChallenge((prev) =>
+          prev && ev.session_id && prev.sessionId !== ev.session_id ? prev : null,
+        );
         pinDialogRef.current?.close();
         quickPairDialogRef.current?.close();
-        setConnectingHostId(null);
+        releaseConnectingBySession(ev.session_id);
         void refreshHosts();
         void listActiveSessions().then(setActiveSessions).catch(() => {});
         if (ev.link_profile?.toLowerCase().includes("derp") && clientSettings.ui.show_connection_warnings) {
@@ -572,8 +626,13 @@ export const App: React.FC = () => {
         void listActiveSessions().then(setActiveSessions).catch(() => {});
       } else if (ev.ev === "error") {
         setPinBusy(false);
-        setPendingApproval(null);
-        setConnectingHostId(null);
+        setPendingApproval((prev) =>
+          prev && ev.session_id && prev.sessionId !== ev.session_id ? prev : null,
+        );
+        releaseConnectingBySession(ev.session_id);
+        if (ev.session_id) {
+          setActiveSessions((prev) => prev.filter((s) => s.sessionId !== ev.session_id));
+        }
         pinDialogRef.current?.close();
         setErrorGuide(translateErrorToGuide(ev.message ?? ev.code ?? "error", locale));
         void listActiveSessions().then(setActiveSessions).catch(() => {});
@@ -582,7 +641,10 @@ export const App: React.FC = () => {
         setPendingApproval((prev) =>
           prev && ev.session_id && prev.sessionId !== ev.session_id ? prev : null,
         );
-        setConnectingHostId(null);
+        releaseConnectingBySession(ev.session_id);
+        if (ev.session_id) {
+          setActiveSessions((prev) => prev.filter((s) => s.sessionId !== ev.session_id));
+        }
         setPinChallenge((prev) =>
           prev && ev.session_id && prev.sessionId !== ev.session_id ? prev : null,
         );
@@ -591,10 +653,17 @@ export const App: React.FC = () => {
         void listActiveSessions().then(setActiveSessions).catch(() => {});
       }
     }).then((fn) => {
-      cleanup = fn;
+      if (cancelled) {
+        fn();
+      } else {
+        cleanup = fn;
+      }
     });
-    return () => cleanup();
-  }, [locale, clientSettings.ui.show_connection_warnings, refreshHosts]);
+    return () => {
+      cancelled = true;
+      cleanup();
+    };
+  }, [locale, clientSettings.ui.show_connection_warnings, refreshHosts, releaseConnectingBySession]);
 
   const hudDefaultMode: HudDisplayMode =
     clientSettings.ui.hud_default_mode === "hidden" ||
@@ -609,7 +678,26 @@ export const App: React.FC = () => {
     appId?: string | null,
   ) => {
     if (!host.primaryTcpAddr) return;
-    setConnectingHostId(host.hostId);
+    const realHostId = host.hostIdSynthetic ? null : host.hostId;
+    const hostKey = canonicalHostSessionKey(realHostId, host.primaryTcpAddr);
+    if (connectingKeysRef.current.has(hostKey)) {
+      return;
+    }
+    const existing = activeSessionsRef.current.find(
+      (s) =>
+        s.hostKey === hostKey ||
+        canonicalHostSessionKey(null, s.target) === canonicalHostSessionKey(null, host.primaryTcpAddr!),
+    );
+    if (existing) {
+      setErrorGuide(
+        translateErrorToGuide(
+          existing.state === "connecting" ? "session_already_connecting" : "session_already_active",
+          locale,
+        ),
+      );
+      return;
+    }
+    markConnectingKey(hostKey);
     setErrorGuide(null);
     const ov = clientSettings.host_overrides[host.hostId];
     const boundProfile = ov?.profile_id
@@ -624,12 +712,12 @@ export const App: React.FC = () => {
               `${ep.ip.includes(":") && !ep.ip.startsWith("[") ? `[${ep.ip}]` : ep.ip}:${ep.tcpPort}`,
             )
           : host.candidateAddrs;
-      await launchNativeSession({
+      const sid = await launchNativeSession({
         target: host.primaryTcpAddr,
         candidateAddrs,
         preferredIp: host.preferredIp ?? null,
         udpPort: host.udpPort,
-        hostId: host.hostIdSynthetic ? null : host.hostId,
+        hostId: realHostId,
         hostName: host.customAlias?.trim() || host.displayName,
         preset: effectivePreset,
         pin: pinOverride ?? null,
@@ -637,12 +725,13 @@ export const App: React.FC = () => {
         theme: resolvedTheme,
         locale,
         hudMode: hudDefaultMode,
-        keepLauncherOpen: keepLauncherOpen || activeSessions.length > 0,
+        keepLauncherOpen: keepLauncherOpen || activeSessionsRef.current.length > 0,
         settings: clientSettings,
       });
+      sessionToHostKeyRef.current.set(sid, hostKey);
       void listActiveSessions().then(setActiveSessions).catch(() => {});
     } catch (err) {
-      setConnectingHostId(null);
+      unmarkConnectingKey(hostKey);
       setErrorGuide(
         translateErrorToGuide(err instanceof Error ? err.message : String(err), locale, {
           hasWolMac: Boolean(host.wolMac),
@@ -663,11 +752,28 @@ export const App: React.FC = () => {
       }
       const primaryIp = parsed.addrs[0] ?? "127.0.0.1";
       const hostFmt = primaryIp.includes(":") ? `[${primaryIp}]` : primaryIp;
+      const targetAddr = `${hostFmt}:${parsed.tcpPort}`;
+      const hostKey = canonicalHostSessionKey(parsed.hid, targetAddr);
+      if (connectingKeysRef.current.has(hostKey)) return;
+      const existing = activeSessionsRef.current.find(
+        (s) => s.hostKey === hostKey || s.target.toLowerCase() === targetAddr.toLowerCase(),
+      );
+      if (existing) {
+        quickPairDialogRef.current?.close();
+        setErrorGuide(
+          translateErrorToGuide(
+            existing.state === "connecting" ? "session_already_connecting" : "session_already_active",
+            locale,
+          ),
+        );
+        return;
+      }
+      markConnectingKey(hostKey);
       setErrorGuide(null);
       quickPairDialogRef.current?.close();
       try {
-        await launchNativeSession({
-          target: `${hostFmt}:${parsed.tcpPort}`,
+        const sid = await launchNativeSession({
+          target: targetAddr,
           candidateAddrs: parsed.addrs,
           udpPort: parsed.udpPort,
           hostId: parsed.hid,
@@ -678,11 +784,13 @@ export const App: React.FC = () => {
           theme: resolvedTheme,
           locale,
           hudMode: hudDefaultMode,
-          keepLauncherOpen: keepLauncherOpen || activeSessions.length > 0,
+          keepLauncherOpen: keepLauncherOpen || activeSessionsRef.current.length > 0,
           settings: clientSettings,
         });
+        sessionToHostKeyRef.current.set(sid, hostKey);
         void listActiveSessions().then(setActiveSessions).catch(() => {});
       } catch (err) {
+        unmarkConnectingKey(hostKey);
         setErrorGuide(translateErrorToGuide(err instanceof Error ? err.message : String(err), locale));
       }
       return;
@@ -692,11 +800,27 @@ export const App: React.FC = () => {
     const parsedAddr = parseHostAndPort(raw, 48989);
     if (!parsedAddr) return;
     const addr = parsedAddr.formatted;
+    const hostKey = canonicalHostSessionKey(null, addr);
+    if (connectingKeysRef.current.has(hostKey)) return;
+    const existing = activeSessionsRef.current.find(
+      (s) => s.hostKey === hostKey || s.target.toLowerCase() === addr.toLowerCase(),
+    );
+    if (existing) {
+      quickPairDialogRef.current?.close();
+      setErrorGuide(
+        translateErrorToGuide(
+          existing.state === "connecting" ? "session_already_connecting" : "session_already_active",
+          locale,
+        ),
+      );
+      return;
+    }
+    markConnectingKey(hostKey);
     const parsedUdp = Number(quickUdpPort);
     const udpPort = Number.isInteger(parsedUdp) && parsedUdp >= 1 && parsedUdp <= 65535 ? parsedUdp : 48990;
     quickPairDialogRef.current?.close();
     try {
-      await launchNativeSession({
+      const sid = await launchNativeSession({
         target: addr,
         candidateAddrs: [],
         udpPort,
@@ -708,11 +832,13 @@ export const App: React.FC = () => {
         theme: resolvedTheme,
         locale,
         hudMode: hudDefaultMode,
-        keepLauncherOpen: keepLauncherOpen || activeSessions.length > 0,
+        keepLauncherOpen: keepLauncherOpen || activeSessionsRef.current.length > 0,
         settings: clientSettings,
       });
+      sessionToHostKeyRef.current.set(sid, hostKey);
       void listActiveSessions().then(setActiveSessions).catch(() => {});
     } catch (err) {
+      unmarkConnectingKey(hostKey);
       setErrorGuide(translateErrorToGuide(err instanceof Error ? err.message : String(err), locale));
     }
   };
@@ -916,8 +1042,10 @@ export const App: React.FC = () => {
 
   // Wire unified system tray menu actions ("toggle_host" and "pin_qr").
   useEffect(() => {
+    let cancelled = false;
     let cleanup = () => {};
     void listenTrayActions((action) => {
+      if (cancelled) return;
       if (action === "toggle_host") {
         void toggleLocalHostCore();
       } else if (action === "pin_qr") {
@@ -934,9 +1062,16 @@ export const App: React.FC = () => {
         })();
       }
     }).then((unlisten) => {
-      cleanup = unlisten;
+      if (cancelled) {
+        unlisten();
+      } else {
+        cleanup = unlisten;
+      }
     });
-    return () => cleanup();
+    return () => {
+      cancelled = true;
+      cleanup();
+    };
   }, [handleRefreshHostPin, localHost.running, toggleLocalHostCore]);
 
   const openQuickPair = () => {
@@ -1714,8 +1849,10 @@ export const App: React.FC = () => {
                   onClick={() => {
                     const sid = pendingApproval.sessionId;
                     setPendingApproval(null);
-                    setConnectingHostId(null);
-                    void cancelNativeSession(sid);
+                    releaseConnectingBySession(sid);
+                    void cancelNativeSession(sid).then(() =>
+                      listActiveSessions().then(setActiveSessions).catch(() => {}),
+                    );
                   }}
                 >
                   {t("pin.cancel")}
@@ -1760,12 +1897,18 @@ export const App: React.FC = () => {
                       }}
                     >
                       <span>{s.hostName}</span>
+                      {s.state === "connecting" && (
+                        <span style={{ fontSize: "10.5px", color: "var(--status-derp)", fontWeight: 600 }}>
+                          {zh ? "连接中…" : "Connecting…"}
+                        </span>
+                      )}
                       <button
                         type="button"
                         className="pl-btn pl-btn-ghost"
                         aria-label={zh ? `断开 ${s.hostName}` : `Disconnect ${s.hostName}`}
                         style={{ padding: "0 2px", minInlineSize: "18px", minBlockSize: "18px" }}
                         onClick={() => {
+                          releaseConnectingBySession(s.sessionId);
                           void cancelNativeSession(s.sessionId).then(() =>
                             listActiveSessions().then(setActiveSessions).catch(() => {}),
                           );
@@ -2014,13 +2157,21 @@ export const App: React.FC = () => {
                           constantFps: eff.constantFps,
                           zh,
                         });
+                  const cardHostKey = host.primaryTcpAddr
+                    ? canonicalHostSessionKey(host.hostIdSynthetic ? null : host.hostId, host.primaryTcpAddr)
+                    : null;
+                  const cardConnecting = Boolean(
+                    cardHostKey &&
+                      (connectingKeys.includes(cardHostKey) ||
+                        activeSessions.some((s) => s.hostKey === cardHostKey && s.state === "connecting")),
+                  );
                   return (
                     <HostCard
                       key={host.hostId}
                       host={host}
                       layout={viewMode}
                       profileBadgeLabel={cardBadge}
-                      connecting={connectingHostId === host.hostId}
+                      connecting={cardConnecting}
                       hasOverride={hasAnyOverride(ov)}
                       autoUnlockEnabled={Boolean(ov?.auto_unlock_on_connect)}
                       onConnect={(h, appId) => void handleConnectHost(h, null, appId)}
@@ -2357,7 +2508,10 @@ export const App: React.FC = () => {
           const sid = pinChallenge?.sessionId;
           pinDialogRef.current?.close();
           setPinChallenge(null);
-          void cancelNativeSession(sid);
+          releaseConnectingBySession(sid);
+          void cancelNativeSession(sid).then(() =>
+            listActiveSessions().then(setActiveSessions).catch(() => {}),
+          );
         }}
         onClick={(ev) => {
           const rect = ev.currentTarget.getBoundingClientRect();
@@ -2370,7 +2524,10 @@ export const App: React.FC = () => {
             const sid = pinChallenge?.sessionId;
             pinDialogRef.current?.close();
             setPinChallenge(null);
-            void cancelNativeSession(sid);
+            releaseConnectingBySession(sid);
+            void cancelNativeSession(sid).then(() =>
+              listActiveSessions().then(setActiveSessions).catch(() => {}),
+            );
           }
         }}
       >
@@ -2396,7 +2553,10 @@ export const App: React.FC = () => {
                 const sid = pinChallenge?.sessionId;
                 pinDialogRef.current?.close();
                 setPinChallenge(null);
-                void cancelNativeSession(sid);
+                releaseConnectingBySession(sid);
+                void cancelNativeSession(sid).then(() =>
+                  listActiveSessions().then(setActiveSessions).catch(() => {}),
+                );
               }}
               style={{ padding: "4px", minInlineSize: "28px", minBlockSize: "28px" }}
             >
@@ -2477,7 +2637,10 @@ export const App: React.FC = () => {
                 const sid = pinChallenge?.sessionId;
                 pinDialogRef.current?.close();
                 setPinChallenge(null);
-                void cancelNativeSession(sid);
+                releaseConnectingBySession(sid);
+                void cancelNativeSession(sid).then(() =>
+                  listActiveSessions().then(setActiveSessions).catch(() => {}),
+                );
               }}
             >
               {t("pin.cancel")}

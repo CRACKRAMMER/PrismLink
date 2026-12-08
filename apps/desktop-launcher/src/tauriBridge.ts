@@ -30,6 +30,8 @@ export interface LauncherActiveSessionInfo {
   sessionId: string;
   hostName: string;
   target: string;
+  hostKey?: string;
+  state?: "connecting" | "connected";
 }
 
 export interface SessionIpcEvent {

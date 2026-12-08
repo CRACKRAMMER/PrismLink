@@ -540,6 +540,7 @@ private fun PrismLinkApp(
     }
 
     fun triggerConnect(target: ConnectTargetSnapshot) {
+        if (connecting) return
         connecting = true
         lastTarget = target
         scope.launch {

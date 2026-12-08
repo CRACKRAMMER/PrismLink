@@ -663,11 +663,11 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                     </select>
                   </label>
 
-                  <label style={{ display: "grid", gap: "5px" }}>
+                  <label style={{ display: "grid", gap: "5px", minInlineSize: 0 }}>
                     <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                       {zh ? "目标帧率" : "Target FPS"}
                     </span>
-                    <div style={{ display: "flex", gap: "6px" }}>
+                    <div style={{ display: "flex", gap: "6px", minInlineSize: 0 }}>
                       <select
                         className="pl-select"
                         value={
@@ -691,7 +691,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                             });
                           }
                         }}
-                        style={{ flex: 1 }}
+                        style={{ flex: "1 1 0%", minInlineSize: 0 }}
                       >
                         <option value="">{zh ? "跟随全局" : "Global"}</option>
                         <option value="match_display">{zh ? "跟随显示器刷新率" : "Match Display Hz"}</option>
@@ -728,7 +728,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                             patchControlled({ fps: clampFps(value.fps) });
                           }
                         }}
-                        style={{ inlineSize: "70px", textAlign: "end" }}
+                        style={{ inlineSize: "70px", flexShrink: 0, textAlign: "end" }}
                       />
                     </div>
                   </label>
@@ -754,9 +754,26 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                 </label>
 
                 <label style={{ display: "grid", gap: "6px" }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12.5px", fontWeight: 500 }}>
-                    <span>{zh ? "视频码率覆写" : "Video Bitrate Override"}</span>
-                    <span className="font-mono" style={{ color: "var(--accent-primary)", fontWeight: 600 }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: "8px",
+                      fontSize: "12.5px",
+                      fontWeight: 500,
+                    }}
+                  >
+                    <span style={{ minInlineSize: 0 }}>{zh ? "视频码率覆写" : "Video Bitrate Override"}</span>
+                    <span
+                      className="font-mono"
+                      style={{
+                        color: "var(--accent-primary)",
+                        fontWeight: 600,
+                        flexShrink: 0,
+                        whiteSpace: "nowrap",
+                      }}
+                    >
                       {bitrateMbps > 0 ? `${bitrateMbps} Mbps` : zh ? "跟随全局" : "Global"}
                     </span>
                   </div>
@@ -977,13 +994,14 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                         key={field}
                         style={{
                           display: "flex",
+                          flexWrap: "wrap",
                           alignItems: "center",
                           justifyContent: "space-between",
-                          gap: "12px",
+                          gap: "8px 12px",
                         }}
                       >
-                        <span style={{ fontSize: "13px", fontWeight: 500 }}>{label}</span>
-                        <div className="pl-segmented" role="group" aria-label={label}>
+                        <span style={{ fontSize: "13px", fontWeight: 500, minInlineSize: 0 }}>{label}</span>
+                        <div className="pl-segmented" role="group" aria-label={label} style={{ flexShrink: 0 }}>
                           {(
                             [
                               ["global", zh ? "跟随" : "Global", null],

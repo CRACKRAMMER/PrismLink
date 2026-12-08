@@ -1956,6 +1956,7 @@ async fn handle_client_connection(
         let mut last_challenge_sent: Option<Instant> = None;
         let mut cached_policy = (true, true, true, true);
         let mut last_policy_refresh: Option<Instant> = None;
+        let mut logged_first_key = false;
 
         while let Some((wire, from)) = udp_in_rx.recv().await {
             let Ok(outer) = rx_cipher.open_packet_into(&wire, &mut plaintext) else {
@@ -2175,6 +2176,17 @@ async fn handle_client_connection(
                             let is_gp =
                                 matches!(ev.event, DiscreteEventKind::GamepadButtons { .. });
                             if (is_gp && allow_gp) || (!is_gp && allow_km) {
+                                if !logged_first_key
+                                    && let DiscreteEventKind::Key { hid_usage, pressed } = ev.event
+                                {
+                                    logged_first_key = true;
+                                    debug!(
+                                        session_id = format_args!("0x{:016x}", outer.session_id),
+                                        hid_usage = format_args!("0x{:02x}", hid_usage),
+                                        pressed,
+                                        "Received first client DiscreteInput key event"
+                                    );
+                                }
                                 apply_discrete_event(
                                     &*input_injector,
                                     &*input_gamepad,
@@ -4144,7 +4156,7 @@ async fn handle_client_connection(
                             (s.clipboard_enabled, s.clipboard_direction.clone())
                         };
                         if !host_clip_enabled
-                            || !permissions_rx.borrow().allow_clipboard
+                            || !permissions_rx.borrow().can_clipboard()
                             || !clipboard_sync_enabled.load(Ordering::Acquire)
                             || host_dir == "host_to_client"
                             || clipboard_dir_mode.load(Ordering::Acquire) == 2
@@ -4553,12 +4565,14 @@ async fn handle_client_connection(
                             })
                             .to_string();
                             shared.webrtc.broadcast_chat_json(&ws_json);
-                            shared.admin_state.emit_event_notification(
-                                crate::HostEventNotification::ChatMessage {
-                                    sender_name: entry.sender_name,
-                                    text: entry.text,
-                                },
-                            );
+                            if !permissions_rx.borrow().view_only {
+                                shared.admin_state.emit_event_notification(
+                                    crate::HostEventNotification::ChatMessage {
+                                        sender_name: entry.sender_name,
+                                        text: entry.text,
+                                    },
+                                );
+                            }
                         }
                     }
                     Some(control_envelope::Payload::AnnotationEvent(mut ann)) => {
@@ -4735,6 +4749,12 @@ async fn handle_client_connection(
         .remove(&session_id);
     shared.sessions.write().unwrap().remove(&session_id);
     input_task.abort();
+    // Always release any keys/modifiers held by the disconnecting client so shared OS input
+    // devices (Linux KWin/libeis `EisDevice`, uinput, Win32, macOS CGEvent) never leak stuck
+    // modifiers into subsequent sessions.
+    if let Err(e) = shared.input.release_all_keys() {
+        debug!(error = %e, "release_all_keys on disconnect failed");
+    }
     haptics_task.abort();
     if let Some(t) = clipboard_watch_task {
         t.abort();

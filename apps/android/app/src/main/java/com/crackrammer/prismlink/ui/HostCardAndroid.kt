@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -66,6 +68,7 @@ private fun guessHostIcon(name: String): ImageVector {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SavedHostCardAndroid(
     host: SavedHostItem,
@@ -265,9 +268,9 @@ fun SavedHostCardAndroid(
             }
 
             // Tier 2: Semantic Link Badge + Optional WoL / Multi-Path pills
-            Row(
+            FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Row(
                     modifier = Modifier
@@ -288,6 +291,9 @@ fun SavedHostCardAndroid(
                         color = badgeColor,
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
 
@@ -297,6 +303,9 @@ fun SavedHostCardAndroid(
                         color = colors.textMuted,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
                             .background(colors.elevatedSurface)
@@ -324,6 +333,9 @@ fun SavedHostCardAndroid(
                             color = colors.statusLan,
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -334,6 +346,9 @@ fun SavedHostCardAndroid(
                         color = colors.textSecondary,
                         fontSize = 10.5.sp,
                         fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
                             .background(colors.elevatedSurface)
@@ -347,19 +362,27 @@ fun SavedHostCardAndroid(
             // Footer: Effective Config Spec + Primary Connect CTA
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = specBadge,
-                    color = colors.textSecondary,
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(colors.elevatedSurface)
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                )
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        text = specBadge,
+                        color = colors.textSecondary,
+                        fontSize = 11.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(colors.elevatedSurface)
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    )
+                }
 
                 Button(
                     enabled = !connecting,

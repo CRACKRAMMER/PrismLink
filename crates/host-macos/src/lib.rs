@@ -140,8 +140,42 @@ pub mod macos_impl {
         );
 
         let admin = running.admin_handle();
-        admin.set_event_notifier(Some(Arc::new(|ev, ui_lang| {
-            let is_zh = ui_lang.to_ascii_lowercase().starts_with("zh");
+        let (notif_tx, notif_rx) = std::sync::mpsc::sync_channel::<(String, String)>(4);
+        let _ = std::thread::Builder::new()
+            .name("prismlink-macos-notify".into())
+            .spawn(move || {
+                // Single serialized worker calls `.status()` so `/usr/bin/osascript` children are
+                // always reaped (zero `<defunct>` zombie leaks) and bursts never flood the OS.
+                let esc = |s: &str| {
+                    s.replace('\\', "\\\\")
+                        .replace('"', "\\\"")
+                        .replace(['\r', '\n'], " ")
+                };
+                while let Ok((title, body)) = notif_rx.recv() {
+                    let script = format!(
+                        "display notification \"{}\" with title \"{}\"",
+                        esc(&body),
+                        esc(&title)
+                    );
+                    let _ = std::process::Command::new("/usr/bin/osascript")
+                        .args(["-e", &script])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            });
+        admin.set_event_notifier(Some(Arc::new(move |ev, ui_lang| {
+            let is_zh = if ui_lang.eq_ignore_ascii_case("en") {
+                false
+            } else if ui_lang.to_ascii_lowercase().starts_with("zh") {
+                true
+            } else {
+                std::env::var("LC_ALL")
+                    .or_else(|_| std::env::var("LANG"))
+                    .map(|l| l.to_ascii_lowercase().starts_with("zh"))
+                    .unwrap_or(false)
+            };
             let (title, body): (String, String) = match ev {
                 prismlink_host_core::HostEventNotification::ClientConnected {
                     client_name,
@@ -202,22 +236,7 @@ pub mod macos_impl {
                     }
                 }
             };
-            let esc = |s: &str| {
-                s.replace('\\', "\\\\")
-                    .replace('"', "\\\"")
-                    .replace(['\r', '\n'], " ")
-            };
-            let script = format!(
-                "display notification \"{}\" with title \"{}\"",
-                esc(&body),
-                esc(&title)
-            );
-            let _ = std::process::Command::new("/usr/bin/osascript")
-                .args(["-e", &script])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+            let _ = notif_tx.try_send((title, body));
         })));
         let rt_handle = rt.handle().clone();
         let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));

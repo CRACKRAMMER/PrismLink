@@ -46,6 +46,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.crackrammer.prismlink.AndroidClientSettings
@@ -246,7 +247,10 @@ fun AndroidSettingsScreen(
                         title = if (zh) "外观、语言与本机身份" else "Appearance, Language & Identity",
                     ) {
                         SettingLabel(if (zh) "界面主题" else "Theme")
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             listOf(
                                 AndroidThemeMode.System to (if (zh) "跟随系统" else "System"),
                                 AndroidThemeMode.Dark to (if (zh) "深色" else "Dark"),
@@ -261,7 +265,10 @@ fun AndroidSettingsScreen(
                         }
 
                         SettingLabel(if (zh) "界面语言" else "Language")
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             SelectablePill(
                                 label = "简体中文",
                                 selected = lang == AndroidLang.ZhCn,
@@ -394,7 +401,10 @@ fun AndroidSettingsScreen(
                         }
 
                         SettingLabel(if (zh) "目标帧率 (FPS)" else "Target Frame Rate")
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             listOf(60, 90, 120).forEach { fps ->
                                 SelectablePill(
                                     label = "$fps FPS",
@@ -472,7 +482,10 @@ fun AndroidSettingsScreen(
                         title = if (zh) "音频与全双工语音" else "Audio & Full-Duplex Voice",
                     ) {
                         SettingLabel(if (zh) "下行声道布局" else "Audio Channel Layout")
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             listOf("2.0", "5.1", "7.1").forEach { layout ->
                                 SelectablePill(
                                     label = layout,
@@ -506,7 +519,10 @@ fun AndroidSettingsScreen(
                         title = if (zh) "触控与操控体验" else "Touch & Controls",
                     ) {
                         SettingLabel(if (zh) "默认触屏模式" else "Default Touch Mode")
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             SelectablePill(
                                 label = if (zh) "触控板模式" else "Trackpad",
                                 selected = settings.defaultTouchMode == TouchControlMode.Trackpad,
@@ -678,6 +694,9 @@ private fun SelectablePill(
             color = if (selected) colors.accentPrimary else colors.textPrimary,
             fontSize = 12.5.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

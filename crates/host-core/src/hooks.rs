@@ -1,9 +1,20 @@
+use std::collections::HashMap;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use prismlink_media_common::parse_safe_argv_template;
 use tokio::process::Command;
 use tracing::{info, warn};
+
+/// Tracks live detached `app_launch` children by PID so `terminate_launched_app_group`
+/// NEVER signals a PID that has already exited and been recycled by the OS.
+/// Value holds `Mutex<bool>` (`true` once the child has exited; locked across reap & kill).
+static LAUNCHED_APP_GROUPS: OnceLock<Mutex<HashMap<u32, Arc<Mutex<bool>>>>> = OnceLock::new();
+
+fn launched_app_groups() -> &'static Mutex<HashMap<u32, Arc<Mutex<bool>>>> {
+    LAUNCHED_APP_GROUPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// Maximum execution time for user-configured local Prep/Undo hooks (Guardrail #4).
 pub const HOOK_EXECUTION_TIMEOUT: Duration = Duration::from_secs(15);
@@ -208,10 +219,61 @@ pub fn spawn_detached_app_launch(
     match cmd.spawn() {
         Ok(mut child) => {
             let pid = child.id();
-            // Reap the detached child asynchronously when it eventually exits so no zombie
-            // process lingers in the Host process table.
+            let exited_guard = Arc::new(Mutex::new(false));
+            {
+                launched_app_groups()
+                    .lock()
+                    .unwrap()
+                    .insert(pid, exited_guard.clone());
+            }
+            // Wait for exit WITHOUT allowing PID recycling until we flip `exited_guard = true`:
+            // - On Unix, `waitid(P_PID, pid, WEXITED | WNOWAIT)` blocks until exit while leaving
+            //   the zombie unreaped so the kernel CANNOT recycle `pid`; we then lock `exited_guard`,
+            //   mark exited, remove from map, and reap via `child.wait()`.
+            // - On Windows, `Child` holds an open process HANDLE which prevents PID reuse until
+            //   `drop(child)`, so we wait, mark `exited_guard = true`, remove from map, then drop.
             std::thread::spawn(move || {
-                let _ = child.wait();
+                #[cfg(unix)]
+                {
+                    loop {
+                        // SAFETY: Zeroed `siginfo_t` filled by POSIX `waitid(..., WEXITED | WNOWAIT)`.
+                        let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                        let ret = unsafe {
+                            libc::waitid(
+                                libc::P_PID,
+                                pid as libc::id_t,
+                                &mut si,
+                                libc::WEXITED | libc::WNOWAIT,
+                            )
+                        };
+                        if ret == 0 {
+                            break;
+                        }
+                        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        break;
+                    }
+                    let mut exited = exited_guard.lock().unwrap();
+                    *exited = true;
+                    let _ = child.wait();
+                    drop(exited);
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = child.wait();
+                    let mut exited = exited_guard.lock().unwrap();
+                    *exited = true;
+                    drop(exited);
+                    drop(child);
+                }
+                let mut map = launched_app_groups().lock().unwrap();
+                if map
+                    .get(&pid)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &exited_guard))
+                {
+                    map.remove(&pid);
+                }
             });
             HookOutcome {
                 ok: true,
@@ -232,27 +294,43 @@ pub fn spawn_detached_app_launch(
 
 /// Gracefully terminate a detached app process group spawned by `spawn_detached_app_launch`
 /// when the client disconnects with `quit_app_on_disconnect = true`.
+/// Verifies against `LAUNCHED_APP_GROUPS` while the child's PID is pinned (unreaped/open HANDLE)
+/// so an already-exited recycled PID can NEVER be signaled.
 pub fn terminate_launched_app_group(pid: u32) {
     if pid == 0 {
         return;
     }
+    let Some(exited_guard) = launched_app_groups().lock().unwrap().get(&pid).cloned() else {
+        return;
+    };
     #[cfg(unix)]
     {
         let pgid = pid as libc::pid_t;
         if pgid <= 1 {
             return;
         }
-        info!(
-            pgid,
-            "Terminating launched app process group (SIGTERM -> 2s SIGKILL fallback)"
-        );
-        // SAFETY: Sending SIGTERM to the isolated session/process group we created via `setsid()`.
-        unsafe {
-            let _ = libc::kill(-pgid, libc::SIGTERM);
+        {
+            let exited = exited_guard.lock().unwrap();
+            if *exited {
+                return;
+            }
+            info!(
+                pgid,
+                "Terminating launched app process group (SIGTERM -> 2s SIGKILL fallback)"
+            );
+            // SAFETY: Holding `exited_guard` guarantees the reaper thread has NOT reaped `pid`,
+            // so the OS cannot have recycled `pgid` to an unrelated process.
+            unsafe {
+                let _ = libc::kill(-pgid, libc::SIGTERM);
+            }
         }
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(2));
-            // SAFETY: Check if any process remains in the group; escalate to SIGKILL if still alive.
+            let exited = exited_guard.lock().unwrap();
+            if *exited {
+                return;
+            }
+            // SAFETY: Still unreaped and still owned by our launched session group.
             unsafe {
                 if libc::kill(-pgid, 0) == 0 {
                     let _ = libc::kill(-pgid, libc::SIGKILL);
@@ -262,6 +340,10 @@ pub fn terminate_launched_app_group(pid: u32) {
     }
     #[cfg(target_os = "windows")]
     {
+        let exited = exited_guard.lock().unwrap();
+        if *exited {
+            return;
+        }
         let _ = std::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
@@ -344,5 +426,36 @@ mod tests {
             exited,
             "expected detached sleep app pgid {pid} to exit after SIGTERM"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_launched_app_group_skips_already_exited_and_unknown_pids() {
+        // Calling with our own PID (never spawned via `spawn_detached_app_launch`) must be a no-op!
+        terminate_launched_app_group(std::process::id());
+
+        let ctx = HookContext {
+            client_name: "Test".into(),
+            app_id: "short-lived".into(),
+            width: 1920,
+            height: 1080,
+            fps: 60,
+        };
+        let out = spawn_detached_app_launch("true", None, &ctx);
+        assert!(out.ok, "spawn failed: {}", out.detail);
+        let pid = out.spawned_pid.expect("expected spawned pid");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if !launched_app_groups().lock().unwrap().contains_key(&pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            !launched_app_groups().lock().unwrap().contains_key(&pid),
+            "expected short-lived child pid {pid} to be removed after reaping"
+        );
+        // Must safely no-op once removed.
+        terminate_launched_app_group(pid);
     }
 }

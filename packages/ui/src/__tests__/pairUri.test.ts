@@ -31,5 +31,7 @@ describe("translateErrorToGuide", () => {
     expect(translateErrorToGuide("401 invalid_pin", "en").code).toBe("PIN_INVALID");
     expect(translateErrorToGuide("Relayed via DERP", "en").code).toBe("TAILSCALE_DERP");
     expect(translateErrorToGuide("peer identity mismatch", "en").code).toBe("HOST_IDENTITY_MISMATCH");
+    expect(translateErrorToGuide("session_already_connecting", "zh-CN").code).toBe("SESSION_ALREADY_CONNECTING");
+    expect(translateErrorToGuide("session_already_active", "en").code).toBe("SESSION_ALREADY_ACTIVE");
   });
 });

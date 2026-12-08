@@ -119,42 +119,76 @@ pub mod windows_impl {
         );
 
         let admin = running.admin_handle();
-        admin.set_event_notifier(Some(Arc::new(|ev, ui_lang| {
-            let is_zh = ui_lang.to_ascii_lowercase().starts_with("zh");
+        let (notif_tx, notif_rx) = std::sync::mpsc::sync_channel::<(String, String)>(2);
+        let _ = std::thread::Builder::new()
+            .name("prismlink-win-notify".into())
+            .spawn(move || {
+                // Single serialized worker ensures at most one PowerShell balloon runs at a time
+                // and every child is reaped via `.status()` (prevents process storms on bursts).
+                let ps = r#"Add-Type -AssemblyName System.Windows.Forms; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(5000, $env:PL_N_TITLE, $env:PL_N_BODY, [System.Windows.Forms.ToolTipIcon]::Info); Start-Sleep -Milliseconds 5200; $n.Dispose()"#;
+                while let Ok((title, body)) = notif_rx.recv() {
+                    let _ = std::process::Command::new("powershell.exe")
+                        .args([
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-WindowStyle",
+                            "Hidden",
+                            "-Command",
+                            ps,
+                        ])
+                        .env("PL_N_TITLE", title)
+                        .env("PL_N_BODY", body)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            });
+        admin.set_event_notifier(Some(Arc::new(move |ev, ui_lang| {
+            let is_zh = if ui_lang.eq_ignore_ascii_case("en") {
+                false
+            } else if ui_lang.to_ascii_lowercase().starts_with("zh") {
+                true
+            } else {
+                std::env::var("LANG")
+                    .map(|l| l.to_ascii_lowercase().starts_with("zh"))
+                    .unwrap_or(false)
+            };
             let (title, body): (String, String) = match ev {
                 prismlink_host_core::HostEventNotification::ClientConnected {
                     client_name,
                     peer_addr,
                     link_profile,
-                } => if is_zh {
-                    (
-                        "PrismLink · 设备已连接".to_owned(),
-                        format!("{client_name} ({peer_addr} · {link_profile}) 已接入本机"),
-                    )
-                } else {
-                    (
-                        "PrismLink · Device Connected".to_owned(),
-                        format!("{client_name} ({peer_addr} · {link_profile}) connected"),
-                    )
-                },
+                } => {
+                    if is_zh {
+                        (
+                            "PrismLink · 设备已连接".to_owned(),
+                            format!("{client_name} ({peer_addr} · {link_profile}) 已接入本机"),
+                        )
+                    } else {
+                        (
+                            "PrismLink · Device Connected".to_owned(),
+                            format!("{client_name} ({peer_addr} · {link_profile}) connected"),
+                        )
+                    }
+                }
                 prismlink_host_core::HostEventNotification::ClientDisconnected {
                     client_name,
                     reason,
-                } => if is_zh {
-                    (
-                        "PrismLink · 设备已断开".to_owned(),
-                        format!("{client_name} 已断开连接 ({reason})"),
-                    )
-                } else {
-                    (
-                        "PrismLink · Device Disconnected".to_owned(),
-                        format!("{client_name} disconnected ({reason})"),
-                    )
-                },
-                prismlink_host_core::HostEventNotification::ChatMessage {
-                    sender_name,
-                    text,
                 } => {
+                    if is_zh {
+                        (
+                            "PrismLink · 设备已断开".to_owned(),
+                            format!("{client_name} 已断开连接 ({reason})"),
+                        )
+                    } else {
+                        (
+                            "PrismLink · Device Disconnected".to_owned(),
+                            format!("{client_name} disconnected ({reason})"),
+                        )
+                    }
+                }
+                prismlink_host_core::HostEventNotification::ChatMessage { sender_name, text } => {
                     let preview: String = text.chars().take(160).collect();
                     if is_zh {
                         (format!("PrismLink · 来自 {sender_name} 的消息"), preview)
@@ -166,28 +200,21 @@ pub mod windows_impl {
                     sender_name,
                     file_name,
                     size_bytes,
-                } => if is_zh {
-                    (
-                        "PrismLink · 已接收文件".to_owned(),
-                        format!("{sender_name} 发送了 {file_name} ({size_bytes} B)"),
-                    )
-                } else {
-                    (
-                        "PrismLink · File Received".to_owned(),
-                        format!("{sender_name} sent {file_name} ({size_bytes} B)"),
-                    )
-                },
+                } => {
+                    if is_zh {
+                        (
+                            "PrismLink · 已接收文件".to_owned(),
+                            format!("{sender_name} 发送了 {file_name} ({size_bytes} B)"),
+                        )
+                    } else {
+                        (
+                            "PrismLink · File Received".to_owned(),
+                            format!("{sender_name} sent {file_name} ({size_bytes} B)"),
+                        )
+                    }
+                }
             };
-            // Pass title/body via environment variables to avoid any PowerShell quoting/injection.
-            let ps = r#"Add-Type -AssemblyName System.Windows.Forms; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(5000, $env:PL_N_TITLE, $env:PL_N_BODY, [System.Windows.Forms.ToolTipIcon]::Info); Start-Sleep -Milliseconds 5200; $n.Dispose()"#;
-            let _ = std::process::Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps])
-                .env("PL_N_TITLE", title)
-                .env("PL_N_BODY", body)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+            let _ = notif_tx.try_send((title, body));
         })));
         let rt_handle = rt.handle().clone();
         let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));

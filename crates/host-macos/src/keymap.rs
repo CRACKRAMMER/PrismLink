@@ -60,6 +60,7 @@ pub fn hid_usage_to_macos_vk(hid: u16) -> Option<u16> {
         0x2F => Some(0x21), // LeftBracket
         0x30 => Some(0x1E), // RightBracket
         0x31 => Some(0x2A), // Backslash
+        0x32 => Some(0x2A), // Non-US Hash -> Backslash
         0x33 => Some(0x29), // Semicolon
         0x34 => Some(0x27), // Quote
         0x35 => Some(0x32), // Grave
@@ -80,6 +81,9 @@ pub fn hid_usage_to_macos_vk(hid: u16) -> Option<u16> {
         0x43 => Some(0x6D), // F10
         0x44 => Some(0x67), // F11
         0x45 => Some(0x6F), // F12
+        0x46 => Some(0x69), // PrintScreen / F13
+        0x47 => Some(0x6B), // ScrollLock / F14
+        0x48 => Some(0x71), // Pause / F15
         // Navigation
         0x49 => Some(0x72), // Help / Insert
         0x4A => Some(0x73), // Home
@@ -109,6 +113,8 @@ pub fn hid_usage_to_macos_vk(hid: u16) -> Option<u16> {
         0x61 => Some(0x5C), // Keypad9
         0x62 => Some(0x52), // Keypad0
         0x63 => Some(0x41), // KeypadDecimal
+        0x64 => Some(0x0A), // Non-US Backslash (kVK_ISO_Section)
+        0x65 => Some(0x6E), // Application / Menu key
         // F13..F20
         0x68 => Some(0x69), // F13
         0x69 => Some(0x6B), // F14

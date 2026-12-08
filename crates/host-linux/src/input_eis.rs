@@ -1,8 +1,9 @@
+use std::collections::HashSet;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crossbeam_channel::{RecvTimeoutError, Sender};
 use prismlink_host_core::{HostError, InputInjector};
@@ -45,6 +46,7 @@ enum EisCmd {
     MouseBtn(u32, bool),
     MouseScroll(f32, f32),
     Key(u32, bool),
+    ReleaseAllKeys,
     PasteUtf8 {
         clip: Arc<dyn DirectPasteClipboard>,
         text: String,
@@ -63,8 +65,13 @@ struct EisState {
     button_dev: Option<Device>,
     scroll_dev: Option<Device>,
     keyboard_dev: Option<Device>,
+    /// Devices currently resumed by the EIS server (eligible for `start_emulating`).
+    resumed_devs: Vec<Device>,
     /// Devices that currently have an active `start_emulating` transaction.
     emulating_devs: Vec<Device>,
+    /// Evdev keycodes currently pressed on the EIS keyboard so disconnects can cleanly release
+    /// all held keys/modifiers without wedging KWin/libeis across sessions.
+    pressed_keys: HashSet<u32>,
     emulation_seq: u32,
     last_pointer_abs: bool,
     last_abs_norm: Option<(f32, f32)>,
@@ -73,17 +80,35 @@ struct EisState {
     scroll_v120_acc_x: f32,
     scroll_v120_acc_y: f32,
     warned_missing_kbd: bool,
-    serial: u32,
-    epoch: Instant,
+    logged_first_key: bool,
 }
 
 impl EisState {
     fn now_us(&self) -> u64 {
-        self.epoch.elapsed().as_micros() as u64
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `clock_gettime(CLOCK_MONOTONIC, &mut ts)` writes into valid stack memory.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0
+            && ts.tv_sec >= 0
+            && ts.tv_nsec >= 0
+        {
+            return (ts.tv_sec as u64)
+                .saturating_mul(1_000_000)
+                .saturating_add((ts.tv_nsec as u64) / 1_000);
+        }
+        1
+    }
+
+    fn serial(&self) -> u32 {
+        self.converter.connection().serial()
     }
 
     fn flush(&self) {
-        let _ = self.context.flush();
+        if let Err(e) = self.context.flush() {
+            debug!(error = %e, "EIS socket flush error");
+        }
     }
 
     fn register_device(&mut self, dev: &Device) {
@@ -125,18 +150,27 @@ impl EisState {
         }
         if self.keyboard_dev.as_ref() == Some(dev) {
             self.keyboard_dev = None;
+            self.pressed_keys.clear();
         }
+        self.resumed_devs.retain(|d| d != dev);
         self.emulating_devs.retain(|d| d != dev);
     }
 
-    fn ensure_emulating(&mut self, dev: &Device) {
+    /// Ensure `dev` is in an active `start_emulating` state. Returns `false` if the server has
+    /// paused the device so callers never send input/frame events in `PAUSED`/`RESUMED` state
+    /// (which would trigger a fatal `libeis` protocol disconnect).
+    fn ensure_emulating(&mut self, dev: &Device) -> bool {
+        if !self.resumed_devs.iter().any(|d| d == dev) {
+            return false;
+        }
         if !self.emulating_devs.iter().any(|d| d == dev) {
             self.emulation_seq = self.emulation_seq.wrapping_add(1).max(1);
             dev.device()
-                .start_emulating(self.serial, self.emulation_seq);
+                .start_emulating(self.serial(), self.emulation_seq);
             self.emulating_devs.push(dev.clone());
             self.flush();
         }
+        true
     }
 
     fn map_norm_to_abs_region(
@@ -232,8 +266,10 @@ impl EisState {
             }
         }
         while let Some(res) = self.context.pending_event() {
-            if let reis::PendingRequestResult::Request(proto_ev) = res {
-                let _ = self.converter.handle_event(proto_ev);
+            if let reis::PendingRequestResult::Request(proto_ev) = res
+                && let Err(e) = self.converter.handle_event(proto_ev)
+            {
+                warn!(error = ?e, "EIS converter failed to process server event");
             }
         }
         while let Some(ev) = self.converter.next_event() {
@@ -255,8 +291,10 @@ impl EisState {
                         .iter()
                         .map(|r| format!("{}x{}+{}+{}", r.width, r.height, r.x, r.y))
                         .collect();
+                    let dev_ver = dev.device().version();
                     info!(
                         name = ?dev.name(),
+                        version = dev_ver,
                         rel = dev.has_capability(DeviceCapability::Pointer),
                         abs = dev.has_capability(DeviceCapability::PointerAbsolute),
                         btn = dev.has_capability(DeviceCapability::Button),
@@ -265,29 +303,51 @@ impl EisState {
                         regions = ?regions_desc,
                         "EIS device added"
                     );
+                    if dev_ver >= 3 {
+                        // `ei_device` v3 servers wait for `ready()` before transitioning to resumed.
+                        dev.device().ready();
+                        self.flush();
+                    }
                     self.register_device(&dev);
                 }
                 EiEvent::DeviceResumed(resumed) => {
-                    self.serial = resumed.serial;
                     let dev = resumed.device;
                     self.register_device(&dev);
+                    if !self.resumed_devs.iter().any(|d| d == &dev) {
+                        self.resumed_devs.push(dev.clone());
+                    }
                     self.ensure_emulating(&dev);
                     debug!(
                         name = ?dev.name(),
-                        serial = self.serial,
+                        serial = self.serial(),
                         seq = self.emulation_seq,
                         "EIS device resumed & emulating"
                     );
                 }
                 EiEvent::DevicePaused(paused) => {
-                    self.serial = paused.serial;
+                    self.resumed_devs.retain(|d| d != &paused.device);
                     self.emulating_devs.retain(|d| d != &paused.device);
+                    if self.keyboard_dev.as_ref() == Some(&paused.device) {
+                        self.pressed_keys.clear();
+                    }
                     debug!(name = ?paused.device.name(), "EIS device paused");
                 }
                 EiEvent::DeviceRemoved(rem) => {
                     self.unregister_device(&rem.device);
                 }
+                EiEvent::KeyboardModifiers(mods) => {
+                    debug!(
+                        serial = mods.serial,
+                        depressed = mods.depressed,
+                        locked = mods.locked,
+                        group = mods.group,
+                        "EIS keyboard modifiers updated"
+                    );
+                }
                 EiEvent::Disconnected(disc) => {
+                    self.resumed_devs.clear();
+                    self.emulating_devs.clear();
+                    self.pressed_keys.clear();
                     warn!(
                         reason = ?disc.reason,
                         explanation = ?disc.explanation,
@@ -335,8 +395,8 @@ impl EisState {
                     self.last_pointer_abs = false;
                     if let Some(dev) = self.pointer_rel_dev.clone()
                         && let Some(ptr) = dev.interface::<ei::Pointer>()
+                        && self.ensure_emulating(&dev)
                     {
-                        self.ensure_emulating(&dev);
                         ptr.motion_relative(dx, dy);
                         mark_touched(&mut touched_devs, &dev);
                     }
@@ -346,10 +406,10 @@ impl EisState {
                     let ny = norm_y.clamp(0.0, 1.0);
                     if let Some(dev) = self.pointer_abs_dev.clone()
                         && let Some(abs) = dev.interface::<ei::PointerAbsolute>()
+                        && self.ensure_emulating(&dev)
                     {
                         self.last_pointer_abs = true;
                         self.last_abs_norm = Some((nx, ny));
-                        self.ensure_emulating(&dev);
                         let (px, py) = self.map_norm_to_abs_region(&dev, nx, ny, display_id);
                         abs.motion_absolute(px, py);
                         mark_touched(&mut touched_devs, &dev);
@@ -359,8 +419,7 @@ impl EisState {
                         if let Some((prev_x, prev_y)) = self.last_abs_norm {
                             let dx = (nx - prev_x) * self.fallback_width.max(1) as f32;
                             let dy = (ny - prev_y) * self.fallback_height.max(1) as f32;
-                            if dx.abs() > 0.01 || dy.abs() > 0.01 {
-                                self.ensure_emulating(&dev);
+                            if (dx.abs() > 0.01 || dy.abs() > 0.01) && self.ensure_emulating(&dev) {
                                 ptr.motion_relative(dx, dy);
                                 mark_touched(&mut touched_devs, &dev);
                             }
@@ -371,14 +430,15 @@ impl EisState {
                 EisCmd::MouseBtn(code, pressed) => {
                     if !touched_devs.is_empty() {
                         let ts = self.now_us();
+                        let serial = self.serial();
                         for tdev in touched_devs.drain(..) {
-                            tdev.device().frame(self.serial, ts);
+                            tdev.device().frame(serial, ts);
                         }
                     }
                     if let Some(dev) = self.pick_button_device()
                         && let Some(btn) = dev.interface::<ei::Button>()
+                        && self.ensure_emulating(&dev)
                     {
-                        self.ensure_emulating(&dev);
                         let state = if pressed {
                             ei::button::ButtonState::Press
                         } else {
@@ -386,7 +446,7 @@ impl EisState {
                         };
                         btn.button(code, state);
                         let ts = self.now_us();
-                        dev.device().frame(self.serial, ts);
+                        dev.device().frame(self.serial(), ts);
                     }
                 }
                 EisCmd::MouseScroll(dx, dy) => {
@@ -395,8 +455,8 @@ impl EisState {
                     }
                     if let Some(dev) = self.pick_scroll_device()
                         && let Some(scroll) = dev.interface::<ei::Scroll>()
+                        && self.ensure_emulating(&dev)
                     {
-                        self.ensure_emulating(&dev);
                         // High-resolution Wayland/libei `v120` discrete scroll (1 standard detent = 120,
                         // typically ~3 lines in GTK/Qt/Chromium/terminals vs the previous tiny 15px).
                         let delta_x = dx * 120.0;
@@ -429,36 +489,74 @@ impl EisState {
                     if let Some(dev) = self.keyboard_dev.clone()
                         && let Some(kbd) = dev.interface::<ei::Keyboard>()
                     {
-                        self.ensure_emulating(&dev);
-                        let state = if pressed {
-                            ei::keyboard::KeyState::Press
-                        } else {
-                            ei::keyboard::KeyState::Released
-                        };
-                        kbd.key(evdev_code, state);
-                        let ts = self.now_us();
-                        dev.device().frame(self.serial, ts);
+                        if self.ensure_emulating(&dev) {
+                            if pressed {
+                                self.pressed_keys.insert(evdev_code);
+                            } else {
+                                self.pressed_keys.remove(&evdev_code);
+                            }
+                            if !self.logged_first_key {
+                                self.logged_first_key = true;
+                                debug!(
+                                    evdev_code,
+                                    pressed,
+                                    serial = self.serial(),
+                                    "First EIS keyboard event dispatched to compositor"
+                                );
+                            }
+                            let state = if pressed {
+                                ei::keyboard::KeyState::Press
+                            } else {
+                                ei::keyboard::KeyState::Released
+                            };
+                            kbd.key(evdev_code, state);
+                            let ts = self.now_us();
+                            dev.device().frame(self.serial(), ts);
+                        }
                     } else if !self.warned_missing_kbd {
                         self.warned_missing_kbd = true;
                         warn!("EIS keyboard device unavailable; key event dropped");
+                    }
+                }
+                EisCmd::ReleaseAllKeys => {
+                    if !self.pressed_keys.is_empty()
+                        && let Some(dev) = self.keyboard_dev.clone()
+                        && let Some(kbd) = dev.interface::<ei::Keyboard>()
+                        && self.ensure_emulating(&dev)
+                    {
+                        let held: Vec<u32> = self.pressed_keys.drain().collect();
+                        debug!(
+                            count = held.len(),
+                            "Releasing held EIS keyboard keys on session reset"
+                        );
+                        let serial = self.serial();
+                        for evdev_code in held {
+                            kbd.key(evdev_code, ei::keyboard::KeyState::Released);
+                            let ts = self.now_us();
+                            dev.device().frame(serial, ts);
+                        }
+                    } else {
+                        self.pressed_keys.clear();
                     }
                 }
                 EisCmd::PasteUtf8 { clip, text } => {
                     // Flush any prior events, set clipboard on this dedicated OS thread, sleep 25ms
                     // (off Tokio workers!), then inject Ctrl+V.
                     let ts = self.now_us();
+                    let serial = self.serial();
                     for dev in touched_devs.drain(..) {
-                        dev.device().frame(self.serial, ts);
+                        dev.device().frame(serial, ts);
                     }
                     self.flush();
                     clip.set_direct_utf8_for_paste(text);
                     thread::sleep(Duration::from_millis(25));
                     if let Some(dev) = self.keyboard_dev.clone()
                         && let Some(kbd) = dev.interface::<ei::Keyboard>()
+                        && self.ensure_emulating(&dev)
                     {
                         const KEY_LEFTCTRL: u32 = 29;
                         const KEY_V: u32 = 47;
-                        self.ensure_emulating(&dev);
+                        let serial = self.serial();
                         for (code, st) in [
                             (KEY_LEFTCTRL, ei::keyboard::KeyState::Press),
                             (KEY_V, ei::keyboard::KeyState::Press),
@@ -467,7 +565,7 @@ impl EisState {
                         ] {
                             kbd.key(code, st);
                             let t = self.now_us();
-                            dev.device().frame(self.serial, t);
+                            dev.device().frame(serial, t);
                         }
                     }
                 }
@@ -476,8 +574,9 @@ impl EisState {
 
         if !touched_devs.is_empty() {
             let ts = self.now_us();
+            let serial = self.serial();
             for dev in touched_devs {
-                dev.device().frame(self.serial, ts);
+                dev.device().frame(serial, ts);
             }
         }
         self.flush();
@@ -545,7 +644,9 @@ impl EisInputInjector {
                         button_dev: None,
                         scroll_dev: None,
                         keyboard_dev: None,
+                        resumed_devs: Vec::new(),
                         emulating_devs: Vec::new(),
+                        pressed_keys: HashSet::new(),
                         emulation_seq: 0,
                         last_pointer_abs: false,
                         last_abs_norm: None,
@@ -554,8 +655,7 @@ impl EisInputInjector {
                         scroll_v120_acc_x: 0.0,
                         scroll_v120_acc_y: 0.0,
                         warned_missing_kbd: false,
-                        serial: 1,
-                        epoch: Instant::now(),
+                        logged_first_key: false,
                     };
 
                     // Wait for SeatAdded -> DeviceAdded -> DeviceResumed across relative, absolute, and keyboard devices
@@ -652,6 +752,11 @@ impl InputInjector for EisInputInjector {
         if let Some(evdev_code) = hid_usage_to_evdev(hid_usage) {
             let _ = self.tx.try_send(EisCmd::Key(evdev_code, pressed));
         }
+        Ok(())
+    }
+
+    fn release_all_keys(&self) -> Result<(), HostError> {
+        let _ = self.tx.try_send(EisCmd::ReleaseAllKeys);
         Ok(())
     }
 

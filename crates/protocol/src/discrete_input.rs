@@ -164,8 +164,8 @@ impl DiscreteInputSender {
             if ack_seq != 0 && seq_ge(ack_seq, item.seq) {
                 return false;
             }
-            if ack_seq != 0 && seq_gt(item.seq, ack_seq) {
-                let offset = item.seq.wrapping_sub(ack_seq);
+            if ack_seq == 0 || seq_gt(item.seq, ack_seq) {
+                let offset = non_zero_distance(ack_seq, item.seq);
                 if (1..=32).contains(&offset) && (ack_bitmap & (1u32 << (offset - 1))) != 0 {
                     return false;
                 }

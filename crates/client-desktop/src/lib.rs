@@ -1102,68 +1102,81 @@ impl MicRetryGate {
 }
 
 fn send_client_os_notification(title: &str, body: &str) {
-    #[cfg(target_os = "linux")]
-    {
-        let bin = if std::path::Path::new("/usr/bin/notify-send").exists() {
-            "/usr/bin/notify-send"
-        } else {
-            "notify-send"
-        };
-        let _ = std::process::Command::new(bin)
-            .args([
-                "-a",
-                "PrismLink",
-                "-i",
-                "com.crackrammer.prismlink",
-                "-t",
-                "5000",
-                "--",
-                title,
-                body,
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let esc = |s: &str| {
-            s.replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace(['\r', '\n'], " ")
-        };
-        let script = format!(
-            "display notification \"{}\" with title \"{}\"",
-            esc(body),
-            esc(title)
-        );
-        let _ = std::process::Command::new("/usr/bin/osascript")
-            .args(["-e", &script])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let ps = r#"Add-Type -AssemblyName System.Windows.Forms; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(5000, $env:PL_N_TITLE, $env:PL_N_BODY, [System.Windows.Forms.ToolTipIcon]::Info); Start-Sleep -Milliseconds 5200; $n.Dispose()"#;
-        let _ = std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                ps,
-            ])
-            .env("PL_N_TITLE", title)
-            .env("PL_N_BODY", body)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-    }
+    static NOTIF_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<(String, String)>> =
+        std::sync::OnceLock::new();
+    let tx = NOTIF_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(String, String)>(2);
+        let _ = std::thread::Builder::new()
+            .name("prismlink-client-notify".into())
+            .spawn(move || {
+                while let Ok((title, body)) = rx.recv() {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let bin = if std::path::Path::new("/usr/bin/notify-send").exists() {
+                            "/usr/bin/notify-send"
+                        } else {
+                            "notify-send"
+                        };
+                        let _ = std::process::Command::new(bin)
+                            .args([
+                                "-a",
+                                "PrismLink",
+                                "-i",
+                                "com.crackrammer.prismlink",
+                                "-t",
+                                "5000",
+                                "--",
+                                &title,
+                                &body,
+                            ])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let esc = |s: &str| {
+                            s.replace('\\', "\\\\")
+                                .replace('"', "\\\"")
+                                .replace(['\r', '\n'], " ")
+                        };
+                        let script = format!(
+                            "display notification \"{}\" with title \"{}\"",
+                            esc(&body),
+                            esc(&title)
+                        );
+                        let _ = std::process::Command::new("/usr/bin/osascript")
+                            .args(["-e", &script])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        let ps = r#"Add-Type -AssemblyName System.Windows.Forms; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(5000, $env:PL_N_TITLE, $env:PL_N_BODY, [System.Windows.Forms.ToolTipIcon]::Info); Start-Sleep -Milliseconds 5200; $n.Dispose()"#;
+                        let _ = std::process::Command::new("powershell.exe")
+                            .args([
+                                "-NoProfile",
+                                "-NonInteractive",
+                                "-WindowStyle",
+                                "Hidden",
+                                "-Command",
+                                ps,
+                            ])
+                            .env("PL_N_TITLE", &title)
+                            .env("PL_N_BODY", &body)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                }
+            });
+        tx
+    });
+    let _ = tx.try_send((title.to_owned(), body.to_owned()));
 }
 
 fn set_sdl_window_icon(window: &mut sdl3::video::Window) {
@@ -2502,7 +2515,7 @@ where
                             code: "invalid_target".into(),
                             message: format!("Invalid target address '{target}'"),
                         });
-                        continue;
+                        return Ok(());
                     }
 
                     let parsed_preferred_ip = preferred_ip
@@ -2635,6 +2648,7 @@ where
                         }
                         Some(Err(ClientError::ApprovalDenied(reason))) => {
                             IpcBridge::emit(&IpcEvent::ApprovalDenied { reason });
+                            return Ok(());
                         }
                         Some(Err(e)) => {
                             let msg = e.to_string();
@@ -2660,6 +2674,7 @@ where
                                     code: "connect_failed".into(),
                                     message: msg,
                                 });
+                                return Ok(());
                             }
                         }
                     }
@@ -2752,20 +2767,37 @@ where
                             }
                             Some(Err(ClientError::ApprovalDenied(reason))) => {
                                 IpcBridge::emit(&IpcEvent::ApprovalDenied { reason });
+                                return Ok(());
                             }
                             Some(Err(e)) => {
                                 let msg = e.to_string();
                                 let lower = msg.to_ascii_lowercase();
-                                IpcBridge::emit(&IpcEvent::PinRejected {
-                                    reason: msg,
-                                    retry_after_secs: if lower.contains("429")
-                                        || lower.contains("too many")
-                                    {
-                                        Some(60)
-                                    } else {
-                                        None
-                                    },
-                                });
+                                if lower.contains("pin")
+                                    || lower.contains("password")
+                                    || lower.contains("401")
+                                    || lower.contains("429")
+                                    || lower.contains("too many")
+                                    || lower.contains("invalid")
+                                    || lower.contains("expired")
+                                    || lower.contains("auth")
+                                {
+                                    IpcBridge::emit(&IpcEvent::PinRejected {
+                                        reason: msg,
+                                        retry_after_secs: if lower.contains("429")
+                                            || lower.contains("too many")
+                                        {
+                                            Some(60)
+                                        } else {
+                                            None
+                                        },
+                                    });
+                                } else {
+                                    IpcBridge::emit(&IpcEvent::Error {
+                                        code: "connect_failed".into(),
+                                        message: msg,
+                                    });
+                                    return Ok(());
+                                }
                             }
                         }
                     }
@@ -2857,20 +2889,37 @@ where
                             }
                             Some(Err(ClientError::ApprovalDenied(reason))) => {
                                 IpcBridge::emit(&IpcEvent::ApprovalDenied { reason });
+                                return Ok(());
                             }
                             Some(Err(e)) => {
                                 let msg = e.to_string();
                                 let lower = msg.to_ascii_lowercase();
-                                IpcBridge::emit(&IpcEvent::PinRejected {
-                                    reason: msg,
-                                    retry_after_secs: if lower.contains("429")
-                                        || lower.contains("too many")
-                                    {
-                                        Some(60)
-                                    } else {
-                                        None
-                                    },
-                                });
+                                if lower.contains("pin")
+                                    || lower.contains("password")
+                                    || lower.contains("401")
+                                    || lower.contains("429")
+                                    || lower.contains("too many")
+                                    || lower.contains("invalid")
+                                    || lower.contains("expired")
+                                    || lower.contains("auth")
+                                {
+                                    IpcBridge::emit(&IpcEvent::PinRejected {
+                                        reason: msg,
+                                        retry_after_secs: if lower.contains("429")
+                                            || lower.contains("too many")
+                                        {
+                                            Some(60)
+                                        } else {
+                                            None
+                                        },
+                                    });
+                                } else {
+                                    IpcBridge::emit(&IpcEvent::Error {
+                                        code: "connect_failed".into(),
+                                        message: msg,
+                                    });
+                                    return Ok(());
+                                }
                             }
                         }
                     }
@@ -2909,7 +2958,6 @@ where
     //   borderless windows fill the chosen monitor immediately without blanking other monitors or
     //   blocking multi-monitor transitions.
     let _ = sdl3::hint::set("SDL_ALLOW_ALT_TAB_WHILE_GRABBED", "0");
-    let _ = sdl3::hint::set("SDL_GRAB_KEYBOARD", "1");
     if client_settings.video.display_mode != DisplayWindowMode::Fullscreen {
         let _ = sdl3::hint::set("SDL_VIDEO_MAC_FULLSCREEN_SPACES", "0");
     }
@@ -2953,6 +3001,8 @@ where
     let mut pressed_mouse_buttons: HashSet<u8> = HashSet::new();
     let mut scroll_acc = ScrollAccumulator::default();
     let mut prev_can_send_host_input = false;
+    let mut prev_can_send_host_keyboard = false;
+    let mut restore_mouse_capture_after_ui = false;
     let mut shortcut_passthrough_paused = false;
     let mut macos_tcc_toast_shown = false;
     let mut pending_hotkeys: Vec<HotkeyAction> = Vec::with_capacity(4);
@@ -2962,7 +3012,6 @@ where
     let mut mic_rms_dbfs: f32 = -80.0;
     let mut view_only = client_settings.session.view_only;
     let mut host_speakers_muted = client_settings.audio.mute_host_speakers;
-    let mut window_focused = true;
     let mut pointer_in_window = true;
     let mut last_mouse_logical = (0.0f32, 0.0f32);
     let fullscreen_pref_mode = match client_settings.video.display_mode {
@@ -3046,6 +3095,10 @@ where
         active_local_display_idx,
         client_settings.video.display_mode,
     );
+    // Explicitly activate & raise the streaming window (essential on macOS when spawned as an
+    // isolated `--session-ipc` child process from the Tauri launcher so Cocoa makes it keyWindow).
+    let _ = window.raise();
+    let mut window_focused = window.has_input_focus();
 
     let (init_w, init_h) = window.size_in_pixels();
     let mut renderer = create_wgpu_renderer_for_window(
@@ -3288,7 +3341,14 @@ where
             || osd_mode == OsdDisplayMode::ExpandedControlCenter;
         let abs_mouse_mode = client_settings.input.mouse_mode == MouseMode::AbsoluteDesktop;
         let can_send_host_input = !ui_blocks_host_input && (mouse_captured || abs_mouse_mode);
-        if (prev_can_send_host_input && !can_send_host_input) || active_session.is_none() {
+        // Decouple keyboard forwarding from `mouse_captured`: whenever the streaming window is
+        // focused and no local HUD/modal/view-only gate blocks input, typing MUST always reach
+        // the Host (even if the user unlocked the mouse cursor or closed the HUD in RelativeGame).
+        let can_send_host_keyboard = !ui_blocks_host_input && window_focused;
+        if (prev_can_send_host_keyboard && !can_send_host_keyboard)
+            || (prev_can_send_host_input && !can_send_host_input)
+            || active_session.is_none()
+        {
             release_all_held_remote_inputs(
                 active_session.as_deref(),
                 &client_settings,
@@ -3299,6 +3359,7 @@ where
             scroll_acc.reset();
         }
         prev_can_send_host_input = can_send_host_input;
+        prev_can_send_host_keyboard = can_send_host_keyboard;
         // When in unlocked AbsoluteDesktop mode, allow clicking the compact HUD pill/bar/dot
         // without forwarding those clicks to the remote desktop or hiding the local OS cursor.
         let pointer_over_hud = !mouse_captured
@@ -3330,8 +3391,8 @@ where
             last_show_cursor = Some(want_show_cursor);
         }
         // Apply ShortcutCaptureScope (Never / Fullscreen / Always) — covers both Borderless &
-        // Exclusive Fullscreen, and drives native macOS CGEventTap interception for Cmd+Space/Tab.
-        // Require `can_send_host_input` so unlocking the mouse in fullscreen FPS mode releases
+        // Exclusive Fullscreen, and drives selective macOS CGEventTap interception for Cmd+Space/Tab.
+        // Require `can_send_host_keyboard` so opening HUD/modals or losing focus immediately releases
         // keyboard grab back to the local OS instead of blackholing keystrokes.
         let shortcut_capture_configured = active_session.is_some()
             && !shortcut_passthrough_paused
@@ -3340,10 +3401,14 @@ where
                 ShortcutCaptureScope::Fullscreen => is_fullscreen,
                 ShortcutCaptureScope::Always => true,
             };
-        let want_kb_grab = shortcut_capture_configured && can_send_host_input && window_focused;
-        if last_kb_grab != Some(want_kb_grab) {
-            window.set_keyboard_grab(want_kb_grab);
-            last_kb_grab = Some(want_kb_grab);
+        let want_kb_grab = shortcut_capture_configured && can_send_host_keyboard;
+        // On macOS, our selective Quartz CGEventTap intercepts OS-reserved chords without touching
+        // SDL3's private `CGSSetGlobalHotKeyOperatingMode` (which would silently disable Cmd+Space
+        // even when Accessibility wasn't granted or double-grab alongside CGEventTap).
+        let want_sdl_kb_grab = want_kb_grab && !cfg!(target_os = "macos");
+        if last_kb_grab != Some(want_sdl_kb_grab) {
+            window.set_keyboard_grab(want_sdl_kb_grab);
+            last_kb_grab = Some(want_sdl_kb_grab);
         }
         macos_key_grab.set_active(want_kb_grab);
         if !macos_key_grab.is_capturing() && !macos_pressed_hids.is_empty() {
@@ -3386,44 +3451,22 @@ where
             ui_dirty = true;
         }
         pending_hotkeys.clear();
-        for ev in macos_key_grab.try_drain() {
-            match ev {
-                CapturedMacEvent::Key { hid_usage, pressed } => {
-                    if can_send_host_input && let Some(sess) = &active_session {
-                        if pressed {
-                            macos_pressed_hids.insert(hid_usage);
-                        } else {
-                            macos_pressed_hids.remove(&hid_usage);
-                        }
-                        sess.send_discrete(DiscreteEventKind::Key {
-                            hid_usage: remap_hid_for_input_settings(hid_usage, &client_settings),
-                            pressed,
-                        });
-                    }
-                }
-                CapturedMacEvent::Ptt(held) => {
-                    ptt_held = held;
-                }
-                CapturedMacEvent::Hotkey(action) => {
-                    if let Some(sess) = &active_session {
-                        for raw_hid in macos_pressed_hids.drain() {
-                            sess.send_discrete(DiscreteEventKind::Key {
-                                hid_usage: remap_hid_for_input_settings(raw_hid, &client_settings),
-                                pressed: false,
-                            });
-                        }
-                    } else {
-                        macos_pressed_hids.clear();
-                    }
-                    pending_hotkeys.push(action);
-                    ui_dirty = true;
-                }
-            }
-        }
 
         if ui_blocks_host_input && mouse_captured {
+            restore_mouse_capture_after_ui =
+                !view_only && !host_forces_view_only && !abs_mouse_mode;
             mouse_captured = false;
             sdl.mouse().set_relative_mouse_mode(&window, false);
+        } else if !ui_blocks_host_input
+            && restore_mouse_capture_after_ui
+            && !abs_mouse_mode
+            && window_focused
+        {
+            restore_mouse_capture_after_ui = false;
+            mouse_captured = true;
+            sdl.mouse().set_relative_mouse_mode(&window, true);
+        } else if abs_mouse_mode || active_session.is_none() {
+            restore_mouse_capture_after_ui = false;
         }
 
         let primary_win_id = window.id();
@@ -3583,12 +3626,16 @@ where
                     }
                 }
                 Event::KeyDown {
+                    window_id,
                     keycode,
                     scancode,
                     keymod,
                     repeat,
                     ..
                 } => {
+                    if window_id == primary_win_id {
+                        window_focused = true;
+                    }
                     egui_modifiers = sdl_mod_to_egui(keymod);
                     if hotkey_matcher.is_ptt_key(keycode) {
                         ptt_held = true;
@@ -3610,7 +3657,7 @@ where
                         continue;
                     }
 
-                    if can_send_host_input {
+                    if !ui_blocks_host_input {
                         if let (Some(sess), Some(sc)) = (&active_session, scancode) {
                             sdl_pressed_hids.insert(sc as u16);
                             sess.send_discrete(DiscreteEventKind::Key {
@@ -3639,7 +3686,7 @@ where
                         ptt_held = false;
                     }
                     let was_held = scancode.is_some_and(|sc| sdl_pressed_hids.remove(&(sc as u16)));
-                    if can_send_host_input || was_held {
+                    if !ui_blocks_host_input || was_held {
                         if let (Some(sess), Some(sc)) = (&active_session, scancode) {
                             sess.send_discrete(DiscreteEventKind::Key {
                                 hid_usage: remap_scancode_for_input_settings(sc, &client_settings),
@@ -3739,6 +3786,7 @@ where
                         }
                         continue;
                     }
+                    window_focused = true;
                     if !mouse_captured {
                         cursor_pos = egui::pos2(x * egui_scale_x, y * egui_scale_y);
                     }
@@ -3911,6 +3959,42 @@ where
             }
         }
 
+        // Drain selectively intercepted macOS system chords AFTER `event_pump.poll_iter()` so
+        // SDL3 modifier press events (`Cmd`/`Ctrl`) from `FlagsChanged` are always sent to the
+        // remote Host BEFORE the intercepted chord key (`Space`/`Tab`) in the same frame!
+        for ev in macos_key_grab.try_drain() {
+            match ev {
+                CapturedMacEvent::Key { hid_usage, pressed } => {
+                    let was_held = !pressed && macos_pressed_hids.remove(&hid_usage);
+                    if (can_send_host_keyboard || was_held)
+                        && let Some(sess) = &active_session
+                    {
+                        if pressed {
+                            macos_pressed_hids.insert(hid_usage);
+                        }
+                        sess.send_discrete(DiscreteEventKind::Key {
+                            hid_usage: remap_hid_for_input_settings(hid_usage, &client_settings),
+                            pressed,
+                        });
+                    }
+                }
+                CapturedMacEvent::Ptt(held) => {
+                    ptt_held = held;
+                }
+                CapturedMacEvent::Hotkey(action) => {
+                    release_all_held_remote_inputs(
+                        active_session.as_deref(),
+                        &client_settings,
+                        &mut sdl_pressed_hids,
+                        &mut macos_pressed_hids,
+                        &mut pressed_mouse_buttons,
+                    );
+                    pending_hotkeys.push(action);
+                    ui_dirty = true;
+                }
+            }
+        }
+
         for hk in pending_hotkeys.drain(..) {
             ui_dirty = true;
             match hk {
@@ -4019,6 +4103,13 @@ where
                 }
                 HotkeyAction::Disconnect => {
                     macos_key_grab.set_active(false);
+                    release_all_held_remote_inputs(
+                        active_session.as_deref(),
+                        &client_settings,
+                        &mut sdl_pressed_hids,
+                        &mut macos_pressed_hids,
+                        &mut pressed_mouse_buttons,
+                    );
                     if let Some(job) = inflight_connect.take() {
                         job.handle.abort();
                     }
@@ -4558,6 +4649,14 @@ where
             while let Some(cmd) = bridge.try_recv() {
                 match cmd {
                     IpcCommand::Disconnect | IpcCommand::Cancel | IpcCommand::StdinEof => {
+                        macos_key_grab.set_active(false);
+                        release_all_held_remote_inputs(
+                            active_session.as_deref(),
+                            &client_settings,
+                            &mut sdl_pressed_hids,
+                            &mut macos_pressed_hids,
+                            &mut pressed_mouse_buttons,
+                        );
                         secondary_windows.clear();
                         camera_pumper.stop(active_session.as_deref());
                         disconnect_session(
@@ -5446,6 +5545,14 @@ where
                         }
                         _ => {
                             client_settings.input.mouse_mode = MouseMode::RelativeGame;
+                            if !view_only && !host_forces_view_only {
+                                if ui_blocks_host_input {
+                                    restore_mouse_capture_after_ui = true;
+                                } else if !mouse_captured {
+                                    mouse_captured = true;
+                                    sdl.mouse().set_relative_mouse_mode(&window, true);
+                                }
+                            }
                         }
                     }
                     if let Some(sess) = &active_session {
@@ -6129,6 +6236,14 @@ where
                     }
                 }
                 UiAction::Disconnect => {
+                    macos_key_grab.set_active(false);
+                    release_all_held_remote_inputs(
+                        active_session.as_deref(),
+                        &client_settings,
+                        &mut sdl_pressed_hids,
+                        &mut macos_pressed_hids,
+                        &mut pressed_mouse_buttons,
+                    );
                     if let Some(job) = inflight_connect.take() {
                         job.handle.abort();
                     }
@@ -6193,6 +6308,14 @@ where
     } else {
         false
     };
+    macos_key_grab.set_active(false);
+    release_all_held_remote_inputs(
+        active_session.as_deref(),
+        &client_settings,
+        &mut sdl_pressed_hids,
+        &mut macos_pressed_hids,
+        &mut pressed_mouse_buttons,
+    );
     if let Some(sess) = active_session.take() {
         camera_pumper.stop(Some(&sess));
         sess.disconnect();

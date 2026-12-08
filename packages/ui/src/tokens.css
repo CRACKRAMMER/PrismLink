@@ -346,7 +346,7 @@ dialog.pl-drawer {
 }
 
 dialog.pl-drawer .pl-grid-2 {
-  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -587,6 +587,8 @@ progress.pl-progress {
 .pl-input,
 .pl-select {
   inline-size: 100%;
+  min-inline-size: 0;
+  max-inline-size: 100%;
   min-block-size: 34px;
   padding: 6px 11px;
   border-radius: var(--radius-md);
@@ -629,6 +631,9 @@ input[type="number"].pl-input::-webkit-outer-spin-button {
   -moz-appearance: none;
   cursor: pointer;
   padding-inline-end: 30px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   background-image: var(--select-chevron);
   background-repeat: no-repeat;
   background-position: right 9px center;
@@ -666,6 +671,10 @@ input[type="number"].pl-input::-webkit-outer-spin-button {
   gap: 12px;
 }
 
+.pl-grid-2 > * {
+  min-inline-size: 0;
+}
+
 .pl-dropzone {
   display: grid;
   place-items: center;
@@ -687,8 +696,10 @@ input[type="number"].pl-input::-webkit-outer-spin-button {
 .pl-segmented {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 2px;
   padding: 3px;
+  max-inline-size: 100%;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
@@ -699,6 +710,8 @@ input[type="number"].pl-input::-webkit-outer-spin-button {
   align-items: center;
   justify-content: center;
   gap: 5px;
+  min-inline-size: 0;
+  max-inline-size: 100%;
   min-block-size: 26px;
   padding: 3px 10px;
   border: 1px solid transparent;
@@ -709,8 +722,20 @@ input[type="number"].pl-input::-webkit-outer-spin-button {
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
   transition: background-color 140ms var(--ease-snappy), color 140ms var(--ease-snappy), box-shadow 140ms var(--ease-snappy);
+}
+
+.pl-segmented-btn > span {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pl-segmented-btn > svg {
+  flex-shrink: 0;
 }
 
 .pl-segmented-btn:hover:not([aria-pressed="true"]):not([aria-selected="true"]) {

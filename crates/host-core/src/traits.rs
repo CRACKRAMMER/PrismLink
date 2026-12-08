@@ -137,6 +137,11 @@ pub trait InputInjector: Send + Sync {
     fn mouse_scroll(&self, delta_x: f32, delta_y: f32) -> Result<(), HostError>;
     /// Inject a USB HID keyboard usage code press/release.
     fn key_event(&self, hid_usage: u16, pressed: bool) -> Result<(), HostError>;
+    /// Release any keyboard keys or modifiers currently tracked as held so client disconnects
+    /// can never leave stuck modifiers across subsequent sessions.
+    fn release_all_keys(&self) -> Result<(), HostError> {
+        Ok(())
+    }
     /// Inject UTF-8 text directly into the active focused window (driverless local ASR voice typing).
     fn inject_utf8_text(&self, text: &str) -> Result<(), HostError>;
 }

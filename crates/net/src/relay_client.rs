@@ -336,11 +336,24 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Resolve a `host:port` (or bare `host`, defaulting to port 48995) relay address.
+/// Resolve a `host:port`, `[ipv6]:port`, bare `ipv4`/`ipv6`, or bare `hostname`
+/// (defaulting to port 48995) relay address.
 pub async fn resolve_relay_addr(spec: &str) -> Result<SocketAddr, NetError> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return Err(NetError::InvalidConfig("empty relay server address".into()));
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return Ok(sock);
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Ok(SocketAddr::new(ip, 48995));
+    }
+    // Strip optional brackets around a bare IPv6 literal without a port (e.g. `[2001:db8::1]`).
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && let Ok(ip) = inner.parse::<std::net::IpAddr>()
+    {
+        return Ok(SocketAddr::new(ip, 48995));
     }
     let with_port = if trimmed.contains(':') {
         trimmed.to_owned()
@@ -756,5 +769,34 @@ impl DiscoveryProvider for RelayDiscoveryProvider {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resolve_relay_addr_handles_bare_ipv6_bracketed_and_ports() {
+        assert_eq!(
+            resolve_relay_addr("2001:db8::1").await.unwrap(),
+            "[2001:db8::1]:48995".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            resolve_relay_addr("[2001:db8::1]").await.unwrap(),
+            "[2001:db8::1]:48995".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            resolve_relay_addr("[2001:db8::1]:49000").await.unwrap(),
+            "[2001:db8::1]:49000".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            resolve_relay_addr("198.51.100.7").await.unwrap(),
+            "198.51.100.7:48995".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            resolve_relay_addr("198.51.100.7:49001").await.unwrap(),
+            "198.51.100.7:49001".parse::<SocketAddr>().unwrap()
+        );
     }
 }

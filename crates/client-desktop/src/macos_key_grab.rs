@@ -174,72 +174,62 @@ pub fn cg_keycode_to_hid_usage(cg_keycode: u16) -> Option<u16> {
 }
 
 /// Determine whether a `kCGEventFlagsChanged` modifier keycode transitioned to pressed (`true`)
-/// or released (`false`) using device-dependent left/right modifier bits with generic fallback.
+/// or released (`false`) using per-modifier-pair device-dependent left/right bits with generic
+/// fallback (so synthetic/Karabiner events with only one pair's device bit never falsely report
+/// another modifier as released).
 pub fn resolve_modifier_pressed(cg_keycode: u16, flags: u64) -> Option<bool> {
-    // Only test genuine device-dependent left/right modifier bits; exclude non-modifier flags
-    // in the low 16 bits such as `NX_NONCOALESCEDMASK` (0x0100) so synthetic/accessibility events
-    // with 0x0100 set do not falsely look like released left/right keys.
-    const NX_DEVICE_MOD_MASK: u64 = NX_DEVICE_LCTL
-        | NX_DEVICE_LSHIFT
-        | NX_DEVICE_RSHIFT
-        | NX_DEVICE_LCMD
-        | NX_DEVICE_RCMD
-        | NX_DEVICE_LALT
-        | NX_DEVICE_RALT
-        | NX_DEVICE_RCTL;
-    let has_device_bits = (flags & NX_DEVICE_MOD_MASK) != 0;
     let pressed = match cg_keycode {
         0x3B => {
-            if has_device_bits {
+            if (flags & (NX_DEVICE_LCTL | NX_DEVICE_RCTL)) != 0 {
                 (flags & NX_DEVICE_LCTL) != 0
             } else {
                 (flags & CG_FLAG_CONTROL) != 0
             }
         }
         0x3E => {
-            if has_device_bits {
+            if (flags & (NX_DEVICE_LCTL | NX_DEVICE_RCTL)) != 0 {
                 (flags & NX_DEVICE_RCTL) != 0
             } else {
                 (flags & CG_FLAG_CONTROL) != 0
             }
         }
         0x38 => {
-            if has_device_bits {
+            if (flags & (NX_DEVICE_LSHIFT | NX_DEVICE_RSHIFT)) != 0 {
                 (flags & NX_DEVICE_LSHIFT) != 0
             } else {
                 (flags & CG_FLAG_SHIFT) != 0
             }
         }
         0x3C => {
-            if has_device_bits {
+            if (flags & (NX_DEVICE_LSHIFT | NX_DEVICE_RSHIFT)) != 0 {
                 (flags & NX_DEVICE_RSHIFT) != 0
             } else {
                 (flags & CG_FLAG_SHIFT) != 0
             }
         }
         0x3A => {
-            if has_device_bits {
+            if (flags & (NX_DEVICE_LALT | NX_DEVICE_RALT)) != 0 {
                 (flags & NX_DEVICE_LALT) != 0
             } else {
                 (flags & CG_FLAG_ALTERNATE) != 0
             }
         }
         0x3D => {
-            if has_device_bits {
+            if (flags & (NX_DEVICE_LALT | NX_DEVICE_RALT)) != 0 {
                 (flags & NX_DEVICE_RALT) != 0
             } else {
                 (flags & CG_FLAG_ALTERNATE) != 0
             }
         }
         0x37 => {
-            if has_device_bits {
+            if (flags & (NX_DEVICE_LCMD | NX_DEVICE_RCMD)) != 0 {
                 (flags & NX_DEVICE_LCMD) != 0
             } else {
                 (flags & CG_FLAG_COMMAND) != 0
             }
         }
         0x36 => {
-            if has_device_bits {
+            if (flags & (NX_DEVICE_LCMD | NX_DEVICE_RCMD)) != 0 {
                 (flags & NX_DEVICE_RCMD) != 0
             } else {
                 (flags & CG_FLAG_COMMAND) != 0
@@ -258,17 +248,78 @@ pub enum RawMacKeyKind {
     FlagsChanged,
 }
 
-/// Pure, unit-testable classifier invoked from the macOS `CGEventTap` callback whenever keyboard
-/// grab is active. Returns `(swallow_from_macos, emitted_events)`.
-pub fn classify_macos_cg_event(
+/// Tracking state for keys whose `KeyDown` was selectively swallowed by the macOS `CGEventTap`
+/// so their matching `KeyUp` is also swallowed cleanly even if modifiers were released first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SwallowedKeyMode {
+    None = 0,
+    ForwardedSystemKey = 1,
+    LocalEscapeHotkey = 2,
+}
+
+impl SwallowedKeyMode {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::ForwardedSystemKey,
+            2 => Self::LocalEscapeHotkey,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Returns `true` when `(cg_keycode, flags)` is a macOS WindowServer / Cocoa system-reserved
+/// shortcut chord that macOS would hijack before SDL3 can deliver it.
+///
+/// Ordinary typing (`a-z`, `0-9`, `Enter`, `Backspace`, `Space`, `Tab`, `Arrows`, `Ctrl+C/V`,
+/// `Cmd+C/V/A/Z`, etc.) returns `false` so it flows natively through SDL3 `Event::KeyDown/KeyUp`
+/// without ever risking global keyboard blackout.
+pub fn is_macos_system_shortcut(cg_keycode: u16, flags: u64) -> bool {
+    let ctrl = (flags & CG_FLAG_CONTROL) != 0;
+    let alt = (flags & CG_FLAG_ALTERNATE) != 0;
+    let shift = (flags & CG_FLAG_SHIFT) != 0;
+    let cmd = (flags & CG_FLAG_COMMAND) != 0;
+
+    match cg_keycode {
+        // Spotlight / Input Source switching: Cmd+Space, Ctrl+Space, Opt+Space, Cmd+Opt+Space
+        0x31 => cmd || ctrl || alt,
+        // App Switcher (Cmd+Tab / Cmd+Shift+Tab) & Window Switcher (Cmd+` / Cmd+Shift+`)
+        0x30 | 0x32 => cmd,
+        // Hide App (Cmd+H / Cmd+Opt+H), Minimize (Cmd+M / Cmd+Opt+M), Quit / Lock (Cmd+Q / Cmd+Ctrl+Q)
+        0x04 | 0x2E | 0x0C => cmd,
+        // Force Quit (Cmd+Opt+Esc)
+        0x35 => cmd && alt,
+        // Dock Auto-Hide (Cmd+Opt+D)
+        0x02 => cmd && alt,
+        // Mission Control / Spaces switching (Ctrl+Up/Down/Left/Right)
+        0x7B..=0x7E => ctrl && !cmd && !alt,
+        // Show Desktop (F11 or Cmd+F3)
+        0x67 => true,
+        0x63 => cmd,
+        // macOS Screenshot chords (Cmd+Shift+3 / 4 / 5)
+        0x14 | 0x15 | 0x17 => cmd && shift,
+        _ => false,
+    }
+}
+
+/// Pure, unit-testable selective classifier invoked from the macOS `CGEventTap` callback whenever
+/// system-shortcut capture is active.
+///
+/// - **NEVER swallows `FlagsChanged`**: WindowServer, Cocoa, and SDL3 stay 100% synchronized on
+///   modifier state and SDL3 natively forwards all modifier press/release transitions.
+/// - **Selectively intercepts ONLY macOS OS-reserved system chords and PrismLink local escape
+///   hotkeys**: all ordinary keys return `(false, None, [])` and pass straight through to SDL3!
+/// - Returns `(swallow_from_macos, new_swallowed_mode_for_keycode, emitted_events)`.
+pub fn classify_macos_cg_event_selective(
     kind: RawMacKeyKind,
     cg_keycode: u16,
     flags: u64,
+    prev_swallowed: SwallowedKeyMode,
     hotkeys: &HotkeyMatcher,
-) -> (bool, Vec<CapturedMacEvent>) {
+) -> (bool, Option<SwallowedKeyMode>, Vec<CapturedMacEvent>) {
     let Some(hid) = cg_keycode_to_hid_usage(cg_keycode) else {
         // Unknown hardware/media key (e.g. brightness/volume): leave untouched for macOS.
-        return (false, Vec::new());
+        return (false, None, Vec::new());
     };
 
     let ctrl = (flags & CG_FLAG_CONTROL) != 0;
@@ -278,66 +329,58 @@ pub fn classify_macos_cg_event(
 
     match kind {
         RawMacKeyKind::KeyDown { repeat } => {
-            let mut out = Vec::new();
-            if hotkeys.is_ptt_hid(hid) {
-                out.push(CapturedMacEvent::Ptt(true));
-            }
             if let Some(action) = hotkeys.match_action_hid(hid, ctrl, alt, shift, super_key) {
+                let mut out = Vec::new();
                 if !repeat {
                     out.push(CapturedMacEvent::Hotkey(action));
                 }
-                return (true, out);
+                return (true, Some(SwallowedKeyMode::LocalEscapeHotkey), out);
             }
-            out.push(CapturedMacEvent::Key {
-                hid_usage: hid,
-                pressed: true,
-            });
-            (true, out)
-        }
-        RawMacKeyKind::KeyUp => {
-            let mut out = Vec::new();
-            if hotkeys.is_ptt_hid(hid) {
-                out.push(CapturedMacEvent::Ptt(false));
-            }
-            out.push(CapturedMacEvent::Key {
-                hid_usage: hid,
-                pressed: false,
-            });
-            (true, out)
-        }
-        RawMacKeyKind::FlagsChanged => {
-            if hid == 0x39 {
-                // macOS delivers CapsLock transitions as a single latched `FlagsChanged` edge.
-                // Emit a complete press+release tap so remote Hosts toggle CapsLock cleanly
-                // without leaving key 0x39 logically held down forever.
+            if is_macos_system_shortcut(cg_keycode, flags)
+                || prev_swallowed == SwallowedKeyMode::ForwardedSystemKey
+            {
                 return (
                     true,
-                    vec![
-                        CapturedMacEvent::Key {
-                            hid_usage: 0x39,
-                            pressed: true,
-                        },
-                        CapturedMacEvent::Key {
-                            hid_usage: 0x39,
-                            pressed: false,
-                        },
-                    ],
+                    Some(SwallowedKeyMode::ForwardedSystemKey),
+                    vec![CapturedMacEvent::Key {
+                        hid_usage: hid,
+                        pressed: true,
+                    }],
                 );
             }
-            let Some(pressed) = resolve_modifier_pressed(cg_keycode, flags) else {
-                return (false, Vec::new());
-            };
-            let mut out = Vec::new();
-            if hotkeys.is_ptt_hid(hid) {
-                out.push(CapturedMacEvent::Ptt(pressed));
-            }
-            out.push(CapturedMacEvent::Key {
-                hid_usage: hid,
-                pressed,
-            });
-            (true, out)
+            // All ordinary keys pass untouched to native SDL3 `Event::KeyDown`.
+            (false, None, Vec::new())
+        }
+        RawMacKeyKind::KeyUp => match prev_swallowed {
+            SwallowedKeyMode::ForwardedSystemKey => (
+                true,
+                Some(SwallowedKeyMode::None),
+                vec![CapturedMacEvent::Key {
+                    hid_usage: hid,
+                    pressed: false,
+                }],
+            ),
+            SwallowedKeyMode::LocalEscapeHotkey => (true, Some(SwallowedKeyMode::None), Vec::new()),
+            SwallowedKeyMode::None => (false, None, Vec::new()),
+        },
+        RawMacKeyKind::FlagsChanged => {
+            // Never swallow modifier transitions: keep macOS WindowServer and SDL3 modifier state
+            // 100% consistent so ordinary typing and modifier combos never desync or blackhole.
+            (false, None, Vec::new())
         }
     }
+}
+
+/// Convenience wrapper for stateless call sites / tests.
+pub fn classify_macos_cg_event(
+    kind: RawMacKeyKind,
+    cg_keycode: u16,
+    flags: u64,
+    hotkeys: &HotkeyMatcher,
+) -> (bool, Vec<CapturedMacEvent>) {
+    let (swallow, _mode, evs) =
+        classify_macos_cg_event_selective(kind, cg_keycode, flags, SwallowedKeyMode::None, hotkeys);
+    (swallow, evs)
 }
 
 /// Check macOS Accessibility permission without triggering a system dialog.
@@ -384,14 +427,17 @@ mod macos_impl {
     use std::ffi::c_void;
     use std::process::Command;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     use crossbeam_channel::{Receiver, Sender};
-    use tracing::{info, warn};
+    use tracing::{debug, info, warn};
 
-    use super::{CapturedMacEvent, MacosKeyGrabStatus, RawMacKeyKind, classify_macos_cg_event};
+    use super::{
+        CapturedMacEvent, MacosKeyGrabStatus, RawMacKeyKind, SwallowedKeyMode,
+        classify_macos_cg_event_selective,
+    };
     use crate::hotkeys::HotkeyMatcher;
 
     type CFTypeRef = *const c_void;
@@ -518,6 +564,8 @@ mod macos_impl {
 
     struct TapContext {
         active: Arc<AtomicBool>,
+        swallowed_keys: Arc<[AtomicU8; 256]>,
+        logged_first_intercept: AtomicBool,
         tap_port: AtomicPtr<c_void>,
         tx: Sender<CapturedMacEvent>,
         hotkeys: HotkeyMatcher,
@@ -537,6 +585,14 @@ mod macos_impl {
         if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
             || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
         {
+            warn!(
+                reason = if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
+                    "timeout"
+                } else {
+                    "user_input"
+                },
+                "macOS CGEventTap disabled by system; re-enabling"
+            );
             let port = ctx.tap_port.load(Ordering::Acquire);
             if !port.is_null() {
                 unsafe { CGEventTapEnable(port, 1) };
@@ -565,12 +621,33 @@ mod macos_impl {
         if !(0..=u16::MAX as i64).contains(&raw_keycode) {
             return event;
         }
+        let keycode = raw_keycode as u16;
         let flags = unsafe { CGEventGetFlags(event) };
+        let prev_mode = if (keycode as usize) < ctx.swallowed_keys.len() {
+            SwallowedKeyMode::from_u8(ctx.swallowed_keys[keycode as usize].load(Ordering::Acquire))
+        } else {
+            SwallowedKeyMode::None
+        };
 
-        let (swallow, events) =
-            classify_macos_cg_event(kind, raw_keycode as u16, flags, &ctx.hotkeys);
+        let (swallow, next_mode, events) =
+            classify_macos_cg_event_selective(kind, keycode, flags, prev_mode, &ctx.hotkeys);
+        if let Some(m) = next_mode
+            && (keycode as usize) < ctx.swallowed_keys.len()
+        {
+            ctx.swallowed_keys[keycode as usize].store(m as u8, Ordering::Release);
+        }
+        if swallow && !ctx.logged_first_intercept.swap(true, Ordering::AcqRel) {
+            debug!(
+                cg_keycode = format_args!("0x{:02x}", keycode),
+                flags = format_args!("0x{:08x}", flags),
+                event_count = events.len(),
+                "macOS CGEventTap selectively intercepted first system shortcut"
+            );
+        }
         for ev in events {
-            let _ = ctx.tx.try_send(ev);
+            if ctx.tx.try_send(ev).is_err() {
+                warn!("macOS CGEventTap channel full; dropped intercepted shortcut event");
+            }
         }
         if swallow { std::ptr::null_mut() } else { event }
     }
@@ -580,6 +657,7 @@ mod macos_impl {
 
     pub struct MacosKeyGrabber {
         active: Arc<AtomicBool>,
+        swallowed_keys: Arc<[AtomicU8; 256]>,
         stop_requested: Arc<AtomicBool>,
         rx: Receiver<CapturedMacEvent>,
         tx: Sender<CapturedMacEvent>,
@@ -595,6 +673,7 @@ mod macos_impl {
             let (tx, rx) = crossbeam_channel::bounded(512);
             let mut grabber = Self {
                 active: Arc::new(AtomicBool::new(false)),
+                swallowed_keys: Arc::new(std::array::from_fn(|_| AtomicU8::new(0))),
                 stop_requested: Arc::new(AtomicBool::new(false)),
                 rx,
                 tx,
@@ -630,10 +709,13 @@ mod macos_impl {
             {
                 self.try_install_tap();
             }
-            self.active.store(
-                want_active && self.status == MacosKeyGrabStatus::Active,
-                Ordering::Release,
-            );
+            let effective = want_active && self.status == MacosKeyGrabStatus::Active;
+            self.active.store(effective, Ordering::Release);
+            if !effective {
+                for slot in self.swallowed_keys.iter() {
+                    slot.store(0, Ordering::Release);
+                }
+            }
         }
 
         pub fn try_drain(&self) -> impl Iterator<Item = CapturedMacEvent> + '_ {
@@ -659,6 +741,7 @@ mod macos_impl {
 
             self.stop_requested.store(false, Ordering::Release);
             let active = Arc::clone(&self.active);
+            let swallowed_keys = Arc::clone(&self.swallowed_keys);
             let stop_requested = Arc::clone(&self.stop_requested);
             let runloop_slot = Arc::clone(&self.runloop);
             let tx = self.tx.clone();
@@ -670,14 +753,17 @@ mod macos_impl {
                 .spawn(move || {
                     let ctx = Box::new(TapContext {
                         active,
+                        swallowed_keys,
+                        logged_first_intercept: AtomicBool::new(false),
                         tap_port: AtomicPtr::new(std::ptr::null_mut()),
                         tx,
                         hotkeys,
                     });
                     let ctx_ptr = Box::into_raw(ctx);
-                    let mask: CGEventMask = (1u64 << K_CG_EVENT_KEY_DOWN)
-                        | (1u64 << K_CG_EVENT_KEY_UP)
-                        | (1u64 << K_CG_EVENT_FLAGS_CHANGED);
+                    // Only listen to KeyDown & KeyUp — leave `kCGEventFlagsChanged` untouched so
+                    // WindowServer, Cocoa, and SDL3 keep 100% accurate modifier state natively.
+                    let mask: CGEventMask =
+                        (1u64 << K_CG_EVENT_KEY_DOWN) | (1u64 << K_CG_EVENT_KEY_UP);
                     let tap = unsafe {
                         CGEventTapCreate(
                             K_CG_SESSION_EVENT_TAP,
@@ -830,34 +916,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn macos_cg_event_tap_captures_cmd_space_and_exempts_local_escape_hotkeys() {
+    fn macos_cg_event_tap_selectively_captures_system_chords_and_leaves_normal_keys_to_sdl() {
         let matcher = HotkeyMatcher::new(ClientHotkeySettings::default());
 
-        // 1. Pressing Left Command (0x37) -> HID 0xE3 pressed & swallowed
-        let (swallow, evs) = classify_macos_cg_event(
+        // 1. Modifier transitions (`FlagsChanged`) are NEVER swallowed so WindowServer & SDL3
+        //    keep 100% synchronized modifier state and forward LGUI/LCTRL natively.
+        let (swallow, next, evs) = classify_macos_cg_event_selective(
             RawMacKeyKind::FlagsChanged,
             0x37,
             CG_FLAG_COMMAND | NX_DEVICE_LCMD,
+            SwallowedKeyMode::None,
             &matcher,
         );
-        assert!(swallow);
-        assert_eq!(
-            evs,
-            vec![CapturedMacEvent::Key {
-                hid_usage: 0xE3,
-                pressed: true
-            }]
-        );
+        assert!(!swallow);
+        assert_eq!(next, None);
+        assert!(evs.is_empty());
 
-        // 2. Pressing Space (0x31) while Command is held (Win+Space / Cmd+Space) ->
-        //    swallowed from macOS Spotlight / Input Source and forwarded as HID Space (0x2C)!
-        let (swallow, evs) = classify_macos_cg_event(
+        // 2. Ordinary typing ('A' = 0x00, Enter = 0x24, plain Space = 0x31) is NEVER swallowed,
+        //    guaranteeing native SDL3 delivery without any risk of keyboard blackout.
+        for cg_code in [0x00u16, 0x24, 0x31] {
+            let (swallow, next, evs) = classify_macos_cg_event_selective(
+                RawMacKeyKind::KeyDown { repeat: false },
+                cg_code,
+                0,
+                SwallowedKeyMode::None,
+                &matcher,
+            );
+            assert!(
+                !swallow,
+                "ordinary key 0x{cg_code:02x} must not be swallowed"
+            );
+            assert_eq!(next, None);
+            assert!(evs.is_empty());
+        }
+
+        // 3. Pressing Space (0x31) while Command is held (Win+Space / Cmd+Space) ->
+        //    selectively swallowed from macOS Spotlight / Input Source and forwarded as HID Space (0x2C)!
+        let (swallow, next, evs) = classify_macos_cg_event_selective(
             RawMacKeyKind::KeyDown { repeat: false },
             0x31,
             CG_FLAG_COMMAND | NX_DEVICE_LCMD,
+            SwallowedKeyMode::None,
             &matcher,
         );
         assert!(swallow);
+        assert_eq!(next, Some(SwallowedKeyMode::ForwardedSystemKey));
         assert_eq!(
             evs,
             vec![CapturedMacEvent::Key {
@@ -866,51 +969,52 @@ mod tests {
             }]
         );
 
-        // 3. Pressing Ctrl+Alt+Shift+P (0x23) -> matched as local ToggleHud escape hotkey,
-        //    never leaks to remote host or traps the user!
-        let (swallow, evs) = classify_macos_cg_event(
-            RawMacKeyKind::KeyDown { repeat: false },
-            0x23,
-            CG_FLAG_CONTROL | CG_FLAG_ALTERNATE | CG_FLAG_SHIFT,
+        // 4. Releasing Space (0x31) AFTER Command was already released (flags == 0) still
+        //    swallows the matching KeyUp and emits HID 0x2C release cleanly!
+        let (swallow, next, evs) = classify_macos_cg_event_selective(
+            RawMacKeyKind::KeyUp,
+            0x31,
+            0,
+            SwallowedKeyMode::ForwardedSystemKey,
             &matcher,
         );
         assert!(swallow);
-        assert_eq!(evs, vec![CapturedMacEvent::Hotkey(HotkeyAction::ToggleHud)]);
-
-        // 4. Releasing Left Command (0x37) -> HID 0xE3 released
-        let (swallow, evs) =
-            classify_macos_cg_event(RawMacKeyKind::FlagsChanged, 0x37, 0, &matcher);
-        assert!(swallow);
+        assert_eq!(next, Some(SwallowedKeyMode::None));
         assert_eq!(
             evs,
             vec![CapturedMacEvent::Key {
-                hid_usage: 0xE3,
+                hid_usage: 0x2C,
                 pressed: false
             }]
         );
 
-        // 5. Right Option (0x3D) triggers PTT state + HID 0xE6
-        let (swallow, evs) = classify_macos_cg_event(
-            RawMacKeyKind::FlagsChanged,
-            0x3D,
-            CG_FLAG_ALTERNATE | NX_DEVICE_RALT,
+        // 5. Pressing Ctrl+Alt+Shift+P (0x23) -> matched as local ToggleHud escape hotkey,
+        //    swallowing Down, Repeat, and Up without leaking to the remote host!
+        let (swallow, next, evs) = classify_macos_cg_event_selective(
+            RawMacKeyKind::KeyDown { repeat: false },
+            0x23,
+            CG_FLAG_CONTROL | CG_FLAG_ALTERNATE | CG_FLAG_SHIFT,
+            SwallowedKeyMode::None,
             &matcher,
         );
         assert!(swallow);
-        assert_eq!(
-            evs,
-            vec![
-                CapturedMacEvent::Ptt(true),
-                CapturedMacEvent::Key {
-                    hid_usage: 0xE6,
-                    pressed: true
-                }
-            ]
+        assert_eq!(next, Some(SwallowedKeyMode::LocalEscapeHotkey));
+        assert_eq!(evs, vec![CapturedMacEvent::Hotkey(HotkeyAction::ToggleHud)]);
+
+        let (swallow, next, evs) = classify_macos_cg_event_selective(
+            RawMacKeyKind::KeyUp,
+            0x23,
+            0,
+            SwallowedKeyMode::LocalEscapeHotkey,
+            &matcher,
         );
+        assert!(swallow);
+        assert_eq!(next, Some(SwallowedKeyMode::None));
+        assert!(evs.is_empty());
     }
 
     #[test]
-    fn resolve_modifier_ignores_non_coalesced_low_flag() {
+    fn resolve_modifier_uses_per_pair_device_bits_and_ignores_unrelated_flags() {
         // `NX_NONCOALESCEDMASK = 0x0100` appears in real macOS Quartz events even without any
         // device-dependent modifier bit. It must fall back to the generic `CG_FLAG_COMMAND` bit.
         const NX_NONCOALESCEDMASK: u64 = 0x0100;
@@ -922,7 +1026,13 @@ mod tests {
             resolve_modifier_pressed(0x37, NX_NONCOALESCEDMASK),
             Some(false)
         );
-        // When a genuine device bit IS present (e.g. RCMD), LCMD correctly resolves to released.
+        // An unrelated modifier's device bit (e.g. LSHIFT) must NOT make LCMD appear released
+        // when generic CG_FLAG_COMMAND is set without LCMD/RCMD device bits.
+        assert_eq!(
+            resolve_modifier_pressed(0x37, CG_FLAG_COMMAND | NX_DEVICE_LSHIFT),
+            Some(true)
+        );
+        // When the same pair's device bit IS present (RCMD), LCMD correctly resolves to released.
         assert_eq!(
             resolve_modifier_pressed(0x37, CG_FLAG_COMMAND | NX_DEVICE_RCMD | NX_NONCOALESCEDMASK),
             Some(false)
@@ -930,39 +1040,27 @@ mod tests {
     }
 
     #[test]
-    fn capslock_flags_changed_emits_tap_and_hotkey_repeat_is_swallowed() {
+    fn system_shortcuts_and_hotkey_repeat_are_handled_correctly() {
         let matcher = HotkeyMatcher::new(prismlink_client_core::ClientHotkeySettings::default());
 
-        // CapsLock FlagsChanged must emit a complete press+release tap instead of leaving 0x39 stuck.
-        let (swallow, evs) = classify_macos_cg_event(
-            RawMacKeyKind::FlagsChanged,
-            0x39,
-            CG_FLAG_ALPHA_SHIFT,
-            &matcher,
-        );
-        assert!(swallow);
-        assert_eq!(
-            evs,
-            vec![
-                CapturedMacEvent::Key {
-                    hid_usage: 0x39,
-                    pressed: true
-                },
-                CapturedMacEvent::Key {
-                    hid_usage: 0x39,
-                    pressed: false
-                }
-            ]
-        );
+        assert!(is_macos_system_shortcut(0x31, CG_FLAG_COMMAND)); // Cmd+Space
+        assert!(is_macos_system_shortcut(0x31, CG_FLAG_CONTROL)); // Ctrl+Space
+        assert!(is_macos_system_shortcut(0x30, CG_FLAG_COMMAND)); // Cmd+Tab
+        assert!(is_macos_system_shortcut(0x0C, CG_FLAG_COMMAND)); // Cmd+Q
+        assert!(is_macos_system_shortcut(0x7E, CG_FLAG_CONTROL)); // Ctrl+Up
+        assert!(!is_macos_system_shortcut(0x08, CG_FLAG_COMMAND)); // Cmd+C stays native SDL
+        assert!(!is_macos_system_shortcut(0x00, 0)); // Plain A stays native SDL
 
         // Auto-repeat on a matched local escape hotkey must be swallowed without leaking KeyDown.
-        let (swallow, evs) = classify_macos_cg_event(
+        let (swallow, next, evs) = classify_macos_cg_event_selective(
             RawMacKeyKind::KeyDown { repeat: true },
             0x23,
             CG_FLAG_CONTROL | CG_FLAG_ALTERNATE | CG_FLAG_SHIFT,
+            SwallowedKeyMode::LocalEscapeHotkey,
             &matcher,
         );
         assert!(swallow);
+        assert_eq!(next, Some(SwallowedKeyMode::LocalEscapeHotkey));
         assert!(evs.is_empty());
     }
 }

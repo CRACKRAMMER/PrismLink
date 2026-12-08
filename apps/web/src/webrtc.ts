@@ -358,6 +358,7 @@ export class PrismLinkWebRtcSession {
   private statsTimer: number | null = null;
   private prevBytes = 0;
   private prevTs = 0;
+  private connectGen = 0;
   private nextTransferId = 1;
   private nextBrowserReqId = 1;
   private cancelledTransfers = new Set<number>();
@@ -393,6 +394,8 @@ export class PrismLinkWebRtcSession {
 
   async connect(cfg: WebRtcConnectConfig): Promise<void> {
     this.disconnect();
+    const gen = ++this.connectGen;
+    const isStale = () => gen !== this.connectGen;
 
     const pc = new RTCPeerConnection({
       iceServers: [],
@@ -406,6 +409,7 @@ export class PrismLinkWebRtcSession {
     const remoteStream = new MediaStream();
     let attachedRemoteStream = false;
     pc.ontrack = (ev) => {
+      if (isStale()) return;
       // Minimize browser jitter buffer / playout delay for interactive FPS control.
       const rx = ev.receiver as RTCRtpReceiver & {
         jitterBufferTarget?: number | null;
@@ -427,6 +431,7 @@ export class PrismLinkWebRtcSession {
     };
 
     pc.onconnectionstatechange = () => {
+      if (isStale()) return;
       this.callbacks.onStateChange(pc.connectionState);
     };
 
@@ -468,7 +473,7 @@ export class PrismLinkWebRtcSession {
       maxRetransmits: 0,
     });
     dc.onmessage = (ev) => {
-      if (typeof ev.data !== "string") return;
+      if (isStale() || typeof ev.data !== "string") return;
       try {
         const msg = JSON.parse(ev.data) as Record<string, unknown>;
         const kind = msg.type;
@@ -696,8 +701,20 @@ export class PrismLinkWebRtcSession {
     };
 
     const offer = await pc.createOffer();
+    if (isStale()) {
+      pc.close();
+      return;
+    }
     await pc.setLocalDescription(offer);
+    if (isStale()) {
+      pc.close();
+      return;
+    }
     await this.waitForIceGathering(pc, 1200);
+    if (isStale()) {
+      pc.close();
+      return;
+    }
 
     const localSdp = pc.localDescription?.sdp ?? offer.sdp ?? "";
     const resp = await fetch("/api/webrtc/offer", {
@@ -712,21 +729,33 @@ export class PrismLinkWebRtcSession {
         max_bitrate_kbps: cfg.bitrateKbps,
       }),
     });
+    if (isStale()) {
+      pc.close();
+      return;
+    }
+
+    const cleanupCurrent = () => {
+      if (!isStale()) {
+        this.disconnect();
+      } else {
+        pc.close();
+      }
+    };
 
     if (resp.status === 429) {
-      this.disconnect();
+      cleanupCurrent();
       throw new Error("Too many invalid authentication attempts (429). Wait 60 seconds and try again.");
     }
     if (resp.status === 403) {
       const body = await resp.text().catch(() => "");
-      this.disconnect();
+      cleanupCurrent();
       if (body.includes("approval_denied")) {
         throw new Error(`approval_denied: ${body}`);
       }
       throw new Error("Access denied (403).");
     }
     if (resp.status === 401) {
-      this.disconnect();
+      cleanupCurrent();
       throw new Error(
         cfg.unattendedPassword
           ? "Invalid unattended password (401)."
@@ -735,16 +764,25 @@ export class PrismLinkWebRtcSession {
     }
     if (!resp.ok) {
       const body = await resp.text();
-      this.disconnect();
+      cleanupCurrent();
       throw new Error(`Signaling failed (${resp.status}): ${body || resp.statusText}`);
     }
 
     const answerPayload = (await resp.json()) as { sdp: string; codec?: string };
+    if (isStale()) {
+      pc.close();
+      return;
+    }
     await pc.setRemoteDescription({ type: "answer", sdp: answerPayload.sdp });
+    if (isStale()) {
+      pc.close();
+      return;
+    }
 
     this.prevBytes = 0;
     this.prevTs = performance.now();
     this.statsTimer = window.setInterval(() => {
+      if (isStale()) return;
       void this.pollStats(answerPayload.codec ?? cfg.codec.toUpperCase());
     }, 500);
   }
@@ -1232,6 +1270,7 @@ export class PrismLinkWebRtcSession {
   }
 
   disconnect(): void {
+    this.connectGen += 1;
     if (this.mouseFlushRaf !== null) {
       window.cancelAnimationFrame(this.mouseFlushRaf);
       this.mouseFlushRaf = null;

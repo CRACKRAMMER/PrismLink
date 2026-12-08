@@ -4,6 +4,7 @@
 //! exists yet (pre-login SDDM greeter / lock screen). Reuses `input_eis::hid_usage_to_evdev` and
 //! `input_eis::ascii_to_evdev` for 100% keycode parity.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -137,6 +138,7 @@ struct UinputDevice {
     scroll_v120_acc_y: f32,
     scroll_detent_acc_x: f32,
     scroll_detent_acc_y: f32,
+    pressed_keys: HashSet<u16>,
 }
 
 impl UinputDevice {
@@ -236,6 +238,7 @@ impl UinputDevice {
             scroll_v120_acc_y: 0.0,
             scroll_detent_acc_x: 0.0,
             scroll_detent_acc_y: 0.0,
+            pressed_keys: HashSet::new(),
         })
     }
 
@@ -389,8 +392,27 @@ impl InputInjector for UinputKbmInjector {
         if evdev_code > u32::from(u16::MAX) {
             return Ok(());
         }
+        let code = evdev_code as u16;
         let mut dev = self.dev.lock().unwrap();
-        dev.emit_batch(&[(EV_KEY, evdev_code as u16, i32::from(pressed))])
+        if pressed {
+            dev.pressed_keys.insert(code);
+        } else {
+            dev.pressed_keys.remove(&code);
+        }
+        dev.emit_batch(&[(EV_KEY, code, i32::from(pressed))])
+    }
+
+    fn release_all_keys(&self) -> Result<(), HostError> {
+        let mut dev = self.dev.lock().unwrap();
+        if dev.pressed_keys.is_empty() {
+            return Ok(());
+        }
+        let evs: Vec<(u16, u16, i32)> = dev
+            .pressed_keys
+            .drain()
+            .map(|code| (EV_KEY, code, 0))
+            .collect();
+        dev.emit_batch(&evs)
     }
 
     fn inject_utf8_text(&self, text: &str) -> Result<(), HostError> {

@@ -501,6 +501,8 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
                                     background: "var(--bg-elevated)",
                                     color: "var(--accent-text)",
                                     border: "1px solid var(--border-subtle)",
+                                    flexShrink: 0,
+                                    whiteSpace: "nowrap",
                                   }}
                                 >
                                   {zh ? "已修改" : "Modified"}
@@ -583,11 +585,27 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
                 <button
                   type="button"
                   className="pl-btn pl-btn-primary"
-                  style={{ inlineSize: "100%", justifyContent: "center", minBlockSize: "30px", fontSize: "12px" }}
+                  title={zh ? `覆盖更新「${activeProfile.name}」` : `Update "${activeProfile.name}"`}
+                  style={{
+                    inlineSize: "100%",
+                    maxInlineSize: "100%",
+                    justifyContent: "center",
+                    minBlockSize: "30px",
+                    fontSize: "12px",
+                  }}
                   onClick={() => onChange(updateActiveProfileFromCurrent(settings))}
                 >
-                  <RefreshCw size={12} aria-hidden="true" />
-                  <span>{zh ? `覆盖更新「${activeProfile.name}」` : `Update "${activeProfile.name}"`}</span>
+                  <RefreshCw size={12} aria-hidden="true" style={{ flexShrink: 0 }} />
+                  <span
+                    style={{
+                      minInlineSize: 0,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {zh ? `覆盖更新「${activeProfile.name}」` : `Update "${activeProfile.name}"`}
+                  </span>
                 </button>
               )}
 

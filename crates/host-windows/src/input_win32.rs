@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,7 @@ struct CachedTopology {
 pub struct WindowsInputInjector {
     topology_cache: Mutex<Option<CachedTopology>>,
     scroll_v120_acc: Mutex<(f32, f32)>,
+    pressed_keys: Mutex<HashSet<(u16, bool)>>,
 }
 
 impl WindowsInputInjector {
@@ -234,6 +236,13 @@ impl InputInjector for WindowsInputInjector {
         let Some((scancode, extended)) = hid_usage_to_win_scancode(hid_usage) else {
             return Ok(());
         };
+        if let Ok(mut held) = self.pressed_keys.lock() {
+            if pressed {
+                held.insert((scancode, extended));
+            } else {
+                held.remove(&(scancode, extended));
+            }
+        }
         let mut flags = KEYEVENTF_SCANCODE;
         if extended {
             flags |= KEYEVENTF_EXTENDEDKEY;
@@ -254,6 +263,34 @@ impl InputInjector for WindowsInputInjector {
             },
         };
         Self::send_single(input)
+    }
+
+    fn release_all_keys(&self) -> Result<(), HostError> {
+        let held: Vec<(u16, bool)> = self
+            .pressed_keys
+            .lock()
+            .map(|mut g| g.drain().collect())
+            .unwrap_or_default();
+        for (scancode, extended) in held {
+            let mut flags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
+            if extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            let input = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: Default::default(),
+                        wScan: scancode,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            let _ = Self::send_single(input);
+        }
+        Ok(())
     }
 
     fn inject_utf8_text(&self, text: &str) -> Result<(), HostError> {

@@ -52,6 +52,34 @@ export function translateErrorToGuide(
   const lower = rawError.toLowerCase();
   const zh = locale === "zh-CN";
 
+  if (lower.includes("session_already_connecting")) {
+    return {
+      code: "SESSION_ALREADY_CONNECTING",
+      severity: "warn",
+      title: zh ? "正在连接该主机，请稍候" : "Already connecting to this host",
+      summary: zh
+        ? "当前已有针对同一台主机的连接请求正在建立中，已自动拦截重复会话。如需重试请先取消当前连接。"
+        : "A connection attempt to this host is already in progress. Wait for it to finish or cancel it before retrying.",
+      fixSteps: zh
+        ? ["等待当前连接完成或超时", "如需立即中止，请在顶部「活动远控会话」栏点击该主机旁的 × 取消"]
+        : ["Wait for the current connection attempt to finish", "Click × next to the host in the Active Sessions bar to cancel"],
+    };
+  }
+
+  if (lower.includes("session_already_active")) {
+    return {
+      code: "SESSION_ALREADY_ACTIVE",
+      severity: "warn",
+      title: zh ? "该主机已存在活动远控会话" : "Session already active for this host",
+      summary: zh
+        ? "同一台主机同一时间仅允许保留一个远控会话。请切回已有远控窗口，或先在顶部会话栏断开后再重新连接。"
+        : "Only one remote session per host is permitted at a time. Switch to the existing window or disconnect it first.",
+      fixSteps: zh
+        ? ["切换到当前已打开的远控串流窗口", "或在顶部「活动远控会话」栏点击 × 断开现有会话后重连"]
+        : ["Switch to the existing remote desktop window", "Or click × in the Active Sessions bar to disconnect first"],
+    };
+  }
+
   if (lower.includes("429") || lower.includes("too_many_attempts") || lower.includes("rate")) {
     return {
       code: "PIN_RATE_LIMITED",

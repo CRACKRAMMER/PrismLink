@@ -541,6 +541,7 @@ export const HostCard: React.FC<HostCardProps> = ({
           <span
             className="font-mono"
             style={{
+              display: "inline-block",
               padding: "3px 9px",
               borderRadius: "999px",
               border: "1px solid var(--border-subtle)",
@@ -548,7 +549,14 @@ export const HostCard: React.FC<HostCardProps> = ({
               color: "var(--text-secondary)",
               fontSize: "11px",
               fontWeight: 500,
+              lineHeight: 1.35,
+              maxInlineSize: "190px",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+              verticalAlign: "middle",
             }}
+            title={profileBadgeLabel ?? t(presetLabelKey(effectivePreset))}
           >
             {profileBadgeLabel ?? t(presetLabelKey(effectivePreset))}
           </span>
@@ -833,8 +841,7 @@ export const HostCard: React.FC<HostCardProps> = ({
           <span
             className="font-mono"
             style={{
-              display: "inline-flex",
-              alignItems: "center",
+              display: "inline-block",
               padding: "3px 9px",
               borderRadius: "999px",
               border: "1px solid var(--border-subtle)",
@@ -842,7 +849,9 @@ export const HostCard: React.FC<HostCardProps> = ({
               color: "var(--text-secondary)",
               fontSize: "11px",
               fontWeight: 500,
-              maxInlineSize: "152px",
+              lineHeight: 1.35,
+              minInlineSize: 0,
+              maxInlineSize: "160px",
               overflow: "hidden",
               textOverflow: "ellipsis",
               whiteSpace: "nowrap",

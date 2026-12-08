@@ -351,6 +351,7 @@ const WebRemoteView: React.FC = () => {
   const toolsPopoverRef = useRef<HTMLDialogElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const sessionRef = useRef<PrismLinkWebRtcSession | null>(null);
+  const connectingRef = useRef(false);
   const telemetryListenersRef = useRef<Set<(sample: WebTelemetrySample) => void>>(new Set());
   const telemetrySampleRef = useRef<WebTelemetrySample>({ text: zh ? "空闲 · WebRTC" : "Idle · WebRTC" });
   const [dockCollapsed, setDockCollapsed] = useState(false);
@@ -970,11 +971,13 @@ const WebRemoteView: React.FC = () => {
   }, [wbColorIdx, wbTool]);
 
   const handleConnect = async (overridePin?: string) => {
+    if (connectingRef.current) return;
     const usePw = authMode === "password" && !overridePin;
     const code = (overridePin ?? pin).replace(/\D/g, "");
     if (!sessionRef.current) return;
     if (!usePw && code.length !== 6) return;
     if (usePw && unattendedPassword.length === 0) return;
+    connectingRef.current = true;
     setConnecting(true);
     setErrorGuide(null);
     setConnState("connecting");
@@ -1001,6 +1004,7 @@ const WebRemoteView: React.FC = () => {
       const msg = err instanceof Error ? err.message : String(err);
       setErrorGuide(translateErrorToGuide(msg, locale));
     } finally {
+      connectingRef.current = false;
       setConnecting(false);
     }
   };

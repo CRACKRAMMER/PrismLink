@@ -957,8 +957,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                           setLocaleMode(modeVal as LocaleMode);
                           patchUi({ locale: modeVal });
                           if (localHostRunning && hostOverview) {
-                            const hostLang = modeVal === "system" ? "auto" : modeVal;
-                            void patchHost({ ui_language: hostLang });
+                            void patchHost({ ui_language: modeVal });
                           }
                         }}
                       >
@@ -1497,9 +1496,9 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   </div>
                 )}
 
-                <label style={{ display: "grid", gap: "5px" }}>
+                <label style={{ display: "grid", gap: "5px", minInlineSize: 0 }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "目标帧率 (FPS)" : "Target FPS"}</span>
-                  <div style={{ display: "flex", gap: "6px" }}>
+                  <div style={{ display: "flex", gap: "6px", minInlineSize: 0 }}>
                     {(() => {
                       const effMon = resolveEffectiveMonitor(localMonitors, v.target_display);
                       const fpsMode = v.fps_mode ?? "preset";
@@ -1513,7 +1512,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                         <>
                           <select
                             className="pl-select"
-                            style={{ flex: 1 }}
+                            style={{ flex: "1 1 0%", minInlineSize: 0 }}
                             value={selectVal}
                             onChange={(ev) => {
                               if (ev.target.value === "match_display") {
@@ -1549,7 +1548,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                           <input
                             type="number"
                             className="pl-input font-mono"
-                            style={{ inlineSize: "76px", textAlign: "end" }}
+                            style={{ inlineSize: "76px", flexShrink: 0, textAlign: "end" }}
                             min={MIN_CUSTOM_FPS}
                             max={MAX_CUSTOM_FPS}
                             disabled={fpsMode === "match_display"}
@@ -1573,15 +1572,20 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   </div>
                 </label>
 
-                <div style={{ display: "grid", gap: "5px" }}>
+                <div style={{ display: "grid", gap: "5px", minInlineSize: 0 }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 530 }}>
                     {zh ? "帧率输出模式" : "Frame Rate Mode"}
                   </span>
-                  <div className="pl-segmented" role="group" aria-label={zh ? "帧率输出模式" : "Frame Rate Mode"}>
+                  <div
+                    className="pl-segmented"
+                    role="group"
+                    aria-label={zh ? "帧率输出模式" : "Frame Rate Mode"}
+                    style={{ inlineSize: "100%" }}
+                  >
                     <button
                       type="button"
                       className="pl-segmented-btn"
-                      style={{ flex: 1 }}
+                      style={{ flex: "1 1 0%" }}
                       aria-pressed={(v.frame_rate_mode ?? "dynamic_vfr") === "dynamic_vfr"}
                       onClick={() => patchVideo({ frame_rate_mode: "dynamic_vfr" as FrameRateMode })}
                     >
@@ -1590,7 +1594,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     <button
                       type="button"
                       className="pl-segmented-btn"
-                      style={{ flex: 1 }}
+                      style={{ flex: "1 1 0%" }}
                       aria-pressed={v.frame_rate_mode === "fixed_cfr"}
                       onClick={() => patchVideo({ frame_rate_mode: "fixed_cfr" as FrameRateMode })}
                     >
@@ -2439,13 +2443,12 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "虚拟手柄模拟后端" : "Gamepad Emulation"}</span>
                       <select
                         className="pl-select"
-                        value={hs.gamepad_emulation}
+                        value={hs.gamepad_emulation === "xbox360" ? "xbox360" : "dualsense"}
                         disabled={hostBusy}
                         onChange={(ev) => void patchHost({ gamepad_emulation: ev.target.value })}
                       >
-                        <option value="auto">{zh ? "自动匹配" : "Auto"}</option>
-                        <option value="x360">Xbox 360 / XInput</option>
-                        <option value="ds4">DualShock 4 (Gyro / Touchpad)</option>
+                        <option value="dualsense">DualSense / PS5 ({zh ? "陀螺仪 / 触控板" : "Gyro / Touchpad"})</option>
+                        <option value="xbox360">Xbox 360 / XInput</option>
                       </select>
                     </label>
                   </div>
@@ -3126,13 +3129,12 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{zh ? "RS-FEC 策略" : "RS-FEC Mode"}</span>
                       <select
                         className="pl-select"
-                        value={hs.fec_mode}
+                        value={hs.fec_mode === "manual" ? "manual" : "auto"}
                         disabled={hostBusy}
                         onChange={(ev) => void patchHost({ fec_mode: ev.target.value })}
                       >
                         <option value="auto">{zh ? "三档自适应（推荐）" : "Adaptive (Recommended)"}</option>
-                        <option value="low">{zh ? "轻量 (~5%)" : "Low (~5%)"}</option>
-                        <option value="high">{zh ? "高冗余 (~20%)" : "High (~20%)"}</option>
+                        <option value="manual">{zh ? "手动固定最小冗余" : "Manual Minimum Parity"}</option>
                       </select>
                     </label>
                     <label style={{ display: "grid", gap: "5px" }}>
@@ -3142,6 +3144,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                         className="pl-input font-mono"
                         min={0}
                         max={50}
+                        disabled={hostBusy || hs.fec_mode !== "manual"}
                         value={fecMinParityDraft}
                         onChange={(ev) => setFecMinParityDraft(ev.target.value)}
                         onBlur={() =>

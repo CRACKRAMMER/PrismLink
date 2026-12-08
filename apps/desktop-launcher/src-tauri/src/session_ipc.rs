@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use prismlink_client_core::{
     ClientSettings, FpsMode, ResolutionMode, default_client_settings_path,
@@ -40,12 +41,21 @@ pub struct LaunchSessionParams {
     pub settings: Option<ClientSettings>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionLifecycleState {
+    Connecting,
+    Connected,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LauncherActiveSessionInfo {
     pub session_id: String,
     pub host_name: String,
     pub target: String,
+    pub host_key: String,
+    pub state: SessionLifecycleState,
 }
 
 #[derive(Debug, Serialize)]
@@ -87,8 +97,10 @@ enum WireIpcCommand<'a> {
 }
 
 struct ActiveChild {
+    host_key: String,
     host_name: String,
     target: String,
+    state: SessionLifecycleState,
     child: Child,
     stdin: ChildStdin,
 }
@@ -96,7 +108,64 @@ struct ActiveChild {
 #[derive(Default)]
 struct SessionRegistry {
     sessions: HashMap<String, ActiveChild>,
+    /// Canonical host keys currently mid-spawn (between reservation and insertion into `sessions`).
+    pending_host_keys: HashSet<String>,
     last_session_id: Option<String>,
+}
+
+/// Normalize a target host identity into a canonical deduplication key.
+/// Prefers the stable Ed25519 `host_id` when present, falling back to normalized `target`.
+pub(crate) fn canonical_host_key(host_id: Option<&str>, target: &str) -> String {
+    if let Some(hid) = host_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("id:{}", hid.to_ascii_lowercase());
+    }
+    format!("target:{}", target.trim().to_ascii_lowercase())
+}
+
+impl SessionRegistry {
+    fn reserve_host_key(&mut self, host_key: &str) -> Result<(), &'static str> {
+        if self.pending_host_keys.contains(host_key) {
+            return Err("session_already_connecting");
+        }
+        if let Some(existing) = self.sessions.values().find(|s| s.host_key == host_key) {
+            return Err(match existing.state {
+                SessionLifecycleState::Connecting => "session_already_connecting",
+                SessionLifecycleState::Connected => "session_already_active",
+            });
+        }
+        self.pending_host_keys.insert(host_key.to_owned());
+        Ok(())
+    }
+
+    fn remove_session(&mut self, sid: &str) -> (Option<ActiveChild>, usize) {
+        let removed = self.sessions.remove(sid);
+        if self.last_session_id.as_deref() == Some(sid) {
+            self.last_session_id = self.sessions.keys().next().cloned();
+        }
+        (removed, self.sessions.len())
+    }
+}
+
+struct PendingHostGuard {
+    registry: Arc<Mutex<SessionRegistry>>,
+    host_key: String,
+    armed: bool,
+}
+
+impl PendingHostGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingHostGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut reg) = self.registry.lock()
+        {
+            reg.pending_host_keys.remove(&self.host_key);
+        }
+    }
 }
 
 /// Concurrent multi-session native client manager keyed by unique `session_id`.
@@ -108,13 +177,45 @@ pub struct SessionIpcState {
     next_seq: AtomicU64,
 }
 
-fn terminate_active_child(mut active: ActiveChild) {
+fn reap_child_with_grace(mut child: Child, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn terminate_active_child_sync(mut active: ActiveChild) {
     if let Ok(line) = serde_json::to_string(&WireIpcCommand::Disconnect) {
         let _ = writeln!(active.stdin, "{line}");
         let _ = active.stdin.flush();
     }
-    let _ = active.child.kill();
-    let _ = active.child.wait();
+    drop(active.stdin);
+    reap_child_with_grace(active.child, Duration::from_millis(220));
+}
+
+fn terminate_active_child_async(mut active: ActiveChild) {
+    if let Ok(line) = serde_json::to_string(&WireIpcCommand::Disconnect) {
+        let _ = writeln!(active.stdin, "{line}");
+        let _ = active.stdin.flush();
+    }
+    drop(active.stdin);
+    let child = active.child;
+    if std::thread::Builder::new()
+        .name("prismlink-reap-child".into())
+        .spawn(move || reap_child_with_grace(child, Duration::from_millis(250)))
+        .is_err()
+    {
+        // Thread spawn failed — fallback to synchronous wait on caller thread if needed.
+        // Note: `child` was moved into closure only on success, impossible here.
+    }
 }
 
 impl SessionIpcState {
@@ -151,14 +252,11 @@ impl SessionIpcState {
                 };
                 last
             };
-            let removed = reg.sessions.remove(&target_id);
-            if reg.last_session_id.as_deref() == Some(target_id.as_str()) {
-                reg.last_session_id = reg.sessions.keys().next().cloned();
-            }
+            let (removed, _) = reg.remove_session(&target_id);
             removed
         };
         if let Some(active) = removed {
-            terminate_active_child(active);
+            terminate_active_child_async(active);
         }
     }
 
@@ -166,10 +264,11 @@ impl SessionIpcState {
         let drained: Vec<ActiveChild> = {
             let mut reg = self.registry.lock().unwrap();
             reg.last_session_id = None;
+            reg.pending_host_keys.clear();
             reg.sessions.drain().map(|(_, v)| v).collect()
         };
         for active in drained {
-            terminate_active_child(active);
+            terminate_active_child_sync(active);
         }
     }
 
@@ -183,6 +282,8 @@ impl SessionIpcState {
                 session_id: sid.clone(),
                 host_name: c.host_name.clone(),
                 target: c.target.clone(),
+                host_key: c.host_key.clone(),
+                state: c.state,
             })
             .collect()
     }
@@ -229,6 +330,18 @@ pub fn start_session(
     state: State<'_, SessionIpcState>,
     params: LaunchSessionParams,
 ) -> Result<String, String> {
+    let host_key = canonical_host_key(params.host_id.as_deref(), &params.target);
+    {
+        let mut reg = state.registry.lock().unwrap();
+        reg.reserve_host_key(&host_key)
+            .map_err(|code| code.to_owned())?;
+    }
+    let mut pending_guard = PendingHostGuard {
+        registry: state.registry.clone(),
+        host_key: host_key.clone(),
+        armed: true,
+    };
+
     let seq = state.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
     let session_id = params
         .session_id
@@ -239,6 +352,7 @@ pub fn start_session(
     let (bin_path, pre_args) = resolve_stream_command();
     info!(
         session_id = %session_id,
+        host_key = %host_key,
         stream_bin = %bin_path.display(),
         target = %params.target,
         "Spawning isolated native prismlink stream --session-ipc"
@@ -313,9 +427,19 @@ pub fn start_session(
         hud_mode: &params.hud_mode,
         settings: Some(&resolved_settings),
     };
-    let line = serde_json::to_string(&connect_cmd).map_err(|e| e.to_string())?;
-    writeln!(stdin, "{line}").map_err(|e| e.to_string())?;
-    stdin.flush().map_err(|e| e.to_string())?;
+    let line = match serde_json::to_string(&connect_cmd) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e.to_string());
+        }
+    };
+    if let Err(e) = writeln!(stdin, "{line}").and_then(|()| stdin.flush()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e.to_string());
+    }
 
     let host_label = params
         .host_name
@@ -323,11 +447,15 @@ pub fn start_session(
         .unwrap_or_else(|| params.target.clone());
     let replaced = {
         let mut reg = state.registry.lock().unwrap();
+        reg.pending_host_keys.remove(&host_key);
+        pending_guard.disarm();
         let prev = reg.sessions.insert(
             session_id.clone(),
             ActiveChild {
+                host_key: host_key.clone(),
                 host_name: host_label,
                 target: params.target.clone(),
+                state: SessionLifecycleState::Connecting,
                 child,
                 stdin,
             },
@@ -336,17 +464,18 @@ pub fn start_session(
         prev
     };
     if let Some(old) = replaced {
-        terminate_active_child(old);
+        terminate_active_child_async(old);
     }
 
     let registry_arc = state.registry.clone();
     let sid_reader = session_id.clone();
     let keep_open = params.keep_launcher_open;
 
-    std::thread::Builder::new()
+    let spawn_res = std::thread::Builder::new()
         .name(format!("prismlink-ipc-{sid_reader}"))
         .spawn(move || {
             let reader = BufReader::new(stdout);
+            let mut emitted_terminal_event = false;
             for line_res in reader.lines() {
                 let Ok(line) = line_res else { break };
                 let trimmed = line.trim();
@@ -362,21 +491,42 @@ pub fn start_session(
                             );
                         }
                         let ev_type = val.get("ev").and_then(|v| v.as_str()).unwrap_or("");
-                        if ev_type == "handshake_accepted"
-                            && !keep_open
-                            && registry_arc.lock().unwrap().sessions.len() <= 1
-                            && let Some(win) = app.get_webview_window("main")
-                        {
-                            let _ = win.hide();
-                        } else if ev_type == "disconnected"
-                            && registry_arc.lock().unwrap().sessions.len() <= 1
-                            && let Some(win) = app.get_webview_window("main")
-                        {
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
+                        if ev_type == "handshake_accepted" || ev_type == "stream_started" {
+                            let session_count = {
+                                let mut reg = registry_arc.lock().unwrap();
+                                if let Some(entry) = reg.sessions.get_mut(&sid_reader) {
+                                    entry.state = SessionLifecycleState::Connected;
+                                }
+                                reg.sessions.len()
+                            };
+                            if ev_type == "handshake_accepted"
+                                && !keep_open
+                                && session_count <= 1
+                                && let Some(win) = app.get_webview_window("main")
+                            {
+                                let _ = win.hide();
+                            }
+                            let _ = app.emit("prismlink://session-event", val);
+                        } else if matches!(ev_type, "error" | "approval_denied" | "disconnected") {
+                            emitted_terminal_event = true;
+                            let (removed, remaining) = {
+                                let mut reg = registry_arc.lock().unwrap();
+                                reg.remove_session(&sid_reader)
+                            };
+                            if remaining == 0
+                                && let Some(win) = app.get_webview_window("main")
+                            {
+                                let _ = win.show();
+                                let _ = win.unminimize();
+                                let _ = win.set_focus();
+                            }
+                            let _ = app.emit("prismlink://session-event", val);
+                            if let Some(active) = removed {
+                                terminate_active_child_async(active);
+                            }
+                        } else {
+                            let _ = app.emit("prismlink://session-event", val);
                         }
-                        let _ = app.emit("prismlink://session-event", val);
                     }
                     Err(e) => {
                         warn!(error = %e, raw = %trimmed, "Non-JSON line on prismlink-client stdout");
@@ -384,35 +534,42 @@ pub fn start_session(
                 }
             }
 
-            // Reap ONLY this exact session_id entry; call `child.wait()` OUTSIDE the mutex.
+            // Reap ONLY this exact session_id entry if it wasn't already removed by a terminal event.
             let (removed, remaining) = {
                 let mut reg = registry_arc.lock().unwrap();
-                let removed = reg.sessions.remove(&sid_reader);
-                if reg.last_session_id.as_deref() == Some(sid_reader.as_str()) {
-                    reg.last_session_id = reg.sessions.keys().next().cloned();
-                }
-                (removed, reg.sessions.len())
+                reg.remove_session(&sid_reader)
             };
             if let Some(mut active) = removed {
                 let _ = active.child.wait();
             }
-            if remaining == 0
-                && let Some(win) = app.get_webview_window("main")
-            {
-                let _ = win.show();
-                let _ = win.unminimize();
-                let _ = win.set_focus();
+            if !emitted_terminal_event {
+                if remaining == 0
+                    && let Some(win) = app.get_webview_window("main")
+                {
+                    let _ = win.show();
+                    let _ = win.unminimize();
+                    let _ = win.set_focus();
+                }
+                let _ = app.emit(
+                    "prismlink://session-event",
+                    serde_json::json!({
+                        "ev": "disconnected",
+                        "session_id": sid_reader,
+                        "reason": "process_exited",
+                    }),
+                );
             }
-            let _ = app.emit(
-                "prismlink://session-event",
-                serde_json::json!({
-                    "ev": "disconnected",
-                    "session_id": sid_reader,
-                    "reason": "process_exited",
-                }),
-            );
-        })
-        .map_err(|e| e.to_string())?;
+        });
+    if let Err(e) = spawn_res {
+        let removed = {
+            let mut reg = state.registry.lock().unwrap();
+            reg.remove_session(&session_id).0
+        };
+        if let Some(active) = removed {
+            terminate_active_child_async(active);
+        }
+        return Err(e.to_string());
+    }
 
     Ok(session_id)
 }
@@ -503,5 +660,44 @@ mod tests {
         let (exe, args) = resolve_stream_command();
         assert!(!exe.as_os_str().is_empty());
         assert_eq!(args, vec!["stream"]);
+    }
+
+    #[test]
+    fn canonical_host_key_prefers_normalized_host_id_else_target() {
+        assert_eq!(
+            canonical_host_key(Some("  ABCD-1234 "), "192.168.1.10:48989"),
+            "id:abcd-1234"
+        );
+        assert_eq!(
+            canonical_host_key(Some("   "), "192.168.1.10:48989"),
+            "target:192.168.1.10:48989"
+        );
+        assert_eq!(
+            canonical_host_key(None, " [2001:DB8::1]:48989 "),
+            "target:[2001:db8::1]:48989"
+        );
+    }
+
+    #[test]
+    fn reserve_host_key_blocks_duplicate_pending_and_releases_on_guard_drop() {
+        let registry = Arc::new(Mutex::new(SessionRegistry::default()));
+        let key = canonical_host_key(Some("host-abc"), "10.0.0.2:48989");
+        {
+            let mut reg = registry.lock().unwrap();
+            assert!(reg.reserve_host_key(&key).is_ok());
+            assert_eq!(
+                reg.reserve_host_key(&key),
+                Err("session_already_connecting")
+            );
+        }
+        {
+            let _guard = PendingHostGuard {
+                registry: registry.clone(),
+                host_key: key.clone(),
+                armed: true,
+            };
+        }
+        let mut reg = registry.lock().unwrap();
+        assert!(reg.reserve_host_key(&key).is_ok());
     }
 }

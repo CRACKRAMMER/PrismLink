@@ -311,6 +311,8 @@ pub struct HostAdminState {
     bearer_token: String,
     cookie_token: String,
     bootstrap_tokens: Mutex<HashMap<String, Instant>>,
+    /// Per-host rate limit for inbound chat OS notifications (prevents notification/process floods).
+    chat_notify_last: Mutex<Option<Instant>>,
 }
 
 impl HostAdminState {
@@ -328,6 +330,14 @@ impl HostAdminState {
         };
         if !allowed {
             return;
+        }
+        if matches!(event, HostEventNotification::ChatMessage { .. }) {
+            let now = Instant::now();
+            let mut last = self.chat_notify_last.lock().unwrap();
+            if last.is_some_and(|prev| now.duration_since(prev) < Duration::from_secs(3)) {
+                return;
+            }
+            *last = Some(now);
         }
         if let Some(notifier) = self.event_notifier.read().unwrap().clone() {
             notifier(&event, &ui_lang);
@@ -1335,10 +1345,12 @@ impl HostAdminHandle {
                 settings.host_name = trimmed.chars().take(48).collect();
             }
         }
-        if let Some(lang) = patch.ui_language
-            && (lang == "zh-CN" || lang == "en")
-        {
-            settings.ui_language = lang;
+        if let Some(lang) = patch.ui_language {
+            match lang.trim() {
+                "zh-CN" | "en" | "system" => settings.ui_language = lang.trim().to_owned(),
+                "auto" => settings.ui_language = "system".to_owned(),
+                _ => {}
+            }
         }
         if let Some(lvl) = patch.log_level
             && matches!(lvl.as_str(), "error" | "warn" | "info" | "debug")
@@ -1409,10 +1421,19 @@ impl HostAdminHandle {
         if let Some(v) = patch.max_bitrate_kbps {
             settings.max_bitrate_kbps = v.clamp(1_000, 200_000);
         }
-        if let Some(v) = patch.fec_mode
-            && matches!(v.as_str(), "auto" | "manual")
-        {
-            settings.fec_mode = v;
+        if let Some(v) = patch.fec_mode {
+            match v.trim() {
+                "auto" | "manual" => settings.fec_mode = v.trim().to_owned(),
+                "low" => {
+                    settings.fec_mode = "manual".to_owned();
+                    settings.fec_min_parity_percent = 5;
+                }
+                "high" => {
+                    settings.fec_mode = "manual".to_owned();
+                    settings.fec_min_parity_percent = 20;
+                }
+                _ => {}
+            }
         }
         if let Some(v) = patch.fec_min_parity_percent {
             settings.fec_min_parity_percent = v.clamp(0, 50);
@@ -1509,10 +1530,12 @@ impl HostAdminHandle {
         if let Some(v) = patch.allow_gamepad {
             settings.allow_gamepad = v;
         }
-        if let Some(v) = patch.gamepad_emulation
-            && matches!(v.as_str(), "xbox360" | "dualsense")
-        {
-            settings.gamepad_emulation = v;
+        if let Some(v) = patch.gamepad_emulation {
+            match v.trim() {
+                "xbox360" | "x360" => settings.gamepad_emulation = "xbox360".to_owned(),
+                "dualsense" | "ds4" | "auto" => settings.gamepad_emulation = "dualsense".to_owned(),
+                _ => {}
+            }
         }
         if let Some(v) = patch.clipboard_enabled {
             settings.clipboard_enabled = v;
@@ -3540,6 +3563,7 @@ pub(crate) fn build_admin_state(
         bearer_token,
         cookie_token,
         bootstrap_tokens: Mutex::new(HashMap::new()),
+        chat_notify_last: Mutex::new(None),
     })
 }
 
@@ -4229,6 +4253,12 @@ mod tests {
             store,
         )));
         let (shutdown_tx, _) = watch::channel(false);
+        let initial_settings = PersistedHostSettings {
+            tcp_port: 49231,
+            udp_port: 49232,
+            bind_ip: "127.0.0.1".into(),
+            ..Default::default()
+        };
         let state = build_admin_state(
             identity.node_id(),
             "linux",
@@ -4238,7 +4268,7 @@ mod tests {
             auth_path.clone(),
             dir.join("host_settings.toml"),
             dir.join("admin_session.json"),
-            PersistedHostSettings::default(),
+            initial_settings,
             pairing,
             Arc::new(TestPatternPipelineFactory::default()),
             Arc::new(DummyInput),
@@ -4294,6 +4324,52 @@ mod tests {
         assert_eq!(a_disk.client_name, "My Work Laptop");
         assert!(!b_disk.allow_auto_unlock);
         assert!(!b_disk.skip_approval);
+
+        // Verify ui_language / fec_mode / gamepad_emulation enum normalization
+        let patched = handle
+            .update_settings(AdminSettingsPatch {
+                ui_language: Some("auto".into()),
+                fec_mode: Some("high".into()),
+                gamepad_emulation: Some("x360".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .settings;
+        assert_eq!(patched.ui_language, "system");
+        assert_eq!(patched.fec_mode, "manual");
+        assert_eq!(patched.fec_min_parity_percent, 20);
+        assert_eq!(patched.gamepad_emulation, "xbox360");
+
+        let patched2 = handle
+            .update_settings(AdminSettingsPatch {
+                ui_language: Some("system".into()),
+                fec_mode: Some("auto".into()),
+                gamepad_emulation: Some("ds4".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .settings;
+        assert_eq!(patched2.ui_language, "system");
+        assert_eq!(patched2.fec_mode, "auto");
+        assert_eq!(patched2.gamepad_emulation, "dualsense");
+
+        // Verify chat OS notification 3s cooldown suppresses bursts
+        let notif_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_c = notif_hits.clone();
+        handle.set_event_notifier(Some(Arc::new(move |_, _| {
+            hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })));
+        handle.emit_event_notification(crate::HostEventNotification::ChatMessage {
+            sender_name: "Peer".into(),
+            text: "msg-1".into(),
+        });
+        handle.emit_event_notification(crate::HostEventNotification::ChatMessage {
+            sender_name: "Peer".into(),
+            text: "msg-2".into(),
+        });
+        assert_eq!(notif_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

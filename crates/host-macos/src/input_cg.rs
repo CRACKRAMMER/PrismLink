@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -32,10 +33,21 @@ const MOD_RSHIFT: u8 = 1 << 5;
 const MOD_RALT: u8 = 1 << 6;
 const MOD_RGUI: u8 = 1 << 7;
 
+// Device-dependent left/right modifier bits in the lower 16 bits of `CGEventFlags` (IOLLEvent.h).
+const NX_DEVICE_LCTL: u64 = 0x0000_0001;
+const NX_DEVICE_LSHIFT: u64 = 0x0000_0002;
+const NX_DEVICE_RSHIFT: u64 = 0x0000_0004;
+const NX_DEVICE_LCMD: u64 = 0x0000_0008;
+const NX_DEVICE_RCMD: u64 = 0x0000_0010;
+const NX_DEVICE_LALT: u64 = 0x0000_0020;
+const NX_DEVICE_RALT: u64 = 0x0000_0040;
+const NX_DEVICE_RCTL: u64 = 0x0000_2000;
+
 #[derive(Debug, Default)]
 struct MacInputState {
     pressed_buttons: u8,
     held_mods: u8,
+    pressed_keys: HashSet<u16>,
     caps_lock: bool,
     cursor_pos: Option<CGPoint>,
     cached_bounds: Option<((f64, f64, f64, f64), Instant)>,
@@ -49,23 +61,35 @@ struct MacInputState {
 
 impl MacInputState {
     fn cg_modifier_flags(&self) -> CGEventFlags {
-        let mut flags = CGEventFlags::CGEventFlagNull;
-        if (self.held_mods & (MOD_LSHIFT | MOD_RSHIFT)) != 0 {
-            flags |= CGEventFlags::CGEventFlagShift;
+        let mut raw = 0u64;
+        if (self.held_mods & MOD_LSHIFT) != 0 {
+            raw |= CGEventFlags::CGEventFlagShift.bits() | NX_DEVICE_LSHIFT;
         }
-        if (self.held_mods & (MOD_LCTRL | MOD_RCTRL)) != 0 {
-            flags |= CGEventFlags::CGEventFlagControl;
+        if (self.held_mods & MOD_RSHIFT) != 0 {
+            raw |= CGEventFlags::CGEventFlagShift.bits() | NX_DEVICE_RSHIFT;
         }
-        if (self.held_mods & (MOD_LALT | MOD_RALT)) != 0 {
-            flags |= CGEventFlags::CGEventFlagAlternate;
+        if (self.held_mods & MOD_LCTRL) != 0 {
+            raw |= CGEventFlags::CGEventFlagControl.bits() | NX_DEVICE_LCTL;
         }
-        if (self.held_mods & (MOD_LGUI | MOD_RGUI)) != 0 {
-            flags |= CGEventFlags::CGEventFlagCommand;
+        if (self.held_mods & MOD_RCTRL) != 0 {
+            raw |= CGEventFlags::CGEventFlagControl.bits() | NX_DEVICE_RCTL;
+        }
+        if (self.held_mods & MOD_LALT) != 0 {
+            raw |= CGEventFlags::CGEventFlagAlternate.bits() | NX_DEVICE_LALT;
+        }
+        if (self.held_mods & MOD_RALT) != 0 {
+            raw |= CGEventFlags::CGEventFlagAlternate.bits() | NX_DEVICE_RALT;
+        }
+        if (self.held_mods & MOD_LGUI) != 0 {
+            raw |= CGEventFlags::CGEventFlagCommand.bits() | NX_DEVICE_LCMD;
+        }
+        if (self.held_mods & MOD_RGUI) != 0 {
+            raw |= CGEventFlags::CGEventFlagCommand.bits() | NX_DEVICE_RCMD;
         }
         if self.caps_lock {
-            flags |= CGEventFlags::CGEventFlagAlphaShift;
+            raw |= CGEventFlags::CGEventFlagAlphaShift.bits();
         }
-        flags
+        CGEventFlags::from_bits_retain(raw)
     }
 }
 
@@ -364,6 +388,11 @@ impl InputInjector for MacOsInputInjector {
                 }
                 (true, st.cg_modifier_flags())
             } else {
+                if pressed {
+                    st.pressed_keys.insert(hid_usage);
+                } else {
+                    st.pressed_keys.remove(&hid_usage);
+                }
                 (false, st.cg_modifier_flags())
             }
         };
@@ -375,6 +404,51 @@ impl InputInjector for MacOsInputInjector {
         }
         ev.set_flags(flags);
         ev.post(CGEventTapLocation::HID);
+        Ok(())
+    }
+
+    fn release_all_keys(&self) -> Result<(), HostError> {
+        let (keys_to_release, mods_to_release) = {
+            let mut st = self.state.lock().unwrap();
+            let keys: Vec<u16> = st.pressed_keys.drain().collect();
+            let held_mods = st.held_mods;
+            st.held_mods = 0;
+            let mut mods = Vec::new();
+            for (hid, bit) in [
+                (0xE0u16, MOD_LCTRL),
+                (0xE1, MOD_LSHIFT),
+                (0xE2, MOD_LALT),
+                (0xE3, MOD_LGUI),
+                (0xE4, MOD_RCTRL),
+                (0xE5, MOD_RSHIFT),
+                (0xE6, MOD_RALT),
+                (0xE7, MOD_RGUI),
+            ] {
+                if (held_mods & bit) != 0 {
+                    mods.push(hid);
+                }
+            }
+            (keys, mods)
+        };
+        for hid in keys_to_release {
+            if let Some(vk) = hid_usage_to_macos_vk(hid)
+                && let Ok(src) = Self::source()
+                && let Ok(ev) = CGEvent::new_keyboard_event(src, vk, false)
+            {
+                ev.set_flags(CGEventFlags::CGEventFlagNull);
+                ev.post(CGEventTapLocation::HID);
+            }
+        }
+        for hid in mods_to_release {
+            if let Some(vk) = hid_usage_to_macos_vk(hid)
+                && let Ok(src) = Self::source()
+                && let Ok(ev) = CGEvent::new_keyboard_event(src, vk, false)
+            {
+                ev.set_type(CGEventType::FlagsChanged);
+                ev.set_flags(CGEventFlags::CGEventFlagNull);
+                ev.post(CGEventTapLocation::HID);
+            }
+        }
         Ok(())
     }
 

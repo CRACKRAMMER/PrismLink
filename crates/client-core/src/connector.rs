@@ -2236,7 +2236,29 @@ pub async fn connect_to_host_with_progress(
             loop {
                 tokio::select! {
                     biased;
-                    _ = p0_shutdown.changed() => break,
+                    _ = p0_shutdown.changed() => {
+                        // Drain any queued key/button release events so disconnect never leaves
+                        // held modifiers stuck on the Host.
+                        while let Ok(inp) = p0_udp_rx.try_recv() {
+                            if let P0UdpInput::Discrete(ev) = inp {
+                                let inner = p0_discrete.lock().unwrap().push_and_build_packet(ev, 0, 0);
+                                if p0_cipher
+                                    .lock()
+                                    .unwrap()
+                                    .seal_packet_into(
+                                        UdpPacketType::EncryptedData,
+                                        0,
+                                        &inner,
+                                        &mut wire_buf,
+                                    )
+                                    .is_ok()
+                                {
+                                    send_client_udp_datagram(&p0_udp_target, &wire_buf).await;
+                                }
+                            }
+                        }
+                        break;
+                    }
                     Ok(()) = p0_profile_rx.changed() => {
                         let new_prof = p0_profile_rx.borrow().clone();
                         coalescer.update_profile(&new_prof);

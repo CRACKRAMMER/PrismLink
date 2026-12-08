@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -348,7 +348,8 @@ pub struct PrismLinkAndroidClient {
     /// TOFU pin map: binds `tcp_addr -> host_id` upon `PinRequired` so PIN retries cannot be MITM'd.
     pinned_hosts: Mutex<HashMap<SocketAddr, NodeId>>,
     pending_approval: Arc<Mutex<Option<AndroidPendingApproval>>>,
-    connect_cancel: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    connect_gen: AtomicU64,
+    connect_cancel: Mutex<Option<(u64, tokio::sync::oneshot::Sender<()>)>>,
     /// Cached local UTF-8 clipboard bytes so lazy Host `RemoteFetchRequest`s always receive real data.
     local_clipboard_utf8: Arc<Mutex<Vec<u8>>>,
     /// Last remote hash + timestamp pushed into Android clipboard (2s TTL anti-loop window).
@@ -379,6 +380,7 @@ impl PrismLinkAndroidClient {
             session: Mutex::new(None),
             pinned_hosts: Mutex::new(loaded_pins),
             pending_approval: Arc::new(Mutex::new(None)),
+            connect_gen: AtomicU64::new(0),
             connect_cancel: Mutex::new(None),
             local_clipboard_utf8: Arc::new(Mutex::new(Vec::new())),
             last_clipboard_hash: Arc::new(Mutex::new(None)),
@@ -510,7 +512,8 @@ impl PrismLinkAndroidClient {
     }
 
     pub fn cancel_connect(&self) {
-        if let Some(tx) = self.connect_cancel.lock().unwrap().take() {
+        self.connect_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some((_, tx)) = self.connect_cancel.lock().unwrap().take() {
             let _ = tx.send(());
         }
         *self.pending_approval.lock().unwrap() = None;
@@ -718,9 +721,17 @@ impl PrismLinkAndroidClient {
             opts.file_save_dir = dir.join("downloads");
         }
 
+        let my_gen = self.connect_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        *self.connect_cancel.lock().unwrap() = Some(cancel_tx);
+        if let Some((_, prev_tx)) = self
+            .connect_cancel
+            .lock()
+            .unwrap()
+            .replace((my_gen, cancel_tx))
+        {
+            let _ = prev_tx.send(());
+        }
         let approval_slot = self.pending_approval.clone();
 
         let progress_task = self.rt.spawn(async move {
@@ -748,14 +759,30 @@ impl PrismLinkAndroidClient {
             }
         });
         progress_task.abort();
-        *self.connect_cancel.lock().unwrap() = None;
-        *self.pending_approval.lock().unwrap() = None;
+        {
+            let mut slot = self.connect_cancel.lock().unwrap();
+            if slot.as_ref().is_some_and(|(g, _)| *g == my_gen) {
+                *slot = None;
+            }
+        }
+        if self.connect_gen.load(Ordering::Acquire) == my_gen {
+            *self.pending_approval.lock().unwrap() = None;
+        }
 
         let Some(res) = outcome else {
             return Err(PrismLinkFfiError::ConnectionFailed {
                 reason: "cancelled by user".to_owned(),
             });
         };
+
+        if self.connect_gen.load(Ordering::Acquire) != my_gen {
+            if let Ok(ConnectOutcome::Connected(sess)) = res {
+                sess.disconnect();
+            }
+            return Err(PrismLinkFfiError::ConnectionFailed {
+                reason: "superseded by newer connect".to_owned(),
+            });
+        }
 
         match res {
             Ok(ConnectOutcome::Connected(sess)) => {
