@@ -329,9 +329,6 @@ jobs:
       - name: Scrub temporary macOS signing keychain
         if: always()
         run: |
-          if [ -f "$RUNNER_TEMP/prismlink-selfsigned.pem" ]; then
-            sudo security remove-trusted-cert -d "$RUNNER_TEMP/prismlink-selfsigned.pem" 2>/dev/null || true
-          fi
           security delete-keychain "$RUNNER_TEMP/prismlink-signing.keychain-db" 2>/dev/null || true
           rm -f "$RUNNER_TEMP/prismlink-devid.p12" "$RUNNER_TEMP/prismlink-selfsigned.p12" "$RUNNER_TEMP/prismlink-selfsigned.pem"
       - id: upload_macos
