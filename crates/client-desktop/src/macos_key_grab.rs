@@ -7,8 +7,12 @@
 //! acts on them, forwards their exact USB HID usage IDs to the remote Host, and exempts
 //! PrismLink's own local control hotkeys so the user can never be trapped.
 
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
 #[cfg(not(target_os = "macos"))]
 use crossbeam_channel::{Receiver, Sender};
+use serde::{Deserialize, Serialize};
 
 use crate::hotkeys::{HotkeyAction, HotkeyMatcher};
 
@@ -383,11 +387,85 @@ pub fn classify_macos_cg_event(
     (swallow, evs)
 }
 
+/// Persisted macOS Accessibility grant marker used to automatically detect and clear stale
+/// ad-hoc TCC entries when the app binary changes across upgrades or reinstalls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacosTccMarker {
+    pub exe_fingerprint: String,
+    pub was_granted: bool,
+}
+
+/// Compute a fast, deterministic fingerprint of the executable (`version:len:mtime_ns`) so
+/// binary replacements/upgrades are detected without launching external subprocesses.
+pub fn compute_exe_fingerprint_for_path(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(format!(
+        "{}:{}:{}",
+        env!("CARGO_PKG_VERSION"),
+        meta.len(),
+        mtime_ns
+    ))
+}
+
+/// Pure transition function for macOS TCC stale-entry auto-cleanup.
+/// Returns `(should_auto_reset_tcc, next_marker)`:
+/// - When `currently_trusted == true`: records `was_granted = true` for `current_fp`.
+/// - When `currently_trusted == false` and the previous marker had `was_granted == true` for a
+///   *different* binary fingerprint: flags `should_auto_reset_tcc = true` once and flips
+///   `was_granted = false` so the auto-reset never loops.
+pub fn evaluate_tcc_marker(
+    prev: Option<&MacosTccMarker>,
+    current_fp: &str,
+    currently_trusted: bool,
+) -> (bool, MacosTccMarker) {
+    if currently_trusted {
+        return (
+            false,
+            MacosTccMarker {
+                exe_fingerprint: current_fp.to_owned(),
+                was_granted: true,
+            },
+        );
+    }
+    let stale_after_upgrade =
+        prev.is_some_and(|m| m.was_granted && m.exe_fingerprint != current_fp);
+    (
+        stale_after_upgrade,
+        MacosTccMarker {
+            exe_fingerprint: current_fp.to_owned(),
+            was_granted: false,
+        },
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn tcc_marker_path() -> Option<PathBuf> {
+    prismlink_client_core::default_client_settings_path()
+        .parent()
+        .map(|p| p.join("macos_tcc_accessibility.json"))
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+fn tcc_marker_path() -> Option<PathBuf> {
+    prismlink_client_core::default_client_settings_path()
+        .parent()
+        .map(|p| p.join("macos_tcc_accessibility.json"))
+}
+
 /// Check macOS Accessibility permission without triggering a system dialog.
+/// On macOS, automatically clears a stale TCC entry once if the app binary changed after a
+/// previous grant (e.g. migrating from an ad-hoc build to a certificate-signed release).
 pub fn is_macos_accessibility_trusted() -> bool {
     #[cfg(target_os = "macos")]
     {
-        unsafe { macos_impl::AXIsProcessTrusted() != 0 }
+        macos_impl::check_accessibility_with_stale_cleanup()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -435,8 +513,9 @@ mod macos_impl {
     use tracing::{debug, info, warn};
 
     use super::{
-        CapturedMacEvent, MacosKeyGrabStatus, RawMacKeyKind, SwallowedKeyMode,
-        classify_macos_cg_event_selective,
+        CapturedMacEvent, MacosKeyGrabStatus, MacosTccMarker, RawMacKeyKind, SwallowedKeyMode,
+        classify_macos_cg_event_selective, compute_exe_fingerprint_for_path, evaluate_tcc_marker,
+        tcc_marker_path,
     };
     use crate::hotkeys::HotkeyMatcher;
 
@@ -525,7 +604,88 @@ mod macos_impl {
         fn CGEventGetFlags(event: CGEventRef) -> CGEventFlags;
     }
 
+    const BUNDLE_ID: &str = "com.crackrammer.prismlink";
+
+    fn cached_exe_fingerprint() -> String {
+        static FP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        FP.get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| compute_exe_fingerprint_for_path(&p))
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+        })
+        .clone()
+    }
+
+    fn load_tcc_marker() -> Option<MacosTccMarker> {
+        let path = tcc_marker_path()?;
+        let bytes = std::fs::read(path).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn save_tcc_marker(marker: &MacosTccMarker) {
+        let Some(path) = tcc_marker_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_vec(marker) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    fn run_tccutil_reset_accessibility() {
+        let _ = Command::new("/usr/bin/tccutil")
+            .args(["reset", "Accessibility", BUNDLE_ID])
+            .status();
+    }
+
+    fn marker_cache() -> &'static std::sync::Mutex<Option<MacosTccMarker>> {
+        static LAST_SAVED: std::sync::OnceLock<std::sync::Mutex<Option<MacosTccMarker>>> =
+            std::sync::OnceLock::new();
+        LAST_SAVED.get_or_init(|| std::sync::Mutex::new(load_tcc_marker()))
+    }
+
+    fn persist_marker_cached(marker: MacosTccMarker) {
+        let mut guard = marker_cache().lock().unwrap();
+        if guard.as_ref() != Some(&marker) {
+            save_tcc_marker(&marker);
+            *guard = Some(marker);
+        }
+    }
+
+    pub fn check_accessibility_with_stale_cleanup() -> bool {
+        let trusted = unsafe { AXIsProcessTrusted() != 0 };
+        let fp = cached_exe_fingerprint();
+        let mut guard = marker_cache().lock().unwrap();
+        let (should_reset, next_marker) = evaluate_tcc_marker(guard.as_ref(), &fp, trusted);
+        if should_reset {
+            info!(
+                bundle_id = BUNDLE_ID,
+                "Binary changed after previous macOS Accessibility grant; auto-resetting stale TCC entry"
+            );
+            run_tccutil_reset_accessibility();
+        }
+        if guard.as_ref() != Some(&next_marker) {
+            save_tcc_marker(&next_marker);
+            *guard = Some(next_marker);
+        }
+        trusted
+    }
+
     pub fn prompt_accessibility_permission() -> bool {
+        if check_accessibility_with_stale_cleanup() {
+            return true;
+        }
+        // When `AXIsProcessTrusted()` is false and the user explicitly clicks Grant, clear any
+        // broken/stale Accessibility TCC entry (e.g. ghost toggle left behind by an older ad-hoc
+        // release) before prompting so macOS cleanly binds the current bundle signature on first try.
+        run_tccutil_reset_accessibility();
+        persist_marker_cached(MacosTccMarker {
+            exe_fingerprint: cached_exe_fingerprint(),
+            was_granted: false,
+        });
         let trusted = unsafe {
             let keys = [kAXTrustedCheckOptionPrompt];
             let values = [kCFBooleanTrue];
@@ -545,20 +705,27 @@ mod macos_impl {
                 AXIsProcessTrusted() != 0
             }
         };
-        if !trusted {
+        if trusted {
+            persist_marker_cached(MacosTccMarker {
+                exe_fingerprint: cached_exe_fingerprint(),
+                was_granted: true,
+            });
+        } else {
             let _ = Command::new("/usr/bin/open")
                 .arg(
                     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
                 )
-                .spawn();
+                .status();
         }
         trusted
     }
 
     pub fn reset_and_prompt_accessibility_permission() -> bool {
-        let _ = Command::new("/usr/bin/tccutil")
-            .args(["reset", "Accessibility", "com.crackrammer.prismlink"])
-            .status();
+        run_tccutil_reset_accessibility();
+        persist_marker_cached(MacosTccMarker {
+            exe_fingerprint: cached_exe_fingerprint(),
+            was_granted: false,
+        });
         prompt_accessibility_permission()
     }
 
@@ -734,7 +901,7 @@ mod macos_impl {
             if self.thread.is_some() {
                 return;
             }
-            if unsafe { AXIsProcessTrusted() } == 0 {
+            if !check_accessibility_with_stale_cleanup() {
                 self.status = MacosKeyGrabStatus::NeedsAccessibilityPermission;
                 return;
             }
@@ -1062,5 +1229,46 @@ mod tests {
         assert!(swallow);
         assert_eq!(next, Some(SwallowedKeyMode::LocalEscapeHotkey));
         assert!(evs.is_empty());
+    }
+
+    #[test]
+    fn tcc_marker_auto_resets_once_when_binary_changes_after_grant() {
+        // 1. Fresh install, untrusted -> no reset needed
+        let (reset, m1) = evaluate_tcc_marker(None, "0.1.2:100:1000", false);
+        assert!(!reset);
+        assert!(!m1.was_granted);
+
+        // 2. User grants Accessibility -> records fingerprint + was_granted = true
+        let (reset, m2) = evaluate_tcc_marker(Some(&m1), "0.1.2:100:1000", true);
+        assert!(!reset);
+        assert!(m2.was_granted);
+        assert_eq!(m2.exe_fingerprint, "0.1.2:100:1000");
+
+        // 3. Same binary remains trusted across relaunches -> no reset
+        let (reset, m3) = evaluate_tcc_marker(Some(&m2), "0.1.2:100:1000", true);
+        assert!(!reset);
+        assert!(m3.was_granted);
+
+        // 4. User upgrades/reinstalls binary and macOS drops trust -> auto-reset ONCE
+        let (reset, m4) = evaluate_tcc_marker(Some(&m3), "0.1.2:200:2000", false);
+        assert!(reset);
+        assert!(!m4.was_granted);
+        assert_eq!(m4.exe_fingerprint, "0.1.2:200:2000");
+
+        // 5. Subsequent check on the same upgraded binary does NOT loop auto-reset
+        let (reset, m5) = evaluate_tcc_marker(Some(&m4), "0.1.2:200:2000", false);
+        assert!(!reset);
+        assert!(!m5.was_granted);
+
+        // 6. Same binary manually revoked by user -> does NOT force-reset
+        let (reset, _) = evaluate_tcc_marker(Some(&m3), "0.1.2:100:1000", false);
+        assert!(!reset);
+    }
+
+    #[test]
+    fn compute_exe_fingerprint_reads_existing_file() {
+        let exe = std::env::current_exe().expect("current_exe");
+        let fp = compute_exe_fingerprint_for_path(&exe).expect("fingerprint");
+        assert!(fp.starts_with(env!("CARGO_PKG_VERSION")));
     }
 }

@@ -43,6 +43,9 @@ class HomebrewCaskTests(unittest.TestCase):
             self.assertIn('depends_on macos: :monterey', content)
             self.assertNotIn('>= :monterey', content)
             self.assertNotIn('--no-quarantine', content)
+            self.assertIn('postflight do', content)
+            self.assertIn('"/usr/bin/xattr"', content)
+            self.assertIn('"#{appdir}/PrismLink.app"', content)
             self.assertIn('PrismLinkVirtualMic.driver', content)
 
 
