@@ -988,11 +988,12 @@ pub async fn discover_unified_hosts_with_options(
         }
     }
 
-    let mut cards: BTreeMap<NodeId, UnifiedHostCard> = BTreeMap::new();
-    for (id, mut h) in live_by_id {
-        let known_entry = known.entries.get(&id);
-        // Merge persisted endpoints from KnownHostStore (so offline/other-subnet IPs stay visible in Host drawer).
-        if let Some(entry) = known_entry {
+    // Merge persisted saved endpoints into every live host first, then concurrently probe ALL
+    // candidate endpoints (including freshly discovered mDNS / ZeroTier IPs) that do not yet have
+    // a measured RTT in this refresh cycle so we never borrow another IP's RTT or show stale 2ms.
+    let mut missing_endpoints: Vec<(NodeId, SocketAddr, SocketAddr)> = Vec::new();
+    for (&id, h) in &mut live_by_id {
+        if let Some(entry) = known.entries.get(&id) {
             for saved_ep in entry.all_candidate_endpoints() {
                 if !h
                     .endpoints
@@ -1003,6 +1004,34 @@ pub async fn discover_unified_hosts_with_options(
                 }
             }
         }
+        let existing_rtts = per_host_rtts.get(&id);
+        for ep in &h.endpoints {
+            if !existing_rtts.is_some_and(|m| m.contains_key(&ep.tcp_addr.ip())) {
+                missing_endpoints.push((id, ep.tcp_addr, ep.udp_addr));
+            }
+        }
+    }
+    if !missing_endpoints.is_empty() {
+        let extra_budget = tcp_probe_timeout.min(Duration::from_millis(320));
+        let mut extra_set = tokio::task::JoinSet::new();
+        for (id, tcp_addr, udp_addr) in missing_endpoints {
+            extra_set.spawn(async move {
+                let rtt = probe_udp_host_info(udp_addr, extra_budget)
+                    .await
+                    .map(|(_, u)| u);
+                (id, tcp_addr.ip(), rtt)
+            });
+        }
+        while let Some(res) = extra_set.join_next().await {
+            if let Ok((id, ip, Some(rtt))) = res {
+                per_host_rtts.entry(id).or_default().insert(ip, rtt);
+            }
+        }
+    }
+
+    let mut cards: BTreeMap<NodeId, UnifiedHostCard> = BTreeMap::new();
+    for (id, mut h) in live_by_id {
+        let known_entry = known.entries.get(&id);
         let endpoint_rtts = per_host_rtts.remove(&id).unwrap_or_default();
         let preferred_ip = known_entry.and_then(|e| e.preferred_ip);
         sort_host_endpoints(&mut h.endpoints, &endpoint_rtts, preferred_ip);
@@ -1011,8 +1040,11 @@ pub async fn discover_unified_hosts_with_options(
             .wol_mac
             .or_else(|| known_entry.and_then(KnownHostEntry::parsed_wol_mac));
         let has_lan = h.endpoints.iter().any(|e| {
-            (e.source == EndpointSource::LanMdns || e.source == EndpointSource::StaticManual)
-                && !prismlink_net::prober::is_tailscale_cgnat_ip(e.tcp_addr.ip())
+            let ip = e.tcp_addr.ip();
+            !prismlink_net::prober::is_tailscale_cgnat_ip(ip)
+                && (e.source == EndpointSource::LanMdns
+                    || (e.source == EndpointSource::StaticManual
+                        && prismlink_net::prober::is_rfc1918_lan_ip(ip)))
         });
         let has_tailscale_p2p = h
             .endpoints
@@ -1026,11 +1058,11 @@ pub async fn discover_unified_hosts_with_options(
             .endpoints
             .iter()
             .find_map(|e| e.tailscale_derp_region.clone());
+        // Never borrow another IP's RTT onto an unprobed primary endpoint.
         let probed_rtt = h
             .endpoints
             .first()
-            .and_then(|e| endpoint_rtts.get(&e.tcp_addr.ip()).copied())
-            .or_else(|| endpoint_rtts.values().copied().reduce(f32::min));
+            .and_then(|e| endpoint_rtts.get(&e.tcp_addr.ip()).copied());
 
         cards.insert(
             id,
@@ -1083,12 +1115,14 @@ pub async fn discover_unified_hosts_with_options(
 
         let rtt_ms = endpoints
             .first()
-            .and_then(|e| endpoint_rtts.get(&e.tcp_addr.ip()).copied())
-            .or_else(|| endpoint_rtts.values().copied().reduce(f32::min));
+            .and_then(|e| endpoint_rtts.get(&e.tcp_addr.ip()).copied());
         let has_lan = endpoints.iter().any(|e| {
-            (e.source == EndpointSource::LanMdns || e.source == EndpointSource::StaticManual)
-                && !prismlink_net::prober::is_tailscale_cgnat_ip(e.tcp_addr.ip())
-                && (!online || endpoint_rtts.contains_key(&e.tcp_addr.ip()))
+            let ip = e.tcp_addr.ip();
+            !prismlink_net::prober::is_tailscale_cgnat_ip(ip)
+                && (e.source == EndpointSource::LanMdns
+                    || (e.source == EndpointSource::StaticManual
+                        && prismlink_net::prober::is_rfc1918_lan_ip(ip)))
+                && (!online || endpoint_rtts.contains_key(&ip))
         });
         let has_zerotier = endpoints.iter().any(|e| {
             e.source == EndpointSource::ZeroTier

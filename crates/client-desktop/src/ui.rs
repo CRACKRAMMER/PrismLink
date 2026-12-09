@@ -2940,6 +2940,34 @@ pub fn draw_in_stream_osd(
                                         .font(FontId::new(10.5, FontFamily::Monospace))
                                         .color(c32(pal.text_muted, 255)),
                                     );
+                                    let rtt_src_lbl = match readout.rtt_source {
+                                        prismlink_client_core::RttSource::UdpDataPath => "UDP",
+                                        prismlink_client_core::RttSource::TcpFallback => "TCP",
+                                        prismlink_client_core::RttSource::Unknown => "--",
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(if zh {
+                                            format!(
+                                                "诊断：RTT源 {rtt_src_lbl} · PLI {} · 硬解自愈 {} · 主循环卡顿 {} (峰值 {:.0}ms) · 剪贴板阻塞 {}",
+                                                readout.pli_requests_sent,
+                                                readout.hw_decoder_recoveries,
+                                                readout.main_loop_stalls,
+                                                readout.max_main_loop_stall_ms,
+                                                readout.clipboard_stalls,
+                                            )
+                                        } else {
+                                            format!(
+                                                "Diag: RTT {rtt_src_lbl} · PLI {} · HW Recov {} · UI Stalls {} (max {:.0}ms) · Clip {}",
+                                                readout.pli_requests_sent,
+                                                readout.hw_decoder_recoveries,
+                                                readout.main_loop_stalls,
+                                                readout.max_main_loop_stall_ms,
+                                                readout.clipboard_stalls,
+                                            )
+                                        })
+                                        .font(FontId::new(10.0, FontFamily::Monospace))
+                                        .color(c32(pal.text_muted, 235)),
+                                    );
 
                                     ui.add_space(6.0);
                                     // Advanced Codec, HDR10, 4:4:4, and Multi-Channel Audio Overrides

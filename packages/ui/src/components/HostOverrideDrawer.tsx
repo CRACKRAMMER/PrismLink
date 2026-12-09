@@ -360,15 +360,19 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                         const srcLabel =
                           ep.source === "lan"
                             ? "LAN"
-                            : ep.source === "tailscale_p2p"
-                              ? "Tailscale"
-                              : ep.source === "zerotier"
-                                ? "ZeroTier"
-                                : ep.source === "tailscale_derp"
-                                  ? "DERP"
-                                  : zh
-                                    ? "手动"
-                                    : "Manual";
+                            : ep.source === "wan"
+                              ? zh
+                                ? "公网"
+                                : "WAN"
+                              : ep.source === "tailscale_p2p"
+                                ? "Tailscale"
+                                : ep.source === "zerotier"
+                                  ? "ZeroTier"
+                                  : ep.source === "tailscale_derp"
+                                    ? "DERP"
+                                    : zh
+                                      ? "手动"
+                                      : "Manual";
                         return (
                           <button
                             key={`${ep.ip}:${ep.tcpPort}`}

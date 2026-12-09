@@ -512,6 +512,11 @@ impl VideoFrameFecDecoder {
         }
     }
 
+    /// Current count of incomplete frames evicted/dropped since the last `take_*` call.
+    pub fn dropped_incomplete_frames(&self) -> u64 {
+        self.dropped_incomplete_frames
+    }
+
     /// Take and reset count of incomplete frames evicted/dropped since last check (for ABR telemetry).
     pub fn take_dropped_incomplete_frames(&mut self) -> u64 {
         std::mem::take(&mut self.dropped_incomplete_frames)

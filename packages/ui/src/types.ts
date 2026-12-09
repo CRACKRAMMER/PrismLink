@@ -10,6 +10,7 @@ export type ClientPresetMode = ScenePresetId | "custom";
 
 export type LinkBadgeKind =
   | "lan"
+  | "wan"
   | "tailscale_p2p"
   | "zerotier"
   | "tailscale_derp"
@@ -481,6 +482,7 @@ export interface KeyChord {
 
 export type HotkeyActionKey =
   | "toggle_hud"
+  | "toggle_hud_visibility"
   | "toggle_mouse_lock"
   | "disconnect"
   | "toggle_mic_mute"
@@ -494,6 +496,7 @@ export type HotkeyActionKey =
 export interface ClientHotkeySettings {
   profile: HotkeyProfile;
   toggle_hud: KeyChord;
+  toggle_hud_visibility: KeyChord;
   toggle_mouse_lock: KeyChord;
   disconnect: KeyChord;
   toggle_mic_mute: KeyChord;
@@ -716,6 +719,7 @@ export interface FileTransferItemDto {
 
 export const HOTKEY_ACTIONS: HotkeyActionKey[] = [
   "toggle_hud",
+  "toggle_hud_visibility",
   "toggle_mouse_lock",
   "disconnect",
   "toggle_mic_mute",
@@ -731,6 +735,7 @@ export function presetDefaultHotkeys(): ClientHotkeySettings {
   return {
     profile: "default",
     toggle_hud: { ctrl: true, alt: true, shift: true, super_key: false, key: "P" },
+    toggle_hud_visibility: { ctrl: true, alt: true, shift: true, super_key: false, key: "H" },
     toggle_mouse_lock: { ctrl: true, alt: true, shift: true, super_key: false, key: "Z" },
     disconnect: { ctrl: true, alt: true, shift: true, super_key: false, key: "Q" },
     toggle_mic_mute: { ctrl: true, alt: true, shift: true, super_key: false, key: "M" },
@@ -747,6 +752,7 @@ export function presetKdeSafeHotkeys(): ClientHotkeySettings {
   return {
     profile: "kde_safe",
     toggle_hud: { ctrl: true, alt: false, shift: true, super_key: false, key: "F1" },
+    toggle_hud_visibility: { ctrl: true, alt: false, shift: true, super_key: false, key: "F10" },
     toggle_mouse_lock: { ctrl: true, alt: false, shift: true, super_key: false, key: "F2" },
     disconnect: { ctrl: true, alt: false, shift: true, super_key: false, key: "F3" },
     toggle_mic_mute: { ctrl: true, alt: false, shift: true, super_key: false, key: "F4" },
@@ -772,8 +778,9 @@ export function formatKeyChord(c: KeyChord): string {
 export function findHotkeyConflicts(h: ClientHotkeySettings): Array<[HotkeyActionKey, HotkeyActionKey, string]> {
   const seen = new Map<string, HotkeyActionKey>();
   const conflicts: Array<[HotkeyActionKey, HotkeyActionKey, string]> = [];
+  const fallback = h.profile === "kde_safe" ? presetKdeSafeHotkeys() : presetDefaultHotkeys();
   for (const act of HOTKEY_ACTIONS) {
-    const chord = h[act];
+    const chord = h[act] ?? fallback[act];
     const sig = `${chord.ctrl ? 1 : 0}:${chord.alt ? 1 : 0}:${chord.shift ? 1 : 0}:${chord.super_key ? 1 : 0}:${chord.key.toUpperCase()}`;
     const prev = seen.get(sig);
     if (prev) {

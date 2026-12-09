@@ -146,8 +146,10 @@ impl VideoReceiveEngine {
         &mut self,
         shard: VideoFecShard,
     ) -> Result<VideoIngestOutcome, ProtocolError> {
+        let before_dropped = self.fec_decoder.dropped_incomplete_frames();
         let opt = self.fec_decoder.ingest_verified_shard(shard)?;
-        Ok(self.finish_ingest(opt))
+        let evicted = self.fec_decoder.dropped_incomplete_frames() > before_dropped;
+        Ok(self.finish_ingest(opt, evicted))
     }
 
     pub fn ingest_verified_parts(
@@ -155,20 +157,32 @@ impl VideoReceiveEngine {
         header: prismlink_protocol::VideoInnerHeader,
         payload: &[u8],
     ) -> Result<VideoIngestOutcome, ProtocolError> {
+        let before_dropped = self.fec_decoder.dropped_incomplete_frames();
         let opt = self.fec_decoder.ingest_verified_parts(header, payload)?;
-        Ok(self.finish_ingest(opt))
+        let evicted = self.fec_decoder.dropped_incomplete_frames() > before_dropped;
+        Ok(self.finish_ingest(opt, evicted))
     }
 
-    fn finish_ingest(&mut self, opt: Option<ReassembledVideoFrame>) -> VideoIngestOutcome {
+    fn finish_ingest(
+        &mut self,
+        opt: Option<ReassembledVideoFrame>,
+        evicted_incomplete: bool,
+    ) -> VideoIngestOutcome {
         let Some(frame) = opt else {
+            // Even when no frame completed on this shard, evicting an unrecoverable incomplete
+            // frame from `active_frames` means the client has a missing reference frame and must
+            // request an immediate PLI IDR rather than freezing until the next 5s GOP!
+            if evicted_incomplete {
+                self.unrecovered_frame_gaps = self.unrecovered_frame_gaps.saturating_add(1);
+            }
             return VideoIngestOutcome {
                 frame: None,
-                request_idr: false,
+                request_idr: evicted_incomplete,
             };
         };
 
         self.total_fec_recovered_shards += frame.fec_recovered_shards as u64;
-        let mut request_idr = false;
+        let mut request_idr = evicted_incomplete && !frame.is_idr;
         if let Some(prev) = self.last_delivered_frame_id
             && frame.frame_id > prev + 1
             && !frame.is_idr
@@ -222,5 +236,45 @@ impl ClientCore {
 
     pub fn update_link_profile(&mut self, profile: &LinkProfile) {
         self.mouse_coalescer.update_profile(profile);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prismlink_protocol::{LinkProfile, VideoFrameFecEncoder};
+
+    #[test]
+    fn fec_incomplete_frame_eviction_requests_idr_even_without_completed_frame() {
+        let profile = LinkProfile::lan_direct();
+        let mut rx = VideoReceiveEngine::new();
+        // Feed only 1 shard of 5 consecutive multi-shard frames (> max_active_frames = 4) so none
+        // complete; when frame 5 evicts incomplete frame 1, `request_idr` MUST become true!
+        let payload = vec![0xAAu8; 4096];
+        let mut triggered_pli = false;
+        for frame_id in 1..=5u32 {
+            let shards = VideoFrameFecEncoder::encode_frame(
+                frame_id,
+                u64::from(frame_id) * 8333,
+                0,
+                frame_id == 1,
+                false,
+                &payload,
+                &profile,
+                100,
+            )
+            .unwrap();
+            assert!(shards.len() >= 3);
+            let outcome = rx.ingest_verified_shard(shards[0].clone()).unwrap();
+            assert!(outcome.frame.is_none());
+            if outcome.request_idr {
+                triggered_pli = true;
+            }
+        }
+        assert!(
+            triggered_pli,
+            "evicting an incomplete FEC frame must trigger immediate PLI/RequestIdr"
+        );
+        assert!(rx.unrecovered_frame_gaps() >= 1);
     }
 }

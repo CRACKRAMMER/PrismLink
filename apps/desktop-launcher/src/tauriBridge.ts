@@ -372,7 +372,7 @@ export async function listLocalCameras(): Promise<LocalCameraDto[]> {
 }
 
 export async function getAppVersion(): Promise<string> {
-  const fallback = typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.2";
+  const fallback = typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.3";
   if (!isTauriRuntime()) {
     return fallback;
   }

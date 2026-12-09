@@ -5,6 +5,7 @@ use sdl3::keyboard::{Keycode, Mod};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyAction {
     ToggleHud,
+    ToggleHudVisibility,
     ToggleMouseLock,
     Disconnect,
     ToggleMicMute,
@@ -26,13 +27,17 @@ impl HotkeyMatcher {
         Self { settings }
     }
 
-    /// Match a non-repeating `KeyDown` event against all 9 discrete hotkey bindings.
+    /// Match a non-repeating `KeyDown` event against all 10 discrete hotkey bindings.
     /// Returns `None` if no binding matches so the key passes cleanly to the remote Host
     /// (e.g., `Ctrl+Alt+Shift+Q` passes untouched when using `KdeSafe`!).
     pub fn match_action(&self, keycode: Option<Keycode>, keymod: Mod) -> Option<HotkeyAction> {
         let kc = keycode?;
         let table: &[(HotkeyAction, &KeyChord)] = &[
             (HotkeyAction::ToggleHud, &self.settings.toggle_hud),
+            (
+                HotkeyAction::ToggleHudVisibility,
+                &self.settings.toggle_hud_visibility,
+            ),
             (
                 HotkeyAction::ToggleMouseLock,
                 &self.settings.toggle_mouse_lock,
@@ -80,6 +85,10 @@ impl HotkeyMatcher {
     ) -> Option<HotkeyAction> {
         let table: &[(HotkeyAction, &KeyChord)] = &[
             (HotkeyAction::ToggleHud, &self.settings.toggle_hud),
+            (
+                HotkeyAction::ToggleHudVisibility,
+                &self.settings.toggle_hud_visibility,
+            ),
             (
                 HotkeyAction::ToggleMouseLock,
                 &self.settings.toggle_mouse_lock,
@@ -281,6 +290,14 @@ mod tests {
             Some(HotkeyAction::ToggleHud)
         );
         assert_eq!(
+            matcher.match_action(Some(Keycode::F10), ctrl_shift),
+            Some(HotkeyAction::ToggleHudVisibility)
+        );
+        assert_eq!(
+            matcher.match_action_hid(0x43, true, false, true, false),
+            Some(HotkeyAction::ToggleHudVisibility)
+        );
+        assert_eq!(
             matcher.match_action(Some(Keycode::F3), ctrl_shift),
             Some(HotkeyAction::Disconnect)
         );
@@ -299,6 +316,14 @@ mod tests {
         assert_eq!(
             matcher.match_action(Some(Keycode::P), ctrl_alt_shift),
             Some(HotkeyAction::ToggleHud)
+        );
+        assert_eq!(
+            matcher.match_action(Some(Keycode::H), ctrl_alt_shift),
+            Some(HotkeyAction::ToggleHudVisibility)
+        );
+        assert_eq!(
+            matcher.match_action_hid(0x0B, true, true, true, false),
+            Some(HotkeyAction::ToggleHudVisibility)
         );
         assert_eq!(
             matcher.match_action(Some(Keycode::Q), ctrl_alt_shift),

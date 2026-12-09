@@ -3,6 +3,15 @@ use std::time::{Duration, Instant};
 use prismlink_protocol::LinkProfileKind;
 use serde::{Deserialize, Serialize};
 
+/// Source of the active network RTT readout shown in the HUD.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RttSource {
+    #[default]
+    Unknown,
+    UdpDataPath,
+    TcpFallback,
+}
+
 /// Real-time 5-stage end-to-end latency breakdown rendered by the Prism HUD.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LatencyWaterfall {
@@ -35,6 +44,12 @@ pub struct ThrottledNumericReadout {
     pub packet_loss_percent: f32,
     pub fec_recovered_shards: u64,
     pub audio_fec_recovered: u64,
+    pub rtt_source: RttSource,
+    pub pli_requests_sent: u64,
+    pub hw_decoder_recoveries: u64,
+    pub main_loop_stalls: u64,
+    pub max_main_loop_stall_ms: f32,
+    pub clipboard_stalls: u64,
     pub waterfall: LatencyWaterfall,
 }
 
@@ -50,6 +65,12 @@ pub struct TelemetryHudModel {
     pub packet_loss_percent: f32,
     pub fec_recovered_shards: u64,
     pub audio_fec_recovered: u64,
+    pub rtt_source: RttSource,
+    pub pli_requests_sent: u64,
+    pub hw_decoder_recoveries: u64,
+    pub main_loop_stalls: u64,
+    pub max_main_loop_stall_ms: f32,
+    pub clipboard_stalls: u64,
     pub render_path_label: String,
     pub waterfall: LatencyWaterfall,
 
@@ -57,6 +78,7 @@ pub struct TelemetryHudModel {
     frame_times_ms: [f32; Self::DEFAULT_HISTORY_LEN],
     head: usize,
     len: usize,
+    has_live_rtt_sample: bool,
 
     // Numeric UI readout throttling (default 8 Hz = 125ms)
     numeric_refresh_interval: Duration,
@@ -78,14 +100,49 @@ impl TelemetryHudModel {
             packet_loss_percent: 0.0,
             fec_recovered_shards: 0,
             audio_fec_recovered: 0,
+            rtt_source: RttSource::Unknown,
+            pli_requests_sent: 0,
+            hw_decoder_recoveries: 0,
+            main_loop_stalls: 0,
+            max_main_loop_stall_ms: 0.0,
+            clipboard_stalls: 0,
             render_path_label: "Multi-Plane Upload".into(),
             waterfall: LatencyWaterfall::default(),
             frame_times_ms: [0.0; Self::DEFAULT_HISTORY_LEN],
             head: 0,
             len: 0,
+            has_live_rtt_sample: false,
             numeric_refresh_interval: Duration::from_millis(Self::DEFAULT_NUMERIC_REFRESH_MS),
             last_numeric_refresh: None,
             cached_readout: ThrottledNumericReadout::default(),
+        }
+    }
+
+    /// Update network RTT with EWMA smoothing (`alpha = 0.25`) while immediately snapping on the
+    /// first live sample or when transitioning from TCP fallback to the true UDP data path.
+    pub fn update_rtt_ewma(&mut self, sample_ms: f32, source: RttSource) {
+        if !sample_ms.is_finite() || sample_ms < 0.0 {
+            return;
+        }
+        let clamped = sample_ms.min(10_000.0);
+        if !self.has_live_rtt_sample || self.rtt_source != source {
+            self.waterfall.network_rtt_ms = clamped;
+            self.has_live_rtt_sample = true;
+            self.rtt_source = source;
+        } else {
+            const ALPHA: f32 = 0.25;
+            self.waterfall.network_rtt_ms =
+                self.waterfall.network_rtt_ms * (1.0 - ALPHA) + clamped * ALPHA;
+        }
+    }
+
+    /// Record a UI/main-loop stall exceeding 100ms for in-stream diagnostic display.
+    pub fn record_main_loop_stall(&mut self, stall_ms: f32) {
+        if stall_ms.is_finite() && stall_ms > 0.0 {
+            self.main_loop_stalls = self.main_loop_stalls.saturating_add(1);
+            if stall_ms > self.max_main_loop_stall_ms {
+                self.max_main_loop_stall_ms = stall_ms;
+            }
         }
     }
 
@@ -148,6 +205,12 @@ impl TelemetryHudModel {
                 packet_loss_percent: self.packet_loss_percent,
                 fec_recovered_shards: self.fec_recovered_shards,
                 audio_fec_recovered: self.audio_fec_recovered,
+                rtt_source: self.rtt_source,
+                pli_requests_sent: self.pli_requests_sent,
+                hw_decoder_recoveries: self.hw_decoder_recoveries,
+                main_loop_stalls: self.main_loop_stalls,
+                max_main_loop_stall_ms: self.max_main_loop_stall_ms,
+                clipboard_stalls: self.clipboard_stalls,
                 waterfall: self.waterfall.clone(),
             };
         }

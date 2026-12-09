@@ -2070,11 +2070,37 @@ async fn handle_client_connection(
                 Some(_) => {}
             }
 
+            if outer.pkt_type == UdpPacketType::EncryptedKeepalive {
+                // Echo encrypted UDP RTT Ping (`[0x01, nonce_u64_be]`) immediately on the UDP
+                // data path as Pong (`[0x02, nonce_u64_be]`), bypassing TCP control locks.
+                // Empty legacy keepalives remain silently absorbed for backwards compatibility.
+                if plaintext.len() >= 9 && plaintext[0] == 0x01 {
+                    let mut pong = [0u8; 9];
+                    pong[0] = 0x02;
+                    pong[1..9].copy_from_slice(&plaintext[1..9]);
+                    let pong_wire = {
+                        let mut c = input_tx_cipher.lock().unwrap();
+                        c.seal_packet(UdpPacketType::EncryptedKeepalive, 0, &pong)
+                    };
+                    if let Ok((_, wire_pong)) = pong_wire {
+                        let sock = input_udp_sock_slot.read().unwrap().clone();
+                        let peer_snap = *input_peer.read().unwrap();
+                        if let Some(p) = peer_snap
+                            && let Some(ticket) = p.relay_ticket
+                        {
+                            let mut relay_buf = Vec::with_capacity(wire_pong.len() + 24);
+                            wrap_relay_udp_packet_into(ticket, true, &wire_pong, &mut relay_buf);
+                            let _ = sock.send_to(&relay_buf, p.addr).await;
+                        } else {
+                            let _ = sock.send_to(&wire_pong, from).await;
+                        }
+                    }
+                }
+                continue;
+            }
             if matches!(
                 outer.pkt_type,
-                UdpPacketType::EncryptedKeepalive
-                    | UdpPacketType::PathChallenge
-                    | UdpPacketType::PathResponse
+                UdpPacketType::PathChallenge | UdpPacketType::PathResponse
             ) || plaintext.is_empty()
             {
                 continue;
@@ -5216,13 +5242,13 @@ fn spawn_udp_video_pacer(
                 let fec_permille = abr_state.lock().unwrap().current_fec_permille();
 
                 // Estimate total shard count so large frames (> 16 shards, IDR or large P-frame)
-                // pace smoothly across <= 2.5 ms total (sub-ms token bucket, zero 22-92 ms Tokio stalls!).
+                // pace smoothly across <= 5 ms total (halving peak IDR burst bandwidth to prevent
+                // macOS/Wi-Fi socket ring overflows while staying well inside an 8.33ms 120Hz slot).
                 let est_shards = pkt.payload.len().div_ceil(profile.video_shard_bytes.max(1))
                     * (1000 + usize::from(fec_permille))
                     / 1000;
                 let total_pace_window_us: u64 = if est_shards > 16 {
-                    // Spread large frames smoothly up to 2.5 ms max (10-15 µs/shard typical)
-                    (est_shards as u64 * 10).min(2_500)
+                    (est_shards as u64 * 15).min(5_000)
                 } else {
                     0
                 };
@@ -5244,10 +5270,14 @@ fn spawn_udp_video_pacer(
                                         Ok(_) => break,
                                         Err(e)
                                             if e.kind() == std::io::ErrorKind::WouldBlock
-                                                && retries < 6 =>
+                                                && retries < 20 =>
                                         {
                                             retries += 1;
-                                            std::thread::yield_now();
+                                            if retries <= 4 {
+                                                std::thread::yield_now();
+                                            } else {
+                                                std::thread::sleep(Duration::from_micros(50));
+                                            }
                                         }
                                         Err(_) => break,
                                     }
@@ -5265,12 +5295,19 @@ fn spawn_udp_video_pacer(
                         }
                         let mut sent = 0usize;
                         let mut retries = 0u8;
-                        while sent < count && retries < 6 {
+                        while sent < count && retries < 20 {
                             match send_udp_batch_std(std_sock, peer.addr, &slices[sent..count]) {
-                                Ok(n) if n > 0 => sent += n,
+                                Ok(n) if n > 0 => {
+                                    sent += n;
+                                    retries = 0;
+                                }
                                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                                     retries += 1;
-                                    std::thread::yield_now();
+                                    if retries <= 4 {
+                                        std::thread::yield_now();
+                                    } else {
+                                        std::thread::sleep(Duration::from_micros(50));
+                                    }
                                 }
                                 _ => break,
                             }

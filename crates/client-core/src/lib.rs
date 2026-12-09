@@ -34,7 +34,7 @@ pub use session::{
     ClientCore, ClientSessionState, MouseCoalescer, VideoIngestOutcome, VideoReceiveEngine,
     VoiceAecPipeline,
 };
-pub use telemetry::{LatencyWaterfall, TelemetryHudModel, ThrottledNumericReadout};
+pub use telemetry::{LatencyWaterfall, RttSource, TelemetryHudModel, ThrottledNumericReadout};
 
 #[cfg(test)]
 mod tests {

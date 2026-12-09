@@ -168,7 +168,7 @@ impl VideoPipelineFactory for WindowsVideoPipelineFactory {
             last_gpu_tex: None,
             next_cfr_slot: None,
             last_encoded_at: None,
-            last_was_repeat: false,
+            has_pending_real_frame: false,
         }))
     }
 
@@ -857,7 +857,10 @@ struct WindowsZeroCopyPipeline {
     last_gpu_tex: Option<ID3D11Texture2D>,
     next_cfr_slot: Option<Instant>,
     last_encoded_at: Option<Instant>,
-    last_was_repeat: bool,
+    /// True when a fresh DXGI real frame arrived ahead of `next_cfr_slot` and was cached in
+    /// `last_gpu_tex` to be encoded right on the next strict CFR slot beat (zero double-fire,
+    /// zero dropped static tail frame).
+    has_pending_real_frame: bool,
 }
 
 impl VideoPipeline for WindowsZeroCopyPipeline {
@@ -886,7 +889,7 @@ impl VideoPipeline for WindowsZeroCopyPipeline {
         self.config = config;
         self.next_cfr_slot = None;
         self.last_encoded_at = None;
-        self.last_was_repeat = false;
+        self.has_pending_real_frame = false;
         Ok(())
     }
 
@@ -894,6 +897,8 @@ impl VideoPipeline for WindowsZeroCopyPipeline {
         let t_cap = Instant::now();
         let target_fps = self.config.fps.clamp(15, 360);
         let frame_interval = Duration::from_secs_f64(1.0 / f64::from(target_fps));
+        let repeat_grace = Duration::from_micros(1_500).min(frame_interval / 4);
+        let early_slack = Duration::from_micros(1_500).min(frame_interval / 6);
         // Pace `GdiFallback` (which has no OS vsync wait) so it never spins at 100% CPU/GPU.
         if self.capture.is_gdi_fallback()
             && let Some(slot) = self.next_cfr_slot
@@ -906,9 +911,20 @@ impl VideoPipeline for WindowsZeroCopyPipeline {
                 }
             }
         }
+        let cfr_due_deadline = self.next_cfr_slot.map(|slot| {
+            if self.has_pending_real_frame {
+                slot
+            } else {
+                slot + repeat_grace
+            }
+        });
         let wait_timeout = if self.config.constant_fps && self.last_gpu_tex.is_some() {
-            self.next_cfr_slot
-                .map(|slot| slot.saturating_duration_since(Instant::now()).min(timeout))
+            cfr_due_deadline
+                .map(|deadline| {
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(timeout)
+                })
                 .unwrap_or_else(|| timeout.min(frame_interval))
         } else {
             timeout
@@ -918,8 +934,7 @@ impl VideoPipeline for WindowsZeroCopyPipeline {
                 let cap_us = t_cap.elapsed().as_micros() as u32;
                 let frame_arrived_at = Instant::now();
                 self.last_gpu_tex = Some(gpu_tex.clone());
-                let jitter_tol = Duration::from_millis(2).min(frame_interval / 4);
-                let accept = if self.frame_id == 0 || force_idr || self.last_was_repeat {
+                let accept = if self.frame_id == 0 || force_idr {
                     self.next_cfr_slot = Some(frame_arrived_at + frame_interval);
                     true
                 } else {
@@ -928,7 +943,7 @@ impl VideoPipeline for WindowsZeroCopyPipeline {
                             self.next_cfr_slot = Some(frame_arrived_at + frame_interval);
                             true
                         }
-                        Some(slot) if frame_arrived_at + jitter_tol >= slot => {
+                        Some(slot) if frame_arrived_at + early_slack >= slot => {
                             let next = slot + frame_interval;
                             self.next_cfr_slot = Some(if next > frame_arrived_at {
                                 next
@@ -937,13 +952,19 @@ impl VideoPipeline for WindowsZeroCopyPipeline {
                             });
                             true
                         }
-                        Some(_) => false,
+                        Some(_) => {
+                            if self.config.constant_fps {
+                                // Cache latest real frame in `last_gpu_tex` and emit cleanly right on `slot`.
+                                self.has_pending_real_frame = true;
+                            }
+                            false
+                        }
                     }
                 };
                 if !accept {
                     return Ok(PipelineStep::Idle);
                 }
-                self.last_was_repeat = false;
+                self.has_pending_real_frame = false;
                 self.last_encoded_at = Some(frame_arrived_at);
                 self.frame_id = self.frame_id.wrapping_add(1).max(1);
                 let ts_us = self.epoch.elapsed().as_micros() as u64;
@@ -960,36 +981,42 @@ impl VideoPipeline for WindowsZeroCopyPipeline {
                 }
             }
             CaptureEvent::Timeout => {
-                if self.config.constant_fps
-                    && let Some(ref tex) = self.last_gpu_tex
-                {
+                if self.config.constant_fps && self.last_gpu_tex.is_some() {
                     let mut now = Instant::now();
                     let idr_due = force_idr
                         && self
                             .last_encoded_at
                             .is_none_or(|t| now.saturating_duration_since(t) >= frame_interval);
                     if !idr_due
-                        && let Some(slot) = self.next_cfr_slot
-                        && now < slot
+                        && let Some(deadline) = cfr_due_deadline
+                        && now < deadline
                     {
-                        let rem = slot.saturating_duration_since(now);
+                        let rem = deadline.saturating_duration_since(now);
                         if rem <= Duration::from_millis(1) {
                             std::thread::sleep(rem);
                             now = Instant::now();
+                            // Mandatory non-blocking re-poll after sub-ms sleep so any real DXGI
+                            // frame that arrived during sleep supersedes a stale repeat texture.
+                            if let Ok(CaptureEvent::Frame(fresh_tex)) =
+                                self.capture.acquire_frame(Duration::ZERO)
+                            {
+                                self.last_gpu_tex = Some(fresh_tex);
+                            }
                         }
                     }
-                    if idr_due || self.next_cfr_slot.is_none_or(|slot| now >= slot) {
+                    if idr_due || cfr_due_deadline.is_none_or(|deadline| now >= deadline) {
+                        let tex = self.last_gpu_tex.clone().unwrap();
                         self.frame_id = self.frame_id.wrapping_add(1).max(1);
                         let ts_us = self.epoch.elapsed().as_micros() as u64;
                         self.last_encoded_at = Some(now);
-                        self.last_was_repeat = true;
+                        self.has_pending_real_frame = false;
                         self.next_cfr_slot = Some(match self.next_cfr_slot {
                             Some(prev) if prev + frame_interval > now => prev + frame_interval,
                             _ => now + frame_interval,
                         });
                         if let Some(pkt) =
                             self.encoder
-                                .encode_texture(tex, self.frame_id, ts_us, force_idr)?
+                                .encode_texture(&tex, self.frame_id, ts_us, force_idr)?
                         {
                             return Ok(PipelineStep::Encoded(pkt));
                         }
@@ -1000,13 +1027,13 @@ impl VideoPipeline for WindowsZeroCopyPipeline {
             CaptureEvent::ModeChanged(d) => {
                 self.last_gpu_tex = None;
                 self.next_cfr_slot = None;
-                self.last_was_repeat = false;
+                self.has_pending_real_frame = false;
                 Ok(PipelineStep::TopologyChanged(d))
             }
             CaptureEvent::SourceLost => {
                 self.last_gpu_tex = None;
                 self.next_cfr_slot = None;
-                self.last_was_repeat = false;
+                self.has_pending_real_frame = false;
                 Ok(PipelineStep::RecoverableReset)
             }
         }

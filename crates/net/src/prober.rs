@@ -256,24 +256,27 @@ async fn probe_single_endpoint(
         {
             rtts.push(start.elapsed());
             max_confirmed_mtu = max_confirmed_mtu.max(size);
-            // Once highest target size succeeds on the first try, take one quick second sample for avg RTT.
+            // Once highest target size succeeds on the first try, take two quick warm follow-up
+            // samples so cold ARP/socket wakeup jitter doesn't distort RTT.
             if i == 0 {
-                let nonce2 = nonce + 1000;
-                let ping2 = ProbePacket {
-                    pkt_type: UdpPacketType::ProbePing,
-                    probe_nonce: nonce2,
-                    sent_at_us: 0,
-                    target_payload_bytes: ProbePacket::MIN_LEN as u16,
-                };
-                let t2 = Instant::now();
-                if sock.send(&ping2.encode_padded()).await.is_ok()
-                    && let Ok(Ok(n2)) =
-                        tokio::time::timeout(timeout, sock.recv(&mut recv_buf)).await
-                    && let Ok(pong2) = ProbePacket::decode(&recv_buf[..n2])
-                    && pong2.pkt_type == UdpPacketType::ProbePong
-                    && pong2.probe_nonce == nonce2
-                {
-                    rtts.push(t2.elapsed());
+                for extra in 1..=2u64 {
+                    let nonce_extra = nonce + extra * 1000;
+                    let ping_extra = ProbePacket {
+                        pkt_type: UdpPacketType::ProbePing,
+                        probe_nonce: nonce_extra,
+                        sent_at_us: 0,
+                        target_payload_bytes: ProbePacket::MIN_LEN as u16,
+                    };
+                    let t_extra = Instant::now();
+                    if sock.send(&ping_extra.encode_padded()).await.is_ok()
+                        && let Ok(Ok(n_extra)) =
+                            tokio::time::timeout(timeout, sock.recv(&mut recv_buf)).await
+                        && let Ok(pong_extra) = ProbePacket::decode(&recv_buf[..n_extra])
+                        && pong_extra.pkt_type == UdpPacketType::ProbePong
+                        && pong_extra.probe_nonce == nonce_extra
+                    {
+                        rtts.push(t_extra.elapsed());
+                    }
                 }
                 break;
             }
@@ -285,8 +288,10 @@ async fn probe_single_endpoint(
     }
 
     let rtt_min = *rtts.iter().min().unwrap();
-    let total_nanos: u128 = rtts.iter().map(|d| d.as_nanos()).sum();
-    let rtt_avg = Duration::from_nanos((total_nanos / rtts.len() as u128) as u64);
+    let mut rtt_ms_samples: Vec<f32> = rtts.iter().map(|d| d.as_secs_f32() * 1000.0).collect();
+    let rtt_avg = Duration::from_secs_f32(
+        summarize_rtt_samples_ms(&mut rtt_ms_samples).unwrap_or(0.0) / 1000.0,
+    );
 
     let (resolved_profile, warning) = resolve_link_profile(&endpoint, max_confirmed_mtu);
     Ok(PathProbeResult {
@@ -339,8 +344,27 @@ pub async fn handle_probe_datagram_with_info(
     Ok(true)
 }
 
-/// Single-RTT UDP discovery probe returning `(Option<ProbeHostInfo>, rtt_ms)`.
+/// Robustly summarize 1..N RTT samples (in milliseconds):
+/// - 1 sample: returns that sample.
+/// - 2 samples: returns the lower sample (rejects a single cold-start ARP/scheduler spike or jitter spike).
+/// - 3+ samples: returns the median (rejects both cold-start spikes and isolated tail spikes while
+///   preserving true WAN/VPN latency accurately).
+pub fn summarize_rtt_samples_ms(samples: &mut [f32]) -> Option<f32> {
+    if samples.is_empty() {
+        return None;
+    }
+    samples.sort_by(f32::total_cmp);
+    match samples.len() {
+        1 => Some(samples[0]),
+        2 => Some(samples[0]),
+        n => Some(samples[n / 2]),
+    }
+}
+
+/// Multi-sample UDP discovery probe returning `(Option<ProbeHostInfo>, robust_rtt_ms)`.
 ///
+/// Sends an initial discovery ping (retrieving `ProbeHostInfo` and warming ARP/WireGuard/socket paths)
+/// followed by up to 2 lightweight warm RTT samples within `timeout`, returning the median RTT.
 /// Works seamlessly against both newer Hosts (returns `Some(ProbeHostInfo)` with the true Ed25519
 /// `HostID` for multi-IP deduplication) and legacy v0.1.0/v0.1.1 Hosts (returns `None` + RTT).
 pub async fn probe_udp_host_info(
@@ -356,6 +380,8 @@ pub async fn probe_udp_host_info(
     };
     let sock = UdpSocket::bind(bind_addr).await.ok()?;
     sock.connect(udp_addr).await.ok()?;
+    let overall_deadline = Instant::now() + timeout;
+
     let nonce = rand::random::<u64>();
     let wire = ProbePacket::encode_discovery_ping(nonce, 0);
     let start = Instant::now();
@@ -369,8 +395,39 @@ pub async fn probe_udp_host_info(
     if pkt.pkt_type != UdpPacketType::ProbePong || pkt.probe_nonce != nonce {
         return None;
     }
-    let rtt_ms = start.elapsed().as_secs_f32() * 1000.0;
+    let mut samples = Vec::with_capacity(3);
+    samples.push(start.elapsed().as_secs_f32() * 1000.0);
     let info = ProbeHostInfo::decode_from_pong(&buf[..n]);
+
+    // Take up to 2 warm follow-up samples while remaining timeout budget allows, rejecting
+    // single cold-start ARP/scheduler spikes without delaying offline detection.
+    for extra in 1..=2u64 {
+        let rem = overall_deadline.saturating_duration_since(Instant::now());
+        if rem < Duration::from_millis(15) {
+            break;
+        }
+        let sample_budget = rem.min(Duration::from_millis(120));
+        let warm_nonce = nonce.wrapping_add(extra * 0x9E37_79B9);
+        let warm_ping = ProbePacket {
+            pkt_type: UdpPacketType::ProbePing,
+            probe_nonce: warm_nonce,
+            sent_at_us: 0,
+            target_payload_bytes: ProbePacket::MIN_LEN as u16,
+        };
+        let t_warm = Instant::now();
+        if sock.send(&warm_ping.encode_padded()).await.is_err() {
+            break;
+        }
+        if let Ok(Ok(wn)) = tokio::time::timeout(sample_budget, sock.recv(&mut buf)).await
+            && let Ok(wpkt) = ProbePacket::decode(&buf[..wn])
+            && wpkt.pkt_type == UdpPacketType::ProbePong
+            && wpkt.probe_nonce == warm_nonce
+        {
+            samples.push(t_warm.elapsed().as_secs_f32() * 1000.0);
+        }
+    }
+
+    let rtt_ms = summarize_rtt_samples_ms(&mut samples)?;
     Some((info, rtt_ms))
 }
 
@@ -450,5 +507,43 @@ mod tests {
         let offline_pin = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 99));
         let fallback = select_best_path_with_preference(results, Some(offline_pin)).unwrap();
         assert_eq!(fallback.winner.endpoint.tcp_addr.ip(), lan_ip);
+    }
+
+    #[test]
+    fn summarize_rtt_samples_rejects_cold_and_tail_outliers_while_preserving_wan() {
+        assert_eq!(summarize_rtt_samples_ms(&mut []), None);
+        assert_eq!(summarize_rtt_samples_ms(&mut [1.2]), Some(1.2));
+        // Cold first sample rejected with 2 or 3 samples
+        assert_eq!(summarize_rtt_samples_ms(&mut [9.5, 0.45]), Some(0.45));
+        assert_eq!(summarize_rtt_samples_ms(&mut [9.5, 0.45, 0.55]), Some(0.55));
+        // Tail jitter spike rejected
+        assert_eq!(summarize_rtt_samples_ms(&mut [0.4, 0.5, 18.0]), Some(0.5));
+        // True high-latency WAN/VPN preserved accurately
+        assert_eq!(
+            summarize_rtt_samples_ms(&mut [28.4, 27.9, 28.1]),
+            Some(28.1)
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_udp_host_info_takes_multi_sample_rtt_against_echo_responder() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            for _ in 0..3 {
+                if let Ok((n, from)) = server.recv_from(&mut buf).await {
+                    let _ = handle_probe_datagram(&server, &buf[..n], from).await;
+                }
+            }
+        });
+        let (_info, rtt_ms) = probe_udp_host_info(addr, Duration::from_millis(300))
+            .await
+            .expect("loopback multi-sample UDP probe must succeed");
+        assert!(
+            (0.0..100.0).contains(&rtt_ms),
+            "unexpected loopback RTT: {rtt_ms}ms"
+        );
+        let _ = echo_task.await;
     }
 }

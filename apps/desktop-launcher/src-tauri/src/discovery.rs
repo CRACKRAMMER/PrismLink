@@ -219,12 +219,24 @@ pub async fn list_hosts(
             {
                 "tailscale_derp"
             } else {
-                match primary_ep.map(|e| e.source) {
-                    Some(EndpointSource::LanMdns | EndpointSource::StaticManual) => "lan",
-                    Some(EndpointSource::ZeroTier) => "zerotier",
-                    Some(EndpointSource::Tailscale) => "tailscale_p2p",
-                    Some(EndpointSource::RelayP2p) => "relay_p2p",
-                    Some(EndpointSource::RelayTunnel) => "relay_tunnel",
+                match primary_ep {
+                    Some(ep) => match ep.source {
+                        EndpointSource::LanMdns => "lan",
+                        EndpointSource::ZeroTier => "zerotier",
+                        EndpointSource::Tailscale => "tailscale_p2p",
+                        EndpointSource::RelayP2p => "relay_p2p",
+                        EndpointSource::RelayTunnel => "relay_tunnel",
+                        EndpointSource::StaticManual => {
+                            let ip = ep.tcp_addr.ip();
+                            if prismlink_net::prober::is_tailscale_cgnat_ip(ip) {
+                                "tailscale_p2p"
+                            } else if prismlink_net::prober::is_rfc1918_lan_ip(ip) {
+                                "lan"
+                            } else {
+                                "wan"
+                            }
+                        }
+                    },
                     None => "lan",
                 }
             };
@@ -243,7 +255,16 @@ pub async fn list_hosts(
                             EndpointSource::ZeroTier => "zerotier",
                             EndpointSource::RelayP2p => "relay_p2p",
                             EndpointSource::RelayTunnel => "relay_tunnel",
-                            EndpointSource::StaticManual => "manual",
+                            EndpointSource::StaticManual => {
+                                let ip = ep.tcp_addr.ip();
+                                if prismlink_net::prober::is_tailscale_cgnat_ip(ip) {
+                                    "tailscale_p2p"
+                                } else if prismlink_net::prober::is_rfc1918_lan_ip(ip) {
+                                    "lan"
+                                } else {
+                                    "wan"
+                                }
+                            }
                         }
                     };
                     HostEndpointWire {

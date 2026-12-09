@@ -122,6 +122,9 @@ static void convert_sample_buffer_to_annexb(
     _Atomic int _stopped;
     CVPixelBufferRef _lastPixelBuf;
     uint64_t _lastSubmitNs;
+    uint64_t _nextSlotNs;
+    BOOL _hasNextSlot;
+    BOOL _pendingRealFrame;
     CMTime _lastPts;
     BOOL _hasLastPts;
 }
@@ -198,16 +201,49 @@ static void vt_output_callback(
                 CFRelease(_lastPixelBuf);
             }
             _lastPixelBuf = (CVPixelBufferRef)CFRetain(imgBuf);
-            if (self.cfrTimer && self.frameIntervalNs > 0
-                && !atomic_load_explicit(&_stopped, memory_order_acquire)) {
-                /* Reset one-shot CFR repeat timer relative to this real frame arrival so a
-                 * steady 60Hz SCStream never collides with an out-of-phase periodic repeat. */
-                dispatch_source_set_timer(
-                    self.cfrTimer,
-                    dispatch_time(DISPATCH_TIME_NOW, (int64_t)self.frameIntervalNs),
-                    DISPATCH_TIME_FOREVER,
-                    self.frameIntervalNs / 10
-                );
+            uint64_t intervalNs = self.frameIntervalNs;
+            if (intervalNs > 0) {
+                uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                uint64_t earlySlackNs = intervalNs / 6;
+                if (earlySlackNs > 1500000ULL) earlySlackNs = 1500000ULL;
+                uint64_t repeatGraceNs = intervalNs / 4;
+                if (repeatGraceNs > 1500000ULL) repeatGraceNs = 1500000ULL;
+                BOOL wantIdr = (atomic_load_explicit(&_forceIdrFlag, memory_order_acquire) != 0);
+
+                if (_hasNextSlot && !wantIdr && (nowNs + earlySlackNs < _nextSlotNs)) {
+                    /* Arrived ahead of the strict CFR slot (e.g. shortly after a repeat or from a
+                     * higher-refresh display). Hold the latest frame in `_lastPixelBuf` and arm
+                     * the timer to encode cleanly right on `_nextSlotNs` with zero double-fire. */
+                    _pendingRealFrame = YES;
+                    if (self.cfrTimer && !atomic_load_explicit(&_stopped, memory_order_acquire)) {
+                        uint64_t waitNs = (_nextSlotNs > nowNs) ? (_nextSlotNs - nowNs) : 0ULL;
+                        dispatch_source_set_timer(
+                            self.cfrTimer,
+                            dispatch_time(DISPATCH_TIME_NOW, (int64_t)waitNs),
+                            DISPATCH_TIME_FOREVER,
+                            intervalNs / 40
+                        );
+                    }
+                    return;
+                }
+
+                if (!_hasNextSlot || wantIdr || (_nextSlotNs + intervalNs <= nowNs)) {
+                    _nextSlotNs = nowNs + intervalNs;
+                } else {
+                    _nextSlotNs += intervalNs;
+                }
+                _hasNextSlot = YES;
+                _pendingRealFrame = NO;
+                if (self.cfrTimer && !atomic_load_explicit(&_stopped, memory_order_acquire)) {
+                    uint64_t nextRepeatAt = _nextSlotNs + repeatGraceNs;
+                    uint64_t waitNs = (nextRepeatAt > nowNs) ? (nextRepeatAt - nowNs) : intervalNs;
+                    dispatch_source_set_timer(
+                        self.cfrTimer,
+                        dispatch_time(DISPATCH_TIME_NOW, (int64_t)waitNs),
+                        DISPATCH_TIME_FOREVER,
+                        intervalNs / 20
+                    );
+                }
             }
         }
         _lastSubmitNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -474,17 +510,38 @@ void *pl_sck_vt_create(
                 );
                 dispatch_source_set_event_handler(cfrTimer, ^{
                     if (atomic_load_explicit(&del->_stopped, memory_order_acquire)) return;
+                    uint64_t repeatGraceNs = intervalNs / 4;
+                    if (repeatGraceNs > 1500000ULL) repeatGraceNs = 1500000ULL;
                     if (!del.vtSession || !del->_lastPixelBuf) {
                         dispatch_source_set_timer(
                             cfrTimer,
                             dispatch_time(DISPATCH_TIME_NOW, (int64_t)intervalNs),
                             DISPATCH_TIME_FOREVER,
-                            intervalNs / 10
+                            intervalNs / 20
                         );
                         return;
                     }
                     uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    uint64_t dueNs = del->_pendingRealFrame
+                        ? del->_nextSlotNs
+                        : (del->_nextSlotNs + repeatGraceNs);
+                    if (del->_hasNextSlot && nowNs + 200000ULL < dueNs) {
+                        dispatch_source_set_timer(
+                            cfrTimer,
+                            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(dueNs - nowNs)),
+                            DISPATCH_TIME_FOREVER,
+                            intervalNs / 40
+                        );
+                        return;
+                    }
                     del->_lastSubmitNs = nowNs;
+                    del->_pendingRealFrame = NO;
+                    if (del->_hasNextSlot && del->_nextSlotNs + intervalNs > nowNs) {
+                        del->_nextSlotNs += intervalNs;
+                    } else {
+                        del->_nextSlotNs = nowNs + intervalNs;
+                    }
+                    del->_hasNextSlot = YES;
                     CMTime pts = CMClockGetTime(CMClockGetHostTimeClock());
                     if (del->_hasLastPts && CMTimeCompare(pts, del->_lastPts) <= 0) {
                         pts = CMTimeAdd(del->_lastPts, CMTimeMake(1, 1000));
@@ -504,11 +561,13 @@ void *pl_sck_vt_create(
                         NULL,
                         NULL
                     );
+                    uint64_t nextRepeatAt = del->_nextSlotNs + repeatGraceNs;
+                    uint64_t waitNs = (nextRepeatAt > nowNs) ? (nextRepeatAt - nowNs) : intervalNs;
                     dispatch_source_set_timer(
                         cfrTimer,
-                        dispatch_time(DISPATCH_TIME_NOW, (int64_t)intervalNs),
+                        dispatch_time(DISPATCH_TIME_NOW, (int64_t)waitNs),
                         DISPATCH_TIME_FOREVER,
-                        intervalNs / 10
+                        intervalNs / 20
                     );
                 });
                 dispatch_resume(cfrTimer);

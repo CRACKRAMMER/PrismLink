@@ -85,6 +85,7 @@ function badgeStyle(kind: LinkBadgeKind): { color: string; bg: string; dot: stri
   switch (kind) {
     case "lan":
       return { color: "var(--status-lan)", bg: "var(--status-lan-soft)", dot: "var(--status-lan)", live: true };
+    case "wan":
     case "tailscale_p2p":
     case "zerotier":
     case "relay_p2p":
@@ -179,6 +180,8 @@ export const HostCard: React.FC<HostCardProps> = ({
     switch (host.linkKind) {
       case "lan":
         return `${t("badge.lan")}${rttSuffix}`;
+      case "wan":
+        return `${t("badge.wan")}${rttSuffix}`;
       case "tailscale_p2p":
         return `${t("badge.p2p")}${rttSuffix}`;
       case "zerotier":

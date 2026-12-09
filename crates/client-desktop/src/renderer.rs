@@ -189,13 +189,16 @@ impl WgpuVideoRenderer {
             wgpu::PresentMode::Fifo
         };
 
+        // On macOS Metal, `desired_maximum_frame_latency = 2` prevents `CAMetalLayer nextDrawable`
+        // from stalling the SDL3 main thread for up to 1s on `SurfaceError::Timeout` at 120Hz.
+        let initial_frame_latency = if cfg!(target_os = "macos") { 2 } else { 1 };
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: width.max(1),
             height: height.max(1),
             present_mode,
-            desired_maximum_frame_latency: 1,
+            desired_maximum_frame_latency: initial_frame_latency,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
         };
@@ -386,7 +389,11 @@ impl WgpuVideoRenderer {
         } else {
             wgpu::PresentMode::Fifo
         };
-        let latency = if vsync && frame_pacing { 2 } else { 1 };
+        let latency = if cfg!(target_os = "macos") || (vsync && frame_pacing) {
+            2
+        } else {
+            1
+        };
         if self.config.present_mode != desired
             || self.config.desired_maximum_frame_latency != latency
         {

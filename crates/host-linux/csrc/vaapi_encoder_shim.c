@@ -616,9 +616,9 @@ PlVaapiEncoder *pl_vaapi_enc_create(
             hrd_buf = 200000000LL;
         }
     } else {
-        hrd_buf = (bitrate_bps / (int64_t)cfg->fps) * 2LL;
-        if (hrd_buf < 131072LL) {
-            hrd_buf = 131072LL;
+        hrd_buf = (bitrate_bps / (int64_t)cfg->fps) * 4LL;
+        if (hrd_buf < 262144LL) {
+            hrd_buf = 262144LL;
         }
     }
 

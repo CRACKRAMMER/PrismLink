@@ -381,6 +381,12 @@ static void pl_extract_color_metadata(
     *out_transfer_fn = (f->color_trc == AVCOL_TRC_SMPTE2084) ? 1U : 0U;
 }
 
+void pl_dec_flush_buffers(PlVideoDecoder *dec) {
+    if (dec && dec->ctx) {
+        avcodec_flush_buffers(dec->ctx);
+    }
+}
+
 int pl_dec_decode_packet(
     PlVideoDecoder *dec,
     const uint8_t *data,

@@ -19,10 +19,16 @@ export interface HotkeyRecorderProps {
 
 const ACTION_LABELS: Record<HotkeyActionKey, { zh: string; en: string; hintZh: string; hintEn: string }> = {
   toggle_hud: {
-    zh: "展开 / 折叠串流 HUD 面板",
-    en: "Toggle In-Stream HUD Overlay",
-    hintZh: "在微胶囊、快捷控制与隐藏间切换",
-    hintEn: "Switch HUD visibility & quick controls",
+    zh: "展开 / 折叠控制中心面板",
+    en: "Toggle HUD Control Center",
+    hintZh: "展开或收起串流控制中心与遥测抽屉",
+    hintEn: "Expand or collapse quick controls & telemetry drawer",
+  },
+  toggle_hud_visibility: {
+    zh: "隐藏 / 显示悬浮球 HUD",
+    en: "Hide / Show Floating HUD",
+    hintZh: "一键切换悬浮球完全隐藏与显示（支持鼠标锁定）",
+    hintEn: "Instantly hide or show the floating HUD pill even while mouse is locked",
   },
   toggle_mouse_lock: {
     zh: "锁定 / 释放相对鼠标",
@@ -249,7 +255,9 @@ export const HotkeyRecorder: React.FC<HotkeyRecorderProps> = ({ value, onChange 
         {HOTKEY_ACTIONS.map((action) => {
           const meta = ACTION_LABELS[action];
           const isRecording = recordingAction === action;
-          const chord = value[action];
+          const chord =
+            value[action] ??
+            (value.profile === "kde_safe" ? presetKdeSafeHotkeys()[action] : presetDefaultHotkeys()[action]);
           const hasConflict = conflicts.some(([a, b]) => a === action || b === action);
           return (
             <div

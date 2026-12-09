@@ -1,7 +1,7 @@
 use std::ffi::{CStr, c_char, c_int};
 use std::os::fd::RawFd;
 use std::ptr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use prismlink_host_core::HostError;
 
@@ -120,6 +120,61 @@ impl PipeWireDmaBufCapture {
             return Ok(None);
         }
         Ok(Some(BorrowedDmaBufFrame { cap: self, desc }))
+    }
+
+    /// Poll PipeWire up to an exact `Instant` deadline, compensating for `pw_loop_iterate`'s
+    /// integer-millisecond truncation and non-frame wakeups, and performing a mandatory
+    /// zero-timeout re-poll right at `deadline` so a real compositor frame always beats a
+    /// synthetic CFR repeat.
+    pub fn poll_frame_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Option<BorrowedDmaBufFrame<'_>>, HostError> {
+        let mut desc = PlDmaBufDesc {
+            width: 0,
+            height: 0,
+            drm_fourcc: 0,
+            num_planes: 0,
+            modifier: 0,
+            fds: [-1; 4],
+            offsets: [0; 4],
+            strides: [0; 4],
+            sizes: [0; 4],
+            data_type: 0,
+            _pad: 0,
+            cpu_ptr: ptr::null(),
+            cpu_ptrs: [ptr::null(); 4],
+        };
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                let rc = unsafe { pl_pw_cap_poll(self.raw, 0, &mut desc) };
+                if rc < 0 {
+                    return Err(HostError::Capture(format!(
+                        "pw_loop_iterate failed with status {rc}"
+                    )));
+                }
+                if rc == 0 {
+                    return Ok(None);
+                }
+                return Ok(Some(BorrowedDmaBufFrame { cap: self, desc }));
+            }
+            let rem = deadline.saturating_duration_since(now);
+            if rem <= Duration::from_millis(1) {
+                std::thread::sleep(rem);
+                continue;
+            }
+            let timeout_ms = rem.as_millis().min(c_int::MAX as u128) as c_int;
+            let rc = unsafe { pl_pw_cap_poll(self.raw, timeout_ms, &mut desc) };
+            if rc < 0 {
+                return Err(HostError::Capture(format!(
+                    "pw_loop_iterate failed with status {rc}"
+                )));
+            }
+            if rc > 0 {
+                return Ok(Some(BorrowedDmaBufFrame { cap: self, desc }));
+            }
+        }
     }
 }
 

@@ -140,6 +140,8 @@ impl DecodeWorker {
         let join = std::thread::Builder::new()
             .name("prismlink-video-decode".into())
             .spawn(move || {
+                let mut awaiting_idr = false;
+                let mut last_decoded_frame_id: Option<u32> = None;
                 while !stop_bg.load(Ordering::Acquire) {
                     let vf = match video_rx.recv_timeout(Duration::from_millis(20)) {
                         Ok(vf) => vf,
@@ -159,6 +161,23 @@ impl DecodeWorker {
                         }
                         Err(_) => break,
                     };
+                    // Wait-for-IDR gate: after any frame gap or decode error, skip orphaned P-frames
+                    // instead of corrupting VideoToolbox/VA-API DPB and continuously nudge PLI
+                    // (rate-limited downstream by `CLIENT_PLI_COOLDOWN`).
+                    if let Some(prev_id) = last_decoded_frame_id
+                        && vf.frame_id > prev_id.saturating_add(1)
+                        && !vf.is_idr
+                    {
+                        awaiting_idr = true;
+                        pli_tx("decode-frame-gap");
+                    }
+                    if awaiting_idr && !vf.is_idr {
+                        pli_tx("awaiting-idr");
+                        continue;
+                    }
+                    if awaiting_idr && vf.is_idr {
+                        decoder.flush_buffers();
+                    }
                     // Zero-reencode bitstream recording tap (starts cleanly on first IDR + muxes Opus audio)
                     {
                         let mut rec_guard = rec_bg.lock().unwrap();
@@ -185,6 +204,15 @@ impl DecodeWorker {
                     decoder.set_want_drm_prime(use_drm);
                     match decoder.decode_packet(&vf.payload, vf.timestamp_us as i64, vf.is_idr) {
                         Ok(Some(mut decoded)) => {
+                            awaiting_idr = false;
+                            last_decoded_frame_id = Some(vf.frame_id);
+                            // Offload `av_hwframe_transfer_data` (VideoToolbox / CPU upload path)
+                            // onto this background decode thread so the SDL3 main thread NEVER stalls
+                            // on synchronous GPU->CPU readbacks! Linux DRM-PRIME zero-copy (`use_drm`)
+                            // stays completely untouched.
+                            if !use_drm && let Err(e) = decoded.map_planes() {
+                                warn!(error = %e, "background hwframe transfer failed");
+                            }
                             if let Some(shot_path) = pending_shot {
                                 match crate::recorder::snapshot_decoded_frame(&mut decoded) {
                                     Ok(snap) => {
@@ -214,9 +242,14 @@ impl DecodeWorker {
                                     }
                                 }
                             }
+                            let hw_recovs = decoder.take_hw_recoveries();
                             if let Some(tel) = &telemetry {
-                                tel.write().unwrap().waterfall.decode_ms =
-                                    decoded.decode_duration_us as f32 / 1000.0;
+                                let mut t = tel.write().unwrap();
+                                t.waterfall.decode_ms = decoded.decode_duration_us as f32 / 1000.0;
+                                if hw_recovs > 0 {
+                                    t.hw_decoder_recoveries =
+                                        t.hw_decoder_recoveries.saturating_add(hw_recovs);
+                                }
                             }
                             let cur_name = decoder.backend_name();
                             if *backend_bg.read().unwrap() != cur_name {
@@ -226,15 +259,37 @@ impl DecodeWorker {
                             dirty_bg.store(true, Ordering::Release);
                         }
                         Ok(None) => {
+                            if vf.is_idr {
+                                awaiting_idr = false;
+                            }
+                            last_decoded_frame_id = Some(vf.frame_id);
+                            let hw_recovs = decoder.take_hw_recoveries();
+                            if hw_recovs > 0
+                                && let Some(tel) = &telemetry
+                            {
+                                let mut t = tel.write().unwrap();
+                                t.hw_decoder_recoveries =
+                                    t.hw_decoder_recoveries.saturating_add(hw_recovs);
+                            }
                             if let Some(shot_path) = pending_shot {
                                 *shot_req_bg.lock().unwrap() = Some(shot_path);
                             }
                         }
                         Err(e) => {
+                            awaiting_idr = true;
+                            decoder.flush_buffers();
+                            let hw_recovs = decoder.take_hw_recoveries();
+                            if hw_recovs > 0
+                                && let Some(tel) = &telemetry
+                            {
+                                let mut t = tel.write().unwrap();
+                                t.hw_decoder_recoveries =
+                                    t.hw_decoder_recoveries.saturating_add(hw_recovs);
+                            }
                             if let Some(shot_path) = pending_shot {
                                 *shot_req_bg.lock().unwrap() = Some(shot_path);
                             }
-                            warn!(error = %e, "decode error; requesting PLI IDR");
+                            warn!(error = %e, "decode error; flushing DPB and waiting for PLI IDR");
                             pli_tx("decoder-error");
                         }
                     }
@@ -1684,14 +1739,85 @@ fn platform_clipboard_copy_png(_png_bytes: &[u8]) -> bool {
     false
 }
 
+#[cfg(target_os = "macos")]
+fn platform_clipboard_paste_text_timeout(
+    max_bytes: usize,
+    timeout: Duration,
+) -> (Option<Vec<u8>>, bool) {
+    use std::io::Read;
+    let Ok(mut child) = std::process::Command::new("/usr/bin/pbpaste")
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_ALL", "en_US.UTF-8")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return (None, false);
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return (None, false);
+    };
+    // Drain stdout concurrently so large (>64KB) text payloads never deadlock the OS pipe buffer
+    // while still enforcing a hard 1.5s timeout against Universal Clipboard / Handoff stalls.
+    let (tx, rx) = crossbeam_channel::bounded::<Vec<u8>>(1);
+    let limit = max_bytes.saturating_add(1) as u64;
+    if std::thread::Builder::new()
+        .name("prismlink-pbpaste-rd".into())
+        .spawn(move || {
+            let mut out = Vec::new();
+            let _ = stdout.take(limit).read_to_end(&mut out);
+            let _ = tx.send(out);
+        })
+        .is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return (None, false);
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(out) => {
+            let ok = child.wait().is_ok_and(|s| s.success());
+            if !ok || out.is_empty() || out.len() > max_bytes {
+                (None, false)
+            } else {
+                (Some(out), false)
+            }
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            (None, true)
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn platform_clipboard_paste_text_timeout(
+    _max_bytes: usize,
+    _timeout: Duration,
+) -> (Option<Vec<u8>>, bool) {
+    (None, false)
+}
+
 enum PngClipCmd {
     Poll { max_bytes: usize },
+    PollText { max_bytes: usize },
     Write { png: Vec<u8> },
 }
 
 enum PngClipResult {
     Polled(Vec<u8>),
-    Written { ok: bool, len: usize },
+    PolledText {
+        bytes: Option<Vec<u8>>,
+        stalled: bool,
+    },
+    Written {
+        ok: bool,
+        len: usize,
+    },
 }
 
 /// Bidirectional SHA-256 anti-loop lazy-fetch clipboard bridge between SDL3/OS and `ActiveClientSession`.
@@ -1707,18 +1833,20 @@ struct ClientClipboardBridge {
     last_poll: Option<Instant>,
     last_png_poll: Option<Instant>,
     os_clipboard_dirty: bool,
+    text_clipboard_dirty: bool,
     png_cmd_tx: crossbeam_channel::Sender<PngClipCmd>,
     png_res_rx: crossbeam_channel::Receiver<PngClipResult>,
     png_poll_inflight: bool,
+    text_poll_inflight: bool,
     status: String,
 }
 
 impl ClientClipboardBridge {
     fn new() -> Self {
-        let (png_cmd_tx, cmd_rx) = crossbeam_channel::bounded::<PngClipCmd>(4);
-        let (res_tx, png_res_rx) = crossbeam_channel::bounded::<PngClipResult>(4);
+        let (png_cmd_tx, cmd_rx) = crossbeam_channel::bounded::<PngClipCmd>(8);
+        let (res_tx, png_res_rx) = crossbeam_channel::bounded::<PngClipResult>(8);
         let _ = std::thread::Builder::new()
-            .name("prismlink-clip-png".into())
+            .name("prismlink-clip-worker".into())
             .spawn(move || {
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
@@ -1729,6 +1857,13 @@ impl ClientClipboardBridge {
                                 Vec::new()
                             };
                             let _ = res_tx.try_send(PngClipResult::Polled(bytes));
+                        }
+                        PngClipCmd::PollText { max_bytes } => {
+                            let (bytes, stalled) = platform_clipboard_paste_text_timeout(
+                                max_bytes,
+                                Duration::from_millis(1500),
+                            );
+                            let _ = res_tx.try_send(PngClipResult::PolledText { bytes, stalled });
                         }
                         PngClipCmd::Write { png } => {
                             let len = png.len();
@@ -1748,10 +1883,12 @@ impl ClientClipboardBridge {
             cached_local_png: Vec::new(),
             last_poll: None,
             last_png_poll: None,
-            os_clipboard_dirty: false,
+            os_clipboard_dirty: true,
+            text_clipboard_dirty: true,
             png_cmd_tx,
             png_res_rx,
             png_poll_inflight: false,
+            text_poll_inflight: false,
             status: "Idle (Lazy)".to_owned(),
         }
     }
@@ -1765,6 +1902,7 @@ impl ClientClipboardBridge {
 
     fn notify_os_clipboard_changed(&mut self) {
         self.os_clipboard_dirty = true;
+        self.text_clipboard_dirty = true;
     }
 
     fn reset(&mut self) {
@@ -1773,17 +1911,46 @@ impl ClientClipboardBridge {
         self.cached_local_png.clear();
         self.last_poll = None;
         self.last_png_poll = None;
-        self.os_clipboard_dirty = false;
+        self.os_clipboard_dirty = true;
+        self.text_clipboard_dirty = true;
         self.png_poll_inflight = false;
+        self.text_poll_inflight = false;
         while self.png_res_rx.try_recv().is_ok() {}
         self.status = "Idle (Lazy)".to_owned();
+    }
+
+    fn offer_local_utf8(&mut self, bytes: Vec<u8>, sess: &ActiveClientSession) -> bool {
+        if bytes.is_empty() || bytes.len() > self.max_item_bytes {
+            return false;
+        }
+        if bytes.as_slice() == self.cached_local_utf8.as_slice() {
+            return false;
+        }
+        let hash = sha256_bytes(&bytes);
+        if self.last_local_hash == Some(hash) {
+            return false;
+        }
+        let byte_size = bytes.len() as u64;
+        self.last_local_hash = Some(hash);
+        self.cached_local_utf8 = bytes;
+        if sess.offer_local_clipboard(
+            hash,
+            vec![ClipboardFormatMeta {
+                mime_type: "text/plain;charset=utf-8".to_owned(),
+                byte_len: byte_size,
+            }],
+        ) {
+            self.status = format!("Offered {byte_size}B");
+            return true;
+        }
+        false
     }
 
     fn poll_and_sync(&mut self, video: &sdl3::VideoSubsystem, sess: &ActiveClientSession) {
         let allow_h2c = self.direction != ClipboardDirection::ClientToHost;
         let allow_c2h = self.direction != ClipboardDirection::HostToClient;
 
-        // Always drain background PNG clipboard worker results so `png_poll_inflight` stays accurate
+        // Always drain background OS clipboard worker results so inflight flags stay accurate
         while let Ok(res) = self.png_res_rx.try_recv() {
             match res {
                 PngClipResult::Polled(png_bytes) => {
@@ -1810,6 +1977,19 @@ impl ClientClipboardBridge {
                                 self.status = format!("Offered PNG {byte_size}B");
                             }
                         }
+                    }
+                }
+                PngClipResult::PolledText { bytes, stalled } => {
+                    self.text_poll_inflight = false;
+                    if stalled {
+                        let mut tel = sess.telemetry.write().unwrap();
+                        tel.clipboard_stalls = tel.clipboard_stalls.saturating_add(1);
+                        self.status = "Clipboard busy (skipped)".to_owned();
+                    } else if self.enabled
+                        && allow_c2h
+                        && let Some(text_bytes) = bytes
+                    {
+                        let _ = self.offer_local_utf8(text_bytes, sess);
                     }
                 }
                 PngClipResult::Written { ok, len } => {
@@ -1921,39 +2101,45 @@ impl ClientClipboardBridge {
             }
         }
 
-        // 2. Periodically check local SDL3 text clipboard (every 250ms) and send lightweight SHA-256 Offer
+        // 2. Check local text clipboard cleanly WITHOUT blocking the macOS SDL3 main thread!
+        //    - On macOS: NEVER call synchronous `SDL_GetClipboardText()` (`NSPasteboard` XPC /
+        //      Universal Clipboard Handoff can freeze the main thread for 2-5 seconds!). Trigger
+        //      background `PollText` strictly on `Event::ClipboardUpdate` (`text_clipboard_dirty`).
+        //    - On Windows: gate SDL3 text reads on `Event::ClipboardUpdate` (`text_clipboard_dirty`).
+        //    - On Linux: keep lightweight 250ms SDL3 polling.
         if allow_c2h
             && self
                 .last_poll
                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
         {
             self.last_poll = Some(Instant::now());
-            let cb = video.clipboard();
             let mut sent_text_offer = false;
-            if cb.has_clipboard_text()
-                && let Ok(text) = cb.clipboard_text()
-                && !text.is_empty()
-                && text.len() <= self.max_item_bytes
-            {
-                // Fast O(1) length + byte check avoids re-hashing unchanged clipboard payloads every 250ms
-                if text.as_bytes() != self.cached_local_utf8.as_slice() {
-                    let bytes = text.into_bytes();
-                    let hash = sha256_bytes(&bytes);
-                    if self.last_local_hash != Some(hash) {
-                        let byte_size = bytes.len() as u64;
-                        self.last_local_hash = Some(hash);
-                        self.cached_local_utf8 = bytes;
-                        let offered = sess.offer_local_clipboard(
-                            hash,
-                            vec![ClipboardFormatMeta {
-                                mime_type: "text/plain;charset=utf-8".to_owned(),
-                                byte_len: byte_size,
-                            }],
-                        );
-                        if offered {
-                            self.status = format!("Offered {byte_size}B");
-                            sent_text_offer = true;
-                        }
+            if cfg!(target_os = "macos") {
+                if self.text_clipboard_dirty && !self.text_poll_inflight {
+                    self.text_clipboard_dirty = false;
+                    if self
+                        .png_cmd_tx
+                        .try_send(PngClipCmd::PollText {
+                            max_bytes: self.max_item_bytes,
+                        })
+                        .is_ok()
+                    {
+                        self.text_poll_inflight = true;
+                    }
+                }
+            } else {
+                let should_poll_text = if cfg!(target_os = "windows") {
+                    self.text_clipboard_dirty
+                } else {
+                    true
+                };
+                if should_poll_text {
+                    self.text_clipboard_dirty = false;
+                    let cb = video.clipboard();
+                    if cb.has_clipboard_text()
+                        && let Ok(text) = cb.clipboard_text()
+                    {
+                        sent_text_offer = self.offer_local_utf8(text.into_bytes(), sess);
                     }
                 }
             }
@@ -3005,6 +3191,7 @@ where
     let mut restore_mouse_capture_after_ui = false;
     let mut shortcut_passthrough_paused = false;
     let mut macos_tcc_toast_shown = false;
+    let mut hud_hide_hint_shown = false;
     let mut pending_hotkeys: Vec<HotkeyAction> = Vec::with_capacity(4);
     let mut camera_pumper = CameraUplinkPumper::new();
     let mut vad_detector =
@@ -3317,6 +3504,7 @@ where
     let mut ui_dirty = true;
 
     'main_loop: loop {
+        let loop_iter_start = Instant::now();
         egui_events.clear();
         let (frame_win_w, frame_win_h) = window.size();
         let (frame_pix_w, frame_pix_h) = window.size_in_pixels();
@@ -4007,6 +4195,40 @@ where
                     } else {
                         OsdDisplayMode::ExpandedControlCenter
                     };
+                }
+                HotkeyAction::ToggleHudVisibility => {
+                    if osd_mode == OsdDisplayMode::Hidden {
+                        osd_mode = match compact_hud_mode {
+                            OsdDisplayMode::StatusDot
+                            | OsdDisplayMode::MicroPill
+                            | OsdDisplayMode::DetailedBar => compact_hud_mode,
+                            _ => OsdDisplayMode::MicroPill,
+                        };
+                    } else {
+                        osd_mode = OsdDisplayMode::Hidden;
+                        if !hud_hide_hint_shown {
+                            hud_hide_hint_shown = true;
+                            let chord = client_settings
+                                .hotkeys
+                                .toggle_hud_visibility
+                                .display_label();
+                            let zh = hud_locale.is_zh();
+                            active_toast = Some(ClientHudToast {
+                                title: if zh {
+                                    "悬浮球 HUD 已隐藏".to_owned()
+                                } else {
+                                    "Floating HUD Hidden".to_owned()
+                                },
+                                body: if zh {
+                                    format!("随时按 {chord} 重新显示悬浮球")
+                                } else {
+                                    format!("Press {chord} anytime to show the HUD again")
+                                },
+                                expires_at: Instant::now() + Duration::from_millis(2600),
+                                open_chat_on_click: false,
+                            });
+                        }
+                    }
                 }
                 HotkeyAction::VoiceTyping => {
                     voice_typing.open = !voice_typing.open;
@@ -5124,9 +5346,15 @@ where
                     VoiceInputMode::OpenMic => true,
                 };
 
+                // Snapshot telemetry under a sub-5µs lock BEFORE entering `egui_ctx.run` so the
+                // UI layout/tessellation pass NEVER blocks UDP RX, audio, TCP control, or DecodeWorker!
+                let mut tel_snapshot = active_session.as_ref().map(|sess| {
+                    let mut guard = sess.telemetry.write().unwrap();
+                    let _ = guard.throttled_readout(now);
+                    guard.clone()
+                });
                 let full_output = egui_ctx.run(raw_input, |ctx| {
-                    if let Some(sess) = &active_session {
-                        let mut tel = sess.telemetry.write().unwrap();
+                    if let (Some(sess), Some(tel)) = (&active_session, tel_snapshot.as_mut()) {
                         let dec_name = active_decoder
                             .as_ref()
                             .map(DecodeWorker::backend_name)
@@ -5149,17 +5377,17 @@ where
                         let hk = &client_settings.hotkeys;
                         let hotkey_hint = if hud_locale.is_zh() {
                             format!(
-                                "快捷键：{} 展开面板 · {} 语音听写 · {} 锁定鼠标 · {} 断开",
+                                "快捷键：{} 控制面板 · {} 隐/显悬浮球 · {} 锁定鼠标 · {} 断开",
                                 hk.toggle_hud.display_label(),
-                                hk.voice_typing.display_label(),
+                                hk.toggle_hud_visibility.display_label(),
                                 hk.toggle_mouse_lock.display_label(),
                                 hk.disconnect.display_label(),
                             )
                         } else {
                             format!(
-                                "Hotkeys: {} HUD · {} Voice Type · {} Mouse Lock · {} Disconnect",
+                                "Hotkeys: {} Panel · {} Hide/Show HUD · {} Mouse Lock · {} Disconnect",
                                 hk.toggle_hud.display_label(),
-                                hk.voice_typing.display_label(),
+                                hk.toggle_hud_visibility.display_label(),
                                 hk.toggle_mouse_lock.display_label(),
                                 hk.disconnect.display_label(),
                             )
@@ -5235,7 +5463,7 @@ where
                         };
                         if osd_mode != OsdDisplayMode::Hidden || !pending_file_offers.is_empty() {
                             pending_actions.extend(ui::draw_in_stream_osd(
-                                ctx, osd_mode, &mut tel, ui_ctx, now,
+                                ctx, osd_mode, tel, ui_ctx, now,
                             ));
                         }
                         if voice_typing.open {
@@ -6279,6 +6507,21 @@ where
                         break 'main_loop;
                     }
                 }
+            }
+        }
+
+        // Record any active-session main-loop stall > 100ms for in-stream diagnostic visibility.
+        if let Some(sess) = &active_session {
+            let iter_ms = loop_iter_start.elapsed().as_secs_f32() * 1000.0;
+            if iter_ms >= 100.0 {
+                sess.telemetry
+                    .write()
+                    .unwrap()
+                    .record_main_loop_stall(iter_ms);
+                warn!(
+                    stall_ms = iter_ms,
+                    "Main UI/render loop stall >100ms detected"
+                );
             }
         }
 

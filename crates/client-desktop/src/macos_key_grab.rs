@@ -505,12 +505,12 @@ mod macos_impl {
     use std::ffi::c_void;
     use std::process::Command;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     use crossbeam_channel::{Receiver, Sender};
-    use tracing::{debug, info, warn};
+    use tracing::{info, warn};
 
     use super::{
         CapturedMacEvent, MacosKeyGrabStatus, MacosTccMarker, RawMacKeyKind, SwallowedKeyMode,
@@ -733,6 +733,8 @@ mod macos_impl {
         active: Arc<AtomicBool>,
         swallowed_keys: Arc<[AtomicU8; 256]>,
         logged_first_intercept: AtomicBool,
+        tap_disabled_events: AtomicU64,
+        dropped_events: AtomicU64,
         tap_port: AtomicPtr<c_void>,
         tx: Sender<CapturedMacEvent>,
         hotkeys: HotkeyMatcher,
@@ -752,14 +754,8 @@ mod macos_impl {
         if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
             || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
         {
-            warn!(
-                reason = if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
-                    "timeout"
-                } else {
-                    "user_input"
-                },
-                "macOS CGEventTap disabled by system; re-enabling"
-            );
+            // Keep macOS HID Mach-port callback 100% lock-free (zero synchronous `tracing` I/O!).
+            ctx.tap_disabled_events.fetch_add(1, Ordering::Relaxed);
             let port = ctx.tap_port.load(Ordering::Acquire);
             if !port.is_null() {
                 unsafe { CGEventTapEnable(port, 1) };
@@ -803,17 +799,12 @@ mod macos_impl {
         {
             ctx.swallowed_keys[keycode as usize].store(m as u8, Ordering::Release);
         }
-        if swallow && !ctx.logged_first_intercept.swap(true, Ordering::AcqRel) {
-            debug!(
-                cg_keycode = format_args!("0x{:02x}", keycode),
-                flags = format_args!("0x{:08x}", flags),
-                event_count = events.len(),
-                "macOS CGEventTap selectively intercepted first system shortcut"
-            );
+        if swallow {
+            ctx.logged_first_intercept.store(true, Ordering::Relaxed);
         }
         for ev in events {
             if ctx.tx.try_send(ev).is_err() {
-                warn!("macOS CGEventTap channel full; dropped intercepted shortcut event");
+                ctx.dropped_events.fetch_add(1, Ordering::Relaxed);
             }
         }
         if swallow { std::ptr::null_mut() } else { event }
@@ -922,6 +913,8 @@ mod macos_impl {
                         active,
                         swallowed_keys,
                         logged_first_intercept: AtomicBool::new(false),
+                        tap_disabled_events: AtomicU64::new(0),
+                        dropped_events: AtomicU64::new(0),
                         tap_port: AtomicPtr::new(std::ptr::null_mut()),
                         tx,
                         hotkeys,
@@ -997,7 +990,7 @@ mod macos_impl {
                 }) {
                 Ok(handle) => {
                     if ready_rx
-                        .recv_timeout(Duration::from_secs(2))
+                        .recv_timeout(Duration::from_millis(250))
                         .unwrap_or(false)
                     {
                         self.thread = Some(handle);
@@ -1006,16 +999,16 @@ mod macos_impl {
                             "macOS Quartz CGEventTap installed for global system shortcut capture"
                         );
                     } else {
+                        // Signal async teardown without blocking the SDL3 main thread on `handle.join()`.
                         self.stop_requested.store(true, Ordering::Release);
                         if let Ok(guard) = self.runloop.lock()
                             && let Some(rl) = guard.as_ref()
                         {
                             unsafe { CFRunLoopStop(rl.0) };
                         }
-                        let _ = handle.join();
                         self.status = MacosKeyGrabStatus::TapUnavailable;
                         warn!(
-                            "macOS CGEventTapCreate returned NULL; falling back to SDL3 keyboard grab"
+                            "macOS CGEventTap unavailable or slow to initialize; falling back to SDL3 keyboard grab"
                         );
                     }
                 }

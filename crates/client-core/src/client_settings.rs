@@ -503,12 +503,13 @@ pub enum HotkeyProfile {
     Custom,
 }
 
-/// All 10 customizable in-stream hotkeys.
+/// All 11 customizable in-stream hotkeys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClientHotkeySettings {
     pub profile: HotkeyProfile,
     pub toggle_hud: KeyChord,
+    pub toggle_hud_visibility: KeyChord,
     pub toggle_mouse_lock: KeyChord,
     pub disconnect: KeyChord,
     pub toggle_mic_mute: KeyChord,
@@ -531,6 +532,7 @@ impl ClientHotkeySettings {
         Self {
             profile: HotkeyProfile::Default,
             toggle_hud: KeyChord::new(true, true, true, false, "P"),
+            toggle_hud_visibility: KeyChord::new(true, true, true, false, "H"),
             toggle_mouse_lock: KeyChord::new(true, true, true, false, "Z"),
             disconnect: KeyChord::new(true, true, true, false, "Q"),
             toggle_mic_mute: KeyChord::new(true, true, true, false, "M"),
@@ -551,6 +553,7 @@ impl ClientHotkeySettings {
         Self {
             profile: HotkeyProfile::KdeSafe,
             toggle_hud: KeyChord::new(true, false, true, false, "F1"),
+            toggle_hud_visibility: KeyChord::new(true, false, true, false, "F10"),
             toggle_mouse_lock: KeyChord::new(true, false, true, false, "F2"),
             disconnect: KeyChord::new(true, false, true, false, "F3"),
             toggle_mic_mute: KeyChord::new(true, false, true, false, "F4"),
@@ -563,9 +566,10 @@ impl ClientHotkeySettings {
         }
     }
 
-    pub fn named_bindings(&self) -> [(&'static str, &KeyChord); 10] {
+    pub fn named_bindings(&self) -> [(&'static str, &KeyChord); 11] {
         [
             ("toggle_hud", &self.toggle_hud),
+            ("toggle_hud_visibility", &self.toggle_hud_visibility),
             ("toggle_mouse_lock", &self.toggle_mouse_lock),
             ("disconnect", &self.disconnect),
             ("toggle_mic_mute", &self.toggle_mic_mute),
@@ -581,7 +585,7 @@ impl ClientHotkeySettings {
         ]
     }
 
-    /// Detect duplicate chord bindings across all 10 actions.
+    /// Detect duplicate chord bindings across all 11 actions.
     pub fn find_conflicts(&self) -> Vec<(String, String, String)> {
         let mut seen: HashMap<String, &'static str> = HashMap::new();
         let mut conflicts = Vec::new();

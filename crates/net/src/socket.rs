@@ -32,13 +32,11 @@ pub fn bind_tuned_udp_socket(
     sock.set_reuse_address(true)?;
     sock.set_nonblocking(true)?;
 
-    // Try requested size first, then fall back to 4 MiB if kernel rmem_max/wmem_max caps it.
-    if sock.set_recv_buffer_size(target_buf_bytes).is_err() {
-        let _ = sock.set_recv_buffer_size(MIN_UDP_BUF_BYTES);
-    }
-    if sock.set_send_buffer_size(target_buf_bytes).is_err() {
-        let _ = sock.set_send_buffer_size(MIN_UDP_BUF_BYTES);
-    }
+    // Stepped descending socket buffer negotiation: macOS XNU `sb_max_adj` (~7.11 MiB or ~3.55 MiB)
+    // rejects 8 MiB with ENOBUFS; stepping 8M -> 6M -> 4M -> 2M -> 1M secures the largest kernel-allowed
+    // buffer instead of silently falling all the way back to the ~192 KB OS default.
+    set_buf_stepped(target_buf_bytes, |sz| sock.set_recv_buffer_size(sz));
+    set_buf_stepped(target_buf_bytes, |sz| sock.set_send_buffer_size(sz));
 
     sock.bind(&bind_addr.into())?;
 
@@ -73,6 +71,26 @@ pub fn bind_tuned_udp_socket(
             below_minimum,
         },
     ))
+}
+
+fn set_buf_stepped<F: FnMut(usize) -> std::io::Result<()>>(requested: usize, mut setter: F) {
+    let candidates = [
+        requested,
+        6 * 1024 * 1024,
+        4 * 1024 * 1024,
+        2 * 1024 * 1024,
+        1024 * 1024,
+    ];
+    let mut prev = usize::MAX;
+    for size in candidates {
+        if size == 0 || size >= prev {
+            continue;
+        }
+        if setter(size).is_ok() {
+            return;
+        }
+        prev = size;
+    }
 }
 
 /// Enable Don't-Fragment (DF) on a UDP socket so Path MTU probes accurately detect constrained MTUs
@@ -199,4 +217,41 @@ pub async fn send_wol_magic_packet(
     let packet = build_wol_magic_packet(mac);
     sock.send_to(&packet, broadcast_addr).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_buf_stepped_selects_highest_kernel_allowed_size() {
+        let mut tried = Vec::new();
+        let mut chosen = 0usize;
+        // Simulate macOS XNU `sb_max_adj` ~7.11 MiB (rejects 8 MiB, accepts 6 MiB)
+        set_buf_stepped(8 * 1024 * 1024, |sz| {
+            tried.push(sz);
+            if sz <= 7 * 1024 * 1024 {
+                chosen = sz;
+                Ok(())
+            } else {
+                Err(std::io::Error::other("ENOBUFS"))
+            }
+        });
+        assert_eq!(chosen, 6 * 1024 * 1024);
+        assert_eq!(tried, vec![8 * 1024 * 1024, 6 * 1024 * 1024]);
+
+        // Simulate stricter 3.5 MiB kernel ceiling (rejects 8M/6M/4M, accepts 2M)
+        tried.clear();
+        chosen = 0;
+        set_buf_stepped(8 * 1024 * 1024, |sz| {
+            tried.push(sz);
+            if sz <= 3_500_000 {
+                chosen = sz;
+                Ok(())
+            } else {
+                Err(std::io::Error::other("ENOBUFS"))
+            }
+        });
+        assert_eq!(chosen, 2 * 1024 * 1024);
+    }
 }

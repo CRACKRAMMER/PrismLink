@@ -44,7 +44,7 @@ use tracing::{debug, info, warn};
 use crate::client_settings::{ClipboardDirection, FileReceiveMode, default_downloads_dir};
 use crate::error::ClientError;
 use crate::session::{MouseCoalescer, VideoReceiveEngine};
-use crate::telemetry::TelemetryHudModel;
+use crate::telemetry::{RttSource, TelemetryHudModel};
 
 const MAX_CONCURRENT_INCOMING_FILES: usize = 4;
 const MAX_PENDING_INCOMING_FILE_OFFERS: usize = 8;
@@ -1374,7 +1374,7 @@ pub async fn connect_to_host_with_progress(
                 Err(_) => {
                     let first = usable_candidates[0].clone();
                     let profile = default_profile_for_endpoint(&first);
-                    (first, profile, None, 1.0, false)
+                    (first, profile, None, 0.0, false)
                 }
             }
         };
@@ -1887,8 +1887,14 @@ pub async fn connect_to_host_with_progress(
     {
         let mut t = telemetry.write().unwrap();
         t.derp_region = link_profile.derp_region.clone();
-        t.waterfall.network_rtt_ms = probed_rtt_ms;
+        if probe_succeeded && probed_rtt_ms > 0.0 {
+            t.update_rtt_ewma(probed_rtt_ms, RttSource::UdpDataPath);
+        }
     }
+
+    // Shared encrypted UDP data-path RTT ping/pong tracking between UDP RX (Task 2) and Control (Task 4).
+    let udp_rtt_pending: Arc<Mutex<Option<(u64, Instant)>>> = Arc::new(Mutex::new(None));
+    let last_udp_pong_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
 
     let discrete_tx = Arc::new(Mutex::new(DiscreteInputSender::new()));
 
@@ -1955,6 +1961,8 @@ pub async fn connect_to_host_with_progress(
     let rx_discrete = discrete_tx.clone();
     let rx_video_streams = video_streams.clone();
     let rx_audio_rec_tap = audio_recorder_tap.clone();
+    let rx_udp_rtt_pending = udp_rtt_pending.clone();
+    let rx_last_udp_pong_at = last_udp_pong_at.clone();
     let rx_session_epoch = session_epoch;
     let stream0_vtx = video_tx;
     let stream0_vevict = video_rx.clone();
@@ -1985,230 +1993,281 @@ pub async fn connect_to_host_with_progress(
                     rx_udp = rx_udp_target.read().unwrap().sock.clone();
                 }
                 res = rx_udp.recv_from(&mut buf) => {
-                    let Ok((n, from)) = res else { continue };
-                    let raw = &buf[..n];
-                    if let Some((tid, dir_h2c, challenge_nonce)) = decode_relay_challenge(raw) {
-                        let cur = rx_udp_target.read().unwrap().clone();
-                        if from == cur.dest
-                            && let Some(ticket) = cur.relay_ticket
-                            && ticket.ticket_id == tid
-                            && !dir_h2c
-                        {
-                            let resp = encode_relay_response(ticket, false, challenge_nonce);
-                            let _ = rx_udp.send_to(&resp, cur.dest).await;
-                        }
-                        continue;
-                    }
-                    let pkt = if let Some((_tid, _dir, _tok, inner)) = unwrap_relay_udp_packet(raw) {
-                        inner
-                    } else {
-                        raw
-                    };
-                    let Ok(outer) = rx_cipher.open_packet_into(pkt, &mut plaintext) else {
-                        continue;
-                    };
-
-                    // Respond to Host UDP PATH_CHALLENGE immediately so path migration validates (M-2)
-                    if outer.pkt_type == UdpPacketType::PathChallenge {
-                        if plaintext.len() >= 8 {
-                            let ok = rx_tx_cipher
-                                .lock()
-                                .unwrap()
-                                .seal_packet_into(
-                                    UdpPacketType::PathResponse,
-                                    0,
-                                    &plaintext[..8],
-                                    &mut wire_scratch,
-                                )
-                                .is_ok();
-                            if ok {
-                                send_client_udp_datagram(&rx_udp_target, &wire_scratch).await;
+                    let Ok((first_n, first_from)) = res else { continue };
+                    let mut n = first_n;
+                    let mut from = first_from;
+                    // Greedy non-blocking batch drain (up to 64 datagrams per wakeup) to absorb
+                    // high-bitrate 120fps IDR bursts without per-packet Tokio scheduling stalls.
+                    for batch_idx in 0..64usize {
+                        if batch_idx > 0 {
+                            match rx_udp.try_recv_from(&mut buf) {
+                                Ok((next_n, next_from)) => {
+                                    n = next_n;
+                                    from = next_from;
+                                }
+                                Err(_) => break,
                             }
                         }
-                        continue;
-                    }
-
-                    // Track pre-FEC sequence-gap packet loss & RFC 3550 inter-arrival jitter
-                    let now_pkt = Instant::now();
-                    if let Some(prev_arr) = last_pkt_arrival {
-                        let dt_us = now_pkt.saturating_duration_since(prev_arr).as_micros() as f64;
-                        if let Some(prev_dt) = last_inter_arrival_us {
-                            let d = (dt_us - prev_dt).abs();
-                            jitter_us_est += (d - jitter_us_est) / 16.0;
+                        let raw = &buf[..n];
+                        if let Some((tid, dir_h2c, challenge_nonce)) = decode_relay_challenge(raw) {
+                            let cur = rx_udp_target.read().unwrap().clone();
+                            if from == cur.dest
+                                && let Some(ticket) = cur.relay_ticket
+                                && ticket.ticket_id == tid
+                                && !dir_h2c
+                            {
+                                let resp = encode_relay_response(ticket, false, challenge_nonce);
+                                let _ = rx_udp.send_to(&resp, cur.dest).await;
+                            }
+                            continue;
                         }
-                        last_inter_arrival_us = Some(dt_us);
-                    }
-                    last_pkt_arrival = Some(now_pkt);
+                        let pkt = if let Some((_tid, _dir, _tok, inner)) = unwrap_relay_udp_packet(raw) {
+                            inner
+                        } else {
+                            raw
+                        };
+                        let Ok(outer) = rx_cipher.open_packet_into(pkt, &mut plaintext) else {
+                            continue;
+                        };
 
-                    window_rx_pkts = window_rx_pkts.saturating_add(1);
-                    match max_rx_seq {
-                        None => {
-                            max_rx_seq = Some(outer.packet_seq);
-                            window_expected_pkts = window_expected_pkts.saturating_add(1);
+                        // Encrypted UDP data-path RTT Pong (`[0x02, nonce_u64_be]`): measure true
+                        // media-path RTT without TCP lock contention or head-of-line blocking.
+                        if outer.pkt_type == UdpPacketType::EncryptedKeepalive {
+                            if plaintext.len() >= 9 && plaintext[0] == 0x02 {
+                                let pong_nonce = u64::from_be_bytes([
+                                    plaintext[1],
+                                    plaintext[2],
+                                    plaintext[3],
+                                    plaintext[4],
+                                    plaintext[5],
+                                    plaintext[6],
+                                    plaintext[7],
+                                    plaintext[8],
+                                ]);
+                                let measured_ms = {
+                                    let mut slot = rx_udp_rtt_pending.lock().unwrap();
+                                    if let Some((expected, sent_at)) = *slot
+                                        && expected == pong_nonce
+                                    {
+                                        *slot = None;
+                                        Some(sent_at.elapsed().as_secs_f32() * 1000.0)
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(rtt_ms) = measured_ms {
+                                    *rx_last_udp_pong_at.lock().unwrap() = Some(Instant::now());
+                                    rx_telemetry
+                                        .write()
+                                        .unwrap()
+                                        .update_rtt_ewma(rtt_ms, RttSource::UdpDataPath);
+                                }
+                            }
+                            continue;
                         }
-                        Some(prev_max) => {
-                            if outer.packet_seq > prev_max {
-                                let delta = (outer.packet_seq - prev_max).min(1024) as u32;
-                                window_expected_pkts = window_expected_pkts.saturating_add(delta);
+
+                        // Respond to Host UDP PATH_CHALLENGE immediately so path migration validates (M-2)
+                        if outer.pkt_type == UdpPacketType::PathChallenge {
+                            if plaintext.len() >= 8 {
+                                let ok = rx_tx_cipher
+                                    .lock()
+                                    .unwrap()
+                                    .seal_packet_into(
+                                        UdpPacketType::PathResponse,
+                                        0,
+                                        &plaintext[..8],
+                                        &mut wire_scratch,
+                                    )
+                                    .is_ok();
+                                if ok {
+                                    send_client_udp_datagram(&rx_udp_target, &wire_scratch).await;
+                                }
+                            }
+                            continue;
+                        }
+
+                        // Track pre-FEC sequence-gap packet loss & RFC 3550 inter-arrival jitter
+                        let now_pkt = Instant::now();
+                        if let Some(prev_arr) = last_pkt_arrival {
+                            let dt_us = now_pkt.saturating_duration_since(prev_arr).as_micros() as f64;
+                            if let Some(prev_dt) = last_inter_arrival_us {
+                                let d = (dt_us - prev_dt).abs();
+                                jitter_us_est += (d - jitter_us_est) / 16.0;
+                            }
+                            last_inter_arrival_us = Some(dt_us);
+                        }
+                        last_pkt_arrival = Some(now_pkt);
+
+                        window_rx_pkts = window_rx_pkts.saturating_add(1);
+                        match max_rx_seq {
+                            None => {
                                 max_rx_seq = Some(outer.packet_seq);
+                                window_expected_pkts = window_expected_pkts.saturating_add(1);
+                            }
+                            Some(prev_max) => {
+                                if outer.packet_seq > prev_max {
+                                    let delta = (outer.packet_seq - prev_max).min(1024) as u32;
+                                    window_expected_pkts = window_expected_pkts.saturating_add(delta);
+                                    max_rx_seq = Some(outer.packet_seq);
+                                }
                             }
                         }
-                    }
 
-                    bytes_in_window += n as u64;
-                    let elapsed = window_start.elapsed();
-                    if elapsed >= Duration::from_millis(500) {
-                        let mbps = (bytes_in_window as f32 * 8.0) / (elapsed.as_secs_f32() * 1_000_000.0);
-                        rx_telemetry.write().unwrap().bitrate_mbps = mbps;
-                        bytes_in_window = 0;
-                        window_start = Instant::now();
-                    }
+                        bytes_in_window += n as u64;
+                        let elapsed = window_start.elapsed();
+                        if elapsed >= Duration::from_millis(500) {
+                            let mbps = (bytes_in_window as f32 * 8.0) / (elapsed.as_secs_f32() * 1_000_000.0);
+                            rx_telemetry.write().unwrap().bitrate_mbps = mbps;
+                            bytes_in_window = 0;
+                            window_start = Instant::now();
+                        }
 
-                    if !plaintext.is_empty() {
-                        match ChannelId::from_u8(plaintext[0]) {
-                            Ok(ChannelId::VideoDown) => {
-                                if let Ok((hdr, payload)) =
-                                    VideoFecShard::decode_inner_parts(&plaintext)
-                                {
-                                    let sid = hdr.stream_id;
-                                    if sid == 0 {
-                                        if let Ok(outcome) =
-                                            stream0_engine.ingest_verified_parts(hdr, payload)
-                                        {
-                                            if outcome.request_idr {
-                                                let _ = pli_tx.try_send((
-                                                    0,
-                                                    "unrecovered-frame-gap".into(),
-                                                ));
-                                            }
-                                            if let Some(frame) = outcome.frame {
-                                                let now = Instant::now();
-                                                if let Some(prev) = last_frame_at {
-                                                    let dt_ms = now
-                                                        .saturating_duration_since(prev)
-                                                        .as_secs_f32()
-                                                        * 1000.0;
-                                                    let mut t = rx_telemetry.write().unwrap();
-                                                    t.push_frame_time_ms(dt_ms);
-                                                    t.fec_recovered_shards = stream0_engine
-                                                        .total_fec_recovered_shards();
-                                                }
-                                                last_frame_at = Some(now);
-                                                let incoming_is_idr = frame.is_idr;
-                                                if push_latest_video(
-                                                    &stream0_vtx,
-                                                    &stream0_vevict,
-                                                    frame,
-                                                ) && !incoming_is_idr
-                                                {
+                        if !plaintext.is_empty() {
+                            match ChannelId::from_u8(plaintext[0]) {
+                                Ok(ChannelId::VideoDown) => {
+                                    if let Ok((hdr, payload)) =
+                                        VideoFecShard::decode_inner_parts(&plaintext)
+                                    {
+                                        let sid = hdr.stream_id;
+                                        if sid == 0 {
+                                            if let Ok(outcome) =
+                                                stream0_engine.ingest_verified_parts(hdr, payload)
+                                            {
+                                                if outcome.request_idr {
                                                     let _ = pli_tx.try_send((
                                                         0,
-                                                        "client-rx-queue-eviction".into(),
+                                                        "unrecovered-frame-gap".into(),
                                                     ));
                                                 }
+                                                if let Some(frame) = outcome.frame {
+                                                    let now = Instant::now();
+                                                    if let Some(prev) = last_frame_at {
+                                                        let dt_ms = now
+                                                            .saturating_duration_since(prev)
+                                                            .as_secs_f32()
+                                                            * 1000.0;
+                                                        let mut t = rx_telemetry.write().unwrap();
+                                                        t.push_frame_time_ms(dt_ms);
+                                                        t.fec_recovered_shards = stream0_engine
+                                                            .total_fec_recovered_shards();
+                                                    }
+                                                    last_frame_at = Some(now);
+                                                    let incoming_is_idr = frame.is_idr;
+                                                    if push_latest_video(
+                                                        &stream0_vtx,
+                                                        &stream0_vevict,
+                                                        frame,
+                                                    ) && !incoming_is_idr
+                                                    {
+                                                        let _ = pli_tx.try_send((
+                                                            0,
+                                                            "client-rx-queue-eviction".into(),
+                                                        ));
+                                                    }
+                                                }
                                             }
-                                        }
-                                    } else {
-                                        let mut streams = rx_video_streams.lock().unwrap();
-                                        if let Some((engine, vtx, vevict)) = streams.get_mut(&sid)
-                                            && let Ok(outcome) =
-                                                engine.ingest_verified_parts(hdr, payload)
-                                        {
-                                            if outcome.request_idr {
-                                                let _ = pli_tx.try_send((
-                                                    sid,
-                                                    "unrecovered-frame-gap".into(),
-                                                ));
-                                            }
-                                            if let Some(frame) = outcome.frame {
-                                                let incoming_is_idr = frame.is_idr;
-                                                if push_latest_video(vtx, vevict, frame)
-                                                    && !incoming_is_idr
-                                                {
+                                        } else {
+                                            let mut streams = rx_video_streams.lock().unwrap();
+                                            if let Some((engine, vtx, vevict)) = streams.get_mut(&sid)
+                                                && let Ok(outcome) =
+                                                    engine.ingest_verified_parts(hdr, payload)
+                                            {
+                                                if outcome.request_idr {
                                                     let _ = pli_tx.try_send((
                                                         sid,
-                                                        "client-rx-queue-eviction".into(),
+                                                        "unrecovered-frame-gap".into(),
                                                     ));
+                                                }
+                                                if let Some(frame) = outcome.frame {
+                                                    let incoming_is_idr = frame.is_idr;
+                                                    if push_latest_video(vtx, vevict, frame)
+                                                        && !incoming_is_idr
+                                                    {
+                                                        let _ = pli_tx.try_send((
+                                                            sid,
+                                                            "client-rx-queue-eviction".into(),
+                                                        ));
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
-                            }
-                            Ok(ChannelId::AudioDown) => {
-                                if let Ok((ChannelId::AudioDown, pkt)) = decode_audio_datagram(&plaintext) {
-                                    if !pkt.dtx_silence
-                                        && !pkt.opus_payload.is_empty()
-                                        && let Some(tap) = rx_audio_rec_tap.lock().unwrap().as_ref()
-                                    {
-                                        let pts_us = rx_session_epoch.elapsed().as_micros() as u64;
-                                        let _ = tap.try_send((pkt.opus_payload.clone(), pts_us));
+                                Ok(ChannelId::AudioDown) => {
+                                    if let Ok((ChannelId::AudioDown, pkt)) = decode_audio_datagram(&plaintext) {
+                                        if !pkt.dtx_silence
+                                            && !pkt.opus_payload.is_empty()
+                                            && let Some(tap) = rx_audio_rec_tap.lock().unwrap().as_ref()
+                                        {
+                                            let pts_us = rx_session_epoch.elapsed().as_micros() as u64;
+                                            let _ = tap.try_send((pkt.opus_payload.clone(), pts_us));
+                                        }
+                                        let _ = audio_pkt_tx.try_send(pkt);
                                     }
-                                    let _ = audio_pkt_tx.try_send(pkt);
                                 }
-                            }
-                            Ok(ChannelId::HapticsDown) => {
-                                if let Ok((_seq, ev)) = decode_haptics_datagram(&plaintext) {
-                                    let _ = haptics_tx.try_send(ev);
+                                Ok(ChannelId::HapticsDown) => {
+                                    if let Ok((_seq, ev)) = decode_haptics_datagram(&plaintext) {
+                                        let _ = haptics_tx.try_send(ev);
+                                    }
                                 }
-                            }
-                            Ok(ChannelId::DiscreteInput) => {
-                                if let Ok(hdr) = DiscreteInputInnerHeader::decode(&plaintext) {
-                                    let retransmit = rx_discrete.lock().unwrap().on_peer_ack(
-                                        hdr.peer_ack_seq,
-                                        hdr.peer_ack_bitmap,
-                                        0,
-                                        0,
-                                    );
-                                    if let Some(pkt) = retransmit {
-                                        let ok = rx_tx_cipher
-                                            .lock()
-                                            .unwrap()
-                                            .seal_packet_into(
-                                                UdpPacketType::EncryptedData,
-                                                0,
-                                                &pkt,
-                                                &mut wire_scratch,
-                                            )
-                                            .is_ok();
-                                        if ok {
-                                            send_client_udp_datagram(&rx_udp_target, &wire_scratch).await;
+                                Ok(ChannelId::DiscreteInput) => {
+                                    if let Ok(hdr) = DiscreteInputInnerHeader::decode(&plaintext) {
+                                        let retransmit = rx_discrete.lock().unwrap().on_peer_ack(
+                                            hdr.peer_ack_seq,
+                                            hdr.peer_ack_bitmap,
+                                            0,
+                                            0,
+                                        );
+                                        if let Some(pkt) = retransmit {
+                                            let ok = rx_tx_cipher
+                                                .lock()
+                                                .unwrap()
+                                                .seal_packet_into(
+                                                    UdpPacketType::EncryptedData,
+                                                    0,
+                                                    &pkt,
+                                                    &mut wire_scratch,
+                                                )
+                                                .is_ok();
+                                            if ok {
+                                                send_client_udp_datagram(&rx_udp_target, &wire_scratch).await;
+                                            }
                                         }
                                     }
                                 }
+                                _ => {}
                             }
-                            _ => {}
                         }
-                    }
 
-                    // Emit 250 ms telemetry report to activate Host ABR & dynamic RS-FEC!
-                    if tel_window_start.elapsed() >= Duration::from_millis(250) {
-                        tel_window_start = Instant::now();
-                        let (dropped_incomplete, cur_gaps, cur_fec) = (
-                            stream0_engine.take_dropped_incomplete_frames(),
-                            stream0_engine.unrecovered_frame_gaps(),
-                            stream0_engine.total_fec_recovered_shards(),
-                        );
-                        let delta_gaps = cur_gaps.saturating_sub(prev_unrecovered_gaps) as u32;
-                        prev_unrecovered_gaps = cur_gaps;
-                        let delta_fec = cur_fec.saturating_sub(prev_fec_recovered) as u32;
-                        prev_fec_recovered = cur_fec;
+                        // Emit 250 ms telemetry report to activate Host ABR & dynamic RS-FEC!
+                        if tel_window_start.elapsed() >= Duration::from_millis(250) {
+                            tel_window_start = Instant::now();
+                            let (dropped_incomplete, cur_gaps, cur_fec) = (
+                                stream0_engine.take_dropped_incomplete_frames(),
+                                stream0_engine.unrecovered_frame_gaps(),
+                                stream0_engine.total_fec_recovered_shards(),
+                            );
+                            let delta_gaps = cur_gaps.saturating_sub(prev_unrecovered_gaps) as u32;
+                            prev_unrecovered_gaps = cur_gaps;
+                            let delta_fec = cur_fec.saturating_sub(prev_fec_recovered) as u32;
+                            prev_fec_recovered = cur_fec;
 
-                        let loss_ppm = if window_expected_pkts > 0 && window_expected_pkts > window_rx_pkts {
-                            let lost = u64::from(window_expected_pkts - window_rx_pkts);
-                            ((lost * 1_000_000) / u64::from(window_expected_pkts)).min(1_000_000) as u32
-                        } else {
-                            0
-                        };
-                        window_rx_pkts = 0;
-                        window_expected_pkts = 0;
+                            let loss_ppm = if window_expected_pkts > 0 && window_expected_pkts > window_rx_pkts {
+                                let lost = u64::from(window_expected_pkts - window_rx_pkts);
+                                ((lost * 1_000_000) / u64::from(window_expected_pkts)).min(1_000_000) as u32
+                            } else {
+                                0
+                            };
+                            window_rx_pkts = 0;
+                            window_expected_pkts = 0;
 
-                        let _ = rx_tel_tx.try_send(RxTelemetryReport {
-                            packet_loss_ppm: loss_ppm,
-                            jitter_us: jitter_us_est.min(500_000.0) as u32,
-                            fec_recovered_packets: delta_fec,
-                            unrecovered_frames: dropped_incomplete.saturating_add(delta_gaps),
-                        });
+                            let _ = rx_tel_tx.try_send(RxTelemetryReport {
+                                packet_loss_ppm: loss_ppm,
+                                jitter_us: jitter_us_est.min(500_000.0) as u32,
+                                fec_recovered_packets: delta_fec,
+                                unrecovered_frames: dropped_incomplete.saturating_add(delta_gaps),
+                            });
+                        }
                     }
                 }
             }
@@ -2430,10 +2489,15 @@ pub async fn connect_to_host_with_progress(
     let disconnected = Arc::new(AtomicBool::new(false));
     let tx_disconnected = disconnected.clone();
     let tx_shutdown_sender = shutdown_tx.clone();
+    let tx_udp_rtt_pending = udp_rtt_pending.clone();
+    let tx_last_udp_pong_at = last_udp_pong_at.clone();
     let mut tx_shutdown = shutdown_rx.clone();
     tokio::spawn(async move {
         let mut keepalive_tick = tokio::time::interval(Duration::from_secs(2));
+        let mut udp_rtt_tick = tokio::time::interval(Duration::from_millis(500));
+        udp_rtt_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut ping_nonce: u64 = 1;
+        let mut udp_ping_nonce: u64 = 1;
         let mut pending_ping: Option<(u64, Instant)> = None;
         let mut missed_pongs: u8 = 0;
         let mut last_pli_sent: Option<Instant> = None;
@@ -2451,6 +2515,24 @@ pub async fn connect_to_host_with_progress(
         loop {
             tokio::select! {
                 _ = tx_shutdown.changed() => break,
+                _ = udp_rtt_tick.tick() => {
+                    // 500ms encrypted UDP data-path Ping (`[0x01, nonce_u64_be]`) for accurate
+                    // media-path RTT completely independent of TCP control locks & HoL blocking.
+                    let unonce = udp_ping_nonce;
+                    udp_ping_nonce = udp_ping_nonce.wrapping_add(1).max(1);
+                    let mut ping_body = [0u8; 9];
+                    ping_body[0] = 0x01;
+                    ping_body[1..9].copy_from_slice(&unonce.to_be_bytes());
+                    let sealed = tx_cipher_ctrl.lock().unwrap().seal_packet(
+                        UdpPacketType::EncryptedKeepalive,
+                        0,
+                        &ping_body,
+                    );
+                    if let Ok((_, wire)) = sealed {
+                        *tx_udp_rtt_pending.lock().unwrap() = Some((unonce, Instant::now()));
+                        send_client_udp_datagram(&tx_udp_target, &wire).await;
+                    }
+                }
                 _ = keepalive_tick.tick() => {
                     if pending_ping.is_some() {
                         missed_pongs = missed_pongs.saturating_add(1);
@@ -2459,18 +2541,8 @@ pub async fn connect_to_host_with_progress(
                             break;
                         }
                     }
-                    // Send UDP keepalive + TCP RTT ping
-                    let sealed = tx_cipher_ctrl.lock().unwrap().seal_packet(
-                        UdpPacketType::EncryptedKeepalive,
-                        0,
-                        &[],
-                    );
-                    if let Ok((_, wire)) = sealed {
-                        send_client_udp_datagram(&tx_udp_target, &wire).await;
-                    }
                     let nonce = ping_nonce;
                     ping_nonce += 1;
-                    pending_ping = Some((nonce, Instant::now()));
                     let env = ControlEnvelope {
                         payload: Some(control_envelope::Payload::Ping(proto::KeepalivePing {
                             nonce,
@@ -2478,6 +2550,9 @@ pub async fn connect_to_host_with_progress(
                         })),
                     };
                     let mut w = tcp_tx.lock().await;
+                    // Capture timestamp AFTER acquiring `tcp_tx` so control-channel write contention
+                    // never inflates TCP fallback RTT.
+                    pending_ping = Some((nonce, Instant::now()));
                     if write_tcp_mux_frame(
                         &mut *w,
                         &TcpMuxFrame::new(
@@ -2541,6 +2616,10 @@ pub async fn connect_to_host_with_progress(
                         continue;
                     }
                     last_pli_sent = Some(Instant::now());
+                    {
+                        let mut t = tx_telemetry.write().unwrap();
+                        t.pli_requests_sent = t.pli_requests_sent.saturating_add(1);
+                    }
                     debug!(stream_id, %reason, "sending PLI/RequestIdr to host");
                     let env = ControlEnvelope {
                         payload: Some(control_envelope::Payload::RequestIdr(proto::RequestIdr {
@@ -2580,8 +2659,19 @@ pub async fn connect_to_host_with_progress(
                                 {
                                     pending_ping = None;
                                     missed_pongs = 0;
-                                    let rtt_ms = sent_at.elapsed().as_secs_f32() * 1000.0;
-                                    tx_telemetry.write().unwrap().waterfall.network_rtt_ms = rtt_ms;
+                                    // Use TCP Pong RTT only as fallback when talking to legacy Hosts
+                                    // that do not echo encrypted UDP keepalive pings.
+                                    let udp_recent = tx_last_udp_pong_at
+                                        .lock()
+                                        .unwrap()
+                                        .is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+                                    if !udp_recent {
+                                        let rtt_ms = sent_at.elapsed().as_secs_f32() * 1000.0;
+                                        tx_telemetry
+                                            .write()
+                                            .unwrap()
+                                            .update_rtt_ewma(rtt_ms, RttSource::TcpFallback);
+                                    }
                                 }
                             }
                             (
@@ -3967,6 +4057,18 @@ pub async fn connect_to_host_with_progress(
                             .await;
                         }
                         ClientCommand::RequestIdr { stream_id, reason } => {
+                            let bypass_cooldown = reason.starts_with("manual")
+                                || reason.starts_with("display-switch");
+                            if !bypass_cooldown
+                                && last_pli_sent.is_some_and(|t| t.elapsed() < CLIENT_PLI_COOLDOWN)
+                            {
+                                continue;
+                            }
+                            last_pli_sent = Some(Instant::now());
+                            {
+                                let mut t = tx_telemetry.write().unwrap();
+                                t.pli_requests_sent = t.pli_requests_sent.saturating_add(1);
+                            }
                             let env = ControlEnvelope {
                                 payload: Some(control_envelope::Payload::RequestIdr(
                                     proto::RequestIdr {

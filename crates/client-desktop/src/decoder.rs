@@ -84,6 +84,7 @@ unsafe extern "C" {
     fn pl_dec_frame_pixel_layout(frame: *const PlDecodedFrameOpaque) -> u32;
     fn pl_dec_frame_has_drm_prime(frame: *const PlDecodedFrameOpaque) -> u32;
     fn pl_dec_frame_drm_info(frame: *const PlDecodedFrameOpaque) -> *const PlDecodedDmaBufInfo;
+    fn pl_dec_flush_buffers(dec: *mut PlVideoDecoderOpaque);
     fn pl_dec_frame_release(frame: *mut PlDecodedFrameOpaque);
     fn pl_dec_destroy(dec: *mut PlVideoDecoderOpaque);
 }
@@ -286,6 +287,24 @@ pub struct VideoDecoder {
     pref: DecoderPreference,
     want_drm_prime: bool,
     consecutive_hw_errors: u32,
+    hw_recovery_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HwIdrFailurePolicy {
+    RecoverHardware,
+    FallbackSoftware,
+}
+
+fn decide_hw_idr_failure_policy(consecutive_idr_errors: u32) -> HwIdrFailurePolicy {
+    // Require 3 consecutive distinct IDR failures before permanently downgrading a hardware
+    // decoder (VideoToolbox / VA-API / D3D11) to CPU software decode. On strikes 1-2 we flush
+    // and recreate the same hardware decoder to self-heal transient loss/wake errors.
+    if consecutive_idr_errors >= 3 {
+        HwIdrFailurePolicy::FallbackSoftware
+    } else {
+        HwIdrFailurePolicy::RecoverHardware
+    }
 }
 
 unsafe impl Send for VideoDecoder {}
@@ -299,7 +318,20 @@ impl VideoDecoder {
             pref,
             want_drm_prime: true,
             consecutive_hw_errors: 0,
+            hw_recovery_count: 0,
         })
+    }
+
+    /// Flush internal libavcodec / VideoToolbox DPB reference buffers cleanly before a recovery IDR.
+    pub fn flush_buffers(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { pl_dec_flush_buffers(self.raw) };
+        }
+    }
+
+    /// Take and reset the count of hardware decoder self-heal recreations since last read.
+    pub fn take_hw_recoveries(&mut self) -> u64 {
+        std::mem::take(&mut self.hw_recovery_count)
     }
 
     /// Skip `av_hwframe_map(DRM_PRIME)` when renderer is in GL compatibility or latched CPU upload mode.
@@ -365,28 +397,57 @@ impl VideoDecoder {
                 Ok(frame)
             }
             Err(err) => {
-                // Symmetric SW fallback ONLY when a hardware decoder rejects a full keyframe/IDR
-                // (e.g. H.264 High 4:4:4 Predictive SPS rejected by AMD VCN 4 or Vulkan Video).
-                // On a non-IDR P-frame error (e.g. missing initial AV1 Sequence Header before PLI),
-                // keep the HW decoder intact and let the caller trigger PLI RequestIdr!
+                // Hardware self-heal before ever downgrading to CPU software decode:
+                // - On a non-IDR P-frame error: flush DPB and let the caller wait for a fresh PLI IDR.
+                // - On IDR strikes 1-2: recreate the SAME hardware decoder instance and retry once
+                //   so transient VideoToolbox/driver glitches self-heal in hardware instead of
+                //   permanently downgrading to CPU software decode for the rest of the session.
+                // - On IDR strike >= 3 (e.g. genuine unsupported 4:4:4 profile on HW): switch to
+                //   symmetric low-delay software decoder so the screen never stays black.
                 if self.pref != DecoderPreference::Software && is_idr {
-                    self.consecutive_hw_errors += 1;
-                    if self.consecutive_hw_errors >= 1
-                        && let Ok(sw_raw) =
-                            Self::create_raw(self.codec, DecoderPreference::Software)
-                    {
-                        warn!(
-                            codec = ?self.codec,
-                            prev_pref = ?self.pref,
-                            hw_err = %err,
-                            "HW decoder rejected IDR/keyframe (e.g. 4:4:4 or unsupported driver profile); seamlessly switching to symmetric sw-low-delay decoder"
-                        );
-                        unsafe { pl_dec_destroy(self.raw) };
-                        self.raw = sw_raw;
-                        self.pref = DecoderPreference::Software;
-                        self.consecutive_hw_errors = 0;
-                        return self.decode_once(annexb_payload, pts_us);
+                    self.consecutive_hw_errors = self.consecutive_hw_errors.saturating_add(1);
+                    match decide_hw_idr_failure_policy(self.consecutive_hw_errors) {
+                        HwIdrFailurePolicy::RecoverHardware => {
+                            if let Ok(rebuilt_hw) = Self::create_raw(self.codec, self.pref) {
+                                warn!(
+                                    codec = ?self.codec,
+                                    pref = ?self.pref,
+                                    strike = self.consecutive_hw_errors,
+                                    hw_err = %err,
+                                    "HW decoder IDR error; recreating hardware decoder instance to self-heal"
+                                );
+                                unsafe { pl_dec_destroy(self.raw) };
+                                self.raw = rebuilt_hw;
+                                self.hw_recovery_count = self.hw_recovery_count.saturating_add(1);
+                                if let Ok(frame) = self.decode_once(annexb_payload, pts_us) {
+                                    self.consecutive_hw_errors = 0;
+                                    return Ok(frame);
+                                }
+                            } else {
+                                self.flush_buffers();
+                            }
+                        }
+                        HwIdrFailurePolicy::FallbackSoftware => {
+                            if let Ok(sw_raw) =
+                                Self::create_raw(self.codec, DecoderPreference::Software)
+                            {
+                                warn!(
+                                    codec = ?self.codec,
+                                    prev_pref = ?self.pref,
+                                    strikes = self.consecutive_hw_errors,
+                                    hw_err = %err,
+                                    "HW decoder rejected 3 consecutive IDRs (e.g. unsupported 4:4:4 profile); switching to symmetric sw-low-delay decoder"
+                                );
+                                unsafe { pl_dec_destroy(self.raw) };
+                                self.raw = sw_raw;
+                                self.pref = DecoderPreference::Software;
+                                self.consecutive_hw_errors = 0;
+                                return self.decode_once(annexb_payload, pts_us);
+                            }
+                        }
                     }
+                } else {
+                    self.flush_buffers();
                 }
                 Err(err)
             }
@@ -438,5 +499,30 @@ impl Drop for VideoDecoder {
             unsafe { pl_dec_destroy(self.raw) };
             self.raw = ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hw_idr_failure_policy_recovers_hardware_twice_before_sw_fallback() {
+        assert_eq!(
+            decide_hw_idr_failure_policy(1),
+            HwIdrFailurePolicy::RecoverHardware
+        );
+        assert_eq!(
+            decide_hw_idr_failure_policy(2),
+            HwIdrFailurePolicy::RecoverHardware
+        );
+        assert_eq!(
+            decide_hw_idr_failure_policy(3),
+            HwIdrFailurePolicy::FallbackSoftware
+        );
+        assert_eq!(
+            decide_hw_idr_failure_policy(5),
+            HwIdrFailurePolicy::FallbackSoftware
+        );
     }
 }
