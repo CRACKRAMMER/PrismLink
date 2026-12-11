@@ -107,7 +107,7 @@ mod tests {
                 .is_err(),
             "unsolicited chunks must be rejected even when offer_id matches active_remote_offer"
         );
-        client_clip.register_fetch_request(offer.offer_id);
+        client_clip.register_fetch_request(offer.offer_id, "image/png");
         // Empty non-final chunks must also be rejected so TTL cannot be refreshed forever
         assert!(
             client_clip
@@ -240,11 +240,30 @@ mod tests {
         );
 
         // Registered offer exceeding max_item_bytes must be rejected.
-        clip.register_fetch_request(7);
+        clip.register_fetch_request(7, "image/png");
         assert!(
             clip.ingest_lazy_chunk(7, "image/png", 0, 128 * 1024, &[0u8; 1024], false)
                 .is_err()
         );
+
+        // Concurrent multi-MIME lazy fetches for the same offer_id must NOT collide!
+        clip.register_fetch_request(8, "text/html");
+        clip.register_fetch_request(8, "text/plain");
+        assert!(
+            clip.ingest_lazy_chunk(8, "text/html", 0, 10, b"<b>hi", false)
+                .unwrap()
+                .is_none()
+        );
+        let plain = clip
+            .ingest_lazy_chunk(8, "text/plain", 0, 2, b"hi", true)
+            .unwrap()
+            .expect("text/plain must complete independently");
+        assert_eq!(plain.as_ref(), b"hi");
+        let html = clip
+            .ingest_lazy_chunk(8, "text/html", 5, 10, b"</b>!", true)
+            .unwrap()
+            .expect("text/html must complete independently after text/plain finishes");
+        assert_eq!(html.as_ref(), b"<b>hi</b>!");
     }
 
     #[test]

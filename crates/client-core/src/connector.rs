@@ -142,6 +142,77 @@ pub struct ClientPrivacyStatus {
     pub detail: String,
 }
 
+/// Structured graceful termination reason received from Host (`SessionTerminated` or UDP `[0x03, reason]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientDisconnectReason {
+    pub code: String,
+    pub detail: String,
+    pub allow_reconnect: bool,
+}
+
+/// Role assigned to this client session by Host's authoritative `ControlArbiter`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClientControlRole {
+    #[default]
+    Controller,
+    Observer,
+}
+
+/// Live single-controller & multi-viewer status synced from Host `ControlStateUpdate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientControlState {
+    pub controller_session_id: u64,
+    pub controller_name: String,
+    pub your_role: ClientControlRole,
+    pub connected_clients: u32,
+    pub observer_count: u32,
+    pub handoff_available: bool,
+    pub pending_handoff_request_id: u64,
+    pub pending_requester_name: String,
+}
+
+impl Default for ClientControlState {
+    fn default() -> Self {
+        Self {
+            controller_session_id: 0,
+            controller_name: String::new(),
+            your_role: ClientControlRole::Controller,
+            connected_clients: 1,
+            observer_count: 0,
+            handoff_available: false,
+            pending_handoff_request_id: 0,
+            pending_requester_name: String::new(),
+        }
+    }
+}
+
+/// Control handoff workflow events emitted by Host to active controller / observers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientControlHandoffEvent {
+    IncomingRequest {
+        request_id: u64,
+        requester_session_id: u64,
+        requester_name: String,
+        reason: String,
+        timeout_secs: u32,
+    },
+    Result {
+        request_id: u64,
+        approved: bool,
+        new_controller_session_id: u64,
+        new_controller_name: String,
+        reason: String,
+    },
+}
+
+/// Remote OS cursor visibility / confinement state pushed by Host for Smart Hybrid mouse mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClientCursorCaptureState {
+    pub pointer_locked_or_hidden: bool,
+    pub cursor_visible: bool,
+    pub cursor_confined: bool,
+}
+
 /// Real-time text chat message exchanged over `ChannelId::ControlSignaling`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientChatMessage {
@@ -508,6 +579,17 @@ pub enum ClientCommand {
         timestamp_unix: u64,
     },
     SendAnnotation(ClientAnnotationEvent),
+    RequestControlHandoff {
+        reason: String,
+    },
+    RespondControlHandoff {
+        request_id: u64,
+        approve: bool,
+        reason: String,
+    },
+    ReleaseControl {
+        reason: String,
+    },
     Disconnect,
 }
 
@@ -563,7 +645,13 @@ pub struct ActiveClientSession {
     pub power_result_rx: Receiver<ClientPowerResult>,
     pub chat_rx: Receiver<ClientChatMessage>,
     pub annotation_rx: Receiver<ClientAnnotationEvent>,
+    pub control_handoff_rx: Receiver<ClientControlHandoffEvent>,
+    pub active_stream_config_rx: Receiver<StreamVideoConfig>,
+    pub cursor_capture_rx: Receiver<ClientCursorCaptureState>,
     pub session_permissions: Arc<RwLock<ClientSessionPermissions>>,
+    pub control_state: Arc<RwLock<ClientControlState>>,
+    pub cursor_capture_state: Arc<RwLock<ClientCursorCaptureState>>,
+    pub disconnect_reason: Arc<RwLock<Option<ClientDisconnectReason>>>,
     pub privacy_status: Arc<RwLock<ClientPrivacyStatus>>,
     pub active_virtual_display_id: Arc<RwLock<Option<u32>>>,
     pub telemetry: Arc<RwLock<TelemetryHudModel>>,
@@ -600,6 +688,44 @@ impl ActiveClientSession {
     /// Returns `true` once the underlying TCP control channel has closed or failed.
     pub fn is_disconnected(&self) -> bool {
         self.disconnected.load(Ordering::Acquire)
+    }
+
+    /// Structured graceful termination reason (if Host sent `SessionTerminated` or UDP `[0x03, reason]`).
+    pub fn disconnect_reason(&self) -> Option<ClientDisconnectReason> {
+        self.disconnect_reason.read().unwrap().clone()
+    }
+
+    /// Snapshot of the Host's authoritative multi-client control state.
+    pub fn control_state(&self) -> ClientControlState {
+        self.control_state.read().unwrap().clone()
+    }
+
+    /// Request control handoff from the active controller (or immediately claim a vacant seat).
+    pub fn request_control_handoff(&self, reason: impl Into<String>) {
+        let _ = self.cmd_tx.send(ClientCommand::RequestControlHandoff {
+            reason: reason.into(),
+        });
+    }
+
+    /// Approve or deny an incoming control handoff request (active controller only).
+    pub fn respond_control_handoff(
+        &self,
+        request_id: u64,
+        approve: bool,
+        reason: impl Into<String>,
+    ) {
+        let _ = self.cmd_tx.send(ClientCommand::RespondControlHandoff {
+            request_id,
+            approve,
+            reason: reason.into(),
+        });
+    }
+
+    /// Voluntarily release control back to vacant observer state.
+    pub fn release_control(&self, reason: impl Into<String>) {
+        let _ = self.cmd_tx.send(ClientCommand::ReleaseControl {
+            reason: reason.into(),
+        });
     }
 
     /// Update the local target directory used for incoming `Host -> Client` file downloads.
@@ -1118,13 +1244,14 @@ impl ActiveClientSession {
         if !self.clipboard_enabled || self.clipboard_direction == ClipboardDirection::ClientToHost {
             return;
         }
+        let mime = mime_type.into();
         self.clipboard_engine
             .lock()
             .unwrap()
-            .register_fetch_request(offer_id);
+            .register_fetch_request(offer_id, mime.clone());
         let _ = self.cmd_tx.send(ClientCommand::ClipboardFetchRequest {
             offer_id,
-            mime_type: mime_type.into(),
+            mime_type: mime,
             max_bytes: self.clipboard_max_bytes as u64,
         });
     }
@@ -1953,6 +2080,18 @@ pub async fn connect_to_host_with_progress(
         });
     }
 
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let disconnect_reason: Arc<RwLock<Option<ClientDisconnectReason>>> =
+        Arc::new(RwLock::new(None));
+    let control_state = Arc::new(RwLock::new(ClientControlState::default()));
+    let cursor_capture_state = Arc::new(RwLock::new(ClientCursorCaptureState::default()));
+    let (control_handoff_tx, control_handoff_rx) =
+        crossbeam_channel::bounded::<ClientControlHandoffEvent>(16);
+    let (active_stream_config_tx, active_stream_config_rx) =
+        crossbeam_channel::bounded::<StreamVideoConfig>(8);
+    let (cursor_capture_tx, cursor_capture_rx) =
+        crossbeam_channel::bounded::<ClientCursorCaptureState>(8);
+
     // Task 2: Lock-free UDP Rx task (supports hot UDP socket rebind + transparent PLRY relay unwrap!)
     let rx_udp_target = udp_target.clone();
     let mut rx_udp_swap = udp_swap_rx;
@@ -1963,6 +2102,9 @@ pub async fn connect_to_host_with_progress(
     let rx_audio_rec_tap = audio_recorder_tap.clone();
     let rx_udp_rtt_pending = udp_rtt_pending.clone();
     let rx_last_udp_pong_at = last_udp_pong_at.clone();
+    let rx_disconnected = disconnected.clone();
+    let rx_disconnect_reason = disconnect_reason.clone();
+    let rx_shutdown_tx = shutdown_tx.clone();
     let rx_session_epoch = session_epoch;
     let stream0_vtx = video_tx;
     let stream0_vevict = video_rx.clone();
@@ -2030,8 +2172,28 @@ pub async fn connect_to_host_with_progress(
                             continue;
                         };
 
-                        // Encrypted UDP data-path RTT Pong (`[0x02, nonce_u64_be]`): measure true
-                        // media-path RTT without TCP lock contention or head-of-line blocking.
+                        // Always account for EVERY verified outer packet_seq (including EncryptedKeepalive
+                        // RTT Pongs and PathChallenges) BEFORE early `continue`, so control/keepalive
+                        // packets never create 1-packet phantom loss gaps on static/VFR screens (Bug #1).
+                        window_rx_pkts = window_rx_pkts.saturating_add(1);
+                        match max_rx_seq {
+                            None => {
+                                max_rx_seq = Some(outer.packet_seq);
+                                window_expected_pkts = window_expected_pkts.saturating_add(1);
+                            }
+                            Some(prev_max) => {
+                                if outer.packet_seq > prev_max {
+                                    let delta = (outer.packet_seq - prev_max).min(1024) as u32;
+                                    window_expected_pkts =
+                                        window_expected_pkts.saturating_add(delta);
+                                    max_rx_seq = Some(outer.packet_seq);
+                                }
+                            }
+                        }
+
+                        // Encrypted UDP data-path keepalive sub-opcodes:
+                        // - `[0x02, nonce_u64_be]`: RTT Pong (media-path RTT without TCP lock contention)
+                        // - `[0x03, reason_u8]`: Redundant 3x graceful Host shutdown/kick burst
                         if outer.pkt_type == UdpPacketType::EncryptedKeepalive {
                             if plaintext.len() >= 9 && plaintext[0] == 0x02 {
                                 let pong_nonce = u64::from_be_bytes([
@@ -2062,6 +2224,17 @@ pub async fn connect_to_host_with_progress(
                                         .unwrap()
                                         .update_rtt_ewma(rtt_ms, RttSource::UdpDataPath);
                                 }
+                            } else if plaintext.len() >= 2 && plaintext[0] == 0x03 {
+                                let reason_info = decode_disconnect_reason_u8(plaintext[1]);
+                                {
+                                    let mut slot = rx_disconnect_reason.write().unwrap();
+                                    if slot.is_none() {
+                                        *slot = Some(reason_info);
+                                    }
+                                }
+                                rx_disconnected.store(true, Ordering::Release);
+                                let _ = rx_shutdown_tx.send(true);
+                                break;
                             }
                             continue;
                         }
@@ -2086,7 +2259,7 @@ pub async fn connect_to_host_with_progress(
                             continue;
                         }
 
-                        // Track pre-FEC sequence-gap packet loss & RFC 3550 inter-arrival jitter
+                        // Track RFC 3550 inter-arrival jitter on media packets
                         let now_pkt = Instant::now();
                         if let Some(prev_arr) = last_pkt_arrival {
                             let dt_us = now_pkt.saturating_duration_since(prev_arr).as_micros() as f64;
@@ -2097,21 +2270,6 @@ pub async fn connect_to_host_with_progress(
                             last_inter_arrival_us = Some(dt_us);
                         }
                         last_pkt_arrival = Some(now_pkt);
-
-                        window_rx_pkts = window_rx_pkts.saturating_add(1);
-                        match max_rx_seq {
-                            None => {
-                                max_rx_seq = Some(outer.packet_seq);
-                                window_expected_pkts = window_expected_pkts.saturating_add(1);
-                            }
-                            Some(prev_max) => {
-                                if outer.packet_seq > prev_max {
-                                    let delta = (outer.packet_seq - prev_max).min(1024) as u32;
-                                    window_expected_pkts = window_expected_pkts.saturating_add(delta);
-                                    max_rx_seq = Some(outer.packet_seq);
-                                }
-                            }
-                        }
 
                         bytes_in_window += n as u64;
                         let elapsed = window_start.elapsed();
@@ -2486,8 +2644,13 @@ pub async fn connect_to_host_with_progress(
     let tx_ann_ev = annotation_tx;
     let tx_session_perms = session_permissions.clone();
     let tcp_virtual_display_id = active_virtual_display_id.clone();
-    let disconnected = Arc::new(AtomicBool::new(false));
     let tx_disconnected = disconnected.clone();
+    let tx_disconnect_reason = disconnect_reason.clone();
+    let tx_control_state = control_state.clone();
+    let tx_cursor_capture_state = cursor_capture_state.clone();
+    let tx_active_video_cfg = active_video_config.clone();
+    let tx_active_audio_layout = active_audio_layout.clone();
+    let tx_audio_reconfig = audio_reconfig_tx.clone();
     let tx_shutdown_sender = shutdown_tx.clone();
     let tx_udp_rtt_pending = udp_rtt_pending.clone();
     let tx_last_udp_pong_at = last_udp_pong_at.clone();
@@ -3343,6 +3506,134 @@ pub async fn connect_to_host_with_progress(
                                         })
                                         .collect(),
                                 });
+                            }
+                            (
+                                ChannelId::ControlSignaling,
+                                Some(control_envelope::Payload::SessionTerminated(term)),
+                            ) => {
+                                let reason_enum = proto::DisconnectReason::try_from(term.reason)
+                                    .unwrap_or(proto::DisconnectReason::Unspecified);
+                                let info = ClientDisconnectReason {
+                                    code: disconnect_reason_code(reason_enum).to_owned(),
+                                    detail: term.detail,
+                                    allow_reconnect: term.allow_reconnect,
+                                };
+                                info!(
+                                    code = %info.code,
+                                    allow_reconnect = info.allow_reconnect,
+                                    detail = %info.detail,
+                                    "Received graceful SessionTerminated from Host"
+                                );
+                                *tx_disconnect_reason.write().unwrap() = Some(info);
+                                break;
+                            }
+                            (
+                                ChannelId::ControlSignaling,
+                                Some(control_envelope::Payload::ControlState(st)),
+                            ) => {
+                                let role = match proto::ControlRole::try_from(st.your_role) {
+                                    Ok(proto::ControlRole::Observer) => ClientControlRole::Observer,
+                                    _ => ClientControlRole::Controller,
+                                };
+                                *tx_control_state.write().unwrap() = ClientControlState {
+                                    controller_session_id: st.controller_session_id,
+                                    controller_name: st.controller_name,
+                                    your_role: role,
+                                    connected_clients: st.connected_clients,
+                                    observer_count: st.observer_count,
+                                    handoff_available: st.handoff_available,
+                                    pending_handoff_request_id: st.pending_handoff_request_id,
+                                    pending_requester_name: st.pending_requester_name,
+                                };
+                            }
+                            (
+                                ChannelId::ControlSignaling,
+                                Some(control_envelope::Payload::ControlHandoffRequest(req)),
+                            ) => {
+                                let _ = control_handoff_tx.try_send(
+                                    ClientControlHandoffEvent::IncomingRequest {
+                                        request_id: req.request_id,
+                                        requester_session_id: req.requester_session_id,
+                                        requester_name: req.requester_name,
+                                        reason: req.reason,
+                                        timeout_secs: req.timeout_secs.max(5),
+                                    },
+                                );
+                            }
+                            (
+                                ChannelId::ControlSignaling,
+                                Some(control_envelope::Payload::ControlHandoffResult(res)),
+                            ) => {
+                                let _ = control_handoff_tx.try_send(
+                                    ClientControlHandoffEvent::Result {
+                                        request_id: res.request_id,
+                                        approved: res.approved,
+                                        new_controller_session_id: res.new_controller_session_id,
+                                        new_controller_name: res.new_controller_name,
+                                        reason: res.reason,
+                                    },
+                                );
+                            }
+                            (
+                                ChannelId::ControlSignaling,
+                                Some(control_envelope::Payload::ActiveStreamConfig(upd)),
+                            ) => {
+                                if let Some(v) = upd.video {
+                                    let cfg = StreamVideoConfig {
+                                        display_id: v.display_id,
+                                        width: v.width.clamp(320, 7680),
+                                        height: v.height.clamp(240, 4320),
+                                        fps: v.fps.clamp(15, 360),
+                                        codec: codec_from_proto(v.codec),
+                                        chroma: match proto::ChromaSubsampling::try_from(v.chroma) {
+                                            Ok(proto::ChromaSubsampling::Yuv444) => {
+                                                ChromaSubsampling::Yuv444
+                                            }
+                                            _ => ChromaSubsampling::Yuv420,
+                                        },
+                                        color_space: match proto::ColorSpace::try_from(v.color_space) {
+                                            Ok(proto::ColorSpace::Bt2020Hdr10) => {
+                                                ColorSpace::Bt2020Hdr10
+                                            }
+                                            _ => ColorSpace::Bt709Sdr,
+                                        },
+                                        target_bitrate_kbps: v.target_bitrate_kbps,
+                                        intra_refresh: v.intra_refresh,
+                                        static_frame_downclock: v.static_frame_downclock,
+                                        constant_fps: v.constant_fps,
+                                    };
+                                    *tx_active_video_cfg.write().unwrap() = cfg.clone();
+                                    let _ = active_stream_config_tx.try_send(cfg);
+                                }
+                                if let Some(a) = upd.audio {
+                                    let layout = match proto::AudioChannelLayout::try_from(a.layout) {
+                                        Ok(proto::AudioChannelLayout::Surround51) => {
+                                            AudioChannelLayout::Surround51
+                                        }
+                                        Ok(proto::AudioChannelLayout::Surround71) => {
+                                            AudioChannelLayout::Surround71
+                                        }
+                                        _ => AudioChannelLayout::Stereo20,
+                                    };
+                                    let frame_ms = (a.frame_duration_ms as u16).clamp(5, 20);
+                                    let prev = *tx_active_audio_layout.read().unwrap();
+                                    if prev != layout {
+                                        *tx_active_audio_layout.write().unwrap() = layout;
+                                        let _ = tx_audio_reconfig.send((layout, frame_ms));
+                                    }
+                                }
+                            }
+                            (
+                                ChannelId::ControlSignaling,
+                                Some(control_envelope::Payload::CursorCaptureState(cs)),
+                            ) => {
+                                let st = ClientCursorCaptureState {
+                                    pointer_locked_or_hidden: cs.pointer_locked_or_hidden,
+                                    cursor_visible: cs.cursor_visible,
+                                    cursor_confined: cs.cursor_confined,
+                                };
+                                *tx_cursor_capture_state.write().unwrap() = st;
+                                let _ = cursor_capture_tx.try_send(st);
                             }
                             _ => {}
                         }
@@ -4240,6 +4531,68 @@ pub async fn connect_to_host_with_progress(
                             )
                             .await;
                         }
+                        ClientCommand::RequestControlHandoff { reason } => {
+                            let env = ControlEnvelope {
+                                payload: Some(control_envelope::Payload::ControlHandoffRequest(
+                                    proto::ControlHandoffRequest {
+                                        request_id: 0,
+                                        requester_session_id: 0,
+                                        requester_name: String::new(),
+                                        reason,
+                                        timeout_secs: 25,
+                                    },
+                                )),
+                            };
+                            let mut w = tcp_tx.lock().await;
+                            let _ = write_tcp_mux_frame(
+                                &mut *w,
+                                &TcpMuxFrame::new(
+                                    ChannelId::ControlSignaling,
+                                    Bytes::from(env.encode_to_vec()),
+                                ),
+                            )
+                            .await;
+                        }
+                        ClientCommand::RespondControlHandoff {
+                            request_id,
+                            approve,
+                            reason,
+                        } => {
+                            let env = ControlEnvelope {
+                                payload: Some(control_envelope::Payload::ControlHandoffDecision(
+                                    proto::ControlHandoffDecision {
+                                        request_id,
+                                        approve,
+                                        reason,
+                                    },
+                                )),
+                            };
+                            let mut w = tcp_tx.lock().await;
+                            let _ = write_tcp_mux_frame(
+                                &mut *w,
+                                &TcpMuxFrame::new(
+                                    ChannelId::ControlSignaling,
+                                    Bytes::from(env.encode_to_vec()),
+                                ),
+                            )
+                            .await;
+                        }
+                        ClientCommand::ReleaseControl { reason } => {
+                            let env = ControlEnvelope {
+                                payload: Some(control_envelope::Payload::ControlRelease(
+                                    proto::ControlReleaseRequest { reason },
+                                )),
+                            };
+                            let mut w = tcp_tx.lock().await;
+                            let _ = write_tcp_mux_frame(
+                                &mut *w,
+                                &TcpMuxFrame::new(
+                                    ChannelId::ControlSignaling,
+                                    Bytes::from(env.encode_to_vec()),
+                                ),
+                            )
+                            .await;
+                        }
                         ClientCommand::Disconnect => {
                             let env = ControlEnvelope {
                                 payload: Some(control_envelope::Payload::StopStream(
@@ -4292,7 +4645,13 @@ pub async fn connect_to_host_with_progress(
         power_result_rx,
         chat_rx,
         annotation_rx,
+        control_handoff_rx,
+        active_stream_config_rx,
+        cursor_capture_rx,
         session_permissions,
+        control_state,
+        cursor_capture_state,
+        disconnect_reason,
         privacy_status,
         active_virtual_display_id,
         telemetry,
@@ -4477,6 +4836,9 @@ fn default_client_capabilities() -> Capabilities {
         supports_relay_roaming: true,
         supports_high_res_scroll: true,
         supports_constant_fps: true,
+        supports_graceful_disconnect: true,
+        supports_control_handoff: true,
+        supports_cursor_capture_state: true,
     }
 }
 
@@ -4698,6 +5060,33 @@ async fn connect_tcp_candidates(
                 }
             }
         }
+    }
+}
+
+fn disconnect_reason_code(reason: proto::DisconnectReason) -> &'static str {
+    match reason {
+        proto::DisconnectReason::HostShuttingDown => "host_shutting_down",
+        proto::DisconnectReason::HostStopped => "host_stopped",
+        proto::DisconnectReason::KickedByAdmin => "kicked_by_admin",
+        proto::DisconnectReason::SessionReplaced => "session_replaced",
+        proto::DisconnectReason::Unspecified => "host_disconnected",
+    }
+}
+
+fn decode_disconnect_reason_u8(code: u8) -> ClientDisconnectReason {
+    let reason = proto::DisconnectReason::try_from(i32::from(code))
+        .unwrap_or(proto::DisconnectReason::Unspecified);
+    let detail = match reason {
+        proto::DisconnectReason::HostShuttingDown => "remote host is shutting down".to_owned(),
+        proto::DisconnectReason::HostStopped => "remote host service stopped".to_owned(),
+        proto::DisconnectReason::KickedByAdmin => "disconnected by host administrator".to_owned(),
+        proto::DisconnectReason::SessionReplaced => "session replaced".to_owned(),
+        proto::DisconnectReason::Unspecified => "remote host disconnected".to_owned(),
+    };
+    ClientDisconnectReason {
+        code: disconnect_reason_code(reason).to_owned(),
+        detail,
+        allow_reconnect: false,
     }
 }
 

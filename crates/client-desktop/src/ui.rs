@@ -3,8 +3,9 @@ use std::time::Instant;
 
 use egui::{Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Stroke, Vec2};
 use prismlink_client_core::{
-    ClientAnnotationAction, ClientAnnotationEvent, ClientChatMessage, ClientFileBrowserEntry,
-    TelemetryHudModel, ThrottledNumericReadout, UnifiedHostCard,
+    ClientAnnotationAction, ClientAnnotationEvent, ClientChatMessage, ClientControlRole,
+    ClientControlState, ClientFileBrowserEntry, MouseMode, TelemetryHudModel,
+    ThrottledNumericReadout, UnifiedHostCard,
 };
 use prismlink_media_common::{
     AudioChannelLayout, ChromaSubsampling, ColorSpace, GamepadKind, ScenePreset, StreamVideoConfig,
@@ -348,6 +349,16 @@ pub struct PendingFileOfferUi {
     pub total_bytes: u64,
 }
 
+/// Pending incoming control handoff approval request shown to the active controller.
+#[derive(Debug, Clone)]
+pub struct PendingHandoffUi {
+    pub request_id: u64,
+    pub requester_name: String,
+    pub reason: String,
+    pub created_at: Instant,
+    pub expires_at: Instant,
+}
+
 /// Active or completed file transfer progress entry displayed inside the Control Center.
 #[derive(Debug, Clone)]
 pub struct FileTransferUiItem {
@@ -512,8 +523,11 @@ pub struct InStreamUiContext<'a> {
     pub file_browser_open: bool,
     pub active_virtual_display_id: Option<u32>,
     pub mouse_captured: bool,
+    pub mouse_mode: MouseMode,
     pub view_only: bool,
     pub host_session_permissions: prismlink_client_core::ClientSessionPermissions,
+    pub control_state: &'a ClientControlState,
+    pub can_show_launcher: bool,
     pub camera_active: bool,
     pub camera_frames_sent: u64,
     pub active_file_transfers: &'a [FileTransferUiItem],
@@ -637,6 +651,13 @@ pub enum UiAction {
     TestGamepadRumble(u8),
     RequestIdr,
     ToggleMouseCapture,
+    RequestControlHandoff,
+    RespondControlHandoff {
+        request_id: u64,
+        approve: bool,
+    },
+    ReleaseControl,
+    ShowLauncher,
     SetOsdMode(OsdDisplayMode),
     /// Update the preferred collapsed HUD style (`StatusDot` / `MicroPill` / `DetailedBar`)
     /// without closing the currently expanded Control Center drawer.
@@ -1458,6 +1479,7 @@ pub fn draw_in_stream_osd(
             .movable(!stream_ctx.mouse_captured)
             .interactable(!stream_ctx.mouse_captured)
             .show(ctx, |ui| {
+                let mut pill_action_clicked = false;
                 let frame_resp = egui::Frame::new()
                     .fill(c32(pal.surface_bg, compact_alpha))
                     .corner_radius(CornerRadius::same(16))
@@ -1502,7 +1524,50 @@ pub fn draw_in_stream_osd(
                                         .color(c32(pal.status_danger, 255)),
                                 );
                             }
-                            if stream_ctx.view_only {
+                            if stream_ctx.control_state.your_role == ClientControlRole::Observer {
+                                ui.label(
+                                    egui::RichText::new(if zh { "观看中" } else { "OBSERVER" })
+                                        .size(11.0)
+                                        .strong()
+                                        .color(c32(pal.status_derp, 255)),
+                                );
+                                if stream_ctx.control_state.handoff_available
+                                    && !stream_ctx.mouse_captured
+                                {
+                                    let req_lbl =
+                                        if stream_ctx.control_state.controller_session_id == 0 {
+                                            if zh { "接管控制" } else { "Take Control" }
+                                        } else if zh {
+                                            "请求控制"
+                                        } else {
+                                            "Request"
+                                        };
+                                    if ui
+                                        .small_button(
+                                            egui::RichText::new(req_lbl)
+                                                .size(10.5)
+                                                .strong()
+                                                .color(c32(pal.accent, 255)),
+                                        )
+                                        .clicked()
+                                    {
+                                        pill_action_clicked = true;
+                                        actions.push(UiAction::RequestControlHandoff);
+                                    }
+                                }
+                            } else if stream_ctx.control_state.observer_count > 0 {
+                                let n = stream_ctx.control_state.observer_count;
+                                ui.label(
+                                    egui::RichText::new(if zh {
+                                        format!("控端 (+{n})")
+                                    } else {
+                                        format!("CTRL (+{n})")
+                                    })
+                                    .size(11.0)
+                                    .strong()
+                                    .color(c32(pal.accent, 255)),
+                                );
+                            } else if stream_ctx.view_only {
                                 ui.label(
                                     egui::RichText::new(if zh { "仅观看" } else { "VIEW" })
                                         .size(11.0)
@@ -1531,7 +1596,8 @@ pub fn draw_in_stream_osd(
                             }
                         });
                     });
-                if !stream_ctx.mouse_captured
+                if !pill_action_clicked
+                    && !stream_ctx.mouse_captured
                     && frame_resp.response.interact(egui::Sense::click()).clicked()
                 {
                     actions.push(UiAction::SetOsdMode(OsdDisplayMode::ExpandedControlCenter));
@@ -1553,6 +1619,7 @@ pub fn draw_in_stream_osd(
             .movable(!stream_ctx.mouse_captured)
             .interactable(!stream_ctx.mouse_captured)
             .show(ctx, |ui| {
+                let mut bar_action_clicked = false;
                 let frame_resp = egui::Frame::new()
                     .fill(c32(pal.surface_bg, compact_alpha))
                     .corner_radius(CornerRadius::same(10))
@@ -1607,9 +1674,48 @@ pub fn draw_in_stream_osd(
                                     .size(11.0)
                                     .color(c32(pal.text_secondary, text_alpha)),
                             );
+                            if stream_ctx.control_state.your_role == ClientControlRole::Observer {
+                                ui.label(
+                                    egui::RichText::new(if zh { "观看中" } else { "OBSERVER" })
+                                        .size(11.0)
+                                        .strong()
+                                        .color(c32(pal.status_derp, 255)),
+                                );
+                                if stream_ctx.control_state.handoff_available
+                                    && !stream_ctx.mouse_captured
+                                    && ui
+                                        .small_button(
+                                            egui::RichText::new(if zh {
+                                                "请求控制"
+                                            } else {
+                                                "Request"
+                                            })
+                                            .size(10.5)
+                                            .strong()
+                                            .color(c32(pal.accent, 255)),
+                                        )
+                                        .clicked()
+                                {
+                                    bar_action_clicked = true;
+                                    actions.push(UiAction::RequestControlHandoff);
+                                }
+                            } else if stream_ctx.control_state.observer_count > 0 {
+                                let n = stream_ctx.control_state.observer_count;
+                                ui.label(
+                                    egui::RichText::new(if zh {
+                                        format!("控端 (+{n})")
+                                    } else {
+                                        format!("CTRL (+{n})")
+                                    })
+                                    .size(11.0)
+                                    .strong()
+                                    .color(c32(pal.accent, 255)),
+                                );
+                            }
                         });
                     });
-                if !stream_ctx.mouse_captured
+                if !bar_action_clicked
+                    && !stream_ctx.mouse_captured
                     && frame_resp.response.interact(egui::Sense::click()).clicked()
                 {
                     actions.push(UiAction::SetOsdMode(OsdDisplayMode::ExpandedControlCenter));
@@ -1753,6 +1859,107 @@ pub fn draw_in_stream_osd(
                                             .size(11.5)
                                             .color(c32(pal.status_derp, 255)),
                                         );
+                                    });
+                            }
+
+                            // Multi-Client Authoritative Control Role Banner
+                            let cs = stream_ctx.control_state;
+                            if cs.your_role == ClientControlRole::Observer || cs.observer_count > 0 {
+                                ui.add_space(4.0);
+                                let banner_col = if cs.your_role == ClientControlRole::Observer {
+                                    pal.status_derp
+                                } else {
+                                    pal.accent
+                                };
+                                egui::Frame::new()
+                                    .fill(c32(banner_col, 24))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .stroke(Stroke::new(1.0_f32, c32(banner_col, 95)))
+                                    .inner_margin(egui::Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            if cs.your_role == ClientControlRole::Observer {
+                                                let ctrl_desc = if cs.controller_session_id == 0 {
+                                                    if zh {
+                                                        "当前无主控端 · 仅观看模式".to_owned()
+                                                    } else {
+                                                        "Control vacant · Observing".to_owned()
+                                                    }
+                                                } else {
+                                                    let cname = if cs.controller_name.trim().is_empty() {
+                                                        if zh { "其他客户端" } else { "another client" }
+                                                    } else {
+                                                        cs.controller_name.as_str()
+                                                    };
+                                                    if zh {
+                                                        format!("观看模式 · 当前由「{cname}」控制")
+                                                    } else {
+                                                        format!("Observing · Controlled by {cname}")
+                                                    }
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(ctrl_desc)
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(c32(pal.text_primary, 255)),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if cs.handoff_available {
+                                                            let btn_lbl = if cs.controller_session_id == 0 {
+                                                                if zh { "立即接管控制" } else { "Take Control" }
+                                                            } else if zh {
+                                                                "请求接管控制"
+                                                            } else {
+                                                                "Request Control"
+                                                            };
+                                                            if ui
+                                                                .small_button(
+                                                                    egui::RichText::new(btn_lbl)
+                                                                        .strong()
+                                                                        .color(c32(pal.accent, 255)),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                actions.push(
+                                                                    UiAction::RequestControlHandoff,
+                                                                );
+                                                            }
+                                                        }
+                                                    },
+                                                );
+                                            } else {
+                                                let n = cs.observer_count;
+                                                ui.label(
+                                                    egui::RichText::new(if zh {
+                                                        format!("当前为主控端 · {n} 位观看者在线")
+                                                    } else {
+                                                        format!(
+                                                            "Active Controller · {n} viewer(s) watching"
+                                                        )
+                                                    })
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(c32(pal.text_primary, 255)),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .small_button(if zh {
+                                                                "释放控制权"
+                                                            } else {
+                                                                "Release Control"
+                                                            })
+                                                            .clicked()
+                                                        {
+                                                            actions.push(UiAction::ReleaseControl);
+                                                        }
+                                                    },
+                                                );
+                                            }
+                                        });
                                     });
                             }
 
@@ -3264,13 +3471,29 @@ pub fn draw_in_stream_osd(
                             ui.add_space(4.0);
 
                             // Footer Quick Actions
+                            let can_control_now = !stream_ctx.view_only
+                                && !stream_ctx.host_session_permissions.view_only
+                                && stream_ctx.host_session_permissions.allow_keyboard_mouse
+                                && stream_ctx.control_state.your_role == ClientControlRole::Controller;
                             ui.horizontal(|ui| {
-                                if ui
-                                    .button(if zh {
-                                        "锁定鼠标"
+                                let smart_tag = if stream_ctx.mouse_mode == MouseMode::SmartHybrid {
+                                    if zh { " · 智能" } else { " · Smart" }
+                                } else {
+                                    ""
+                                };
+                                let mouse_btn_lbl = if stream_ctx.mouse_captured {
+                                    if zh {
+                                        format!("切换办公鼠标{smart_tag}")
                                     } else {
-                                        "Resume Mouse"
-                                    })
+                                        format!("Office Mouse{smart_tag}")
+                                    }
+                                } else if zh {
+                                    format!("锁定游戏鼠标{smart_tag}")
+                                } else {
+                                    format!("Game Mouse{smart_tag}")
+                                };
+                                if ui
+                                    .add_enabled(can_control_now, egui::Button::new(mouse_btn_lbl))
                                     .clicked()
                                 {
                                     actions.push(UiAction::SetOsdMode(collapse_target));
@@ -3285,6 +3508,17 @@ pub fn draw_in_stream_osd(
                                     .clicked()
                                 {
                                     actions.push(UiAction::RequestIdr);
+                                }
+                                if stream_ctx.can_show_launcher
+                                    && ui
+                                        .button(if zh {
+                                            "切回控制台"
+                                        } else {
+                                            "Console"
+                                        })
+                                        .clicked()
+                                {
+                                    actions.push(UiAction::ShowLauncher);
                                 }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -4477,6 +4711,139 @@ pub fn draw_notification_toast(
                 });
         });
     (actions, dismissed)
+}
+
+/// Non-blocking top-right Control Handoff Approval card rendered for the active controller even
+/// when `OsdDisplayMode::Hidden` is active. Supports both pointer click and `Ctrl+Alt+Y / N`.
+pub fn draw_handoff_approval_card(
+    ctx: &egui::Context,
+    pending: &PendingHandoffUi,
+    now: Instant,
+    theme: HudTheme,
+    locale: HudLocale,
+) -> Vec<UiAction> {
+    let pal = HudPalette::for_theme(theme);
+    let zh = locale.is_zh();
+    let mut actions = Vec::new();
+    let total_secs = pending
+        .expires_at
+        .saturating_duration_since(pending.created_at)
+        .as_secs_f32()
+        .max(1.0);
+    let rem_secs = pending
+        .expires_at
+        .saturating_duration_since(now)
+        .as_secs_f32();
+    let progress = (rem_secs / total_secs).clamp(0.0, 1.0);
+    let rem_display = rem_secs.ceil() as u32;
+    let requester = if pending.requester_name.trim().is_empty() {
+        if zh {
+            "其他客户端"
+        } else {
+            "Another client"
+        }
+    } else {
+        pending.requester_name.as_str()
+    };
+
+    egui::Area::new(egui::Id::new("prismlink_handoff_approval_card"))
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-18.0, 18.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::window(ui.style())
+                .fill(c32(pal.surface_bg, 246))
+                .stroke(egui::Stroke::new(1.5_f32, c32(pal.accent, 245)))
+                .corner_radius(egui::CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(14, 11))
+                .show(ui, |ui| {
+                    ui.set_max_width(340.0);
+                    ui.horizontal(|ui| {
+                        paint_status_dot(ui, c32(pal.accent, 255), false);
+                        ui.label(
+                            egui::RichText::new(if zh {
+                                "控制权接管请求"
+                            } else {
+                                "Control Handoff Request"
+                            })
+                            .strong()
+                            .size(13.0)
+                            .color(c32(pal.text_primary, 255)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{rem_display}s"))
+                                    .monospace()
+                                    .size(11.5)
+                                    .strong()
+                                    .color(c32(pal.status_derp, 255)),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(if zh {
+                            format!("「{requester}」请求接管此主机的远程控制权")
+                        } else {
+                            format!("{requester} is requesting control of this host")
+                        })
+                        .size(12.0)
+                        .color(c32(pal.text_secondary, 255)),
+                    );
+                    if !pending.reason.trim().is_empty() {
+                        ui.label(
+                            egui::RichText::new(&pending.reason)
+                                .size(11.0)
+                                .color(c32(pal.text_muted, 255)),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .desired_height(4.0)
+                            .fill(c32(pal.accent, 240)),
+                    );
+                    ui.add_space(7.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(
+                                egui::RichText::new(if zh {
+                                    "同意移交 (Ctrl+Alt+Y)"
+                                } else {
+                                    "Approve (Ctrl+Alt+Y)"
+                                })
+                                .strong()
+                                .size(11.5)
+                                .color(c32(pal.status_lan, 255)),
+                            )
+                            .clicked()
+                        {
+                            actions.push(UiAction::RespondControlHandoff {
+                                request_id: pending.request_id,
+                                approve: true,
+                            });
+                        }
+                        if ui
+                            .button(
+                                egui::RichText::new(if zh {
+                                    "拒绝 (Ctrl+Alt+N)"
+                                } else {
+                                    "Deny (Ctrl+Alt+N)"
+                                })
+                                .size(11.5)
+                                .color(c32(pal.status_danger, 255)),
+                            )
+                            .clicked()
+                        {
+                            actions.push(UiAction::RespondControlHandoff {
+                                request_id: pending.request_id,
+                                approve: false,
+                            });
+                        }
+                    });
+                });
+        });
+
+    actions
 }
 
 #[cfg(test)]

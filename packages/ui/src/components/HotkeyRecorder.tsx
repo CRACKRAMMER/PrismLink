@@ -31,10 +31,16 @@ const ACTION_LABELS: Record<HotkeyActionKey, { zh: string; en: string; hintZh: s
     hintEn: "Instantly hide or show the floating HUD pill even while mouse is locked",
   },
   toggle_mouse_lock: {
-    zh: "锁定 / 释放相对鼠标",
-    en: "Toggle Relative Mouse Lock",
-    hintZh: "游戏视角锁定与桌面光标释放",
-    hintEn: "Lock or release pointer grab",
+    zh: "切换办公 / 游戏鼠标模式",
+    en: "Switch Office / Game Mouse Mode",
+    hintZh: "办公绝对定位与游戏独占锁鼠直接切换（智能模式下临时覆盖）",
+    hintEn: "Directly toggle between Office absolute cursor and Game exclusive relative lock",
+  },
+  show_launcher: {
+    zh: "切回主控控制台（不断开）",
+    en: "Switch to Console (Keep Streaming)",
+    hintZh: "释放鼠键并切回控制台以连接或管理其他设备，保持当前远控不断开",
+    hintEn: "Release input grab and bring up Console to control multiple devices without disconnecting",
   },
   disconnect: {
     zh: "安全断开当前会话",
@@ -217,8 +223,8 @@ export const HotkeyRecorder: React.FC<HotkeyRecorderProps> = ({ value, onChange 
             }}
           >
             {zh
-              ? "已启用 KDE 防冲突方案：使用 Ctrl+Shift+F1..F9 与 RightAlt，完全释放 Ctrl+Alt+Shift 并避开 Super 键与 KWin 系统热键。"
-              : "KDE-Safe layout active: uses Ctrl+Shift+F1..F9 & RightAlt, leaving Ctrl+Alt+Shift and desktop shortcuts untouched."}
+              ? "已启用 KDE 防冲突方案：使用 Ctrl+Shift+F1..F11 与 RightAlt，完全释放 Ctrl+Alt+Shift 并避开 Super 键与 KWin 系统热键。"
+              : "KDE-Safe layout active: uses Ctrl+Shift+F1..F11 & RightAlt, leaving Ctrl+Alt+Shift and desktop shortcuts untouched."}
           </div>
         )}
 

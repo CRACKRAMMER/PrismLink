@@ -32,6 +32,7 @@ const SERVICE_NAME_UTF16: &[u16] = &[
 ];
 
 static SERVICE_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SERVICE_SHUTDOWN_OS: AtomicBool = AtomicBool::new(false);
 static SERVICE_STATUS_HANDLE_RAW: AtomicIsize = AtomicIsize::new(0);
 static SERVICE_ENTRY_CALLBACK: Mutex<Option<fn()>> = Mutex::new(None);
 
@@ -58,6 +59,10 @@ pub fn service_stop_requested() -> bool {
     SERVICE_STOP_REQUESTED.load(Ordering::Acquire)
 }
 
+pub fn service_shutdown_is_os_poweroff() -> bool {
+    SERVICE_SHUTDOWN_OS.load(Ordering::Acquire)
+}
+
 unsafe extern "system" fn service_ctrl_handler(
     control: u32,
     _event_type: u32,
@@ -65,7 +70,13 @@ unsafe extern "system" fn service_ctrl_handler(
     _context: *mut std::ffi::c_void,
 ) -> u32 {
     match control {
-        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+        SERVICE_CONTROL_STOP => {
+            SERVICE_STOP_REQUESTED.store(true, Ordering::Release);
+            unsafe { report_service_status(SERVICE_STOP_PENDING.0, 0, 5000) };
+            0
+        }
+        SERVICE_CONTROL_SHUTDOWN => {
+            SERVICE_SHUTDOWN_OS.store(true, Ordering::Release);
             SERVICE_STOP_REQUESTED.store(true, Ordering::Release);
             unsafe { report_service_status(SERVICE_STOP_PENDING.0, 0, 5000) };
             0

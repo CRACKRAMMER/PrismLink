@@ -1,18 +1,44 @@
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use prismlink_host_core::{AdminSettingsPatch, HostAdminHandle};
+use prismlink_host_core::{AdminSettingsPatch, HostAdminHandle, HostShutdownKind};
 use tokio::runtime::Handle as TokioHandle;
 use tracing::warn;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+    RegisterClassW, TranslateMessage, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW,
 };
+use windows::core::PCWSTR;
+
+static OS_ENDSESSION_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn endsession_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_QUERYENDSESSION {
+        OS_ENDSESSION_REQUESTED.store(true, Ordering::Release);
+        return LRESULT(1);
+    }
+    if msg == WM_ENDSESSION {
+        if wparam.0 != 0 {
+            OS_ENDSESSION_REQUESTED.store(true, Ordering::Release);
+        }
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
 
 /// Builds a native Win32 `tray-icon` on the Windows main thread and returns it along with menu IDs.
 pub struct WindowsTray {
     _tray: TrayIcon,
+    endsession_hwnd: Option<isize>,
     id_pin: tray_icon::menu::MenuId,
     id_open_admin: tray_icon::menu::MenuId,
     id_disconnect: tray_icon::menu::MenuId,
@@ -23,8 +49,42 @@ pub struct WindowsTray {
     vd_active: bool,
 }
 
+impl Drop for WindowsTray {
+    fn drop(&mut self) {
+        if let Some(raw) = self.endsession_hwnd.take() {
+            let _ = unsafe { DestroyWindow(HWND(raw as *mut std::ffi::c_void)) };
+        }
+    }
+}
+
 impl WindowsTray {
     pub fn create(host_name: &str, web_enabled: bool) -> Result<Self, String> {
+        OS_ENDSESSION_REQUESTED.store(false, Ordering::Release);
+        let endsession_hwnd = unsafe {
+            let cls_name: Vec<u16> = "PrismLinkEndSessionWnd\0".encode_utf16().collect();
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(endsession_wnd_proc),
+                lpszClassName: PCWSTR(cls_name.as_ptr()),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls_name.as_ptr()),
+                PCWSTR::null(),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+            .ok()
+            .map(|h| h.0 as isize)
+        };
         let menu = Menu::new();
         let header = MenuItem::new(format!("PrismLink Host · {host_name}"), false, None);
         let item_pin = MenuItem::new("Generate 6-Digit PIN & QR Code", true, None);
@@ -55,6 +115,7 @@ impl WindowsTray {
 
         Ok(Self {
             _tray: tray,
+            endsession_hwnd,
             id_pin: item_pin.id().clone(),
             id_open_admin: item_open_admin.id().clone(),
             id_disconnect: item_disconnect.id().clone(),
@@ -74,6 +135,10 @@ impl WindowsTray {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+        }
+        if OS_ENDSESSION_REQUESTED.swap(false, Ordering::AcqRel) {
+            admin.request_shutdown_with_kind(HostShutdownKind::OsPowerOff);
+            return;
         }
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             if ev.id == self.id_pin {

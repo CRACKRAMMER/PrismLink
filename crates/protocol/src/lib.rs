@@ -576,6 +576,9 @@ mod tests {
             supports_relay_roaming: true,
             supports_high_res_scroll: true,
             supports_constant_fps: true,
+            supports_graceful_disconnect: true,
+            supports_control_handoff: true,
+            supports_cursor_capture_state: true,
         };
 
         // Older/macOS host: no AV1, no gamepad, smaller clipboard chunk, legacy scroll/VFR
@@ -619,6 +622,9 @@ mod tests {
             supports_relay_roaming: false,
             supports_high_res_scroll: false,
             supports_constant_fps: true,
+            supports_graceful_disconnect: false,
+            supports_control_handoff: false,
+            supports_cursor_capture_state: false,
         };
 
         // Protobuf encode/decode round-trip

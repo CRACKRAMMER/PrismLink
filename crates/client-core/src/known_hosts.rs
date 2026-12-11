@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use prismlink_media_common::ScenePreset;
 use prismlink_net::{
@@ -13,7 +13,6 @@ use prismlink_net::{
 };
 use prismlink_protocol::{NodeId, ProbeHostInfo};
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpStream;
 
 use crate::ClientError;
 
@@ -594,20 +593,11 @@ pub struct UnifiedHostCard {
     pub host_id_synthetic: bool,
 }
 
-async fn probe_tcp_rtt(addr: SocketAddr, timeout: Duration) -> Option<f32> {
-    let start = Instant::now();
-    match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
-        Ok(Ok(stream)) => {
-            let rtt_ms = start.elapsed().as_secs_f32() * 1000.0;
-            drop(stream);
-            Some(rtt_ms)
-        }
-        _ => None,
-    }
-}
-
-/// Concurrently probe ALL saved endpoints of ALL known hosts in parallel so a stale LAN IP
-/// never blocks or stalls Tailscale/ZeroTier/secondary-NIC reachability detection.
+/// Concurrently probe ALL saved endpoints of ALL known hosts in parallel using authenticated
+/// application-layer UDP `ProbePong` probes (immune to Clash/Mihomo/Surge TUN synthetic TCP ACKs!).
+///
+/// When a peer replies with `ProbeHostInfo`, its Ed25519 `host_id` MUST match `expected_host_id`
+/// so DHCP IP reuse by a different machine never falsely shows a powered-off host as online.
 async fn probe_known_hosts_concurrently(
     known: &KnownHostStore,
     timeout: Duration,
@@ -619,18 +609,17 @@ async fn probe_known_hosts_concurrently(
             let tcp_addr = ep.tcp_addr;
             let udp_addr = ep.udp_addr;
             join_set.spawn(async move {
-                // Prefer connectionless 1-RTT UDP probe first so idle 8s refreshes never churn
-                // bare TCP sockets on the Host; fall back to TCP only when UDP doesn't reply.
-                let udp_budget = (timeout * 2 / 3).max(Duration::from_millis(120));
-                if let Some((_, u)) = probe_udp_host_info(udp_addr, udp_budget).await {
+                let udp_budget = timeout.max(Duration::from_millis(180));
+                if let Some((info_opt, u)) = probe_udp_host_info(udp_addr, udp_budget).await {
+                    if let Some(info) = info_opt
+                        && info.host_id != host_id
+                    {
+                        // DHCP IP was reassigned to a different PrismLink host; reject stale card hit.
+                        return None;
+                    }
                     return Some((host_id, tcp_addr, u));
                 }
-                let tcp_budget = timeout
-                    .saturating_sub(udp_budget)
-                    .max(Duration::from_millis(150));
-                probe_tcp_rtt(tcp_addr, tcp_budget)
-                    .await
-                    .map(|t| (host_id, tcp_addr, t))
+                None
             });
         }
     }
@@ -647,8 +636,8 @@ async fn probe_known_hosts_concurrently(
     reachable
 }
 
-/// Normalize a host/DNS label for heuristic duplicate folding when talking to legacy v0.1.0/v0.1.1
-/// hosts that do not attach `ProbeHostInfo` to `ProbePong`.
+/// Normalize a host/DNS/mDNS label (stripping `._prismlink._tcp.local.` and `.local.` suffixes)
+/// for reliable cross-provider matching between mDNS and Tailscale peers.
 fn normalize_host_label(name: &str) -> String {
     name.trim()
         .trim_end_matches('.')
@@ -658,13 +647,14 @@ fn normalize_host_label(name: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Probe unpaired Tailscale peers concurrently on both UDP discovery (`ProbeHostInfo`) and TCP
-/// so mobile/client devices or stopped daemons are never falsely shown online, AND newer Hosts
-/// return their true Ed25519 `HostID` to merge seamlessly with LAN mDNS / ZeroTier cards!
+/// Probe unpaired Tailscale peers concurrently via UDP discovery (`ProbeHostInfo`) ONLY
+/// so mobile/client devices, stopped daemons, or TUN-proxied dead IPs are NEVER falsely shown online,
+/// AND newer Hosts return their true Ed25519 `HostID` to merge seamlessly with LAN mDNS / ZeroTier!
 async fn probe_unpaired_tailscale_peers(
     peers: Vec<TailscalePeer>,
     existing_ips: &HashSet<IpAddr>,
     tcp_port: u16,
+    udp_port: u16,
     timeout: Duration,
 ) -> Vec<(TailscalePeer, SocketAddr, f32, Option<ProbeHostInfo>)> {
     let mut join_set = tokio::task::JoinSet::new();
@@ -685,28 +675,15 @@ async fn probe_unpaired_tailscale_peers(
             let mut per_ip = tokio::task::JoinSet::new();
             for ip in ips {
                 per_ip.spawn(async move {
-                    let tcp_addr = SocketAddr::new(ip, tcp_port);
-                    if tcp_port == DEFAULT_TCP_PORT {
-                        let udp_addr = SocketAddr::new(ip, DEFAULT_UDP_PORT);
-                        let udp_budget = (timeout * 2 / 3).max(Duration::from_millis(150));
-                        if let Some((info, u)) = probe_udp_host_info(udp_addr, udp_budget).await {
-                            let port = info
-                                .as_ref()
-                                .map(|i| i.tcp_port)
-                                .filter(|&p| p > 0)
-                                .unwrap_or(tcp_port);
-                            return Some((SocketAddr::new(ip, port), u, info));
-                        }
-                        let tcp_budget = timeout
-                            .saturating_sub(udp_budget)
-                            .max(Duration::from_millis(150));
-                        return probe_tcp_rtt(tcp_addr, tcp_budget)
-                            .await
-                            .map(|t| (tcp_addr, t, None));
-                    }
-                    probe_tcp_rtt(tcp_addr, timeout)
-                        .await
-                        .map(|t| (tcp_addr, t, None))
+                    let udp_addr = SocketAddr::new(ip, udp_port);
+                    let udp_budget = timeout.max(Duration::from_millis(180));
+                    let (info, u) = probe_udp_host_info(udp_addr, udp_budget).await?;
+                    let port = info
+                        .as_ref()
+                        .map(|i| i.tcp_port)
+                        .filter(|&p| p > 0)
+                        .unwrap_or(tcp_port);
+                    Some((SocketAddr::new(ip, port), u, info))
                 });
             }
             let mut best: Option<(SocketAddr, f32, Option<ProbeHostInfo>)> = None;
@@ -821,6 +798,10 @@ pub async fn discover_unified_hosts_with_options(
     for entry in known.entries() {
         if let Some(id) = entry.parsed_node_id() {
             ts_provider = ts_provider.with_known_peer(entry.display_name.clone(), id);
+            let norm = normalize_host_label(&entry.display_name);
+            if !norm.is_empty() && norm != entry.display_name {
+                ts_provider = ts_provider.with_known_peer(norm, id);
+            }
             if let Some(ts_name) = &entry.tailscale_host_name {
                 ts_provider = ts_provider.with_known_peer(ts_name.clone(), id);
             }
@@ -849,67 +830,75 @@ pub async fn discover_unified_hosts_with_options(
         }
     }
 
-    // Tailscale-only known peers (no LAN mDNS/ZeroTier/static hit) must prove Host reachability
-    // before showing online so stopped Host daemons show as offline rather than staying green.
+    // Track IPs already verified unreachable so the secondary unpaired Tailscale scan NEVER
+    // re-inserts a powered-off known host as a ghost synthetic peer.
+    let mut dead_probed_ips: HashSet<IpAddr> = HashSet::new();
+
+    // Tailscale-only known peers (no LAN mDNS/ZeroTier/static hit) must prove live Host UDP
+    // reachability (matching HostID if returned) before showing online.
     let ts_only_ids: Vec<NodeId> = live_by_id
         .iter()
         .filter(|(id, h)| {
             !known_endpoint_probes.contains_key(id)
-                && !h.endpoints.is_empty()
-                && h.endpoints
-                    .iter()
-                    .all(|e| e.source == EndpointSource::Tailscale)
+                && (h.endpoints.is_empty()
+                    || h.endpoints
+                        .iter()
+                        .all(|e| e.source == EndpointSource::Tailscale))
         })
         .map(|(id, _)| *id)
         .collect();
     if !ts_only_ids.is_empty() {
         let mut verify_set = tokio::task::JoinSet::new();
-        for id in ts_only_ids {
-            if let Some(h) = live_by_id.get(&id) {
+        for id in &ts_only_ids {
+            if let Some(h) = live_by_id.get(id) {
                 for ep in &h.endpoints {
+                    let expected_id = *id;
                     let tcp_addr = ep.tcp_addr;
                     let udp_addr = ep.udp_addr;
                     verify_set.spawn(async move {
                         let rtt = match probe_udp_host_info(udp_addr, tcp_probe_timeout).await {
+                            Some((Some(info), _)) if info.host_id != expected_id => None,
                             Some((_, ur)) => Some(ur),
-                            None => probe_tcp_rtt(tcp_addr, tcp_probe_timeout).await,
+                            None => None,
                         };
-                        (id, tcp_addr.ip(), rtt)
+                        (expected_id, tcp_addr.ip(), rtt)
                     });
                 }
             }
         }
         let mut verified_ts: HashSet<NodeId> = HashSet::new();
-        let mut checked_ts: HashSet<NodeId> = HashSet::new();
         while let Some(res) = verify_set.join_next().await {
             if let Ok((id, ip, hit)) = res {
-                checked_ts.insert(id);
                 if let Some(rtt) = hit {
                     verified_ts.insert(id);
                     per_host_rtts.entry(id).or_default().insert(ip, rtt);
+                } else {
+                    dead_probed_ips.insert(ip);
                 }
             }
         }
-        for id in checked_ts {
+        for id in ts_only_ids {
             if !verified_ts.contains(&id) {
                 live_by_id.remove(&id);
             }
         }
     }
 
-    // Merge unpaired Tailscale peers ONLY when non-mobile OS + actively listening on PrismLink.
+    // Merge unpaired Tailscale peers ONLY when non-mobile OS + actively replying to UDP ProbePong.
     // When ProbeHostInfo returns the real Ed25519 HostID, merge directly into the existing LAN/ZeroTier
     // host card so multi-IP unpaired machines never duplicate!
     let mut synthetic_ts_ids: HashSet<NodeId> = HashSet::new();
     if let Ok(ts_status) = TailscaleLocalApi::default().status().await {
-        let existing_ips: HashSet<IpAddr> = live_by_id
+        let mut existing_ips: HashSet<IpAddr> = live_by_id
             .values()
             .flat_map(|h| h.endpoints.iter().map(|e| e.tcp_addr.ip()))
             .collect();
+        existing_ips.extend(dead_probed_ips.iter().copied());
         let probed_peers = probe_unpaired_tailscale_peers(
             ts_status.peers,
             &existing_ips,
             DEFAULT_TCP_PORT,
+            DEFAULT_UDP_PORT,
             tcp_probe_timeout,
         )
         .await;
@@ -1016,9 +1005,11 @@ pub async fn discover_unified_hosts_with_options(
         let mut extra_set = tokio::task::JoinSet::new();
         for (id, tcp_addr, udp_addr) in missing_endpoints {
             extra_set.spawn(async move {
-                let rtt = probe_udp_host_info(udp_addr, extra_budget)
-                    .await
-                    .map(|(_, u)| u);
+                let rtt = match probe_udp_host_info(udp_addr, extra_budget).await {
+                    Some((Some(info), _)) if info.host_id != id => None,
+                    Some((_, u)) => Some(u),
+                    None => None,
+                };
                 (id, tcp_addr.ip(), rtt)
             });
         }
@@ -1028,6 +1019,13 @@ pub async fn discover_unified_hosts_with_options(
             }
         }
     }
+
+    // STRICT LIVENESS GATE: Remove any stale mDNS / Tailscale cache entry whose endpoints did NOT
+    // answer a live UDP ProbePong in this refresh cycle! Known paired hosts fall through cleanly
+    // into the offline card loop below (preserving Wake-on-LAN), while dead unpaired ghosts vanish.
+    live_by_id.retain(|id, h| {
+        !h.endpoints.is_empty() && per_host_rtts.get(id).is_some_and(|rtts| !rtts.is_empty())
+    });
 
     let mut cards: BTreeMap<NodeId, UnifiedHostCard> = BTreeMap::new();
     for (id, mut h) in live_by_id {
@@ -1189,33 +1187,111 @@ mod tests {
     use prismlink_protocol::IdentityKeypair;
 
     #[tokio::test]
-    async fn discover_unified_hosts_probes_saved_known_host_tcp_without_mdns() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let live_addr = listener.local_addr().unwrap();
-        let _accept_task = tokio::spawn(async move {
-            let _ = listener.accept().await;
+    async fn discover_unified_hosts_probes_saved_known_host_udp_and_rejects_fake_tcp_and_wrong_host_id()
+     {
+        // 1. Live UDP responder with matching HostID MUST show online.
+        let host_id = IdentityKeypair::generate().node_id();
+        let udp_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let live_udp_port = udp_sock.local_addr().unwrap().port();
+        let live_addr: SocketAddr = SocketAddr::new("127.0.0.1".parse().unwrap(), 49101);
+        let probe_info = ProbeHostInfo {
+            host_id,
+            tcp_port: 49101,
+            display_name: "VM-No-Mdns".into(),
+            platform_os: "linux".into(),
+        };
+        let _udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            loop {
+                let Ok((n, from)) = udp_sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let _ = prismlink_net::handle_probe_datagram_with_info(
+                    &udp_sock,
+                    &buf[..n],
+                    from,
+                    Some(&probe_info),
+                )
+                .await;
+            }
         });
 
-        let host_id = IdentityKeypair::generate().node_id();
+        // 2. Bare TCP listener with NO UDP responder (simulating Clash/TUN synthetic TCP SYN-ACK
+        //    on a powered-off machine!) MUST remain OFFLINE.
+        let fake_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fake_tcp_addr = fake_tcp.local_addr().unwrap();
+        let _fake_tcp_task = tokio::spawn(async move {
+            loop {
+                if fake_tcp.accept().await.is_err() {
+                    break;
+                }
+            }
+        });
+        let dead_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dead_udp_port = dead_udp.local_addr().unwrap().port();
+        drop(dead_udp);
+        let powered_off_id = IdentityKeypair::generate().node_id();
+
+        // 3. DHCP IP reuse: saved host points to live_udp_port, but the answering HostID differs!
+        let stale_dhcp_id = IdentityKeypair::generate().node_id();
+
         let mut store = KnownHostStore::default();
         store.upsert_connected(
             host_id,
             "VM-No-Mdns",
             "linux",
             live_addr,
-            49102,
+            live_udp_port,
+            ScenePreset::FpsEsports,
+        );
+        store.upsert_connected(
+            powered_off_id,
+            "Powered-Off-TUN-Host",
+            "linux",
+            fake_tcp_addr,
+            dead_udp_port,
+            ScenePreset::FpsEsports,
+        );
+        store.upsert_connected(
+            stale_dhcp_id,
+            "Stale-DHCP-Host",
+            "linux",
+            live_addr,
+            live_udp_port,
             ScenePreset::FpsEsports,
         );
 
-        let cards = discover_unified_hosts(&store, Duration::from_millis(80)).await;
+        let cards =
+            discover_unified_hosts_with_options(&store, Duration::from_millis(80), false).await;
         let card = cards
             .iter()
             .find(|c| c.host_id == host_id)
             .expect("saved host must appear");
-        assert!(card.online, "saved host with open TCP port must be online");
-        assert!(card.rtt_ms.is_some(), "TCP probe should populate rtt_ms");
+        assert!(
+            card.online,
+            "saved host answering UDP ProbePong with matching HostID must be online"
+        );
+        assert!(card.rtt_ms.is_some(), "UDP probe should populate rtt_ms");
         assert_eq!(card.endpoints[0].tcp_addr, live_addr);
-        assert_eq!(card.endpoints[0].udp_addr.port(), 49102);
+        assert_eq!(card.endpoints[0].udp_addr.port(), live_udp_port);
+
+        let powered_off_card = cards
+            .iter()
+            .find(|c| c.host_id == powered_off_id)
+            .expect("powered-off saved host must still appear as offline card");
+        assert!(
+            !powered_off_card.online,
+            "bare TCP SYN-ACK without live UDP ProbePong must NEVER mark a powered-off host online"
+        );
+
+        let stale_dhcp_card = cards
+            .iter()
+            .find(|c| c.host_id == stale_dhcp_id)
+            .expect("stale DHCP host must still appear as offline card");
+        assert!(
+            !stale_dhcp_card.online,
+            "UDP ProbePong from a DIFFERENT HostID (DHCP IP reuse) must NOT mark old host online"
+        );
 
         // Update endpoint & verify persistence + removal
         let new_addr: SocketAddr = "192.168.1.100:49101".parse().unwrap();
@@ -1293,19 +1369,34 @@ mod tests {
 
     #[tokio::test]
     async fn probe_unpaired_tailscale_peers_filters_mobile_os_and_closed_ports() {
-        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let open_port = live_listener.local_addr().unwrap().port();
-        let _accept = tokio::spawn(async move {
+        let host_id = IdentityKeypair::generate().node_id();
+        let udp_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let open_udp_port = udp_sock.local_addr().unwrap().port();
+        let probe_info = ProbeHostInfo {
+            host_id,
+            tcp_port: 49201,
+            display_name: "linux-desktop".into(),
+            platform_os: "linux".into(),
+        };
+        let _udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
             loop {
-                if live_listener.accept().await.is_err() {
+                let Ok((n, from)) = udp_sock.recv_from(&mut buf).await else {
                     break;
-                }
+                };
+                let _ = prismlink_net::handle_probe_datagram_with_info(
+                    &udp_sock,
+                    &buf[..n],
+                    from,
+                    Some(&probe_info),
+                )
+                .await;
             }
         });
 
-        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_port = dead_listener.local_addr().unwrap().port();
-        drop(dead_listener);
+        let dead_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let closed_udp_port = dead_udp.local_addr().unwrap().port();
+        drop(dead_udp);
 
         let local_ip: IpAddr = "127.0.0.1".parse().unwrap();
         let android_phone = TailscalePeer {
@@ -1335,24 +1426,27 @@ mod tests {
         let hits = probe_unpaired_tailscale_peers(
             vec![android_phone, linux_host.clone()],
             &existing,
-            open_port,
+            49201,
+            open_udp_port,
             Duration::from_millis(200),
         )
         .await;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].0.host_name, "linux-desktop");
-        assert_eq!(hits[0].1.port(), open_port);
+        assert_eq!(hits[0].1.port(), 49201);
+        assert_eq!(hits[0].3.as_ref().map(|i| i.host_id), Some(host_id));
 
         let closed_hits = probe_unpaired_tailscale_peers(
             vec![linux_host],
             &existing,
-            closed_port,
+            49201,
+            closed_udp_port,
             Duration::from_millis(120),
         )
         .await;
         assert!(
             closed_hits.is_empty(),
-            "desktop without listening host port must not appear online"
+            "desktop without live UDP ProbePong responder must not appear online"
         );
     }
 

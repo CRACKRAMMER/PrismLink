@@ -50,6 +50,12 @@ message Capabilities {
   bool supports_high_res_scroll = 29;
   // Explicit Constant Frame Rate (CFR) stream pacing support.
   bool supports_constant_fps = 30;
+  // Graceful Host->Client shutdown / termination signaling (skip auto-reconnect).
+  bool supports_graceful_disconnect = 31;
+  // Multi-client authoritative single-controller & observer control handoff.
+  bool supports_control_handoff = 32;
+  // Real-time Host cursor visibility / confinement state for Smart Hybrid mouse mode.
+  bool supports_cursor_capture_state = 33;
 }
 
 message ClientAuthClaim {

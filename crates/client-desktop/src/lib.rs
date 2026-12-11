@@ -24,12 +24,13 @@ use clap::Parser;
 use egui_wgpu::ScreenDescriptor;
 use prismlink_client_core::{
     ActiveClientSession, ChromaPreference, ClientAnnotationAction, ClientClipboardEvent,
-    ClientError, ClientFileBrowserOp, ClientFileTransferEvent, ClientSessionPermissions,
-    ClientSettings, ClipboardDirection, CodecPreference, ConnectOptions, ConnectOutcome,
-    ConnectProgressEvent, CursorMode, DecoderPreference, DisplayWindowMode, FpsMode, FrameRateMode,
-    KnownHostStore, MicInputMode, MouseMode, RenderBackendPreference, ResolutionMode,
-    ShortcutCaptureScope, TelemetryHudModel, connect_to_host, connect_to_host_with_progress,
-    default_client_settings_path, discover_unified_hosts, wake_host_wol,
+    ClientControlHandoffEvent, ClientControlRole, ClientError, ClientFileBrowserOp,
+    ClientFileTransferEvent, ClientSessionPermissions, ClientSettings, ClipboardDirection,
+    CodecPreference, ConnectOptions, ConnectOutcome, ConnectProgressEvent, CursorMode,
+    DecoderPreference, DisplayWindowMode, FpsMode, FrameRateMode, KnownHostStore, MicInputMode,
+    MouseMode, RenderBackendPreference, ResolutionMode, ShortcutCaptureScope, TelemetryHudModel,
+    connect_to_host, connect_to_host_with_progress, default_client_settings_path,
+    discover_unified_hosts, wake_host_wol,
 };
 use prismlink_media_common::{
     AudioChannelLayout, AudioDspConfig, ChromaSubsampling, ClipboardFormatMeta, ColorSpace,
@@ -61,8 +62,8 @@ use crate::renderer::{EguiOverlayFrame, WgpuVideoRenderer};
 use crate::theme::{HudDrawerTab, HudLocale, HudPosition, HudTheme, OsdDisplayMode};
 use crate::ui::{
     ChatUiState, ConnectedGamepadInfo, DashboardState, FileBrowserUiState, FileTransferUiItem,
-    InStreamUiContext, LocalDirEntry, LocalDisplayHudItem, PendingFileOfferUi, PinModalState,
-    ReconnectUiState, UiAction, VoiceInputMode, VoiceTypingState, WhiteboardStroke,
+    InStreamUiContext, LocalDirEntry, LocalDisplayHudItem, PendingFileOfferUi, PendingHandoffUi,
+    PinModalState, ReconnectUiState, UiAction, VoiceInputMode, VoiceTypingState, WhiteboardStroke,
     WhiteboardUiState, apply_hud_theme_style,
 };
 
@@ -3118,7 +3119,8 @@ where
                 }
                 IpcCommand::SendFile { .. }
                 | IpcCommand::CancelFile { .. }
-                | IpcCommand::ToggleCamera { .. } => {}
+                | IpcCommand::ToggleCamera { .. }
+                | IpcCommand::FocusWindow => {}
             }
         }
         ipc_bridge = Some(bridge);
@@ -3220,6 +3222,10 @@ where
     let mut capture_status: Option<String> = None;
     let mut pending_power_confirm: Option<RemotePowerAction> = None;
     let mut power_status: Option<String> = None;
+    let mut pending_handoff: Option<PendingHandoffUi> = None;
+    let mut smart_hybrid_manual_override: Option<bool> = None;
+    let mut last_remote_cursor_locked: Option<bool> = None;
+    let mut expect_non_retryable_disconnect = false;
 
     // Optional local ASR engine via safe `PRISMLINK_ASR_CMD` template (no shell injection)
     let asr_engine: Option<Arc<SubprocessLocalAsrEngine>> =
@@ -3359,6 +3365,8 @@ where
 
     let mut active_session: Option<Box<ActiveClientSession>> = ipc_connected_session;
     let mut active_decoder: Option<DecodeWorker> = ipc_connected_decoder;
+    let mut current_decoder_codec: Option<VideoCodec> =
+        active_session.as_ref().map(|s| s.negotiated_codec);
     if let Some(dec) = &active_decoder {
         dec.set_want_drm_prime(renderer.wants_drm_prime());
     }
@@ -3369,6 +3377,7 @@ where
     let mut pending_connect_opts: Option<ConnectOptions> = None;
 
     if let Some(sess) = &active_session {
+        let _ = window.set_title(&format!("PrismLink — {}", sess.host_name));
         if let Some(mgr) = gamepad_mgr.as_ref() {
             mgr.attach_all_to_session(sess);
         }
@@ -3388,8 +3397,10 @@ where
                 client_settings.camera.fps,
             );
         }
-        let abs_mode = client_settings.input.mouse_mode == MouseMode::AbsoluteDesktop;
-        mouse_captured = !view_only && !abs_mode;
+        let initial_locked = !view_only
+            && client_settings.input.mouse_mode == MouseMode::RelativeGame
+            && sess.control_state.read().unwrap().your_role == ClientControlRole::Controller;
+        mouse_captured = initial_locked;
         sdl.mouse().set_relative_mouse_mode(&window, mouse_captured);
         if client_settings.video.resolution_mode == ResolutionMode::MatchClient
             || client_settings.video.fps_mode == FpsMode::MatchDisplay
@@ -3478,13 +3489,14 @@ where
                     &mut last_connected_opts,
                     gamepad_mgr.as_ref(),
                     &mut camera_pumper,
-                    &window,
+                    &mut window,
                     &sdl,
                     &client_settings,
                     view_only,
                     cli.camera_test_pattern,
                     &mut mouse_captured,
                     &mut osd_mode,
+                    &mut current_decoder_codec,
                 );
             }
             Err(e) => {
@@ -3501,6 +3513,7 @@ where
     let mut last_render_at: Option<Instant> = None;
     let mut last_show_cursor: Option<bool> = None;
     let mut last_kb_grab: Option<bool> = None;
+    let mut last_mouse_grab: Option<bool> = None;
     let mut ui_dirty = true;
 
     'main_loop: loop {
@@ -3513,10 +3526,11 @@ where
 
         let host_forces_view_only = active_session.as_ref().is_some_and(|s| {
             let p = s.session_permissions.read().unwrap();
-            p.view_only || !p.allow_keyboard_mouse
+            let role = s.control_state.read().unwrap().your_role;
+            p.view_only || !p.allow_keyboard_mouse || role == ClientControlRole::Observer
         });
         // Enforce strict input mutual exclusion:
-        // Control Center, PIN modal, Voice Typing dialog, pending file confirmation, or View-Only => release SDL3 relative mouse & NEVER forward to Host!
+        // Control Center, PIN modal, Voice Typing dialog, pending file confirmation, or View-Only/Observer => release SDL3 relative mouse & NEVER forward to Host!
         let ui_blocks_host_input = active_session.is_none()
             || view_only
             || host_forces_view_only
@@ -3527,11 +3541,14 @@ where
             || whiteboard_ui.active
             || !pending_file_offers.is_empty()
             || osd_mode == OsdDisplayMode::ExpandedControlCenter;
-        let abs_mouse_mode = client_settings.input.mouse_mode == MouseMode::AbsoluteDesktop;
-        let can_send_host_input = !ui_blocks_host_input && (mouse_captured || abs_mouse_mode);
+        // Both locked Game mode (`mouse_captured == true`, relative deltas) and unlocked Office
+        // mode (`mouse_captured == false`, absolute coordinates) actively control the Host
+        // whenever no HUD/modal/view-only/observer gate blocks input.
+        let active_office_abs = !mouse_captured;
+        let can_send_host_input = !ui_blocks_host_input;
         // Decouple keyboard forwarding from `mouse_captured`: whenever the streaming window is
         // focused and no local HUD/modal/view-only gate blocks input, typing MUST always reach
-        // the Host (even if the user unlocked the mouse cursor or closed the HUD in RelativeGame).
+        // the Host.
         let can_send_host_keyboard = !ui_blocks_host_input && window_focused;
         if (prev_can_send_host_keyboard && !can_send_host_keyboard)
             || (prev_can_send_host_input && !can_send_host_input)
@@ -3548,11 +3565,14 @@ where
         }
         prev_can_send_host_input = can_send_host_input;
         prev_can_send_host_keyboard = can_send_host_keyboard;
-        // When in unlocked AbsoluteDesktop mode, allow clicking the compact HUD pill/bar/dot
+        // When in unlocked Office mode, allow clicking any visible HUD / handoff card / toast
         // without forwarding those clicks to the remote desktop or hiding the local OS cursor.
+        let any_floating_overlay = osd_mode != OsdDisplayMode::Hidden
+            || pending_handoff.is_some()
+            || active_toast.is_some();
         let pointer_over_hud = !mouse_captured
             && !ui_blocks_host_input
-            && osd_mode != OsdDisplayMode::Hidden
+            && any_floating_overlay
             && egui_ctx.is_pointer_over_area();
         let pointer_over_video = renderer.is_logical_point_in_video_rect(
             last_mouse_logical.0,
@@ -3569,7 +3589,7 @@ where
             window_focused,
             client_settings.video.cursor_mode,
             mouse_captured,
-            abs_mouse_mode,
+            active_office_abs,
             pointer_in_window,
             pointer_over_video,
             pointer_over_hud,
@@ -3577,6 +3597,18 @@ where
         if last_show_cursor != Some(want_show_cursor) {
             sdl.mouse().show_cursor(want_show_cursor);
             last_show_cursor = Some(want_show_cursor);
+        }
+        // Optional MOBA/RTS fullscreen pointer edge-confinement in unlocked Office/SmartHybrid mode:
+        // prevents cursor drift to adjacent monitors while preserving 1:1 absolute pointer precision.
+        let want_mouse_grab = active_session.is_some()
+            && !ui_blocks_host_input
+            && window_focused
+            && is_fullscreen
+            && !mouse_captured
+            && client_settings.input.confine_cursor_in_office_fullscreen;
+        if last_mouse_grab != Some(want_mouse_grab) {
+            window.set_mouse_grab(want_mouse_grab);
+            last_mouse_grab = Some(want_mouse_grab);
         }
         // Apply ShortcutCaptureScope (Never / Fullscreen / Always) — covers both Borderless &
         // Exclusive Fullscreen, and drives selective macOS CGEventTap interception for Cmd+Space/Tab.
@@ -3641,19 +3673,14 @@ where
         pending_hotkeys.clear();
 
         if ui_blocks_host_input && mouse_captured {
-            restore_mouse_capture_after_ui =
-                !view_only && !host_forces_view_only && !abs_mouse_mode;
+            restore_mouse_capture_after_ui = !view_only && !host_forces_view_only;
             mouse_captured = false;
             sdl.mouse().set_relative_mouse_mode(&window, false);
-        } else if !ui_blocks_host_input
-            && restore_mouse_capture_after_ui
-            && !abs_mouse_mode
-            && window_focused
-        {
+        } else if !ui_blocks_host_input && restore_mouse_capture_after_ui && window_focused {
             restore_mouse_capture_after_ui = false;
             mouse_captured = true;
             sdl.mouse().set_relative_mouse_mode(&window, true);
-        } else if abs_mouse_mode || active_session.is_none() {
+        } else if active_session.is_none() || view_only || host_forces_view_only {
             restore_mouse_capture_after_ui = false;
         }
 
@@ -3829,6 +3856,29 @@ where
                         ptt_held = true;
                     }
 
+                    // Non-blocking control handoff approval/denial (`Ctrl+Alt+Y` / `Ctrl+Alt+N`)
+                    // works smoothly even while mouse-locked inside a full-screen FPS game.
+                    if !repeat
+                        && let (Some(sess), Some(ph)) = (&active_session, &pending_handoff)
+                        && keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD)
+                        && keymod.intersects(Mod::LALTMOD | Mod::RALTMOD)
+                        && !keymod.intersects(
+                            Mod::LSHIFTMOD | Mod::RSHIFTMOD | Mod::LGUIMOD | Mod::RGUIMOD,
+                        )
+                    {
+                        let decision = match keycode {
+                            Some(Keycode::Y) => Some(true),
+                            Some(Keycode::N) => Some(false),
+                            _ => None,
+                        };
+                        if let Some(approve) = decision {
+                            sess.respond_control_handoff(ph.request_id, approve, "");
+                            pending_handoff = None;
+                            ui_dirty = true;
+                            continue;
+                        }
+                    }
+
                     // Dynamic user-customizable hotkeys (supports zero-conflict compositor coexistence)
                     if !repeat
                         && active_session.is_some()
@@ -3926,7 +3976,7 @@ where
                         && !pointer_over_hud
                         && let Some(sess) = &active_session
                     {
-                        if abs_mouse_mode {
+                        if !mouse_captured {
                             let (ww, wh) = window.size();
                             let (nx, ny) = renderer.map_logical_point_to_video_norm(x, y, ww, wh);
                             let did = sess.active_video_config.read().unwrap().display_id as u8;
@@ -3983,7 +4033,7 @@ where
                             &active_session,
                             sdl_button_to_wire(mouse_btn, client_settings.input.swap_mouse_buttons),
                         ) {
-                            if abs_mouse_mode {
+                            if !mouse_captured {
                                 let (ww, wh) = window.size();
                                 let (nx, ny) =
                                     renderer.map_logical_point_to_video_norm(x, y, ww, wh);
@@ -3996,15 +4046,6 @@ where
                                 pressed: true,
                             });
                         }
-                    } else if active_session.is_some()
-                        && !ui_blocks_host_input
-                        && !mouse_captured
-                        && !abs_mouse_mode
-                        && !pointer_over_hud
-                        && mouse_btn == SdlMouseButton::Left
-                    {
-                        mouse_captured = true;
-                        sdl.mouse().set_relative_mouse_mode(&window, true);
                     } else if let Some(ebtn) = sdl_btn_to_egui(mouse_btn) {
                         egui_events.push(egui::Event::PointerButton {
                             pos: cursor_pos,
@@ -4240,9 +4281,72 @@ where
                     if osd_mode != OsdDisplayMode::ExpandedControlCenter
                         && !voice_typing.open
                         && !view_only
+                        && !host_forces_view_only
                     {
                         mouse_captured = !mouse_captured;
+                        restore_mouse_capture_after_ui = false;
+                        if client_settings.input.mouse_mode == MouseMode::SmartHybrid {
+                            smart_hybrid_manual_override = Some(mouse_captured);
+                        }
                         sdl.mouse().set_relative_mouse_mode(&window, mouse_captured);
+                        let zh = hud_locale.is_zh();
+                        active_toast = Some(ClientHudToast {
+                            title: if mouse_captured {
+                                if zh {
+                                    "游戏鼠标模式（独占锁鼠）".to_owned()
+                                } else {
+                                    "Game Mouse Mode (Locked)".to_owned()
+                                }
+                            } else if zh {
+                                "办公鼠标模式（绝对定位）".to_owned()
+                            } else {
+                                "Office Mouse Mode (Absolute)".to_owned()
+                            },
+                            body: if mouse_captured {
+                                if zh {
+                                    "已启用相对原始位移，适合 FPS / 3D 视角游戏".to_owned()
+                                } else {
+                                    "Raw relative motion locked for FPS / 3D camera control"
+                                        .to_owned()
+                                }
+                            } else if zh {
+                                "已恢复 1:1 绝对定位，可直接操作桌面与悬浮窗".to_owned()
+                            } else {
+                                "1:1 absolute pointer active for desktop & HUD interaction"
+                                    .to_owned()
+                            },
+                            expires_at: Instant::now() + Duration::from_millis(1900),
+                            open_chat_on_click: false,
+                        });
+                    }
+                }
+                HotkeyAction::ShowLauncher => {
+                    release_all_held_remote_inputs(
+                        active_session.as_deref(),
+                        &client_settings,
+                        &mut sdl_pressed_hids,
+                        &mut macos_pressed_hids,
+                        &mut pressed_mouse_buttons,
+                    );
+                    mouse_captured = false;
+                    restore_mouse_capture_after_ui = false;
+                    sdl.mouse().set_relative_mouse_mode(&window, false);
+                    window.set_mouse_grab(false);
+                    last_mouse_grab = Some(false);
+                    macos_key_grab.set_active(false);
+                    if is_fullscreen {
+                        is_fullscreen = false;
+                        apply_window_display_and_mode(
+                            &mut window,
+                            &local_sdl_displays,
+                            active_local_display_idx,
+                            DisplayWindowMode::Windowed,
+                        );
+                    }
+                    if ipc_bridge.is_some() {
+                        IpcBridge::emit(&IpcEvent::ShowLauncher);
+                    } else {
+                        osd_mode = OsdDisplayMode::ExpandedControlCenter;
                     }
                 }
                 HotkeyAction::ToggleFullscreen => {
@@ -4342,6 +4446,11 @@ where
                     whiteboard_ui.active = false;
                     recording_started_at = None;
                     camera_pumper.stop(active_session.as_deref());
+                    pending_handoff = None;
+                    smart_hybrid_manual_override = None;
+                    current_decoder_codec = None;
+                    expect_non_retryable_disconnect = false;
+                    last_mouse_grab = Some(false);
                     disconnect_session(
                         &mut active_session,
                         &mut active_decoder,
@@ -4352,7 +4461,7 @@ where
                         &mut voice_typing,
                         &mut active_virtual_display_id,
                         &sdl,
-                        &window,
+                        &mut window,
                         &mut mouse_captured,
                     );
                     if ipc_bridge.is_some() {
@@ -4759,6 +4868,148 @@ where
                 ui_dirty = true;
             }
 
+            // Drain incoming Control Handoff requests & results (Multi-Client Arbitration)
+            if let Some(ph) = &pending_handoff
+                && (Instant::now() >= ph.expires_at
+                    || sess.control_state.read().unwrap().your_role == ClientControlRole::Observer)
+            {
+                pending_handoff = None;
+                ui_dirty = true;
+            }
+            while let Ok(hev) = sess.control_handoff_rx.try_recv() {
+                ui_dirty = true;
+                match hev {
+                    ClientControlHandoffEvent::IncomingRequest {
+                        request_id,
+                        requester_name,
+                        reason,
+                        timeout_secs,
+                        ..
+                    } => {
+                        let now_h = Instant::now();
+                        pending_handoff = Some(PendingHandoffUi {
+                            request_id,
+                            requester_name,
+                            reason,
+                            created_at: now_h,
+                            expires_at: now_h + Duration::from_secs(u64::from(timeout_secs.max(5))),
+                        });
+                    }
+                    ClientControlHandoffEvent::Result {
+                        request_id,
+                        approved,
+                        new_controller_name,
+                        reason,
+                        ..
+                    } => {
+                        if pending_handoff
+                            .as_ref()
+                            .is_some_and(|p| p.request_id == request_id)
+                        {
+                            pending_handoff = None;
+                        }
+                        let zh = hud_locale.is_zh();
+                        let (title, body) = if approved {
+                            let cname = if new_controller_name.trim().is_empty() {
+                                if zh {
+                                    "其他客户端"
+                                } else {
+                                    "another client"
+                                }
+                            } else {
+                                new_controller_name.as_str()
+                            };
+                            if zh {
+                                (
+                                    "控制权已更新".to_owned(),
+                                    format!("当前由「{cname}」掌控远程操作"),
+                                )
+                            } else {
+                                (
+                                    "Control Transferred".to_owned(),
+                                    format!("{cname} is now the active controller"),
+                                )
+                            }
+                        } else if zh {
+                            (
+                                "控制权请求未通过".to_owned(),
+                                if reason.trim().is_empty() {
+                                    "当前控制端拒绝了接管请求或已超时".to_owned()
+                                } else {
+                                    reason
+                                },
+                            )
+                        } else {
+                            (
+                                "Control Request Declined".to_owned(),
+                                if reason.trim().is_empty() {
+                                    "Active controller declined or request timed out".to_owned()
+                                } else {
+                                    reason
+                                },
+                            )
+                        };
+                        active_toast = Some(ClientHudToast {
+                            title,
+                            body,
+                            expires_at: Instant::now() + Duration::from_secs(4),
+                            open_chat_on_click: false,
+                        });
+                    }
+                }
+            }
+
+            // Drain Host broadcast stream config changes (hot-recreate decoder if controller switched codec)
+            while let Ok(new_vcfg) = sess.active_stream_config_rx.try_recv() {
+                if current_decoder_codec != Some(new_vcfg.codec) {
+                    active_decoder = None;
+                    match DecodeWorker::spawn(
+                        sess,
+                        new_vcfg.codec,
+                        client_settings.video.decoder_mode,
+                        renderer.wants_drm_prime(),
+                    ) {
+                        Ok(dec) => {
+                            info!(
+                                codec = ?new_vcfg.codec,
+                                decoder = %dec.backend_name(),
+                                "Recreated decoder after Host broadcast ActiveStreamConfigUpdate"
+                            );
+                            active_decoder = Some(dec);
+                            current_decoder_codec = Some(new_vcfg.codec);
+                            sess.request_idr("observer-codec-sync");
+                        }
+                        Err(e) => {
+                            warn!(error = %e, codec = ?new_vcfg.codec, "Failed to recreate decoder for updated stream codec");
+                        }
+                    }
+                    ui_dirty = true;
+                }
+            }
+
+            // Drain Host cursor capture probes for Smart Hybrid Office <-> Game auto mouse switching
+            while let Ok(cs) = sess.cursor_capture_rx.try_recv() {
+                let remote_changed = last_remote_cursor_locked != Some(cs.pointer_locked_or_hidden);
+                last_remote_cursor_locked = Some(cs.pointer_locked_or_hidden);
+                if client_settings.input.mouse_mode == MouseMode::SmartHybrid {
+                    if remote_changed {
+                        smart_hybrid_manual_override = None;
+                    }
+                    let want_lock = smart_hybrid_manual_override
+                        .unwrap_or(cs.pointer_locked_or_hidden)
+                        && !ui_blocks_host_input
+                        && window_focused
+                        && !view_only
+                        && !host_forces_view_only;
+                    if mouse_captured != want_lock {
+                        mouse_captured = want_lock;
+                        restore_mouse_capture_after_ui = false;
+                        sdl.mouse().set_relative_mouse_mode(&window, mouse_captured);
+                        ui_dirty = true;
+                    }
+                }
+            }
+
             // Poll one-shot PNG screenshot completion from DecodeWorker
             if let Some(dec) = &active_decoder
                 && let Some(msg) = dec.take_screenshot_result()
@@ -4891,13 +5142,19 @@ where
                             &mut voice_typing,
                             &mut active_virtual_display_id,
                             &sdl,
-                            &window,
+                            &mut window,
                             &mut mouse_captured,
                         );
                         IpcBridge::emit(&IpcEvent::Disconnected {
                             reason: "parent_closed".into(),
                         });
                         break 'main_loop;
+                    }
+                    IpcCommand::FocusWindow => {
+                        window.restore();
+                        window.raise();
+                        window_focused = true;
+                        ui_dirty = true;
                     }
                     IpcCommand::SendFile {
                         path,
@@ -5001,25 +5258,40 @@ where
                 &mut last_connected_opts,
                 gamepad_mgr.as_ref(),
                 &mut camera_pumper,
-                &window,
+                &mut window,
                 &sdl,
                 &client_settings,
                 view_only,
                 cli.camera_test_pattern,
                 &mut mouse_captured,
                 &mut osd_mode,
+                &mut current_decoder_codec,
             );
             ui_dirty = true;
         }
 
-        // Detect unexpected TCP stream loss -> trigger automatic exponential-backoff reconnect if enabled!
+        // Detect stream loss: distinguish graceful non-retryable Host shutdown/stop/kick from
+        // unexpected network drops so powered-off hosts disconnect immediately without retry loops!
         if active_session.as_ref().is_some_and(|s| s.is_disconnected()) {
             let lost_host_name = active_session
                 .as_ref()
                 .map(|s| s.host_name.clone())
                 .unwrap_or_else(|| "Host".to_owned());
             let resume_creds = active_session.as_ref().map(|s| s.resume_credentials());
-            warn!(host = %lost_host_name, "Unexpected stream disconnect detected");
+            let disconnect_info = active_session.as_ref().and_then(|s| s.disconnect_reason());
+            let skip_reconnect = expect_non_retryable_disconnect
+                || disconnect_info.as_ref().is_some_and(|r| !r.allow_reconnect);
+            expect_non_retryable_disconnect = false;
+            pending_handoff = None;
+            smart_hybrid_manual_override = None;
+            last_remote_cursor_locked = None;
+            current_decoder_codec = None;
+            warn!(
+                host = %lost_host_name,
+                graceful_no_retry = skip_reconnect,
+                reason = ?disconnect_info.as_ref().map(|r| &r.code),
+                "Stream disconnect detected"
+            );
             secondary_windows.clear();
             privacy_black_screen = false;
             file_browser.open = false;
@@ -5037,63 +5309,147 @@ where
                 &mut voice_typing,
                 &mut active_virtual_display_id,
                 &sdl,
-                &window,
+                &mut window,
                 &mut mouse_captured,
             );
-            if client_settings.notifications.enabled
-                && client_settings.notifications.notify_disconnect
-            {
-                let (ntitle, nbody) = if hud_locale.is_zh() {
-                    (
-                        "PrismLink · 连接意外断开".to_owned(),
-                        format!("与 {lost_host_name} 的串流连接已中断"),
-                    )
-                } else {
-                    (
-                        "PrismLink · Connection Lost".to_owned(),
-                        format!("Streaming session to {lost_host_name} was interrupted"),
-                    )
+            last_mouse_grab = Some(false);
+            if skip_reconnect {
+                let reason_code = disconnect_info
+                    .as_ref()
+                    .map(|r| r.code.clone())
+                    .unwrap_or_else(|| "host_shutting_down".to_owned());
+                let zh = hud_locale.is_zh();
+                let (ntitle, nbody) = match reason_code.as_str() {
+                    "host_shutting_down" => {
+                        if zh {
+                            (
+                                "PrismLink · 远程主机正在关机".to_owned(),
+                                format!("{lost_host_name} 正在关机或休眠，已自动断开连接"),
+                            )
+                        } else {
+                            (
+                                "PrismLink · Host Shutting Down".to_owned(),
+                                format!(
+                                    "{lost_host_name} is shutting down; disconnected automatically"
+                                ),
+                            )
+                        }
+                    }
+                    "host_stopped" => {
+                        if zh {
+                            (
+                                "PrismLink · 远程主机服务已停止".to_owned(),
+                                format!("{lost_host_name} 的被控服务已停止，已自动断开连接"),
+                            )
+                        } else {
+                            (
+                                "PrismLink · Host Service Stopped".to_owned(),
+                                format!("{lost_host_name} host service stopped; disconnected"),
+                            )
+                        }
+                    }
+                    "kicked_by_admin" => {
+                        if zh {
+                            (
+                                "PrismLink · 会话已被断开".to_owned(),
+                                format!("{lost_host_name} 管理员已结束此次远程会话"),
+                            )
+                        } else {
+                            (
+                                "PrismLink · Disconnected by Host".to_owned(),
+                                format!("Session ended by {lost_host_name} administrator"),
+                            )
+                        }
+                    }
+                    _ => {
+                        let detail = disconnect_info
+                            .as_ref()
+                            .map(|r| r.detail.as_str())
+                            .filter(|d| !d.is_empty())
+                            .unwrap_or("Host ended the session");
+                        if zh {
+                            (
+                                "PrismLink · 远程会话已结束".to_owned(),
+                                format!("{lost_host_name}：{detail}"),
+                            )
+                        } else {
+                            (
+                                "PrismLink · Session Ended".to_owned(),
+                                format!("{lost_host_name}: {detail}"),
+                            )
+                        }
+                    }
                 };
-                send_client_os_notification(&ntitle, &nbody);
-            }
-            if client_settings.session.auto_reconnect
-                && let Some(mut opts) = last_connected_opts.clone()
-            {
-                if let Some((rsid, rtok)) = resume_creds {
-                    opts.resume_session_id = rsid;
-                    opts.resume_token = rtok;
+                if client_settings.notifications.enabled
+                    && client_settings.notifications.notify_disconnect
+                {
+                    send_client_os_notification(&ntitle, &nbody);
                 }
-                let base_secs =
-                    u64::from(client_settings.session.reconnect_interval_secs.clamp(1, 30));
-                let max_attempts = client_settings.session.reconnect_max_attempts.clamp(1, 20);
                 if ipc_bridge.is_some() {
-                    IpcBridge::emit(&IpcEvent::Reconnecting {
-                        host_name: lost_host_name.clone(),
+                    IpcBridge::emit(&IpcEvent::Disconnected {
+                        reason: reason_code,
+                    });
+                    break 'main_loop;
+                } else {
+                    dashboard.status_banner = Some(nbody);
+                    ui_dirty = true;
+                }
+            } else {
+                if client_settings.notifications.enabled
+                    && client_settings.notifications.notify_disconnect
+                {
+                    let (ntitle, nbody) = if hud_locale.is_zh() {
+                        (
+                            "PrismLink · 连接意外断开".to_owned(),
+                            format!("与 {lost_host_name} 的串流连接已中断"),
+                        )
+                    } else {
+                        (
+                            "PrismLink · Connection Lost".to_owned(),
+                            format!("Streaming session to {lost_host_name} was interrupted"),
+                        )
+                    };
+                    send_client_os_notification(&ntitle, &nbody);
+                }
+                if client_settings.session.auto_reconnect
+                    && let Some(mut opts) = last_connected_opts.clone()
+                {
+                    if let Some((rsid, rtok)) = resume_creds {
+                        opts.resume_session_id = rsid;
+                        opts.resume_token = rtok;
+                    }
+                    let base_secs =
+                        u64::from(client_settings.session.reconnect_interval_secs.clamp(1, 30));
+                    let max_attempts = client_settings.session.reconnect_max_attempts.clamp(1, 20);
+                    if ipc_bridge.is_some() {
+                        IpcBridge::emit(&IpcEvent::Reconnecting {
+                            host_name: lost_host_name.clone(),
+                            attempt: 1,
+                            max_attempts,
+                            retry_in_secs: base_secs as u32,
+                        });
+                    }
+                    reconnect_state = Some(ReconnectController {
+                        opts,
+                        host_name: lost_host_name,
                         attempt: 1,
                         max_attempts,
-                        retry_in_secs: base_secs as u32,
+                        base_interval_secs: base_secs,
+                        next_retry_at: Instant::now() + Duration::from_secs(base_secs),
+                        last_error: None,
+                        last_tick_secs: base_secs as u32,
+                        inflight: None,
                     });
+                    ui_dirty = true;
+                } else if ipc_bridge.is_some() {
+                    IpcBridge::emit(&IpcEvent::Disconnected {
+                        reason: "connection_lost".into(),
+                    });
+                    break 'main_loop;
+                } else {
+                    dashboard.status_banner = Some(format!("Connection lost to {lost_host_name}"));
+                    ui_dirty = true;
                 }
-                reconnect_state = Some(ReconnectController {
-                    opts,
-                    host_name: lost_host_name,
-                    attempt: 1,
-                    max_attempts,
-                    base_interval_secs: base_secs,
-                    next_retry_at: Instant::now() + Duration::from_secs(base_secs),
-                    last_error: None,
-                    last_tick_secs: base_secs as u32,
-                    inflight: None,
-                });
-                ui_dirty = true;
-            } else if ipc_bridge.is_some() {
-                IpcBridge::emit(&IpcEvent::Disconnected {
-                    reason: "connection_lost".into(),
-                });
-                break 'main_loop;
-            } else {
-                dashboard.status_banner = Some(format!("Connection lost to {lost_host_name}"));
-                ui_dirty = true;
             }
         }
 
@@ -5158,12 +5514,14 @@ where
                                     active_preset,
                                 );
                                 let reconnected_host = sess.host_name.clone();
+                                let _ =
+                                    window.set_title(&format!("PrismLink — {reconnected_host}"));
+                                current_decoder_codec = Some(sess.negotiated_codec);
                                 active_decoder = Some(dec);
                                 active_session = Some(sess);
                                 reconnect_state = None;
                                 mouse_captured = !view_only
-                                    && client_settings.input.mouse_mode
-                                        != MouseMode::AbsoluteDesktop;
+                                    && client_settings.input.mouse_mode == MouseMode::RelativeGame;
                                 sdl.mouse().set_relative_mouse_mode(&window, mouse_captured);
                                 if ipc_bridge.is_some() {
                                     IpcBridge::emit(&IpcEvent::Reconnected {
@@ -5277,6 +5635,7 @@ where
             || file_browser.open
             || chat_ui.open
             || active_toast.is_some()
+            || pending_handoff.is_some()
             || whiteboard_ui.active
             || !whiteboard_ui.strokes.is_empty()
             || whiteboard_ui.laser_pos.is_some()
@@ -5372,20 +5731,41 @@ where
                             .map(|sw| (sw.stream_id, sw.display_id))
                             .collect();
                         let live_perms = *sess.session_permissions.read().unwrap();
+                        let control_state_snap = sess.control_state();
                         let priv_snap = sess.privacy_status.read().unwrap().clone();
                         privacy_black_screen = priv_snap.black_screen;
                         let hk = &client_settings.hotkeys;
                         let hotkey_hint = if hud_locale.is_zh() {
+                            if ipc_bridge.is_some() {
+                                format!(
+                                    "快捷键：{} 控制面板 · {} 隐/显悬浮球 · {} 办公/游戏鼠标 · {} 切回控制台 · {} 断开",
+                                    hk.toggle_hud.display_label(),
+                                    hk.toggle_hud_visibility.display_label(),
+                                    hk.toggle_mouse_lock.display_label(),
+                                    hk.show_launcher.display_label(),
+                                    hk.disconnect.display_label(),
+                                )
+                            } else {
+                                format!(
+                                    "快捷键：{} 控制面板 · {} 隐/显悬浮球 · {} 办公/游戏鼠标 · {} 断开",
+                                    hk.toggle_hud.display_label(),
+                                    hk.toggle_hud_visibility.display_label(),
+                                    hk.toggle_mouse_lock.display_label(),
+                                    hk.disconnect.display_label(),
+                                )
+                            }
+                        } else if ipc_bridge.is_some() {
                             format!(
-                                "快捷键：{} 控制面板 · {} 隐/显悬浮球 · {} 锁定鼠标 · {} 断开",
+                                "Hotkeys: {} Panel · {} Hide/Show HUD · {} Office/Game Mouse · {} Console · {} Disconnect",
                                 hk.toggle_hud.display_label(),
                                 hk.toggle_hud_visibility.display_label(),
                                 hk.toggle_mouse_lock.display_label(),
+                                hk.show_launcher.display_label(),
                                 hk.disconnect.display_label(),
                             )
                         } else {
                             format!(
-                                "Hotkeys: {} Panel · {} Hide/Show HUD · {} Mouse Lock · {} Disconnect",
+                                "Hotkeys: {} Panel · {} Hide/Show HUD · {} Office/Game Mouse · {} Disconnect",
                                 hk.toggle_hud.display_label(),
                                 hk.toggle_hud_visibility.display_label(),
                                 hk.toggle_mouse_lock.display_label(),
@@ -5410,8 +5790,11 @@ where
                             file_browser_open: file_browser.open,
                             active_virtual_display_id,
                             mouse_captured,
+                            mouse_mode: client_settings.input.mouse_mode,
                             view_only,
                             host_session_permissions: live_perms,
+                            control_state: &control_state_snap,
+                            can_show_launcher: ipc_bridge.is_some(),
                             camera_active: camera_pumper.is_active(),
                             camera_frames_sent: camera_pumper.frames_sent(),
                             active_file_transfers: &active_file_transfers,
@@ -5490,6 +5873,11 @@ where
                                 &mut chat_ui,
                                 hud_theme,
                                 hud_locale,
+                            ));
+                        }
+                        if let Some(ph) = &pending_handoff {
+                            pending_actions.extend(ui::draw_handoff_approval_card(
+                                ctx, ph, now, hud_theme, hud_locale,
                             ));
                         }
                         if let Some(toast) = &active_toast {
@@ -5763,22 +6151,25 @@ where
                 }
                 UiAction::SwitchPreset(p) => {
                     active_preset = p;
-                    match p {
-                        ScenePreset::Studio444 => {
-                            client_settings.input.mouse_mode = MouseMode::AbsoluteDesktop;
-                            if mouse_captured {
-                                mouse_captured = false;
-                                sdl.mouse().set_relative_mouse_mode(&window, false);
+                    if client_settings.input.mouse_mode != MouseMode::SmartHybrid {
+                        match p {
+                            ScenePreset::Studio444 => {
+                                client_settings.input.mouse_mode = MouseMode::AbsoluteDesktop;
+                                if mouse_captured {
+                                    mouse_captured = false;
+                                    restore_mouse_capture_after_ui = false;
+                                    sdl.mouse().set_relative_mouse_mode(&window, false);
+                                }
                             }
-                        }
-                        _ => {
-                            client_settings.input.mouse_mode = MouseMode::RelativeGame;
-                            if !view_only && !host_forces_view_only {
-                                if ui_blocks_host_input {
-                                    restore_mouse_capture_after_ui = true;
-                                } else if !mouse_captured {
-                                    mouse_captured = true;
-                                    sdl.mouse().set_relative_mouse_mode(&window, true);
+                            _ => {
+                                client_settings.input.mouse_mode = MouseMode::RelativeGame;
+                                if !view_only && !host_forces_view_only {
+                                    if ui_blocks_host_input {
+                                        restore_mouse_capture_after_ui = true;
+                                    } else if !mouse_captured {
+                                        mouse_captured = true;
+                                        sdl.mouse().set_relative_mouse_mode(&window, true);
+                                    }
                                 }
                             }
                         }
@@ -5808,6 +6199,7 @@ where
                                     "Live codec hot-switched"
                                 );
                                 active_decoder = Some(dec);
+                                current_decoder_codec = Some(new_codec);
                                 sess.request_idr("codec-hot-switch");
                             }
                             Err(e) => {
@@ -5922,6 +6314,16 @@ where
                 }
                 UiAction::SendRemotePower { action, dry_run } => {
                     if let Some(sess) = &active_session {
+                        if !dry_run
+                            && matches!(
+                                action,
+                                RemotePowerAction::Shutdown
+                                    | RemotePowerAction::Restart
+                                    | RemotePowerAction::Sleep
+                            )
+                        {
+                            expect_non_retryable_disconnect = true;
+                        }
                         sess.send_remote_power(action, dry_run);
                     }
                 }
@@ -6298,10 +6700,80 @@ where
                     }
                 }
                 UiAction::ToggleMouseCapture => {
-                    if active_session.is_some() {
+                    if active_session.is_some() && !view_only && !host_forces_view_only {
                         mouse_captured = !mouse_captured;
+                        restore_mouse_capture_after_ui = false;
+                        if client_settings.input.mouse_mode == MouseMode::SmartHybrid {
+                            smart_hybrid_manual_override = Some(mouse_captured);
+                        }
                         sdl.mouse().set_relative_mouse_mode(&window, mouse_captured);
                     }
+                }
+                UiAction::RequestControlHandoff => {
+                    if let Some(sess) = &active_session {
+                        sess.request_control_handoff("");
+                        let zh = hud_locale.is_zh();
+                        active_toast = Some(ClientHudToast {
+                            title: if zh {
+                                "已发送控制权请求".to_owned()
+                            } else {
+                                "Control Request Sent".to_owned()
+                            },
+                            body: if zh {
+                                "正在等待当前控制端同意，若控权空闲将立即接管".to_owned()
+                            } else {
+                                "Waiting for active controller approval (or taking vacant seat)"
+                                    .to_owned()
+                            },
+                            expires_at: Instant::now() + Duration::from_secs(4),
+                            open_chat_on_click: false,
+                        });
+                        ui_dirty = true;
+                    }
+                }
+                UiAction::RespondControlHandoff {
+                    request_id,
+                    approve,
+                } => {
+                    if let Some(sess) = &active_session {
+                        sess.respond_control_handoff(request_id, approve, "");
+                    }
+                    pending_handoff = None;
+                    ui_dirty = true;
+                }
+                UiAction::ReleaseControl => {
+                    if let Some(sess) = &active_session {
+                        sess.release_control("");
+                    }
+                    ui_dirty = true;
+                }
+                UiAction::ShowLauncher => {
+                    release_all_held_remote_inputs(
+                        active_session.as_deref(),
+                        &client_settings,
+                        &mut sdl_pressed_hids,
+                        &mut macos_pressed_hids,
+                        &mut pressed_mouse_buttons,
+                    );
+                    mouse_captured = false;
+                    restore_mouse_capture_after_ui = false;
+                    sdl.mouse().set_relative_mouse_mode(&window, false);
+                    window.set_mouse_grab(false);
+                    last_mouse_grab = Some(false);
+                    macos_key_grab.set_active(false);
+                    if is_fullscreen {
+                        is_fullscreen = false;
+                        apply_window_display_and_mode(
+                            &mut window,
+                            &local_sdl_displays,
+                            active_local_display_idx,
+                            DisplayWindowMode::Windowed,
+                        );
+                    }
+                    if ipc_bridge.is_some() {
+                        IpcBridge::emit(&IpcEvent::ShowLauncher);
+                    }
+                    ui_dirty = true;
                 }
                 UiAction::SetOsdMode(m) => {
                     if matches!(
@@ -6487,6 +6959,11 @@ where
                     whiteboard_ui.active = false;
                     recording_started_at = None;
                     camera_pumper.stop(active_session.as_deref());
+                    pending_handoff = None;
+                    smart_hybrid_manual_override = None;
+                    current_decoder_codec = None;
+                    expect_non_retryable_disconnect = false;
+                    last_mouse_grab = Some(false);
                     disconnect_session(
                         &mut active_session,
                         &mut active_decoder,
@@ -6497,7 +6974,7 @@ where
                         &mut voice_typing,
                         &mut active_virtual_display_id,
                         &sdl,
-                        &window,
+                        &mut window,
                         &mut mouse_captured,
                     );
                     if ipc_bridge.is_some() {
@@ -6659,13 +7136,14 @@ fn apply_connect_outcome(
     last_connected_opts: &mut Option<ConnectOptions>,
     gamepad_mgr: Option<&SdlGamepadManager>,
     camera_pumper: &mut crate::camera::CameraUplinkPumper,
-    window: &sdl3::video::Window,
+    window: &mut sdl3::video::Window,
     sdl: &sdl3::Sdl,
     client_settings: &ClientSettings,
     view_only: bool,
     cli_camera_test_pattern: bool,
     mouse_captured: &mut bool,
     osd_mode: &mut OsdDisplayMode,
+    current_decoder_codec: &mut Option<VideoCodec>,
 ) {
     let preset = opts.preset;
     let is_cli_direct = matches!(origin, ConnectOrigin::CliDirect);
@@ -6739,6 +7217,8 @@ fn apply_connect_outcome(
                     saved.pairing_pin = None;
                     *last_connected_opts = Some(saved);
 
+                    let _ = window.set_title(&format!("PrismLink — {}", sess.host_name));
+                    *current_decoder_codec = Some(sess.negotiated_codec);
                     *active_decoder = Some(dec);
                     *active_session = Some(sess);
                     *active_preset = preset;
@@ -6749,8 +7229,8 @@ fn apply_connect_outcome(
                     if !is_cli_direct {
                         *osd_mode = OsdDisplayMode::MicroPill;
                     }
-                    *mouse_captured = !view_only
-                        && client_settings.input.mouse_mode != MouseMode::AbsoluteDesktop;
+                    *mouse_captured =
+                        !view_only && client_settings.input.mouse_mode == MouseMode::RelativeGame;
                     sdl.mouse().set_relative_mouse_mode(window, *mouse_captured);
                 }
                 Err(e) => {
@@ -6808,13 +7288,14 @@ fn try_start_session(
     last_connected_opts: &mut Option<ConnectOptions>,
     gamepad_mgr: Option<&SdlGamepadManager>,
     camera_pumper: &mut crate::camera::CameraUplinkPumper,
-    window: &sdl3::video::Window,
+    window: &mut sdl3::video::Window,
     sdl: &sdl3::Sdl,
     client_settings: &ClientSettings,
     view_only: bool,
     cli_camera_test_pattern: bool,
     mouse_captured: &mut bool,
     osd_mode: &mut OsdDisplayMode,
+    current_decoder_codec: &mut Option<VideoCodec>,
 ) {
     let outcome = rt.block_on(connect_to_host(identity, opts.clone()));
     apply_connect_outcome(
@@ -6840,6 +7321,7 @@ fn try_start_session(
         cli_camera_test_pattern,
         mouse_captured,
         osd_mode,
+        current_decoder_codec,
     );
 }
 
@@ -6934,7 +7416,7 @@ fn disconnect_session(
     voice_typing: &mut VoiceTypingState,
     active_virtual_display_id: &mut Option<u32>,
     sdl: &sdl3::Sdl,
-    window: &sdl3::video::Window,
+    window: &mut sdl3::video::Window,
     mouse_captured: &mut bool,
 ) {
     if let Some(sess) = active_session.take() {
@@ -6954,6 +7436,8 @@ fn disconnect_session(
     *active_virtual_display_id = None;
     *mouse_captured = false;
     sdl.mouse().set_relative_mouse_mode(window, false);
+    window.set_mouse_grab(false);
+    let _ = window.set_title("PrismLink");
 }
 
 #[allow(clippy::too_many_arguments)]

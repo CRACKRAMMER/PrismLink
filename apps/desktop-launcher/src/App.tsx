@@ -37,13 +37,17 @@ import {
   PrismLinkLogo,
   ProfileDropdown,
   QrPairingPanel,
+  APP_UPDATE_BADGE_EVENT,
   UnifiedSettingsCenter,
   defaultClientSettings,
   formatShortVideoBadge,
   hasUrlLocaleOverride,
   hasUrlThemeOverride,
+  loadCachedUpdateResult,
   parsePairUri,
   resolveEffectiveVideoTargets,
+  saveCachedUpdateResult,
+  shouldRunAutoUpdateCheck,
   translateErrorToGuide,
   usePrismUi,
   type AdminOverviewResponse,
@@ -68,9 +72,11 @@ import {
   type LauncherActiveSessionInfo,
   type LocalHostServiceStatus,
   cancelNativeSession,
+  checkAppUpdate,
   checkMacosAccessibility,
   createLocalHostAdminAdapter,
   exportClientSettings,
+  focusNativeSession,
   getAppVersion,
   getClientSettings,
   getHostAutostart,
@@ -215,7 +221,7 @@ export const App: React.FC = () => {
   const [cameras, setCameras] = useState<LocalCameraDto[]>([]);
   const [localMonitors, setLocalMonitors] = useState<LocalMonitorDto[]>([]);
   const [appVersion, setAppVersion] = useState<string>(
-    typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.3",
+    typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.4",
   );
   const [macosAccessibility, setMacosAccessibility] = useState<MacosAccessibilityDto | null>(null);
   const [editingHost, setEditingHost] = useState<UnifiedHostCardDto | null>(null);
@@ -246,15 +252,13 @@ export const App: React.FC = () => {
   const pageRef = useRef<NavPage>(page);
   const lastHostsJsonRef = useRef("");
   const lastLocalHostJsonRef = useRef("");
+  const refreshSeqRef = useRef(0);
   const autoDiscoverLanRef = useRef(clientSettings.ui.auto_discover_lan);
   autoDiscoverLanRef.current = clientSettings.ui.auto_discover_lan;
-  useEffect(() => {
-    pageRef.current = page;
-    mainScrollRef.current?.scrollTo({ top: 0 });
-    if (page === "settings") {
-      void checkMacosAccessibility().then(setMacosAccessibility).catch(() => {});
-    }
-  }, [page]);
+  const [updateAvailableVer, setUpdateAvailableVer] = useState<string | null>(() => {
+    const cached = loadCachedUpdateResult(appVersion);
+    return cached?.has_update ? cached.latest_version ?? null : null;
+  });
 
   const [pinChallenge, setPinChallenge] = useState<{
     sessionId?: string;
@@ -263,6 +267,8 @@ export const App: React.FC = () => {
     unattendedPasswordAccepted?: boolean;
     error: string | null;
   } | null>(null);
+  const pinChallengeRef = useRef(pinChallenge);
+  pinChallengeRef.current = pinChallenge;
   const [pinAuthMode, setPinAuthMode] = useState<"pin" | "password">("pin");
   const [pinValue, setPinValue] = useState("");
   const [passwordValue, setPasswordValue] = useState("");
@@ -357,24 +363,40 @@ export const App: React.FC = () => {
 
   const refreshHosts = useCallback(
     async (overrideMdns?: boolean, overrideIncludeSelf?: boolean) => {
+      const seq = ++refreshSeqRef.current;
       setRefreshingHosts(true);
       try {
         const enableMdns = overrideMdns ?? autoDiscoverLanRef.current;
         const includeSelf = overrideIncludeSelf ?? showSelfInHostListRef.current;
         const items = await listDiscoveredHosts(enableMdns, includeSelf);
+        if (seq !== refreshSeqRef.current) return;
         const sig = JSON.stringify(items);
         if (sig !== lastHostsJsonRef.current) {
           lastHostsJsonRef.current = sig;
           setHosts(items);
         }
       } catch (err) {
-        setErrorGuide(translateErrorToGuide(String(err), locale));
+        if (seq === refreshSeqRef.current) {
+          setErrorGuide(translateErrorToGuide(String(err), locale));
+        }
       } finally {
-        setRefreshingHosts(false);
+        if (seq === refreshSeqRef.current) {
+          setRefreshingHosts(false);
+        }
       }
     },
     [locale],
   );
+
+  useEffect(() => {
+    pageRef.current = page;
+    mainScrollRef.current?.scrollTo({ top: 0 });
+    if (page === "settings") {
+      void checkMacosAccessibility().then(setMacosAccessibility).catch(() => {});
+    } else if (page === "hosts") {
+      void refreshHosts();
+    }
+  }, [page, refreshHosts]);
 
   useEffect(() => {
     void refreshHosts(undefined, clientSettings.ui.show_self_in_host_list ?? false);
@@ -472,16 +494,44 @@ export const App: React.FC = () => {
     void listLocalAudioDevices().then(setAudioDevices).catch(() => {});
     void listLocalCameras().then(setCameras).catch(() => {});
     void listLocalMonitors().then(setLocalMonitors).catch(() => {});
-    void getAppVersion().then(setAppVersion).catch(() => {});
+    void getAppVersion()
+      .then((ver) => {
+        setAppVersion(ver);
+        const cached = loadCachedUpdateResult(ver);
+        setUpdateAvailableVer(cached?.has_update ? cached.latest_version ?? null : null);
+      })
+      .catch(() => {});
+    // Silent background 24h GitHub Releases update check
+    if (shouldRunAutoUpdateCheck()) {
+      void checkAppUpdate(false, "desktop")
+        .then((res) => {
+          if (res.status !== "error") {
+            saveCachedUpdateResult(res);
+          }
+          setUpdateAvailableVer(res.has_update ? res.latest_version ?? null : null);
+        })
+        .catch(() => {});
+    }
+    const onUpdateBadge = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ hasUpdate?: boolean; latestVersion?: string }>).detail;
+      setUpdateAvailableVer(detail?.hasUpdate ? detail.latestVersion ?? "" : null);
+    };
+    window.addEventListener(APP_UPDATE_BADGE_EVENT, onUpdateBadge);
     void checkMacosAccessibility().then(setMacosAccessibility).catch(() => {});
     void refreshLocalHost();
     const onWinFocus = () => {
       void listLocalMonitors().then(setLocalMonitors).catch(() => {});
       void checkMacosAccessibility().then(setMacosAccessibility).catch(() => {});
+      if (pageRef.current === "hosts") {
+        void refreshHosts();
+      }
     };
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") {
         void checkMacosAccessibility().then(setMacosAccessibility).catch(() => {});
+        if (pageRef.current === "hosts") {
+          void refreshHosts();
+        }
       }
     };
     window.addEventListener("focus", onWinFocus);
@@ -497,6 +547,7 @@ export const App: React.FC = () => {
       }
     }, 8000);
     return () => {
+      window.removeEventListener(APP_UPDATE_BADGE_EVENT, onUpdateBadge);
       window.removeEventListener("focus", onWinFocus);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.clearInterval(localTimer);
@@ -581,16 +632,30 @@ export const App: React.FC = () => {
           pinDialogRef.current.showModal();
         }
       } else if (ev.ev === "pending_approval") {
-        setPinBusy(false);
-        setPinChallenge(null);
-        pinDialogRef.current?.close();
+        const ownsPin =
+          !ev.session_id ||
+          !pinChallengeRef.current?.sessionId ||
+          pinChallengeRef.current.sessionId === ev.session_id;
+        if (ownsPin) {
+          setPinBusy(false);
+          setPinChallenge(null);
+          pinDialogRef.current?.close();
+        }
         quickPairDialogRef.current?.close();
         setPendingApproval({
           sessionId: ev.session_id,
           hostName: ev.host_name ?? "PrismLink Host",
         });
       } else if (ev.ev === "approval_denied") {
-        setPinBusy(false);
+        const ownsPin =
+          !ev.session_id ||
+          !pinChallengeRef.current?.sessionId ||
+          pinChallengeRef.current.sessionId === ev.session_id;
+        if (ownsPin) {
+          setPinBusy(false);
+          setPinChallenge(null);
+          pinDialogRef.current?.close();
+        }
         setPendingApproval((prev) =>
           prev && ev.session_id && prev.sessionId !== ev.session_id ? prev : null,
         );
@@ -598,18 +663,21 @@ export const App: React.FC = () => {
         if (ev.session_id) {
           setActiveSessions((prev) => prev.filter((s) => s.sessionId !== ev.session_id));
         }
-        pinDialogRef.current?.close();
         setErrorGuide(translateErrorToGuide(`approval_denied ${ev.reason ?? ""}`, locale));
         void listActiveSessions().then(setActiveSessions).catch(() => {});
       } else if (ev.ev === "handshake_accepted") {
-        setPinBusy(false);
+        const ownsPin =
+          !ev.session_id ||
+          !pinChallengeRef.current?.sessionId ||
+          pinChallengeRef.current.sessionId === ev.session_id;
+        if (ownsPin) {
+          setPinBusy(false);
+          setPinChallenge(null);
+          pinDialogRef.current?.close();
+        }
         setPendingApproval((prev) =>
           prev && ev.session_id && prev.sessionId !== ev.session_id ? prev : null,
         );
-        setPinChallenge((prev) =>
-          prev && ev.session_id && prev.sessionId !== ev.session_id ? prev : null,
-        );
-        pinDialogRef.current?.close();
         quickPairDialogRef.current?.close();
         releaseConnectingBySession(ev.session_id);
         void refreshHosts();
@@ -619,13 +687,25 @@ export const App: React.FC = () => {
         } else {
           setErrorGuide(null);
         }
+      } else if (ev.ev === "show_launcher") {
+        setPage("hosts");
+        void listActiveSessions().then(setActiveSessions).catch(() => {});
+        void refreshHosts();
       } else if (ev.ev === "reconnecting") {
         void listActiveSessions().then(setActiveSessions).catch(() => {});
       } else if (ev.ev === "reconnected") {
         setErrorGuide(null);
         void listActiveSessions().then(setActiveSessions).catch(() => {});
       } else if (ev.ev === "error") {
-        setPinBusy(false);
+        const ownsPin =
+          !ev.session_id ||
+          !pinChallengeRef.current?.sessionId ||
+          pinChallengeRef.current.sessionId === ev.session_id;
+        if (ownsPin) {
+          setPinBusy(false);
+          setPinChallenge(null);
+          pinDialogRef.current?.close();
+        }
         setPendingApproval((prev) =>
           prev && ev.session_id && prev.sessionId !== ev.session_id ? prev : null,
         );
@@ -633,11 +713,18 @@ export const App: React.FC = () => {
         if (ev.session_id) {
           setActiveSessions((prev) => prev.filter((s) => s.sessionId !== ev.session_id));
         }
-        pinDialogRef.current?.close();
         setErrorGuide(translateErrorToGuide(ev.message ?? ev.code ?? "error", locale));
         void listActiveSessions().then(setActiveSessions).catch(() => {});
       } else if (ev.ev === "disconnected") {
-        setPinBusy(false);
+        const ownsPin =
+          !ev.session_id ||
+          !pinChallengeRef.current?.sessionId ||
+          pinChallengeRef.current.sessionId === ev.session_id;
+        if (ownsPin) {
+          setPinBusy(false);
+          setPinChallenge(null);
+          pinDialogRef.current?.close();
+        }
         setPendingApproval((prev) =>
           prev && ev.session_id && prev.sessionId !== ev.session_id ? prev : null,
         );
@@ -645,10 +732,29 @@ export const App: React.FC = () => {
         if (ev.session_id) {
           setActiveSessions((prev) => prev.filter((s) => s.sessionId !== ev.session_id));
         }
-        setPinChallenge((prev) =>
-          prev && ev.session_id && prev.sessionId !== ev.session_id ? prev : null,
-        );
-        pinDialogRef.current?.close();
+        if (ev.reason === "host_shutting_down" || ev.reason === "host_stopped") {
+          setErrorGuide({
+            code: ev.reason,
+            severity: "warn",
+            title:
+              ev.reason === "host_shutting_down"
+                ? locale === "zh-CN"
+                  ? "远程主机正在关机，已自动断开"
+                  : "Remote Host Shutting Down — Disconnected"
+                : locale === "zh-CN"
+                  ? "远程主机服务已停止，已自动断开"
+                  : "Remote Host Service Stopped — Disconnected",
+            summary:
+              ev.reason === "host_shutting_down"
+                ? locale === "zh-CN"
+                  ? "被控主机在关机/休眠前主动发送了优雅断开通知，已跳过自动重试并刷新设备列表。"
+                  : "The remote host sent a graceful power-off notice; automatic retries were skipped."
+                : locale === "zh-CN"
+                  ? "被控主机的 PrismLink 服务已停止运行。"
+                  : "The PrismLink Host service on the remote device was stopped.",
+            fixSteps: [],
+          });
+        }
         void refreshHosts();
         void listActiveSessions().then(setActiveSessions).catch(() => {});
       }
@@ -1103,9 +1209,51 @@ export const App: React.FC = () => {
                   <div style={{ fontWeight: 700, fontSize: "14.5px", letterSpacing: "-0.025em", lineHeight: 1.15 }}>
                     PrismLink
                   </div>
-                  <div className="font-mono" style={{ fontSize: "10.5px", color: "var(--text-muted)" }}>
-                    v{appVersion}
-                  </div>
+                  <button
+                    type="button"
+                    className="font-mono"
+                    title={
+                      updateAvailableVer
+                        ? zh
+                          ? `发现新版本 v${updateAvailableVer}，点击查看更新`
+                          : `Update v${updateAvailableVer} available — click to view`
+                        : zh
+                          ? "点击检查软件更新"
+                          : "Click to check for updates"
+                    }
+                    onClick={() => {
+                      setSettingsCategory("general");
+                      setPage("settings");
+                      window.setTimeout(() => {
+                        document.getElementById("prismlink-updates-card")?.scrollIntoView({ behavior: "smooth" });
+                      }, 80);
+                    }}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "5px",
+                      padding: 0,
+                      border: "none",
+                      background: "transparent",
+                      cursor: "pointer",
+                      fontSize: "10.5px",
+                      color: updateAvailableVer ? "var(--accent-text)" : "var(--text-muted)",
+                    }}
+                  >
+                    <span>v{appVersion}</span>
+                    {updateAvailableVer !== null && (
+                      <span
+                        aria-label={zh ? "有新版本可用" : "Update available"}
+                        style={{
+                          inlineSize: "6px",
+                          blockSize: "6px",
+                          borderRadius: "50%",
+                          background: "var(--accent-primary)",
+                          boxShadow: "0 0 0 2px var(--accent-soft)",
+                        }}
+                      />
+                    )}
+                  </button>
                 </div>
               )}
             </div>
@@ -1896,7 +2044,22 @@ export const App: React.FC = () => {
                         fontSize: "12px",
                       }}
                     >
-                      <span>{s.hostName}</span>
+                      <button
+                        type="button"
+                        onClick={() => void focusNativeSession(s.sessionId)}
+                        title={zh ? `点击切换回「${s.hostName}」远控窗口` : `Focus ${s.hostName} stream window`}
+                        style={{
+                          border: "none",
+                          background: "transparent",
+                          padding: 0,
+                          color: "inherit",
+                          font: "inherit",
+                          fontWeight: 540,
+                          cursor: "pointer",
+                        }}
+                      >
+                        {s.hostName}
+                      </button>
                       {s.state === "connecting" && (
                         <span style={{ fontSize: "10.5px", color: "var(--status-derp)", fontWeight: 600 }}>
                           {zh ? "连接中…" : "Connecting…"}
@@ -2413,6 +2576,8 @@ export const App: React.FC = () => {
                 const updated = await resetClientSettings();
                 setClientSettings(updated);
               }}
+              appVersion={appVersion}
+              onCheckAppUpdate={(includePre) => checkAppUpdate(includePre, "desktop")}
             />
           </div>
         )}

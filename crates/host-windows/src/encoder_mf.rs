@@ -919,13 +919,20 @@ impl VideoPipeline for WindowsZeroCopyPipeline {
             }
         });
         let wait_timeout = if self.config.constant_fps && self.last_gpu_tex.is_some() {
-            cfr_due_deadline
+            let base = cfr_due_deadline
                 .map(|deadline| {
                     deadline
                         .saturating_duration_since(Instant::now())
                         .min(timeout)
                 })
-                .unwrap_or_else(|| timeout.min(frame_interval))
+                .unwrap_or_else(|| timeout.min(frame_interval));
+            if force_idr {
+                base.min(Duration::from_millis(1))
+            } else {
+                base
+            }
+        } else if force_idr && self.last_gpu_tex.is_some() {
+            timeout.min(Duration::from_millis(1))
         } else {
             timeout
         };
@@ -981,13 +988,15 @@ impl VideoPipeline for WindowsZeroCopyPipeline {
                 }
             }
             CaptureEvent::Timeout => {
-                if self.config.constant_fps && self.last_gpu_tex.is_some() {
+                if (self.config.constant_fps || force_idr) && self.last_gpu_tex.is_some() {
                     let mut now = Instant::now();
+                    let idr_min_gap = frame_interval.min(Duration::from_millis(16));
                     let idr_due = force_idr
                         && self
                             .last_encoded_at
-                            .is_none_or(|t| now.saturating_duration_since(t) >= frame_interval);
-                    if !idr_due
+                            .is_none_or(|t| now.saturating_duration_since(t) >= idr_min_gap);
+                    if self.config.constant_fps
+                        && !idr_due
                         && let Some(deadline) = cfr_due_deadline
                         && now < deadline
                     {
@@ -1004,16 +1013,20 @@ impl VideoPipeline for WindowsZeroCopyPipeline {
                             }
                         }
                     }
-                    if idr_due || cfr_due_deadline.is_none_or(|deadline| now >= deadline) {
+                    let cfr_due = self.config.constant_fps
+                        && cfr_due_deadline.is_none_or(|deadline| now >= deadline);
+                    if idr_due || cfr_due {
                         let tex = self.last_gpu_tex.clone().unwrap();
                         self.frame_id = self.frame_id.wrapping_add(1).max(1);
                         let ts_us = self.epoch.elapsed().as_micros() as u64;
                         self.last_encoded_at = Some(now);
                         self.has_pending_real_frame = false;
-                        self.next_cfr_slot = Some(match self.next_cfr_slot {
-                            Some(prev) if prev + frame_interval > now => prev + frame_interval,
-                            _ => now + frame_interval,
-                        });
+                        if self.config.constant_fps {
+                            self.next_cfr_slot = Some(match self.next_cfr_slot {
+                                Some(prev) if prev + frame_interval > now => prev + frame_interval,
+                                _ => now + frame_interval,
+                            });
+                        }
                         if let Some(pkt) =
                             self.encoder
                                 .encode_texture(&tex, self.frame_id, ts_us, force_idr)?

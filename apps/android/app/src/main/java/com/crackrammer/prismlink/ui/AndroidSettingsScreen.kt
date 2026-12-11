@@ -3,6 +3,8 @@ package com.crackrammer.prismlink.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,6 +26,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -37,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,6 +55,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.crackrammer.prismlink.AndroidClientSettings
 import com.crackrammer.prismlink.TouchControlMode
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import uniffi.prismlink_client_ffi.AndroidAppUpdateResult
 import kotlin.math.roundToInt
 
 private enum class AndroidSettingsCategory {
@@ -72,10 +80,20 @@ fun AndroidSettingsScreen(
     lang: AndroidLang,
     onSelectLang: (AndroidLang) -> Unit,
     clientNodeId: String,
+    onCheckAppUpdate: (currentVersion: String, includePrerelease: Boolean) -> AndroidAppUpdateResult,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPrismColors.current
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val installedVersion = remember(context) {
+        runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "0.1.4"
+    }
+    var checkingUpdate by remember { mutableStateOf(false) }
+    var includePrerelease by remember { mutableStateOf(false) }
+    var updateResult by remember { mutableStateOf<AndroidAppUpdateResult?>(null) }
     var copiedId by remember { mutableStateOf(false) }
     var selectedCategory by remember { mutableStateOf(AndroidSettingsCategory.General) }
     var query by remember { mutableStateOf("") }
@@ -107,6 +125,10 @@ fun AndroidSettingsScreen(
     val showGeneralNotifications = matchesCard(
         AndroidSettingsCategory.General,
         "通知 提醒 聊天 文件 断线 notification alert toast chat file disconnect",
+    )
+    val showGeneralUpdates = matchesCard(
+        AndroidSettingsCategory.General,
+        "更新 检查更新 版本 新版本 apk github release update version about 关于",
     )
     val showDisplay = matchesCard(
         AndroidSettingsCategory.Display,
@@ -369,6 +391,135 @@ fun AndroidSettingsScreen(
                                 checked = settings.notifyOnDisconnect,
                                 onCheckedChange = { onChange(settings.copy(notifyOnDisconnect = it)) },
                             )
+                        }
+                    }
+                }
+            }
+
+            // Group 1C: General — Software Updates (GitHub Releases + SHA-256)
+            if (showGeneralUpdates) {
+                item {
+                    SettingsCard(
+                        icon = PrismIcons.Download,
+                        title = if (zh) "软件版本与更新" else "Software Updates",
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "PrismLink v$installedVersion",
+                                    color = colors.textPrimary,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                                val statusText = when {
+                                    checkingUpdate -> if (zh) "正在从 GitHub Releases 检查更新…" else "Checking GitHub Releases…"
+                                    updateResult?.hasUpdate == true ->
+                                        if (zh) "发现新版本 v${updateResult!!.latestVersion}" else "Update v${updateResult!!.latestVersion} available"
+                                    updateResult?.status == "up_to_date" ->
+                                        if (zh) "当前已是最新版本" else "Up to date"
+                                    updateResult?.status == "error" ->
+                                        updateResult?.message?.ifBlank { if (zh) "检查更新失败" else "Update check failed" } ?: ""
+                                    else -> if (zh) "点击检查 GitHub 最新正式版" else "Check GitHub for latest release"
+                                }
+                                Text(
+                                    text = statusText,
+                                    color = if (updateResult?.hasUpdate == true) colors.accentPrimary else colors.textSecondary,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            OutlinedButton(
+                                enabled = !checkingUpdate,
+                                onClick = {
+                                    checkingUpdate = true
+                                    scope.launch(Dispatchers.IO) {
+                                        val res = runCatching {
+                                            onCheckAppUpdate(installedVersion, includePrerelease)
+                                        }.getOrNull()
+                                        withContext(Dispatchers.Main) {
+                                            if (res != null) updateResult = res
+                                            checkingUpdate = false
+                                        }
+                                    }
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = PrismIcons.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    if (checkingUpdate) (if (zh) "检查中…" else "Checking…") else (if (zh) "检查更新" else "Check"),
+                                    fontSize = 12.sp,
+                                )
+                            }
+                        }
+
+                        SettingsSwitchRow(
+                            title = if (zh) "包含预览版 (Pre-release)" else "Include Pre-releases",
+                            subtitle = if (zh) "接收测试版 APK 更新提醒" else "Check beta/pre-release APKs as well",
+                            checked = includePrerelease,
+                            onCheckedChange = { includePrerelease = it },
+                        )
+
+                        val res = updateResult
+                        if (res != null && res.hasUpdate) {
+                            HorizontalDivider(color = colors.hairlineBorder, thickness = 0.75.dp)
+                            if (res.releaseNotes.isNotBlank()) {
+                                Text(
+                                    text = res.releaseNotes.take(600),
+                                    color = colors.textSecondary,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 16.sp,
+                                )
+                            }
+                            if (res.assetSha256.isNotBlank()) {
+                                Text(
+                                    text = "SHA-256: ${res.assetSha256}",
+                                    color = colors.textSecondary,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                val targetUrl = res.assetUrl.ifBlank { res.releaseUrl }
+                                if (targetUrl.startsWith("https://")) {
+                                    Button(
+                                        onClick = {
+                                            runCatching {
+                                                context.startActivity(
+                                                    Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)),
+                                                )
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = PrismIcons.Download,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            if (res.assetUrl.isNotBlank()) {
+                                                if (zh) "下载新版 APK" else "Download APK"
+                                            } else {
+                                                if (zh) "打开发布页" else "Open Release"
+                                            },
+                                            fontSize = 12.sp,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

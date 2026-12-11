@@ -165,7 +165,34 @@ export interface ActiveSessionInfo {
   link_profile: string;
   transport: string;
   connected_since_unix: number;
+  is_controller?: boolean;
   permissions?: SessionPermissionsDto;
+}
+
+export interface AppUpdateAsset {
+  name: string;
+  download_url: string;
+  size: number;
+  sha256?: string | null;
+}
+
+export interface AppUpdateCheckResult {
+  current_version: string;
+  latest_version?: string | null;
+  has_update: boolean;
+  status: "update_available" | "up_to_date" | "no_published_release" | "error" | string;
+  message?: string | null;
+  prerelease?: boolean;
+  release_name?: string | null;
+  release_notes?: string | null;
+  published_at?: string | null;
+  release_url?: string | null;
+  recommended_asset?: AppUpdateAsset | null;
+  install_hint?: string | null;
+  assets?: AppUpdateAsset[];
+  platform: string;
+  mode: string;
+  checked_at: string;
 }
 
 export interface PersistedHostSettings {
@@ -190,6 +217,9 @@ export interface PersistedHostSettings {
   skip_approval_for_paired?: boolean;
   persist_tailscale_whois_trust?: boolean;
   allow_remote_power?: boolean;
+  max_concurrent_sessions?: number;
+  allow_control_handoff?: boolean;
+  auto_promote_observer_on_disconnect?: boolean;
   enable_webrtc_gateway: boolean;
   web_tls_cert: string | null;
   web_tls_key: string | null;
@@ -350,6 +380,9 @@ export interface AdminSettingsPatch {
   skip_approval_for_paired?: boolean;
   persist_tailscale_whois_trust?: boolean;
   allow_remote_power?: boolean;
+  max_concurrent_sessions?: number;
+  allow_control_handoff?: boolean;
+  auto_promote_observer_on_disconnect?: boolean;
   enable_webrtc_gateway?: boolean;
   web_tls_cert?: string | null;
   web_tls_key?: string | null;
@@ -445,6 +478,8 @@ export interface HostAdminAdapter {
     sessionId: string,
     permissions: Partial<SessionPermissionsDto>,
   ): Promise<SessionPermissionsDto>;
+  grantControl?(sessionId: string): Promise<boolean>;
+  checkAppUpdate?(includePrerelease?: boolean): Promise<AppUpdateCheckResult>;
   listSessionChat?(sessionId: string): Promise<ChatLogEntry[]>;
   sendSessionChat?(sessionId: string, text: string): Promise<ChatLogEntry>;
   shutdownHost?(): Promise<void>;
@@ -465,7 +500,7 @@ export type DisplayWindowMode = "windowed" | "borderless" | "fullscreen";
 export type ScaleMode = "aspect_fit" | "native1_to1" | "stretch";
 export type CursorMode = "remote_game" | "dual_overlay";
 export type ShortcutCaptureScope = "never" | "fullscreen" | "always";
-export type MouseMode = "relative_game" | "absolute_desktop";
+export type MouseMode = "relative_game" | "absolute_desktop" | "smart_hybrid";
 export type MicInputMode = "muted" | "push_to_talk" | "vad" | "open";
 export type NoiseSuppressionLevel = "off" | "low" | "medium" | "high";
 export type ClipboardDirection = "bidirectional" | "client_to_host" | "host_to_client";
@@ -484,6 +519,7 @@ export type HotkeyActionKey =
   | "toggle_hud"
   | "toggle_hud_visibility"
   | "toggle_mouse_lock"
+  | "show_launcher"
   | "disconnect"
   | "toggle_mic_mute"
   | "push_to_talk"
@@ -498,6 +534,7 @@ export interface ClientHotkeySettings {
   toggle_hud: KeyChord;
   toggle_hud_visibility: KeyChord;
   toggle_mouse_lock: KeyChord;
+  show_launcher: KeyChord;
   disconnect: KeyChord;
   toggle_mic_mute: KeyChord;
   push_to_talk: KeyChord;
@@ -588,6 +625,7 @@ export interface ClientFileTransferSettings {
 
 export interface ClientInputSettings {
   mouse_mode: MouseMode;
+  confine_cursor_in_office_fullscreen?: boolean;
   capture_system_shortcuts: ShortcutCaptureScope;
   touchscreen_trackpad: boolean;
   swap_mouse_buttons: boolean;
@@ -721,6 +759,7 @@ export const HOTKEY_ACTIONS: HotkeyActionKey[] = [
   "toggle_hud",
   "toggle_hud_visibility",
   "toggle_mouse_lock",
+  "show_launcher",
   "disconnect",
   "toggle_mic_mute",
   "push_to_talk",
@@ -737,6 +776,7 @@ export function presetDefaultHotkeys(): ClientHotkeySettings {
     toggle_hud: { ctrl: true, alt: true, shift: true, super_key: false, key: "P" },
     toggle_hud_visibility: { ctrl: true, alt: true, shift: true, super_key: false, key: "H" },
     toggle_mouse_lock: { ctrl: true, alt: true, shift: true, super_key: false, key: "Z" },
+    show_launcher: { ctrl: true, alt: true, shift: true, super_key: false, key: "B" },
     disconnect: { ctrl: true, alt: true, shift: true, super_key: false, key: "Q" },
     toggle_mic_mute: { ctrl: true, alt: true, shift: true, super_key: false, key: "M" },
     push_to_talk: { ctrl: false, alt: false, shift: false, super_key: false, key: "RightAlt" },
@@ -754,6 +794,7 @@ export function presetKdeSafeHotkeys(): ClientHotkeySettings {
     toggle_hud: { ctrl: true, alt: false, shift: true, super_key: false, key: "F1" },
     toggle_hud_visibility: { ctrl: true, alt: false, shift: true, super_key: false, key: "F10" },
     toggle_mouse_lock: { ctrl: true, alt: false, shift: true, super_key: false, key: "F2" },
+    show_launcher: { ctrl: true, alt: false, shift: true, super_key: false, key: "F11" },
     disconnect: { ctrl: true, alt: false, shift: true, super_key: false, key: "F3" },
     toggle_mic_mute: { ctrl: true, alt: false, shift: true, super_key: false, key: "F4" },
     push_to_talk: { ctrl: false, alt: false, shift: false, super_key: false, key: "RightAlt" },
@@ -870,6 +911,7 @@ export function defaultClientSettings(): ClientSettings {
     },
     input: {
       mouse_mode: "relative_game",
+      confine_cursor_in_office_fullscreen: false,
       capture_system_shortcuts: "fullscreen",
       touchscreen_trackpad: false,
       swap_mouse_buttons: false,

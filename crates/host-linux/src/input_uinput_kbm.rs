@@ -139,6 +139,7 @@ struct UinputDevice {
     scroll_detent_acc_x: f32,
     scroll_detent_acc_y: f32,
     pressed_keys: HashSet<u16>,
+    pressed_buttons: HashSet<u16>,
 }
 
 impl UinputDevice {
@@ -239,6 +240,7 @@ impl UinputDevice {
             scroll_detent_acc_x: 0.0,
             scroll_detent_acc_y: 0.0,
             pressed_keys: HashSet::new(),
+            pressed_buttons: HashSet::new(),
         })
     }
 
@@ -342,6 +344,11 @@ impl InputInjector for UinputKbmInjector {
     fn mouse_button(&self, button: MouseButton, pressed: bool) -> Result<(), HostError> {
         let code = mouse_button_to_evdev(button);
         let mut dev = self.dev.lock().unwrap();
+        if pressed {
+            dev.pressed_buttons.insert(code);
+        } else {
+            dev.pressed_buttons.remove(&code);
+        }
         dev.emit_batch(&[(EV_KEY, code, i32::from(pressed))])
     }
 
@@ -409,6 +416,19 @@ impl InputInjector for UinputKbmInjector {
         }
         let evs: Vec<(u16, u16, i32)> = dev
             .pressed_keys
+            .drain()
+            .map(|code| (EV_KEY, code, 0))
+            .collect();
+        dev.emit_batch(&evs)
+    }
+
+    fn release_all_mouse_buttons(&self) -> Result<(), HostError> {
+        let mut dev = self.dev.lock().unwrap();
+        if dev.pressed_buttons.is_empty() {
+            return Ok(());
+        }
+        let evs: Vec<(u16, u16, i32)> = dev
+            .pressed_buttons
             .drain()
             .map(|code| (EV_KEY, code, 0))
             .collect();

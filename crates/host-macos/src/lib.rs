@@ -244,8 +244,22 @@ pub mod macos_impl {
             let stop_c = stop_flag.clone();
             let admin_c = admin.clone();
             rt.spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
-                admin_c.request_shutdown();
+                let mut sigterm =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        admin_c.request_shutdown();
+                    }
+                    _ = async {
+                        if let Some(ref mut s) = sigterm {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        admin_c.request_shutdown();
+                    }
+                }
                 stop_c.store(true, std::sync::atomic::Ordering::Release);
             });
         }
@@ -257,10 +271,18 @@ pub mod macos_impl {
             stop_c.store(true, std::sync::atomic::Ordering::Release);
         });
 
+        unsafe { crate::clipboard_macos::pl_macos_install_poweroff_observer() };
+
         if enable_tray && let Ok(mut tray) = crate::tray::MacOsTray::create(&host_name, web_enabled)
         {
             // Drive macOS menu bar tray events & AppKit NSRunLoop directly on the main thread.
             while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                if unsafe { crate::clipboard_macos::pl_macos_poweroff_requested() } != 0 {
+                    admin.request_shutdown_with_kind(
+                        prismlink_host_core::HostShutdownKind::OsPowerOff,
+                    );
+                    break;
+                }
                 unsafe { crate::clipboard_macos::pl_macos_pump_runloop_once(0.015) };
                 tray.poll_events(&admin, &rt_handle);
             }
@@ -268,6 +290,12 @@ pub mod macos_impl {
             // Keep main thread pumping NSRunLoop in headless/no-tray mode so NSPasteboard
             // `dispatch_sync(dispatch_get_main_queue(), ...)` never deadlocks (`H10`).
             while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                if unsafe { crate::clipboard_macos::pl_macos_poweroff_requested() } != 0 {
+                    admin.request_shutdown_with_kind(
+                        prismlink_host_core::HostShutdownKind::OsPowerOff,
+                    );
+                    break;
+                }
                 unsafe { crate::clipboard_macos::pl_macos_pump_runloop_once(0.05) };
             }
         }

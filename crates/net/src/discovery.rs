@@ -320,6 +320,42 @@ pub fn is_virtual_or_tunnel_interface(name: &str) -> bool {
         || lower.starts_with("wsl")
 }
 
+/// RAII guard for a registered mDNS Host advertisement that explicitly sends an RFC 6762
+/// TTL=0 Goodbye packet via `ServiceDaemon::unregister` before stopping the mDNS daemon so
+/// macOS `mDNSResponder`, Avahi, and LAN routers immediately evict the offline host entry.
+pub struct MdnsAdvertisementGuard {
+    daemon: Option<ServiceDaemon>,
+    service_fullname: String,
+}
+
+impl MdnsAdvertisementGuard {
+    pub fn service_fullname(&self) -> &str {
+        &self.service_fullname
+    }
+
+    /// Gracefully send RFC 6762 TTL=0 goodbye records and shut down the mDNS daemon.
+    pub fn shutdown(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
+        if let Some(daemon) = self.daemon.take() {
+            if let Ok(unreg_rx) = daemon.unregister(&self.service_fullname) {
+                let _ = unreg_rx.recv_timeout(Duration::from_millis(180));
+            }
+            if let Ok(shut_rx) = daemon.shutdown() {
+                let _ = shut_rx.recv_timeout(Duration::from_millis(180));
+            }
+        }
+    }
+}
+
+impl Drop for MdnsAdvertisementGuard {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
 impl MdnsDiscoveryProvider {
     pub fn new(browse_timeout: Duration) -> Self {
         Self { browse_timeout }
@@ -333,7 +369,7 @@ impl MdnsDiscoveryProvider {
         tcp_port: u16,
         udp_port: u16,
         wol_mac: Option<[u8; 6]>,
-    ) -> Result<ServiceDaemon, NetError> {
+    ) -> Result<MdnsAdvertisementGuard, NetError> {
         let mdns = ServiceDaemon::new().map_err(|e| NetError::Mdns(e.to_string()))?;
         // Disable IPv6 mDNS interfaces so `enable_addr_auto()` never publishes un-scoped
         // `fe80::/10` link-local AAAA records that fail `connect(2)` with `EINVAL` on clients.
@@ -386,10 +422,14 @@ impl MdnsDiscoveryProvider {
         )
         .map_err(|e| NetError::Mdns(e.to_string()))?
         .enable_addr_auto();
+        let service_fullname = service.get_fullname().to_owned();
 
         mdns.register(service)
             .map_err(|e| NetError::Mdns(e.to_string()))?;
-        Ok(mdns)
+        Ok(MdnsAdvertisementGuard {
+            daemon: Some(mdns),
+            service_fullname,
+        })
     }
 }
 

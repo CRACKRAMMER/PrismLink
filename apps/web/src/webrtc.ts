@@ -75,6 +75,33 @@ export interface WebSessionPermissions {
   allow_remote_power: boolean;
 }
 
+export interface WebControlState {
+  controller_session_id: string;
+  controller_name: string;
+  your_role: "controller" | "observer";
+  connected_clients: number;
+  observer_count: number;
+  handoff_available: boolean;
+  pending_handoff_request_id: number;
+  pending_requester_name: string;
+}
+
+export interface WebHandoffRequest {
+  request_id: number;
+  requester_session_id: string;
+  requester_name: string;
+  reason: string;
+  timeout_secs: number;
+}
+
+export interface WebHandoffResult {
+  request_id: number;
+  approved: boolean;
+  new_controller_session_id: string;
+  new_controller_name: string;
+  reason: string;
+}
+
 export interface WebChatMessage {
   id: string;
   sender: string;
@@ -123,6 +150,9 @@ export interface WebRtcCallbacks {
     detail: string;
   }) => void;
   onRemotePowerResult?: (res: { accepted: boolean; message: string }) => void;
+  onControlState?: (state: WebControlState) => void;
+  onHandoffRequest?: (req: WebHandoffRequest) => void;
+  onHandoffResult?: (res: WebHandoffResult) => void;
   onChatMessage?: (msg: WebChatMessage) => void;
   onAnnotationEvent?: (ev: WebAnnotationEvent) => void;
 }
@@ -514,6 +544,35 @@ export class PrismLinkWebRtcSession {
           this.callbacks.onRemotePowerResult?.({
             accepted: Boolean(msg.accepted),
             message: typeof msg.message === "string" ? msg.message : "",
+          });
+        } else if (kind === "control_state") {
+          this.callbacks.onControlState?.({
+            controller_session_id: String(msg.controller_session_id ?? "0"),
+            controller_name: typeof msg.controller_name === "string" ? msg.controller_name : "",
+            your_role: msg.your_role === "controller" ? "controller" : "observer",
+            connected_clients: Number(msg.connected_clients ?? 1),
+            observer_count: Number(msg.observer_count ?? 0),
+            handoff_available: Boolean(msg.handoff_available),
+            pending_handoff_request_id: Number(msg.pending_handoff_request_id ?? 0),
+            pending_requester_name:
+              typeof msg.pending_requester_name === "string" ? msg.pending_requester_name : "",
+          });
+        } else if (kind === "handoff_request") {
+          this.callbacks.onHandoffRequest?.({
+            request_id: Number(msg.request_id ?? 0),
+            requester_session_id: String(msg.requester_session_id ?? "0"),
+            requester_name: typeof msg.requester_name === "string" ? msg.requester_name : "",
+            reason: typeof msg.reason === "string" ? msg.reason : "",
+            timeout_secs: Number(msg.timeout_secs ?? 25),
+          });
+        } else if (kind === "handoff_result") {
+          this.callbacks.onHandoffResult?.({
+            request_id: Number(msg.request_id ?? 0),
+            approved: Boolean(msg.approved),
+            new_controller_session_id: String(msg.new_controller_session_id ?? "0"),
+            new_controller_name:
+              typeof msg.new_controller_name === "string" ? msg.new_controller_name : "",
+            reason: typeof msg.reason === "string" ? msg.reason : "",
           });
         } else if (kind === "chat" && typeof msg.text === "string") {
           const ts = Number(msg.timestamp_unix ?? Math.floor(Date.now() / 1000));
@@ -1249,6 +1308,23 @@ export class PrismLinkWebRtcSession {
 
   sendRemotePower(action: "lock" | "sleep" | "restart" | "shutdown", dryRun = false): void {
     this.sendControl({ type: "remote_power", action, dry_run: dryRun });
+  }
+
+  requestControlHandoff(reason = ""): void {
+    this.sendControl({ type: "control_handoff_request", reason });
+  }
+
+  respondControlHandoff(requestId: number, approve: boolean, reason = ""): void {
+    this.sendControl({
+      type: "control_handoff_decision",
+      request_id: requestId,
+      approve,
+      reason,
+    });
+  }
+
+  releaseControl(): void {
+    this.sendControl({ type: "control_release" });
   }
 
   sendGamepadState(state: WebGamepadWireState): void {

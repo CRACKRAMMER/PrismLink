@@ -421,6 +421,7 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
                 "Synced 248B"
             };
             let out = egui_ctx.run(raw_input, |ctx| {
+                let default_control_state = prismlink_client_core::ClientControlState::default();
                 let ui_ctx = InStreamUiContext {
                     active_preset: ScenePreset::FpsEsports,
                     active_video: &active_video,
@@ -439,9 +440,12 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
                     file_browser_open: file_browser.open,
                     active_virtual_display_id: Some(1),
                     mouse_captured: false,
+                    mouse_mode: prismlink_client_core::MouseMode::SmartHybrid,
                     view_only: false,
                     host_session_permissions:
                         prismlink_client_core::ClientSessionPermissions::default(),
+                    control_state: &default_control_state,
+                    can_show_launcher: true,
                     camera_active: true,
                     camera_frames_sent: 184,
                     active_file_transfers: &sample_transfers,

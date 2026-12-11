@@ -37,6 +37,7 @@ import type {
   AdminHealthItem,
   AdminOverviewResponse,
   AdminSettingsPatch,
+  AppUpdateCheckResult,
   ChromaPreference,
   ClientSettings,
   ClipboardDirection,
@@ -69,6 +70,7 @@ import type {
   ThemeMode,
   UnifiedSettingsCategory,
 } from "../types";
+import { AppUpdateCard } from "./AppUpdateCard";
 import { HotkeyRecorder } from "./HotkeyRecorder";
 import { ProfileDropdown } from "./ProfileDropdown";
 
@@ -96,6 +98,9 @@ export interface UnifiedSettingsCenterProps {
   onExportClientJson?: () => Promise<string>;
   onImportClientJson?: (raw: string) => Promise<void>;
   onResetClientDefault?: () => Promise<void>;
+  appVersion?: string;
+  onCheckAppUpdate?: (includePrerelease: boolean) => Promise<AppUpdateCheckResult>;
+  onOpenExternalUrl?: (url: string) => Promise<void> | void;
 }
 
 function SwitchRow({
@@ -319,6 +324,11 @@ const CARD_INDEX: SearchCardMeta[] = [
     keywords: "备份 导入 导出 恢复默认 json backup export import reset defaults",
   },
   {
+    id: "general-updates",
+    category: "general",
+    keywords: "更新 检查更新 版本 新版本 发布 update version release github homebrew pacman about 关于",
+  },
+  {
     id: "display-client",
     category: "display",
     keywords:
@@ -430,6 +440,9 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
   onExportClientJson,
   onImportClientJson,
   onResetClientDefault,
+  appVersion,
+  onCheckAppUpdate,
+  onOpenExternalUrl,
 }) => {
   const { locale, localeMode, themeMode, setThemeMode, setLocaleMode } = usePrismUi();
   const zh = locale === "zh-CN";
@@ -1377,6 +1390,26 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
             </section>
           )}
 
+          {showCard("general-updates", "general") && (onCheckAppUpdate || adminAdapter.checkAppUpdate) && (
+            <section className="pl-section" id="prismlink-updates-card">
+              <AppUpdateCard
+                currentVersion={appVersion || "0.1.4"}
+                onCheckUpdate={
+                  onCheckAppUpdate ??
+                  ((includePre) => adminAdapter.checkAppUpdate!(includePre))
+                }
+                onOpenExternalUrl={onOpenExternalUrl}
+                onNotify={(msg, sev) => {
+                  if (sev === "error") {
+                    setErrorMsg(msg);
+                  } else {
+                    flash(msg);
+                  }
+                }}
+              />
+            </section>
+          )}
+
           {/* ================================================================ */}
           {/* GROUP 2: DISPLAY & VIDEO                                         */}
           {/* ================================================================ */}
@@ -2271,8 +2304,11 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     value={inp.mouse_mode}
                     onChange={(ev) => patchInput({ mouse_mode: ev.target.value as MouseMode })}
                   >
-                    <option value="relative_game">{zh ? "原始相对位移（FPS 游戏推荐）" : "Raw Relative (FPS Gaming)"}</option>
-                    <option value="absolute_desktop">{zh ? "绝对坐标映射（办公推荐）" : "Absolute Coordinates (Desktop)"}</option>
+                    <option value="smart_hybrid">
+                      {zh ? "智能混合（推荐：办公绝对定位 + 游戏自动锁鼠）" : "Smart Hybrid (Auto Office + Game Lock)"}
+                    </option>
+                    <option value="relative_game">{zh ? "原始相对位移（FPS 游戏锁定）" : "Raw Relative (FPS Gaming)"}</option>
+                    <option value="absolute_desktop">{zh ? "绝对坐标映射（办公桌面）" : "Absolute Coordinates (Desktop)"}</option>
                   </select>
                 </label>
                 <label style={{ display: "grid", gap: "5px" }}>
@@ -2288,6 +2324,16 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   </select>
                 </label>
               </div>
+              <SwitchRow
+                label={zh ? "全屏办公模式边缘锁边（MOBA / RTS 卷屏）" : "Confine Cursor to Window Edges in Fullscreen Office Mode"}
+                hint={
+                  zh
+                    ? "全屏绝对定位时将鼠标限制在远控画面内，防止多屏滑出；可随时按鼠标切换热键直接切为游戏锁鼠"
+                    : "Prevents cursor drift to adjacent monitors in fullscreen desktop/MOBA mode while preserving 1:1 pointer coordinates"
+                }
+                checked={Boolean(inp.confine_cursor_in_office_fullscreen)}
+                onChange={(val) => patchInput({ confine_cursor_in_office_fullscreen: val })}
+              />
               {macosAccessibility?.supported && inp.capture_system_shortcuts !== "never" && (
                 <div
                   style={{
@@ -3024,6 +3070,55 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     disabled={hostBusy}
                     onChange={(val) => void patchHost({ allow_remote_power: val })}
                   />
+                  <div className="pl-row-divider" style={{ display: "grid", gap: "6px", paddingTop: "8px" }}>
+                    <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
+                      <div>
+                        <div style={{ fontSize: "13px", fontWeight: 530 }}>
+                          {zh ? "最大并发连接客户端数（1 主控 + 多观看端）" : "Max Concurrent Connected Clients"}
+                        </div>
+                        <div style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
+                          {zh
+                            ? "所有并发客户端共享同一路 GPU 零拷贝硬编流，仅 1 台主控端可操控输入"
+                            : "All viewers share one GPU zero-copy encode pipeline with a single authoritative controller"}
+                        </div>
+                      </div>
+                      <input
+                        type="number"
+                        className="pl-input font-mono"
+                        style={{ inlineSize: "76px", textAlign: "center" }}
+                        min={1}
+                        max={16}
+                        value={hs.max_concurrent_sessions ?? 8}
+                        disabled={hostBusy}
+                        onChange={(ev) => {
+                          const n = Math.max(1, Math.min(16, Math.round(Number(ev.target.value) || 1)));
+                          void patchHost({ max_concurrent_sessions: n });
+                        }}
+                      />
+                    </label>
+                    <SwitchRow
+                      label={zh ? "允许观看端向当前主控端请求接管控制权" : "Allow Observers to Request Control Handoff"}
+                      hint={
+                        zh
+                          ? "请求将弹出 25 秒倒计时确认卡给当前主控端，超时默认拒绝"
+                          : "Prompts the active controller with a 25s approval banner (defaults to deny on timeout)"
+                      }
+                      checked={hs.allow_control_handoff ?? true}
+                      disabled={hostBusy}
+                      onChange={(val) => void patchHost({ allow_control_handoff: val })}
+                    />
+                    <SwitchRow
+                      label={zh ? "主控端断开时自动递补给最早连入的观看端" : "Auto-Promote Earliest Observer on Controller Disconnect"}
+                      hint={
+                        zh
+                          ? "关闭时主控断开后控权置空，需观看端主动点击「接管控制」才获得操控权（更安全）"
+                          : "When off, control stays vacant until an observer explicitly claims it"
+                      }
+                      checked={hs.auto_promote_observer_on_disconnect ?? false}
+                      disabled={hostBusy}
+                      onChange={(val) => void patchHost({ auto_promote_observer_on_disconnect: val })}
+                    />
+                  </div>
                 </div>
               </section>
             ) : (

@@ -44,6 +44,8 @@ unsafe extern "C" {
         userdata: *mut c_void,
     ) -> i64;
     fn pl_macos_pasteboard_clear_provider();
+    pub(crate) fn pl_macos_install_poweroff_observer();
+    pub(crate) fn pl_macos_poweroff_requested() -> i32;
     pub(crate) fn pl_macos_pump_runloop_once(seconds: f64);
 }
 

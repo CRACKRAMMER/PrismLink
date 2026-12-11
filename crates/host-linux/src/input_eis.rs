@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use crossbeam_channel::{RecvTimeoutError, Sender};
-use prismlink_host_core::{HostError, InputInjector};
+use prismlink_host_core::{CursorCaptureSnapshot, HostError, InputInjector};
 use prismlink_media_common::MouseButton;
 use reis::ei;
 use reis::event::{Device, DeviceCapability, EiEvent, EiEventConverter};
@@ -47,6 +47,7 @@ enum EisCmd {
     MouseScroll(f32, f32),
     Key(u32, bool),
     ReleaseAllKeys,
+    ReleaseAllButtons,
     PasteUtf8 {
         clip: Arc<dyn DirectPasteClipboard>,
         text: String,
@@ -72,6 +73,8 @@ struct EisState {
     /// Evdev keycodes currently pressed on the EIS keyboard so disconnects can cleanly release
     /// all held keys/modifiers without wedging KWin/libeis across sessions.
     pressed_keys: HashSet<u32>,
+    /// Evdev mouse button codes currently pressed so control handoffs/disconnects release all held buttons.
+    pressed_buttons: HashSet<u32>,
     emulation_seq: u32,
     last_pointer_abs: bool,
     last_abs_norm: Option<(f32, f32)>,
@@ -330,6 +333,12 @@ impl EisState {
                     if self.keyboard_dev.as_ref() == Some(&paused.device) {
                         self.pressed_keys.clear();
                     }
+                    if self.button_dev.as_ref() == Some(&paused.device)
+                        || self.pointer_rel_dev.as_ref() == Some(&paused.device)
+                        || self.pointer_abs_dev.as_ref() == Some(&paused.device)
+                    {
+                        self.pressed_buttons.clear();
+                    }
                     debug!(name = ?paused.device.name(), "EIS device paused");
                 }
                 EiEvent::DeviceRemoved(rem) => {
@@ -348,6 +357,7 @@ impl EisState {
                     self.resumed_devs.clear();
                     self.emulating_devs.clear();
                     self.pressed_keys.clear();
+                    self.pressed_buttons.clear();
                     warn!(
                         reason = ?disc.reason,
                         explanation = ?disc.explanation,
@@ -439,6 +449,11 @@ impl EisState {
                         && let Some(btn) = dev.interface::<ei::Button>()
                         && self.ensure_emulating(&dev)
                     {
+                        if pressed {
+                            self.pressed_buttons.insert(code);
+                        } else {
+                            self.pressed_buttons.remove(&code);
+                        }
                         let state = if pressed {
                             ei::button::ButtonState::Press
                         } else {
@@ -537,6 +552,23 @@ impl EisState {
                         }
                     } else {
                         self.pressed_keys.clear();
+                    }
+                }
+                EisCmd::ReleaseAllButtons => {
+                    if !self.pressed_buttons.is_empty()
+                        && let Some(dev) = self.pick_button_device()
+                        && let Some(btn) = dev.interface::<ei::Button>()
+                        && self.ensure_emulating(&dev)
+                    {
+                        let held: Vec<u32> = self.pressed_buttons.drain().collect();
+                        let serial = self.serial();
+                        for code in held {
+                            btn.button(code, ei::button::ButtonState::Released);
+                            let ts = self.now_us();
+                            dev.device().frame(serial, ts);
+                        }
+                    } else {
+                        self.pressed_buttons.clear();
                     }
                 }
                 EisCmd::PasteUtf8 { clip, text } => {
@@ -647,6 +679,7 @@ impl EisInputInjector {
                         resumed_devs: Vec::new(),
                         emulating_devs: Vec::new(),
                         pressed_keys: HashSet::new(),
+                        pressed_buttons: HashSet::new(),
                         emulation_seq: 0,
                         last_pointer_abs: false,
                         last_abs_norm: None,
@@ -758,6 +791,15 @@ impl InputInjector for EisInputInjector {
     fn release_all_keys(&self) -> Result<(), HostError> {
         let _ = self.tx.try_send(EisCmd::ReleaseAllKeys);
         Ok(())
+    }
+
+    fn release_all_mouse_buttons(&self) -> Result<(), HostError> {
+        let _ = self.tx.try_send(EisCmd::ReleaseAllButtons);
+        Ok(())
+    }
+
+    fn query_cursor_capture_state(&self) -> Option<CursorCaptureSnapshot> {
+        probe_x11_cursor_capture_state()
     }
 
     fn inject_utf8_text(&self, text: &str) -> Result<(), HostError> {
@@ -1034,5 +1076,103 @@ pub fn hid_usage_to_evdev(hid: u16) -> Option<u32> {
         0xE6 => Some(100), // RAlt
         0xE7 => Some(126), // RMeta / Super
         _ => None,
+    }
+}
+
+/// Lightweight optional X11/XWayland cursor visibility probe via `dlopen(libX11.so.6, libXfixes.so.3)`.
+/// Detects transparent/blank 1x1 hidden cursors used by Steam/Proton/Wine/X11 FPS games without
+/// interfering with compositor pointer grabs. Returns `None` on pure Wayland (no `DISPLAY`).
+pub(crate) fn probe_x11_cursor_capture_state() -> Option<CursorCaptureSnapshot> {
+    use std::ffi::{c_char, c_int, c_short, c_ulong, c_ushort, c_void};
+    use std::sync::{Mutex, OnceLock};
+
+    #[repr(C)]
+    struct XFixesCursorImage {
+        x: c_short,
+        y: c_short,
+        width: c_ushort,
+        height: c_ushort,
+        xhot: c_ushort,
+        yhot: c_ushort,
+        cursor_serial: c_ulong,
+        pixels: *const c_ulong,
+    }
+
+    type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type XFreeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type XFixesGetCursorImageFn = unsafe extern "C" fn(*mut c_void) -> *mut XFixesCursorImage;
+
+    struct X11Probe {
+        dpy: *mut c_void,
+        x_free: XFreeFn,
+        get_cursor_image: XFixesGetCursorImageFn,
+    }
+    // SAFETY: Protected by a process-wide Mutex so only one thread ever touches `dpy` at a time.
+    unsafe impl Send for X11Probe {}
+
+    static PROBE: OnceLock<Option<Mutex<X11Probe>>> = OnceLock::new();
+    let probe_mutex = PROBE
+        .get_or_init(|| {
+            std::env::var_os("DISPLAY")?;
+            unsafe {
+                let lib_x11 =
+                    libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                if lib_x11.is_null() {
+                    return None;
+                }
+                let lib_xfixes = libc::dlopen(
+                    c"libXfixes.so.3".as_ptr(),
+                    libc::RTLD_LAZY | libc::RTLD_LOCAL,
+                );
+                if lib_xfixes.is_null() {
+                    return None;
+                }
+                let open_sym = libc::dlsym(lib_x11, c"XOpenDisplay".as_ptr());
+                let free_sym = libc::dlsym(lib_x11, c"XFree".as_ptr());
+                let cursor_sym = libc::dlsym(lib_xfixes, c"XFixesGetCursorImage".as_ptr());
+                if open_sym.is_null() || free_sym.is_null() || cursor_sym.is_null() {
+                    return None;
+                }
+                let x_open: XOpenDisplayFn = std::mem::transmute(open_sym);
+                let x_free: XFreeFn = std::mem::transmute(free_sym);
+                let get_cursor_image: XFixesGetCursorImageFn = std::mem::transmute(cursor_sym);
+                let dpy = x_open(std::ptr::null());
+                if dpy.is_null() {
+                    return None;
+                }
+                Some(Mutex::new(X11Probe {
+                    dpy,
+                    x_free,
+                    get_cursor_image,
+                }))
+            }
+        })
+        .as_ref()?;
+
+    let guard = probe_mutex.lock().ok()?;
+    unsafe {
+        let img = (guard.get_cursor_image)(guard.dpy);
+        if img.is_null() {
+            return None;
+        }
+        let w = usize::from((*img).width);
+        let h = usize::from((*img).height);
+        let mut any_opaque = false;
+        if !(*img).pixels.is_null() && w > 0 && h > 0 && w <= 512 && h <= 512 {
+            let count = w * h;
+            let slice = std::slice::from_raw_parts((*img).pixels, count);
+            for &argb in slice {
+                if ((argb >> 24) & 0xff) >= 8 {
+                    any_opaque = true;
+                    break;
+                }
+            }
+        }
+        (guard.x_free)(img.cast());
+        Some(CursorCaptureSnapshot {
+            pointer_locked_or_hidden: !any_opaque,
+            cursor_visible: any_opaque,
+            cursor_confined: false,
+        })
     }
 }

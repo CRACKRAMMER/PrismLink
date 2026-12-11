@@ -6,6 +6,7 @@ import {
   type AdminHealthItem,
   type AdminOverviewResponse,
   type AdminSettingsPatch,
+  type AppUpdateCheckResult,
   type AuditLogEntry,
   type AuthorizedClient,
   type HostAdminAdapter,
@@ -154,6 +155,20 @@ const AdminView: React.FC = () => {
         );
         return res.permissions;
       },
+      grantControl: async (sessionId) => {
+        const res = await adminFetch<{ granted: boolean }>(
+          `/admin/api/sessions/${encodeURIComponent(sessionId)}/grant-control`,
+          { method: "POST", body: "{}" },
+          zh,
+        );
+        return res.granted;
+      },
+      checkAppUpdate: (includePrerelease) =>
+        adminFetch<AppUpdateCheckResult>(
+          `/admin/api/update-check?mode=host&include_prerelease=${includePrerelease ? "1" : "0"}`,
+          undefined,
+          zh,
+        ),
       listSessionChat: (sessionId) =>
         adminFetch<import("@prismlink/ui").ChatLogEntry[]>(
           `/admin/api/sessions/${encodeURIComponent(sessionId)}/chat`,

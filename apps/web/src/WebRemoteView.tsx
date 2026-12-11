@@ -66,7 +66,9 @@ import {
   type HostStatusInfo,
   type WebAnnotationEvent,
   type WebChatMessage,
+  type WebControlState,
   type WebFileBrowserEntry,
+  type WebHandoffRequest,
   type WebSessionPermissions,
 } from "./webrtc";
 
@@ -402,6 +404,8 @@ const WebRemoteView: React.FC = () => {
     allow_gamepad: true,
     allow_remote_power: false,
   });
+  const [controlState, setControlState] = useState<WebControlState | null>(null);
+  const [pendingHandoff, setPendingHandoff] = useState<(WebHandoffRequest & { expiresAt: number }) | null>(null);
   const [activeDisplayId, setActiveDisplayId] = useState<number>(0);
   const [privacyEnabled, setPrivacyEnabled] = useState(false);
   const [confirmPowerAction, setConfirmPowerAction] = useState<string | null>(null);
@@ -644,6 +648,30 @@ const WebRemoteView: React.FC = () => {
               : zhRef.current
                 ? "远端电源指令被拒绝"
                 : "Power action denied"),
+        );
+      },
+      onControlState(st) {
+        setControlState(st);
+        if (st.your_role === "observer") {
+          setPendingHandoff(null);
+        }
+      },
+      onHandoffRequest(req) {
+        setPendingHandoff({
+          ...req,
+          expiresAt: Date.now() + Math.max(5, req.timeout_secs) * 1000,
+        });
+      },
+      onHandoffResult(res) {
+        setPendingHandoff((prev) => (prev && prev.request_id === res.request_id ? null : prev));
+        announce(
+          res.approved
+            ? zhRef.current
+              ? `控制权已移交给 ${res.new_controller_name || "对端"}`
+              : `Control transferred to ${res.new_controller_name || "peer"}`
+            : zhRef.current
+              ? `控制权请求未通过：${res.reason || "被拒绝或超时"}`
+              : `Control request declined: ${res.reason || "denied or timed out"}`,
         );
       },
       onChatMessage(msg) {
@@ -1798,7 +1826,7 @@ const WebRemoteView: React.FC = () => {
           pointerLocked={pointerLocked}
           cameraEnabled={cameraEnabled}
           viewOnly={viewOnly}
-          hostForcedViewOnly={hostPerms.view_only}
+          hostForcedViewOnly={hostPerms.view_only || controlState?.your_role === "observer"}
           gamepadCount={gamepadCount}
           zoomScale={zoomScale}
           zh={zh}
@@ -1809,6 +1837,135 @@ const WebRemoteView: React.FC = () => {
           subscribe={subscribeTelemetry}
           initialSample={telemetrySampleRef.current}
         />
+      )}
+
+      {/* Multi-client Observer / Controller floating role bar */}
+      {connState === "connected" &&
+        controlState &&
+        (controlState.your_role === "observer" || controlState.observer_count > 0) && (
+          <div
+            style={{
+              position: "fixed",
+              insetBlockStart: "52px",
+              insetInlineStart: "50%",
+              transform: "translateX(-50%)",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "8px",
+              padding: "5px 12px",
+              borderRadius: "999px",
+              border: `1px solid ${controlState.your_role === "observer" ? "var(--status-derp)" : "var(--accent-primary)"}`,
+              background: "var(--bg-hud-glass)",
+              backdropFilter: "blur(14px)",
+              fontSize: "12px",
+              zIndex: 26,
+            }}
+          >
+            {controlState.your_role === "observer" ? (
+              <>
+                <span style={{ color: "var(--status-derp)", fontWeight: 600 }}>
+                  {controlState.controller_session_id === "0"
+                    ? zh
+                      ? "控权空闲 · 仅观看"
+                      : "Control Vacant · Observing"
+                    : zh
+                      ? `观看模式 · 当前由「${controlState.controller_name || "其他客户端"}」控制`
+                      : `Observing · Controlled by ${controlState.controller_name || "another client"}`}
+                </span>
+                {controlState.handoff_available && (
+                  <button
+                    type="button"
+                    className="pl-btn pl-btn-primary"
+                    style={{ padding: "2px 10px", minBlockSize: "24px", fontSize: "11.5px" }}
+                    onClick={() => {
+                      sessionRef.current?.requestControlHandoff("");
+                      announce(zh ? "已发送控制权接管请求" : "Control request sent");
+                    }}
+                  >
+                    {controlState.controller_session_id === "0"
+                      ? zh
+                        ? "接管控制"
+                        : "Take Control"
+                      : zh
+                        ? "请求控制"
+                        : "Request Control"}
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                <span style={{ color: "var(--accent-text)", fontWeight: 600 }}>
+                  {zh
+                    ? `当前为主控端 · ${controlState.observer_count} 位观看者`
+                    : `Active Controller · ${controlState.observer_count} viewer(s)`}
+                </span>
+                <button
+                  type="button"
+                  className="pl-btn"
+                  style={{ padding: "2px 9px", minBlockSize: "24px", fontSize: "11.5px" }}
+                  onClick={() => sessionRef.current?.releaseControl()}
+                >
+                  {zh ? "释放控制权" : "Release"}
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
+      {/* Non-blocking Control Handoff Approval card for active Web controller */}
+      {connState === "connected" && pendingHandoff && (
+        <div
+          role="alertdialog"
+          aria-label={zh ? "控制权接管请求" : "Control Handoff Request"}
+          style={{
+            position: "fixed",
+            insetBlockStart: "16px",
+            insetInlineEnd: "16px",
+            maxInlineSize: "340px",
+            display: "grid",
+            gap: "8px",
+            padding: "12px 14px",
+            borderRadius: "12px",
+            border: "1.5px solid var(--accent-primary)",
+            background: "var(--bg-hud-glass)",
+            backdropFilter: "blur(16px)",
+            boxShadow: "var(--shadow-card)",
+            zIndex: 45,
+          }}
+        >
+          <div style={{ fontWeight: 650, fontSize: "13px" }}>
+            {zh ? "控制权接管请求" : "Control Handoff Request"}
+          </div>
+          <div style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+            {zh
+              ? `「${pendingHandoff.requester_name || "其他客户端"}」请求接管此主机的控制权`
+              : `${pendingHandoff.requester_name || "Another client"} is requesting control`}
+          </div>
+          <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end" }}>
+            <button
+              type="button"
+              className="pl-btn pl-btn-danger"
+              style={{ padding: "4px 10px", minBlockSize: "28px", fontSize: "12px" }}
+              onClick={() => {
+                sessionRef.current?.respondControlHandoff(pendingHandoff.request_id, false, "denied");
+                setPendingHandoff(null);
+              }}
+            >
+              {zh ? "拒绝" : "Deny"}
+            </button>
+            <button
+              type="button"
+              className="pl-btn pl-btn-primary"
+              style={{ padding: "4px 10px", minBlockSize: "28px", fontSize: "12px" }}
+              onClick={() => {
+                sessionRef.current?.respondControlHandoff(pendingHandoff.request_id, true, "approved");
+                setPendingHandoff(null);
+              }}
+            >
+              {zh ? "同意移交" : "Approve"}
+            </button>
+          </div>
+        </div>
       )}
 
       {/* Collapsible Grouped Frosted Pill Dock + Unified Tabbed Tools Popover */}

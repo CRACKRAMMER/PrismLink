@@ -247,6 +247,27 @@ int64_t pl_macos_pasteboard_advertise_lazy(
     return box.changeCount;
 }
 
+static volatile int32_t g_poweroff_requested = 0;
+static id g_poweroff_observer = nil;
+
+void pl_macos_install_poweroff_observer(void) {
+    if (g_poweroff_observer != nil) return;
+    @autoreleasepool {
+        NSNotificationCenter *nc = [[NSWorkspace sharedWorkspace] notificationCenter];
+        g_poweroff_observer = [nc addObserverForName:NSWorkspaceWillPowerOffNotification
+                                              object:nil
+                                               queue:nil
+                                          usingBlock:^(NSNotification * _Nonnull note) {
+                                              (void)note;
+                                              g_poweroff_requested = 1;
+                                          }];
+    }
+}
+
+int32_t pl_macos_poweroff_requested(void) {
+    return g_poweroff_requested;
+}
+
 /* Non-blocking AppKit NSRunLoop pump for macOS menu bar tray & NSPasteboard delegate delivery. */
 void pl_macos_pump_runloop_once(double seconds) {
     @autoreleasepool {

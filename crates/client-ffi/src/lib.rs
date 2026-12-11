@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use prismlink_client_core::{
     ActiveClientSession, ClientAnnotationAction, ClientAnnotationEvent, ClientClipboardEvent,
-    ClientFileBrowserOp, ClientFileTransferEvent, ConnectOptions, ConnectOutcome,
-    ConnectProgressEvent, connect_to_host_with_progress, wake_host_wol,
+    ClientControlHandoffEvent, ClientControlRole, ClientFileBrowserOp, ClientFileTransferEvent,
+    ConnectOptions, ConnectOutcome, ConnectProgressEvent, connect_to_host_with_progress,
+    wake_host_wol,
 };
 use prismlink_media_common::{
     AudioChannelLayout, ClipboardFormatMeta, GamepadKind, ScenePreset, VideoCodec, sha256_bytes,
@@ -72,6 +73,54 @@ pub struct AndroidSessionPermissions {
     pub allow_file_transfer: bool,
     pub allow_remote_power: bool,
     pub view_only: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AndroidDisconnectReason {
+    pub code: String,
+    pub detail: String,
+    pub allow_reconnect: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AndroidControlState {
+    pub controller_session_id: u64,
+    pub controller_name: String,
+    pub is_controller: bool,
+    pub connected_clients: u32,
+    pub observer_count: u32,
+    pub handoff_available: bool,
+    pub pending_handoff_request_id: u64,
+    pub pending_requester_name: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AndroidControlHandoffEvent {
+    /// `"incoming_request"` or `"result"`.
+    pub kind: String,
+    pub request_id: u64,
+    pub requester_name: String,
+    pub approved: bool,
+    pub new_controller_name: String,
+    pub reason: String,
+    pub timeout_secs: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AndroidAppUpdateResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub status: String,
+    pub message: String,
+    pub release_name: String,
+    pub release_notes: String,
+    pub release_url: String,
+    pub asset_name: String,
+    pub asset_url: String,
+    pub asset_size: u64,
+    pub asset_sha256: String,
+    pub checked_at: String,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -1510,6 +1559,131 @@ impl PrismLinkAndroidClient {
             max_udp_payload_bytes: tel.max_udp_payload_bytes.min(usize::from(u16::MAX)) as u16,
             aec_backend: sess.aec_backend_name().to_owned(),
         })
+    }
+
+    pub fn disconnect_reason(&self) -> Option<AndroidDisconnectReason> {
+        let sess = self.session.lock().unwrap().clone()?;
+        sess.disconnect_reason().map(|r| AndroidDisconnectReason {
+            code: r.code,
+            detail: r.detail,
+            allow_reconnect: r.allow_reconnect,
+        })
+    }
+
+    pub fn control_state(&self) -> AndroidControlState {
+        let Some(sess) = self.session.lock().unwrap().clone() else {
+            return AndroidControlState {
+                controller_session_id: 0,
+                controller_name: String::new(),
+                is_controller: true,
+                connected_clients: 0,
+                observer_count: 0,
+                handoff_available: false,
+                pending_handoff_request_id: 0,
+                pending_requester_name: String::new(),
+            };
+        };
+        let st = sess.control_state();
+        AndroidControlState {
+            controller_session_id: st.controller_session_id,
+            controller_name: st.controller_name,
+            is_controller: st.your_role == ClientControlRole::Controller,
+            connected_clients: st.connected_clients,
+            observer_count: st.observer_count,
+            handoff_available: st.handoff_available,
+            pending_handoff_request_id: st.pending_handoff_request_id,
+            pending_requester_name: st.pending_requester_name,
+        }
+    }
+
+    pub fn poll_control_handoff_event(&self) -> Option<AndroidControlHandoffEvent> {
+        let sess = self.session.lock().unwrap().clone()?;
+        match sess.control_handoff_rx.try_recv().ok()? {
+            ClientControlHandoffEvent::IncomingRequest {
+                request_id,
+                requester_name,
+                reason,
+                timeout_secs,
+                ..
+            } => Some(AndroidControlHandoffEvent {
+                kind: "incoming_request".to_owned(),
+                request_id,
+                requester_name,
+                approved: false,
+                new_controller_name: String::new(),
+                reason,
+                timeout_secs,
+            }),
+            ClientControlHandoffEvent::Result {
+                request_id,
+                approved,
+                new_controller_name,
+                reason,
+                ..
+            } => Some(AndroidControlHandoffEvent {
+                kind: "result".to_owned(),
+                request_id,
+                requester_name: String::new(),
+                approved,
+                new_controller_name,
+                reason,
+                timeout_secs: 0,
+            }),
+        }
+    }
+
+    pub fn request_control_handoff(&self, reason: String) {
+        if let Some(sess) = self.session.lock().unwrap().as_ref() {
+            sess.request_control_handoff(reason);
+        }
+    }
+
+    pub fn respond_control_handoff(&self, request_id: u64, approve: bool, reason: String) {
+        if let Some(sess) = self.session.lock().unwrap().as_ref() {
+            sess.respond_control_handoff(request_id, approve, reason);
+        }
+    }
+
+    pub fn release_control(&self, reason: String) {
+        if let Some(sess) = self.session.lock().unwrap().as_ref() {
+            sess.release_control(reason);
+        }
+    }
+
+    pub fn check_app_update(
+        &self,
+        current_version: String,
+        include_prerelease: bool,
+    ) -> AndroidAppUpdateResult {
+        let ver = if current_version.trim().is_empty() {
+            env!("CARGO_PKG_VERSION").to_owned()
+        } else {
+            current_version
+        };
+        let res = self.rt.block_on(prismlink_net::check_github_app_update(
+            &ver,
+            "android",
+            include_prerelease,
+        ));
+        let asset = res.recommended_asset;
+        AndroidAppUpdateResult {
+            current_version: res.current_version,
+            latest_version: res.latest_version.unwrap_or_default(),
+            has_update: res.has_update,
+            status: res.status,
+            message: res.message.unwrap_or_default(),
+            release_name: res.release_name.unwrap_or_default(),
+            release_notes: res.release_notes.unwrap_or_default(),
+            release_url: res.release_url.unwrap_or_default(),
+            asset_name: asset.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
+            asset_url: asset
+                .as_ref()
+                .map(|a| a.download_url.clone())
+                .unwrap_or_default(),
+            asset_size: asset.as_ref().map(|a| a.size).unwrap_or(0),
+            asset_sha256: asset.and_then(|a| a.sha256).unwrap_or_default(),
+            checked_at: res.checked_at,
+        }
     }
 
     pub fn disconnect(&self) {

@@ -32,10 +32,26 @@ impl LocalHostManager {
 
     /// Gracefully terminate a GUI-spawned child `prismlink host` when the user explicitly selects
     /// "Quit PrismLink" from the unified tray (leaves `systemd --user` services untouched).
+    /// Sends `/admin/api/shutdown` first and polls up to 1.5s so the Host can broadcast
+    /// `SessionTerminated` + RFC 6762 mDNS Goodbye before forcing `kill()`.
     pub fn shutdown_managed_child(&self) {
         if let Some(mut child) = self.spawned_child.lock().unwrap().take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let child_pid = child.id();
+            request_local_host_graceful_shutdown_sync(Some(child_pid));
+            let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
             self.running_flag.store(false, Ordering::Release);
         }
     }
@@ -405,6 +421,45 @@ fn verify_local_host_pid(pid: u32) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Synchronous loopback `POST /admin/api/shutdown` used during Tauri process teardown so a
+/// GUI-spawned child `prismlink host` emits `SessionTerminated` + mDNS Goodbye before exit.
+fn request_local_host_graceful_shutdown_sync(expected_pid: Option<u32>) {
+    use std::io::Write;
+    let session_path = default_admin_session_path();
+    let Ok(session) = AdminSessionStateFile::read_from(&session_path) else {
+        return;
+    };
+    if let Some(pid) = expected_pid
+        && session.pid != pid
+    {
+        return;
+    }
+    if verify_local_host_pid(session.pid).is_err() {
+        return;
+    }
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], session.port));
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300))
+    else {
+        return;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let payload = "{}";
+    let req = format!(
+        "POST /admin/api/shutdown HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {tok}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {len}\r\n\
+         Connection: close\r\n\r\n{payload}",
+        port = session.port,
+        tok = session.bearer_token,
+        len = payload.len()
+    );
+    let _ = stream.write_all(req.as_bytes());
+    let _ = stream.flush();
 }
 
 /// Pure Rust loopback proxy to `127.0.0.1:<port>/admin/api/*` using the `0600` local Bearer token.

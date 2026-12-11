@@ -6,14 +6,15 @@ pub mod socket;
 pub mod tailscale;
 pub mod tls;
 pub mod transport;
+pub mod update_check;
 pub mod zerotier;
 
 pub use discovery::{
     CandidateEndpoint, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, DiscoveredHost, DiscoveredRecord,
-    DiscoveryAggregator, DiscoveryProvider, EndpointSource, MdnsDiscoveryProvider,
-    PRISMLINK_MDNS_SERVICE_TYPE, StaticHostProvider, TailscaleDiscoveryProvider,
-    detect_primary_lan_mac, format_mac, is_unscoped_ipv6_link_local, is_usable_mdns_ip,
-    mdns_ip_sort_key, parse_mac,
+    DiscoveryAggregator, DiscoveryProvider, EndpointSource, MdnsAdvertisementGuard,
+    MdnsDiscoveryProvider, PRISMLINK_MDNS_SERVICE_TYPE, StaticHostProvider,
+    TailscaleDiscoveryProvider, detect_primary_lan_mac, format_mac, is_unscoped_ipv6_link_local,
+    is_usable_mdns_ip, mdns_ip_sort_key, parse_mac,
 };
 pub use error::NetError;
 pub use prober::{
@@ -47,6 +48,10 @@ pub use tls::{
 pub use transport::{
     NativeTransport, Transport, TransportEvent, read_tcp_mux_frame, read_tcp_mux_frame_limited,
     write_tcp_mux_frame,
+};
+pub use update_check::{
+    AppUpdateAsset, AppUpdateCheckResult, DEFAULT_GITHUB_REPOSITORY, check_github_app_update,
+    compare_semver, is_arch_linux_host, parse_sha256_sums, pick_recommended_asset,
 };
 pub use zerotier::{
     ZeroTierDiscoveryProvider, ZeroTierLocalNetwork, collect_local_zerotier_ips,

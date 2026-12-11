@@ -85,6 +85,11 @@ pub fn negotiate_capabilities(
         supports_relay_roaming: client.supports_relay_roaming && host.supports_relay_roaming,
         supports_high_res_scroll: client.supports_high_res_scroll && host.supports_high_res_scroll,
         supports_constant_fps: client.supports_constant_fps && host.supports_constant_fps,
+        supports_graceful_disconnect: client.supports_graceful_disconnect
+            && host.supports_graceful_disconnect,
+        supports_control_handoff: client.supports_control_handoff && host.supports_control_handoff,
+        supports_cursor_capture_state: client.supports_cursor_capture_state
+            && host.supports_cursor_capture_state,
     };
 
     Ok((max_v, effective))

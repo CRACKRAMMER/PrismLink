@@ -9,7 +9,7 @@ use core_graphics::event::{
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
-use prismlink_host_core::{HostError, InputInjector};
+use prismlink_host_core::{CursorCaptureSnapshot, HostError, InputInjector};
 use prismlink_media_common::MouseButton;
 
 use crate::keymap::hid_usage_to_macos_vk;
@@ -450,6 +450,37 @@ impl InputInjector for MacOsInputInjector {
             }
         }
         Ok(())
+    }
+
+    fn release_all_mouse_buttons(&self) -> Result<(), HostError> {
+        let mask = self.state.lock().unwrap().pressed_buttons;
+        for (bit, btn) in [
+            (BTN_LEFT_MASK, MouseButton::Left),
+            (BTN_RIGHT_MASK, MouseButton::Right),
+            (BTN_MIDDLE_MASK, MouseButton::Middle),
+            (BTN_SIDE_BACK_MASK, MouseButton::SideBack),
+            (BTN_SIDE_FWD_MASK, MouseButton::SideForward),
+        ] {
+            if (mask & bit) != 0 {
+                let _ = self.mouse_button(btn, false);
+            }
+        }
+        Ok(())
+    }
+
+    fn query_cursor_capture_state(&self) -> Option<CursorCaptureSnapshot> {
+        type CgCursorIsVisibleFn = unsafe extern "C" fn() -> libc::c_int;
+        let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"CGCursorIsVisible".as_ptr()) };
+        if sym.is_null() {
+            return None;
+        }
+        let f: CgCursorIsVisibleFn = unsafe { std::mem::transmute(sym) };
+        let visible = unsafe { f() != 0 };
+        Some(CursorCaptureSnapshot {
+            pointer_locked_or_hidden: !visible,
+            cursor_visible: visible,
+            cursor_confined: false,
+        })
     }
 
     fn inject_utf8_text(&self, text: &str) -> Result<(), HostError> {

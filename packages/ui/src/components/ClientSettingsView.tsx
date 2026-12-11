@@ -986,6 +986,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   value={inp.mouse_mode}
                   onChange={(ev) => patchInput({ mouse_mode: ev.target.value as MouseMode })}
                 >
+                  <option value="smart_hybrid">{zh ? "智能混合（办公 + 自动锁鼠）" : "Smart Hybrid (Auto)"}</option>
                   <option value="relative_game">{zh ? "原始相对位移" : "Relative Mouse"}</option>
                   <option value="absolute_desktop">{zh ? "绝对坐标对齐" : "Absolute Desktop"}</option>
                 </select>
@@ -1006,6 +1007,12 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                 </select>
               </label>
             </div>
+
+            <SwitchRow
+              label={zh ? "全屏办公模式边缘锁边（MOBA / RTS）" : "Confine Cursor to Edges in Fullscreen Office Mode"}
+              checked={Boolean(inp.confine_cursor_in_office_fullscreen)}
+              onChange={(val) => patchInput({ confine_cursor_in_office_fullscreen: val })}
+            />
 
             <SwitchRow
               label={zh ? "将触摸屏作为虚拟触控板使用" : "Use Touchscreen as a Virtual Trackpad"}

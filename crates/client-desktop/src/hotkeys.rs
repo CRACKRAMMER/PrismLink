@@ -7,6 +7,7 @@ pub enum HotkeyAction {
     ToggleHud,
     ToggleHudVisibility,
     ToggleMouseLock,
+    ShowLauncher,
     Disconnect,
     ToggleMicMute,
     VoiceTyping,
@@ -42,6 +43,7 @@ impl HotkeyMatcher {
                 HotkeyAction::ToggleMouseLock,
                 &self.settings.toggle_mouse_lock,
             ),
+            (HotkeyAction::ShowLauncher, &self.settings.show_launcher),
             (HotkeyAction::Disconnect, &self.settings.disconnect),
             (HotkeyAction::ToggleMicMute, &self.settings.toggle_mic_mute),
             (HotkeyAction::VoiceTyping, &self.settings.voice_typing),
@@ -93,6 +95,7 @@ impl HotkeyMatcher {
                 HotkeyAction::ToggleMouseLock,
                 &self.settings.toggle_mouse_lock,
             ),
+            (HotkeyAction::ShowLauncher, &self.settings.show_launcher),
             (HotkeyAction::Disconnect, &self.settings.disconnect),
             (HotkeyAction::ToggleMicMute, &self.settings.toggle_mic_mute),
             (HotkeyAction::VoiceTyping, &self.settings.voice_typing),
@@ -336,6 +339,25 @@ mod tests {
         assert_eq!(
             matcher.match_action(Some(Keycode::V), ctrl_alt_shift),
             Some(HotkeyAction::VoiceTyping)
+        );
+        assert_eq!(
+            matcher.match_action(Some(Keycode::B), ctrl_alt_shift),
+            Some(HotkeyAction::ShowLauncher)
+        );
+        assert_eq!(
+            matcher.match_action_hid(0x05, true, true, true, false),
+            Some(HotkeyAction::ShowLauncher)
+        );
+
+        let kde_matcher = HotkeyMatcher::new(ClientHotkeySettings::preset_kde_safe());
+        let ctrl_shift = Mod::LCTRLMOD | Mod::LSHIFTMOD;
+        assert_eq!(
+            kde_matcher.match_action(Some(Keycode::F11), ctrl_shift),
+            Some(HotkeyAction::ShowLauncher)
+        );
+        assert_eq!(
+            kde_matcher.match_action_hid(0x44, true, false, true, false),
+            Some(HotkeyAction::ShowLauncher)
         );
     }
 }

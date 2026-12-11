@@ -181,6 +181,11 @@ pub fn spawn_video_media_thread_for_stream(
                         return Err(e);
                     }
                 };
+                if force_idr && matches!(step_result, PipelineStep::Idle) {
+                    // Restore pending IDR flag if the pipeline returned Idle (e.g. VFR static-frame
+                    // rate-limit gap) so the next tick still emits the requested keyframe.
+                    idr_clone.store(true, Ordering::Release);
+                }
                 match step_result {
                     PipelineStep::Encoded(mut pkt) => {
                         reset_backoff_ms = 50;

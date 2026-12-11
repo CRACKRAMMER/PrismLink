@@ -222,8 +222,64 @@ pub mod windows_impl {
             let stop_c = stop_flag.clone();
             let admin_c = admin.clone();
             rt.spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
-                admin_c.request_shutdown();
+                let mut sig_shutdown = tokio::signal::windows::ctrl_shutdown().ok();
+                let mut sig_close = tokio::signal::windows::ctrl_close().ok();
+                let mut sig_logoff = tokio::signal::windows::ctrl_logoff().ok();
+                let mut scm_tick = tokio::time::interval(std::time::Duration::from_millis(150));
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        admin_c.request_shutdown();
+                    }
+                    _ = async {
+                        if let Some(ref mut s) = sig_shutdown {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        info!("Received Windows CTRL_SHUTDOWN_EVENT; broadcasting graceful shutdown");
+                        admin_c.request_shutdown_with_kind(
+                            prismlink_host_core::HostShutdownKind::OsPowerOff,
+                        );
+                    }
+                    _ = async {
+                        if let Some(ref mut s) = sig_close {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        admin_c.request_shutdown_with_kind(
+                            prismlink_host_core::HostShutdownKind::OsPowerOff,
+                        );
+                    }
+                    _ = async {
+                        if let Some(ref mut s) = sig_logoff {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        admin_c.request_shutdown_with_kind(
+                            prismlink_host_core::HostShutdownKind::OsPowerOff,
+                        );
+                    }
+                    _ = async {
+                        loop {
+                            scm_tick.tick().await;
+                            if crate::service_scm::service_stop_requested() {
+                                break;
+                            }
+                        }
+                    } => {
+                        let kind = if crate::service_scm::service_shutdown_is_os_poweroff() {
+                            prismlink_host_core::HostShutdownKind::OsPowerOff
+                        } else {
+                            prismlink_host_core::HostShutdownKind::ServiceStopped
+                        };
+                        admin_c.request_shutdown_with_kind(kind);
+                    }
+                }
                 stop_c.store(true, std::sync::atomic::Ordering::Release);
             });
         }
@@ -244,10 +300,7 @@ pub mod windows_impl {
             }
         } else {
             rt.block_on(async {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = running.wait_for_shutdown_request() => {}
-                }
+                running.wait_for_shutdown_request().await;
             });
         }
 

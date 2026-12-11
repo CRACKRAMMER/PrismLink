@@ -11,11 +11,10 @@ use prismlink_media_common::{
     AbrController, AudioCaptureConfig, AudioChannelLayout, AudioPcmFrame, CAMERA_WIRE_CODEC_H264,
     CAMERA_WIRE_CODEC_RAW_I420, CameraFrameI420, CameraUplinkReassembler, ChromaSubsampling,
     ClipboardFormatMeta, ClipboardOfferMeta, ClipboardSyncEngine, ColorSpace, DisplayInfo,
-    EncodedAudioPacket, EncodedPacket, FILE_TRANSFER_CHUNK_BYTES, FileRatePacer,
-    GamepadHapticsEvent, GamepadKind, GamepadState, HighFreqInputRecord, IncomingFileReceiver,
-    LocalClipboardDecision, MouseButton, NetworkTelemetry, OpusAudioDecoder, OpusAudioEncoder,
-    StreamVideoConfig, VideoCodec, VirtualMicConfig, decode_audio_datagram, decode_high_freq_batch,
-    encode_audio_datagram, encode_haptics_datagram, remix_interleaved_f32,
+    EncodedAudioPacket, FILE_TRANSFER_CHUNK_BYTES, FileRatePacer, GamepadHapticsEvent, GamepadKind,
+    GamepadState, HighFreqInputRecord, IncomingFileReceiver, LocalClipboardDecision, MouseButton,
+    NetworkTelemetry, OpusAudioDecoder, StreamVideoConfig, VideoCodec, VirtualMicConfig,
+    decode_audio_datagram, decode_high_freq_batch, encode_audio_datagram, encode_haptics_datagram,
 };
 use prismlink_net::{
     MdnsDiscoveryProvider, PeerTrustPolicy, RECOMMENDED_UDP_BUF_BYTES, RelayUdpTicket,
@@ -39,6 +38,7 @@ use prismlink_protocol::{
 };
 use prost::Message;
 use rand::RngCore;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
@@ -59,12 +59,12 @@ use crate::host_settings::{
     PersistedHostSettings, default_admin_session_path, default_host_settings_path,
 };
 use crate::identity_store::load_or_create_identity;
+use crate::media_hub::{LatestFrameQueue, SharedMediaHub, SharedStreamConfigEvent};
 use crate::pairing::{
     ActivePinChallenge, ApprovalDecision, AuthClaim, AuthDecision, PairingManager,
     SessionPermissions, TrustSource, TrustStore, verify_unattended_password_hash,
 };
 use crate::power::{HostSpeakerMuteGuard, execute_remote_power_action, lock_host_session};
-use crate::runtime::{MediaThreadHandle, spawn_video_media_thread_for_stream};
 use crate::traits::{
     AudioBackend, AudioStreamHandle, ClipboardBackend, ClipboardLazyFetcher, CreatedVirtualDisplay,
     GamepadInjector, InputInjector, NoopPrivacyModeBackend, NoopSessionUnlocker,
@@ -182,6 +182,35 @@ impl RunningHostServer {
     }
 
     pub async fn shutdown(self) {
+        let kind = self.admin_handle.current_shutdown_kind();
+        self.shutdown_with_kind(kind).await;
+    }
+
+    /// Gracefully shut down the Host server, notifying all active clients with an explicit
+    /// `SessionTerminated` frame (TCP + redundant encrypted UDP burst) and sending an RFC 6762
+    /// TTL=0 mDNS Goodbye packet before releasing sockets and stopping the runtime.
+    pub async fn shutdown_with_kind(self, kind: crate::HostShutdownKind) {
+        self.admin_handle.request_shutdown_with_kind(kind);
+        // Wait briefly (up to 450ms) so active client session tasks flush TCP `SessionTerminated`,
+        // send redundant UDP `[0x03, reason]` packets, and release held OS inputs cleanly.
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(450);
+        while self
+            .admin_handle
+            .state
+            .active_native_tasks
+            .load(Ordering::Acquire)
+            > 0
+        {
+            let rem = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let _ = tokio::time::timeout(
+                rem,
+                self.admin_handle.state.sessions_drained_notify.notified(),
+            )
+            .await;
+        }
         if let Some(admin) = self
             .admin_handle
             .state
@@ -675,6 +704,7 @@ impl HostServer {
             active_relay_tickets,
             active_session_sem: Arc::new(Semaphore::new(16)),
             tailscale_api: TailscaleLocalApi::default(),
+            media_hub: Arc::new(SharedMediaHub::new()),
         });
 
         let pairing_ret = self.pairing.clone();
@@ -698,7 +728,7 @@ impl HostServer {
                         udp_demux_task.abort();
                         relay_task.abort();
                         if let Some(m) = mdns_guard.take() {
-                            let _ = m.shutdown();
+                            m.shutdown();
                         }
                         break;
                     }
@@ -784,7 +814,7 @@ impl HostServer {
 
                             // Refresh mDNS advertisement with updated ports & host name
                             if let Some(old_m) = mdns_guard.take() {
-                                let _ = old_m.shutdown();
+                                old_m.shutdown();
                             }
                             if req.enable_mdns {
                                 match MdnsDiscoveryProvider::advertise_host(
@@ -890,6 +920,7 @@ struct ServerShared {
     active_relay_tickets: RelayTicketMap,
     active_session_sem: Arc<Semaphore>,
     tailscale_api: TailscaleLocalApi,
+    media_hub: Arc<SharedMediaHub>,
 }
 
 fn spawn_host_relay_registrar(
@@ -1456,16 +1487,31 @@ async fn handle_client_connection(
             }
         }
     }
-    // Release pre-auth concurrency slot and acquire active post-auth session slot (M-3).
+    // Release pre-auth concurrency slot and acquire active post-auth session slot (M-3),
+    // enforcing configurable `max_concurrent_sessions` across native + WebRTC sessions.
     drop(preauth_permit);
     let _active_session_permit = if matches!(auth_decision, AuthDecision::Accepted { .. }) {
-        match shared.active_session_sem.clone().try_acquire_owned() {
-            Ok(p) => Some(p),
-            Err(_) => {
-                auth_decision = AuthDecision::Rejected(
-                    "maximum concurrent active host sessions reached".into(),
-                );
-                None
+        let max_concurrent = shared
+            .admin_state
+            .settings
+            .read()
+            .unwrap()
+            .max_concurrent_sessions
+            .clamp(1, 16) as usize;
+        if shared.admin_state.control_arbiter.participant_count() >= max_concurrent {
+            auth_decision = AuthDecision::Rejected(format!(
+                "maximum concurrent sessions reached ({max_concurrent})"
+            ));
+            None
+        } else {
+            match shared.active_session_sem.clone().try_acquire_owned() {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    auth_decision = AuthDecision::Rejected(
+                        "maximum concurrent active host sessions reached".into(),
+                    );
+                    None
+                }
             }
         }
     } else {
@@ -1524,7 +1570,11 @@ async fn handle_client_connection(
             .unwrap()
             .get_client(&client_node_id)
             .is_some_and(|c| c.skip_approval);
-        if require_approval && !(skip_approval_for_paired && is_pre_paired && client_skip_approval)
+        // Validated 30-second `resume_token` reconnects inherit their already-approved session
+        // and bypass the manual approval dialog (still bounded by ControlArbiter exclusivity!).
+        if require_approval
+            && resumed_entry.is_none()
+            && !(skip_approval_for_paired && is_pre_paired && client_skip_approval)
         {
             let pending_hello = HostHello {
                 protocol_version: u32::from(PROTOCOL_VERSION),
@@ -1775,6 +1825,10 @@ async fn handle_client_connection(
         .as_ref()
         .and_then(|s| s.effective_capabilities.as_ref())
         .is_some_and(|c| c.supports_high_res_scroll);
+    let negotiated_cursor_capture_state = negotiated_session
+        .as_ref()
+        .and_then(|s| s.effective_capabilities.as_ref())
+        .is_some_and(|c| c.supports_cursor_capture_state);
     let host_hello = HostHello {
         protocol_version: u32::from(PROTOCOL_VERSION),
         host_id: Bytes::copy_from_slice(shared.identity.node_id().as_bytes()),
@@ -1839,6 +1893,21 @@ async fn handle_client_connection(
 
     let (kick_tx, mut kick_rx) = watch::channel(false);
     let (permissions_tx, mut permissions_rx) = watch::channel(initial_session_permissions);
+    let allow_handoff_init = shared
+        .admin_state
+        .settings
+        .read()
+        .unwrap()
+        .allow_control_handoff;
+    let (effective_initial_permissions, initial_control_snap, mut arbiter_ev_rx) =
+        shared.admin_state.control_arbiter.register(
+            session_id,
+            client_display_name.clone(),
+            initial_session_permissions,
+            false,
+            permissions_tx.clone(),
+            allow_handoff_init,
+        );
     let (file_send_tx, mut file_send_rx) = mpsc::unbounded_channel::<(PathBuf, u64, [u8; 32])>();
     let (chat_tx, mut chat_rx) = mpsc::unbounded_channel::<crate::admin_http::ChatLogEntry>();
     let chat_history = Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(64)));
@@ -1864,6 +1933,7 @@ async fn handle_client_connection(
                     transport: "native-udp".to_owned(),
                     connected_since_unix: unix_now_secs(),
                     permissions: initial_session_permissions,
+                    is_controller: shared.admin_state.control_arbiter.is_controller(session_id),
                 },
                 client_node_id,
                 auth_source: auth_trust_source.unwrap_or(TrustSource::PreProvisioned),
@@ -1885,19 +1955,35 @@ async fn handle_client_connection(
             link_profile: link_label.to_owned(),
         });
 
-    // Push initial per-session permissions immediately if restricted (e.g. View-Only approval).
-    if initial_session_permissions != SessionPermissions::default() {
-        let perm_env = ControlEnvelope {
-            payload: Some(control_envelope::Payload::SessionPermissions(
-                session_permissions_to_proto(initial_session_permissions),
+    // Push initial effective permissions (backward-compatible view-only enforcement for v0.1.0-v0.1.3
+    // observers) AND initial authoritative ControlStateUpdate.
+    {
+        let mut w = tcp_tx.lock().await;
+        if effective_initial_permissions != SessionPermissions::default() {
+            let perm_env = ControlEnvelope {
+                payload: Some(control_envelope::Payload::SessionPermissions(
+                    session_permissions_to_proto(effective_initial_permissions),
+                )),
+            };
+            let _ = write_tcp_mux_frame(
+                &mut *w,
+                &TcpMuxFrame::new(
+                    ChannelId::ControlSignaling,
+                    Bytes::from(perm_env.encode_to_vec()),
+                ),
+            )
+            .await;
+        }
+        let ctrl_env = ControlEnvelope {
+            payload: Some(control_envelope::Payload::ControlState(
+                control_state_to_proto(&initial_control_snap),
             )),
         };
-        let mut w = tcp_tx.lock().await;
         let _ = write_tcp_mux_frame(
             &mut *w,
             &TcpMuxFrame::new(
                 ChannelId::ControlSignaling,
-                Bytes::from(perm_env.encode_to_vec()),
+                Bytes::from(ctrl_env.encode_to_vec()),
             ),
         )
         .await;
@@ -1939,6 +2025,8 @@ async fn handle_client_connection(
     let input_gamepad = shared.gamepad.clone();
     let input_vcam = shared.virtual_camera.clone();
     let input_settings = shared.admin_state.clone();
+    let input_arbiter = shared.admin_state.control_arbiter.clone();
+    let input_session_id = session_id;
     let input_perms_rx = permissions_rx.clone();
     let input_udp_sock_slot = shared.udp_sock.clone();
     let peer_tcp_ip = peer_addr.ip().to_canonical();
@@ -2118,7 +2206,14 @@ async fn handle_client_connection(
                 );
                 last_policy_refresh = Some(Instant::now());
             }
-            let (allow_km, allow_gp, allow_vcam, allow_vmic) = cached_policy;
+            let (mut allow_km, mut allow_gp, mut allow_vcam, mut allow_vmic) = cached_policy;
+            // Lock-free atomic single-controller check on EVERY 1kHz input packet (zero 50ms lag!).
+            if !input_arbiter.is_controller(input_session_id) {
+                allow_km = false;
+                allow_gp = false;
+                allow_vcam = false;
+                allow_vmic = false;
+            }
 
             match ChannelId::from_u8(plaintext[0]) {
                 Ok(ChannelId::HighFreqInput) => {
@@ -2426,18 +2521,20 @@ async fn handle_client_connection(
         None
     };
 
-    // Active video streams (`0` = primary display, `1..=3` = concurrent secondary displays),
-    // downlink audio, virtual displays, privacy mode, speaker mute guard, hooks & file transfers
-    let mut active_media_streams: HashMap<u8, (MediaThreadHandle, VideoPacerHandle)> =
-        HashMap::new();
+    // Active per-session video pacers (`0` = primary display, `1..=3` = concurrent secondary displays)
+    // backed by Host-wide `SharedMediaHub` (zero duplicate GPU capture/encode!),
+    // downlink audio task, virtual displays, privacy mode, speaker mute guard, hooks & file transfers
+    let mut active_media_streams: HashMap<u8, VideoPacerHandle> = HashMap::new();
     let mut active_video_cfg: Option<StreamVideoConfig> = None;
     let mut active_override_factory: Option<Arc<dyn VideoPipelineFactory>> = None;
     let mut active_virtual_display_ids: Vec<u32> = Vec::new();
     let mut privacy_engaged = false;
-    let mut active_audio: Option<(Box<dyn AudioStreamHandle>, tokio::task::JoinHandle<()>)> = None;
+    let mut active_audio: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_vmic: Option<Box<dyn AudioStreamHandle>> = None;
+    let mut client_wants_voice_uplink = false;
     let mut attached_gamepad_slots: Vec<u8> = Vec::new();
     let mut speaker_mute_guard: Option<HostSpeakerMuteGuard> = None;
+    let mut media_cfg_rx = shared.media_hub.subscribe_config_events();
     type ActiveHookState = (HookContext, Option<String>, Option<String>, Option<String>);
     let mut active_hook_ctx: Option<ActiveHookState> = None;
     let mut launched_app_pgid: Option<u32> = None;
@@ -2447,20 +2544,56 @@ async fn handle_client_connection(
         Arc<Mutex<HashMap<u64, (PathBuf, tokio::sync::oneshot::Sender<(bool, u32, u64)>)>>>;
     let pending_host_file_offers: HostFileOfferMap = Arc::new(Mutex::new(HashMap::new()));
     let next_host_transfer_id = Arc::new(AtomicU64::new(100_000));
+    struct ActiveNativeTaskGuard(Arc<HostAdminState>);
+    impl Drop for ActiveNativeTaskGuard {
+        fn drop(&mut self) {
+            if self.0.active_native_tasks.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.0.sessions_drained_notify.notify_waiters();
+            }
+        }
+    }
+    shared
+        .admin_state
+        .active_native_tasks
+        .fetch_add(1, Ordering::AcqRel);
+    let _native_task_guard = ActiveNativeTaskGuard(shared.admin_state.clone());
+
     let mut disconnect_reason = "client_disconnected".to_owned();
     let mut clean_stop_requested = false;
     let mut did_auto_unlock = false;
+    let mut termination_notice: Option<(proto::DisconnectReason, String)> = None;
+    let mut last_cursor_capture_sent: Option<crate::CursorCaptureSnapshot> = None;
+    let mut cursor_probe_tick = tokio::time::interval(Duration::from_millis(33));
+    cursor_probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // TCP Control, Clipboard, VirtualDisplay & FileTransfer loop
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
+                let kind = crate::HostShutdownKind::from_u8(
+                    shared.admin_state.shutdown_kind.load(Ordering::Acquire),
+                );
+                let (proto_reason, detail) = match kind {
+                    crate::HostShutdownKind::OsPowerOff => (
+                        proto::DisconnectReason::HostShuttingDown,
+                        "remote host is shutting down".to_owned(),
+                    ),
+                    crate::HostShutdownKind::ServiceStopped => (
+                        proto::DisconnectReason::HostStopped,
+                        "remote host service stopped".to_owned(),
+                    ),
+                };
+                termination_notice = Some((proto_reason, detail));
                 disconnect_reason = "host_shutdown".to_owned();
                 break;
             }
             _ = kick_rx.changed() => {
                 if *kick_rx.borrow() {
                     info!(session_id = format_args!("0x{session_id:016x}"), "Client session disconnected by Host Admin/Tray");
+                    termination_notice = Some((
+                        proto::DisconnectReason::KickedByAdmin,
+                        "disconnected by host administrator".to_owned(),
+                    ));
                     disconnect_reason = "kicked_by_admin".to_owned();
                     break;
                 }
@@ -2481,6 +2614,166 @@ async fn handle_client_connection(
                     ),
                 )
                 .await;
+            }
+            Some(arb_ev) = arbiter_ev_rx.recv() => {
+                match arb_ev {
+                    crate::ControlArbiterEvent::StateChanged(snap) => {
+                        let env = ControlEnvelope {
+                            payload: Some(control_envelope::Payload::ControlState(
+                                control_state_to_proto(&snap),
+                            )),
+                        };
+                        let mut w = tcp_tx.lock().await;
+                        let _ = write_tcp_mux_frame(
+                            &mut *w,
+                            &TcpMuxFrame::new(
+                                ChannelId::ControlSignaling,
+                                Bytes::from(env.encode_to_vec()),
+                            ),
+                        )
+                        .await;
+                    }
+                    crate::ControlArbiterEvent::HandoffRequested(req) => {
+                        let env = ControlEnvelope {
+                            payload: Some(control_envelope::Payload::ControlHandoffRequest(
+                                proto::ControlHandoffRequest {
+                                    request_id: req.request_id,
+                                    requester_session_id: req.requester_session_id,
+                                    requester_name: req.requester_name,
+                                    reason: req.reason,
+                                    timeout_secs: req.timeout_secs,
+                                },
+                            )),
+                        };
+                        let mut w = tcp_tx.lock().await;
+                        let _ = write_tcp_mux_frame(
+                            &mut *w,
+                            &TcpMuxFrame::new(
+                                ChannelId::ControlSignaling,
+                                Bytes::from(env.encode_to_vec()),
+                            ),
+                        )
+                        .await;
+                    }
+                    crate::ControlArbiterEvent::HandoffResolved(res) => {
+                        let env = ControlEnvelope {
+                            payload: Some(control_envelope::Payload::ControlHandoffResult(
+                                proto::ControlHandoffResult {
+                                    request_id: res.request_id,
+                                    approved: res.approved,
+                                    new_controller_session_id: res.new_controller_session_id,
+                                    new_controller_name: res.new_controller_name,
+                                    reason: res.reason,
+                                },
+                            )),
+                        };
+                        let mut w = tcp_tx.lock().await;
+                        let _ = write_tcp_mux_frame(
+                            &mut *w,
+                            &TcpMuxFrame::new(
+                                ChannelId::ControlSignaling,
+                                Bytes::from(env.encode_to_vec()),
+                            ),
+                        )
+                        .await;
+                    }
+                    crate::ControlArbiterEvent::BecameObserver => {
+                        // Detach virtual gamepads & stop virtual mic owned by the outgoing controller.
+                        for slot in attached_gamepad_slots.drain(..) {
+                            let _ = shared.gamepad.detach(slot);
+                        }
+                        stop_active_vmic_async(&mut active_vmic, &vmic_pcm_tx).await;
+                    }
+                    crate::ControlArbiterEvent::BecameController => {
+                        last_cursor_capture_sent = None;
+                        // Lazily activate virtual mic if this session requested voice uplink while observing.
+                        let vmic_allowed = shared
+                            .admin_state
+                            .settings
+                            .read()
+                            .unwrap()
+                            .virtual_mic_enabled;
+                        if shared.audio_enabled
+                            && client_wants_voice_uplink
+                            && vmic_allowed
+                            && active_vmic.is_none()
+                        {
+                            let (tx, rx) = crossbeam_channel::bounded::<AudioPcmFrame>(24);
+                            if let Ok(handle) = shared
+                                .audio
+                                .start_virtual_mic(VirtualMicConfig::default(), rx)
+                            {
+                                *vmic_pcm_tx.lock().unwrap() = Some(tx);
+                                active_vmic = Some(handle);
+                                info!("Lazily activated full-duplex virtual microphone on controller promotion");
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(cfg_ev) = media_cfg_rx.recv() => {
+                let upd = match cfg_ev {
+                    SharedStreamConfigEvent::Video { stream_id, config } => {
+                        if stream_id == 0 && active_media_streams.contains_key(&0) {
+                            active_video_cfg = Some(config.clone());
+                            Some(proto::ActiveStreamConfigUpdate {
+                                video: Some(video_cfg_to_proto(&config)),
+                                audio: None,
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    SharedStreamConfigEvent::Audio { config } => {
+                        if active_audio.is_some() {
+                            Some(proto::ActiveStreamConfigUpdate {
+                                video: None,
+                                audio: Some(audio_cfg_to_proto(&config)),
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(upd) = upd {
+                    let env = ControlEnvelope {
+                        payload: Some(control_envelope::Payload::ActiveStreamConfig(upd)),
+                    };
+                    let mut w = tcp_tx.lock().await;
+                    let _ = write_tcp_mux_frame(
+                        &mut *w,
+                        &TcpMuxFrame::new(
+                            ChannelId::ControlSignaling,
+                            Bytes::from(env.encode_to_vec()),
+                        ),
+                    )
+                    .await;
+                }
+            }
+            _ = cursor_probe_tick.tick(), if negotiated_cursor_capture_state && shared.admin_state.control_arbiter.is_controller(session_id) => {
+                if let Some(snap) = shared.input.query_cursor_capture_state()
+                    && last_cursor_capture_sent != Some(snap)
+                {
+                    last_cursor_capture_sent = Some(snap);
+                    let env = ControlEnvelope {
+                        payload: Some(control_envelope::Payload::CursorCaptureState(
+                            proto::CursorCaptureState {
+                                pointer_locked_or_hidden: snap.pointer_locked_or_hidden,
+                                cursor_visible: snap.cursor_visible,
+                                cursor_confined: snap.cursor_confined,
+                            },
+                        )),
+                    };
+                    let mut w = tcp_tx.lock().await;
+                    let _ = write_tcp_mux_frame(
+                        &mut *w,
+                        &TcpMuxFrame::new(
+                            ChannelId::ControlSignaling,
+                            Bytes::from(env.encode_to_vec()),
+                        ),
+                    )
+                    .await;
+                }
             }
             Some((file_path, total_bytes, digest)) = file_send_rx.recv() => {
                 let _ = browser_download_tx.try_send((file_path, String::new(), total_bytes, digest));
@@ -2665,8 +2958,15 @@ async fn handle_client_connection(
                 };
                 match env.payload {
                     Some(control_envelope::Payload::StartStream(req)) => {
-                        stop_all_media_streams_async(&mut active_media_streams).await;
-                        stop_active_audio_async(&mut active_audio).await;
+                        stop_all_media_streams_async(
+                            session_id,
+                            &shared.media_hub,
+                            &shared.webrtc,
+                            &mut active_media_streams,
+                        )
+                        .await;
+                        stop_active_audio_async(session_id, &shared.media_hub, &mut active_audio)
+                            .await;
                         stop_active_vmic_async(&mut active_vmic, &vmic_pcm_tx).await;
                         if privacy_engaged {
                             shared.privacy.restore();
@@ -2695,10 +2995,11 @@ async fn handle_client_connection(
                         active_override_factory = None;
                         let perms = *permissions_rx.borrow();
                         let hset = shared.admin_state.settings.read().unwrap().clone();
-                        let clip_ok = req.enable_clipboard_sync
-                            && hset.clipboard_enabled
-                            && perms.can_clipboard();
-                        clipboard_sync_enabled.store(clip_ok, Ordering::Release);
+                        // Store client's clipboard & voice preferences WITHOUT freezing on observer
+                        // `view_only` state; `permissions_rx` gates live actions dynamically so
+                        // observer -> controller promotion works immediately without reconnecting!
+                        clipboard_sync_enabled.store(req.enable_clipboard_sync, Ordering::Release);
+                        client_wants_voice_uplink = req.enable_voice_uplink;
                         clipboard_dir_mode.store(req.clipboard_direction as u8, Ordering::Release);
                         clip_engine
                             .lock()
@@ -2949,6 +3250,10 @@ async fn handle_client_connection(
 
                             // Optional camera uplink activation
                             if req.enable_camera_uplink && hset.virtual_camera_enabled {
+                                shared
+                                    .admin_state
+                                    .vcam_owner_session_id
+                                    .store(session_id, Ordering::Release);
                                 let vcam = shared.virtual_camera.clone();
                                 let _ = tokio::task::spawn_blocking(move || vcam.start(1280, 720, 30))
                                     .await;
@@ -2968,9 +3273,18 @@ async fn handle_client_connection(
                                     .and_then(|vd| vd.override_video_factory.clone())
                             })
                             .unwrap_or_else(|| shared.video_factory.clone());
-                        active_video_cfg = Some(video_cfg.clone());
-                        match spawn_video_media_thread_for_stream(factory, video_cfg, 0) {
-                            Ok((media_handle, pkt_rx)) => {
+                        let mut active_audio_proto: Option<proto::AudioStreamConfig> = None;
+                        let mut active_video_proto: Option<proto::VideoStreamConfig> = None;
+                        match shared.media_hub.subscribe_video(
+                            session_id,
+                            0,
+                            video_cfg,
+                            factory,
+                            shared.webrtc.clone(),
+                        ) {
+                            Ok((pkt_rx, actual_vcfg, _started_new)) => {
+                                active_video_cfg = Some(actual_vcfg.clone());
+                                active_video_proto = Some(video_cfg_to_proto(&actual_vcfg));
                                 let pacer = spawn_udp_video_pacer(
                                     pkt_rx,
                                     shared.udp_sock.clone(),
@@ -2978,31 +3292,31 @@ async fn handle_client_connection(
                                     tx_cipher.clone(),
                                     active_profile_state.clone(),
                                     abr_state.clone(),
-                                    shared.webrtc.clone(),
                                     tcp_tx.clone(),
                                 );
-                                active_media_streams.insert(0, (media_handle, pacer));
-                                let webrtc = shared.webrtc.clone();
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    webrtc.set_native_stream_active(true);
-                                })
-                                .await;
+                                active_media_streams.insert(0, pacer);
                             }
                             Err(e) => {
-                                warn!(error = %e, "failed to start dedicated video media thread");
+                                warn!(error = %e, "failed to subscribe to shared video stream 0");
                             }
                         }
                         if shared.audio_enabled {
                             let mut audio_cfg = audio_cfg_from_proto(req.audio.as_ref(), &profile);
                             audio_cfg.preferred_device = hset.preferred_audio_device.clone();
-                            active_audio = spawn_audio_downlink(
-                                shared.audio.clone(),
+                            if let Some((opus_rx, actual_acfg)) = shared.media_hub.subscribe_audio(
+                                session_id,
                                 audio_cfg,
-                                shared.udp_sock.clone(),
-                                peer_udp_addr.clone(),
-                                tx_cipher.clone(),
+                                shared.audio.clone(),
                                 shared.webrtc.clone(),
-                            );
+                            ) {
+                                active_audio_proto = Some(audio_cfg_to_proto(&actual_acfg));
+                                active_audio = Some(spawn_audio_sender_task(
+                                    opus_rx,
+                                    shared.udp_sock.clone(),
+                                    peer_udp_addr.clone(),
+                                    tx_cipher.clone(),
+                                ));
+                            }
                             if perms.can_mutate_host_state()
                                 && req.enable_voice_uplink
                                 && hset.virtual_mic_enabled
@@ -3023,17 +3337,50 @@ async fn handle_client_connection(
                                 }
                             }
                         }
+                        if active_video_proto.is_some() || active_audio_proto.is_some() {
+                            let sync_env = ControlEnvelope {
+                                payload: Some(control_envelope::Payload::ActiveStreamConfig(
+                                    proto::ActiveStreamConfigUpdate {
+                                        video: active_video_proto,
+                                        audio: active_audio_proto,
+                                    },
+                                )),
+                            };
+                            let mut w = tcp_tx.lock().await;
+                            let _ = write_tcp_mux_frame(
+                                &mut *w,
+                                &TcpMuxFrame::new(
+                                    ChannelId::ControlSignaling,
+                                    Bytes::from(sync_env.encode_to_vec()),
+                                ),
+                            )
+                            .await;
+                        }
                     }
                     Some(control_envelope::Payload::StopStream(stop_req)) => {
                         clean_stop_requested = true;
                         if !stop_req.reason.is_empty() {
                             disconnect_reason = stop_req.reason;
                         }
-                        stop_all_media_streams_async(&mut active_media_streams).await;
-                        stop_active_audio_async(&mut active_audio).await;
+                        stop_all_media_streams_async(
+                            session_id,
+                            &shared.media_hub,
+                            &shared.webrtc,
+                            &mut active_media_streams,
+                        )
+                        .await;
+                        stop_active_audio_async(session_id, &shared.media_hub, &mut active_audio)
+                            .await;
                         stop_active_vmic_async(&mut active_vmic, &vmic_pcm_tx).await;
-                        let vcam = shared.virtual_camera.clone();
-                        let _ = tokio::task::spawn_blocking(move || vcam.stop()).await;
+                        if shared
+                            .admin_state
+                            .vcam_owner_session_id
+                            .compare_exchange(session_id, 0, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            let vcam = shared.virtual_camera.clone();
+                            let _ = tokio::task::spawn_blocking(move || vcam.stop()).await;
+                        }
                         if privacy_engaged {
                             let priv_be = shared.privacy.clone();
                             let _ = tokio::task::spawn_blocking(move || priv_be.restore()).await;
@@ -3069,36 +3416,56 @@ async fn handle_client_connection(
                                 && prev.intra_refresh == video_cfg.intra_refresh
                         });
                         active_video_cfg = Some(video_cfg.clone());
-                        if let Some((media_handle, _)) = active_media_streams.get(&0) {
-                            if only_bitrate_changed {
-                                media_handle.set_target_bitrate_kbps(video_cfg.target_bitrate_kbps);
-                                media_handle.request_idr();
-                            } else {
-                                media_handle.reconfigure(video_cfg);
-                            }
-                        } else {
-                            let factory = active_override_factory
-                                .clone()
-                                .unwrap_or_else(|| shared.video_factory.clone());
-                            if let Ok((media_handle, pkt_rx)) =
-                                spawn_video_media_thread_for_stream(factory, video_cfg, 0)
-                            {
-                                media_handle.request_idr();
-                                let pacer = spawn_udp_video_pacer(
-                                    pkt_rx,
-                                    shared.udp_sock.clone(),
-                                    peer_udp_addr.clone(),
-                                    tx_cipher.clone(),
-                                    active_profile_state.clone(),
-                                    abr_state.clone(),
+                        match active_media_streams.entry(0) {
+                            std::collections::hash_map::Entry::Occupied(_) => {
+                                if only_bitrate_changed {
+                                    shared
+                                        .media_hub
+                                        .update_video_bitrate(0, video_cfg.target_bitrate_kbps);
+                                    shared.media_hub.request_video_idr(0);
+                                } else if let Err(e) = shared.media_hub.reconfigure_video(
+                                    0,
+                                    video_cfg,
+                                    None,
                                     shared.webrtc.clone(),
-                                    tcp_tx.clone(),
-                                );
-                                active_media_streams.insert(0, (media_handle, pacer));
+                                ) {
+                                    warn!(error = %e, "failed to reconfigure shared video stream 0");
+                                }
+                            }
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                let factory = active_override_factory
+                                    .clone()
+                                    .unwrap_or_else(|| shared.video_factory.clone());
+                                if let Ok((pkt_rx, actual_vcfg, _)) =
+                                    shared.media_hub.subscribe_video(
+                                        session_id,
+                                        0,
+                                        video_cfg,
+                                        factory,
+                                        shared.webrtc.clone(),
+                                    )
+                                {
+                                    active_video_cfg = Some(actual_vcfg);
+                                    let pacer = spawn_udp_video_pacer(
+                                        pkt_rx,
+                                        shared.udp_sock.clone(),
+                                        peer_udp_addr.clone(),
+                                        tx_cipher.clone(),
+                                        active_profile_state.clone(),
+                                        abr_state.clone(),
+                                        tcp_tx.clone(),
+                                    );
+                                    slot.insert(pacer);
+                                }
                             }
                         }
                         if shared.audio_enabled && req.audio.is_some() {
-                            stop_active_audio_async(&mut active_audio).await;
+                            stop_active_audio_async(
+                                session_id,
+                                &shared.media_hub,
+                                &mut active_audio,
+                            )
+                            .await;
                             let mut audio_cfg = audio_cfg_from_proto(req.audio.as_ref(), &profile);
                             audio_cfg.preferred_device = shared
                                 .admin_state
@@ -3107,14 +3474,19 @@ async fn handle_client_connection(
                                 .unwrap()
                                 .preferred_audio_device
                                 .clone();
-                            active_audio = spawn_audio_downlink(
-                                shared.audio.clone(),
+                            if let Some((opus_rx, _)) = shared.media_hub.subscribe_audio(
+                                session_id,
                                 audio_cfg,
-                                shared.udp_sock.clone(),
-                                peer_udp_addr.clone(),
-                                tx_cipher.clone(),
+                                shared.audio.clone(),
                                 shared.webrtc.clone(),
-                            );
+                            ) {
+                                active_audio = Some(spawn_audio_sender_task(
+                                    opus_rx,
+                                    shared.udp_sock.clone(),
+                                    peer_udp_addr.clone(),
+                                    tx_cipher.clone(),
+                                ));
+                            }
                         }
                     }
                     Some(control_envelope::Payload::SwitchDisplay(sw)) => {
@@ -3137,29 +3509,18 @@ async fn handle_client_connection(
                             active_override_factory = None;
                         }
                         let _ = shared.video_factory.select_display(sw.display_id);
-                        stop_media_stream_async(&mut active_media_streams, 0).await;
                         if let Some(mut vcfg) = active_video_cfg.clone() {
                             vcfg.display_id = sw.display_id;
                             active_video_cfg = Some(vcfg.clone());
                             let factory = active_override_factory
                                 .clone()
                                 .unwrap_or_else(|| shared.video_factory.clone());
-                            if let Ok((media_handle, pkt_rx)) =
-                                spawn_video_media_thread_for_stream(factory, vcfg, 0)
-                            {
-                                media_handle.request_idr();
-                                let pacer = spawn_udp_video_pacer(
-                                    pkt_rx,
-                                    shared.udp_sock.clone(),
-                                    peer_udp_addr.clone(),
-                                    tx_cipher.clone(),
-                                    active_profile_state.clone(),
-                                    abr_state.clone(),
-                                    shared.webrtc.clone(),
-                                    tcp_tx.clone(),
-                                );
-                                active_media_streams.insert(0, (media_handle, pacer));
-                            }
+                            let hub = shared.media_hub.clone();
+                            let webrtc = shared.webrtc.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                hub.reconfigure_video(0, vcfg, Some(factory), webrtc)
+                            })
+                            .await;
                         }
                     }
                     Some(control_envelope::Payload::OpenDisplayStream(open_req)) => {
@@ -3174,17 +3535,26 @@ async fn handle_client_connection(
                                 "OpenDisplayStream rejected: stream_id must be in 1..=3"
                             );
                         } else {
-                            stop_media_stream_async(&mut active_media_streams, sid).await;
+                            stop_media_stream_async(
+                                session_id,
+                                &shared.media_hub,
+                                &shared.webrtc,
+                                &mut active_media_streams,
+                                sid,
+                            )
+                            .await;
                             let profile = active_profile_state.read().unwrap().clone();
                             let mut vcfg = video_cfg_from_proto(open_req.video.as_ref(), &profile);
                             vcfg.display_id = open_req.display_id;
-                            match spawn_video_media_thread_for_stream(
-                                shared.video_factory.clone(),
-                                vcfg,
+                            match shared.media_hub.subscribe_video(
+                                session_id,
                                 sid,
+                                vcfg,
+                                shared.video_factory.clone(),
+                                shared.webrtc.clone(),
                             ) {
-                                Ok((media_handle, pkt_rx)) => {
-                                    media_handle.request_idr();
+                                Ok((pkt_rx, _, _)) => {
+                                    shared.media_hub.request_video_idr(sid);
                                     let pacer = spawn_udp_video_pacer(
                                         pkt_rx,
                                         shared.udp_sock.clone(),
@@ -3192,10 +3562,9 @@ async fn handle_client_connection(
                                         tx_cipher.clone(),
                                         active_profile_state.clone(),
                                         abr_state.clone(),
-                                        Arc::new(DisabledWebRtcGateway),
                                         tcp_tx.clone(),
                                     );
-                                    active_media_streams.insert(sid, (media_handle, pacer));
+                                    active_media_streams.insert(sid, pacer);
                                     info!(
                                         stream_id = sid,
                                         display_id = open_req.display_id,
@@ -3216,7 +3585,14 @@ async fn handle_client_connection(
                     Some(control_envelope::Payload::CloseDisplayStream(close_req)) => {
                         let sid = close_req.stream_id as u8;
                         if sid >= 1 && usize::from(sid) < MAX_CONCURRENT_VIDEO_STREAMS {
-                            stop_media_stream_async(&mut active_media_streams, sid).await;
+                            stop_media_stream_async(
+                                session_id,
+                                &shared.media_hub,
+                                &shared.webrtc,
+                                &mut active_media_streams,
+                                sid,
+                            )
+                            .await;
                             info!(stream_id = sid, "Closed concurrent secondary display video stream");
                         }
                     }
@@ -3393,18 +3769,38 @@ async fn handle_client_connection(
                         );
                         let resp = ControlEnvelope {
                             payload: Some(control_envelope::Payload::RemotePowerResult(
-                                proto::RemotePowerResult { accepted, message },
+                                proto::RemotePowerResult {
+                                    accepted,
+                                    message: message.clone(),
+                                },
                             )),
                         };
-                        let mut w = tcp_tx.lock().await;
-                        let _ = write_tcp_mux_frame(
-                            &mut *w,
-                            &TcpMuxFrame::new(
-                                ChannelId::ControlSignaling,
-                                Bytes::from(resp.encode_to_vec()),
-                            ),
-                        )
-                        .await;
+                        {
+                            let mut w = tcp_tx.lock().await;
+                            let _ = write_tcp_mux_frame(
+                                &mut *w,
+                                &TcpMuxFrame::new(
+                                    ChannelId::ControlSignaling,
+                                    Bytes::from(resp.encode_to_vec()),
+                                ),
+                            )
+                            .await;
+                        }
+                        if accepted
+                            && !pwr.dry_run
+                            && matches!(
+                                action,
+                                RemotePowerAction::Shutdown
+                                    | RemotePowerAction::Restart
+                                    | RemotePowerAction::Sleep
+                            )
+                        {
+                            shared
+                                .admin_state
+                                .shutdown_kind
+                                .store(crate::HostShutdownKind::OsPowerOff as u8, Ordering::Release);
+                            let _ = shared.admin_state.shutdown_tx.send(true);
+                        }
                     }
                     Some(control_envelope::Payload::FileOffer(offer)) => {
                         let hset = shared.admin_state.settings.read().unwrap().clone();
@@ -3949,13 +4345,11 @@ async fn handle_client_connection(
                     Some(control_envelope::Payload::RequestIdr(req)) => {
                         debug!(stream_id = req.stream_id, reason = %req.reason, "PLI/IDR requested by client");
                         if req.stream_id == 255 {
-                            for (media, _) in active_media_streams.values() {
-                                media.request_idr();
+                            for &sid in active_media_streams.keys() {
+                                shared.media_hub.request_video_idr(sid);
                             }
-                        } else if let Some((media, _)) =
-                            active_media_streams.get(&(req.stream_id as u8))
-                        {
-                            media.request_idr();
+                        } else if active_media_streams.contains_key(&(req.stream_id as u8)) {
+                            shared.media_hub.request_video_idr(req.stream_id as u8);
                         }
                     }
                     Some(control_envelope::Payload::Telemetry(tel)) => {
@@ -3965,12 +4359,18 @@ async fn handle_client_connection(
                             packet_loss_permille: tel.packet_loss_permille as u16,
                             unrecovered_frames: tel.unrecovered_frames,
                         });
-                        if let Some((media, _)) = active_media_streams.get(&0) {
-                            if abr_enabled.load(Ordering::Acquire) {
-                                media.set_target_bitrate_kbps(decision.target_bitrate_kbps);
+                        if active_media_streams.contains_key(&0) {
+                            // Only the authoritative controller drives shared encoder bitrate so a
+                            // DERP observer never degrades the LAN controller's video bitrate.
+                            if shared.admin_state.control_arbiter.is_controller(session_id)
+                                && abr_enabled.load(Ordering::Acquire)
+                            {
+                                shared
+                                    .media_hub
+                                    .update_video_bitrate(0, decision.target_bitrate_kbps);
                             }
                             if decision.request_idr {
-                                media.request_idr();
+                                shared.media_hub.request_video_idr(0);
                             }
                         }
                     }
@@ -4333,8 +4733,7 @@ async fn handle_client_connection(
                                             .await;
                                         }
 
-                                        // Hot-restart primary VideoPipeline at the new virtual display dimensions & immediately emit IDR
-                                        stop_media_stream_async(&mut active_media_streams, 0).await;
+                                        // Hot-restart shared primary VideoPipeline at the new virtual display dimensions
                                         let profile = active_profile_state.read().unwrap().clone();
                                         let mut vcfg = active_video_cfg.clone().unwrap_or_else(|| {
                                             video_cfg_from_proto(None, &profile)
@@ -4350,24 +4749,14 @@ async fn handle_client_connection(
                                         let factory = active_override_factory
                                             .clone()
                                             .unwrap_or_else(|| shared.video_factory.clone());
-                                        match spawn_video_media_thread_for_stream(factory, vcfg, 0) {
-                                            Ok((media_handle, pkt_rx)) => {
-                                                media_handle.request_idr();
-                                                let pacer = spawn_udp_video_pacer(
-                                                    pkt_rx,
-                                                    shared.udp_sock.clone(),
-                                                    peer_udp_addr.clone(),
-                                                    tx_cipher.clone(),
-                                                    active_profile_state.clone(),
-                                                    abr_state.clone(),
-                                                    shared.webrtc.clone(),
-                                                    tcp_tx.clone(),
-                                                );
-                                                active_media_streams.insert(0, (media_handle, pacer));
-                                            }
-                                            Err(e) => {
-                                                warn!(error = %e, "failed to hot-restart VideoPipeline onto virtual display");
-                                            }
+                                        let hub = shared.media_hub.clone();
+                                        let webrtc = shared.webrtc.clone();
+                                        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || {
+                                            hub.reconfigure_video(0, vcfg, Some(factory), webrtc)
+                                        })
+                                        .await
+                                        {
+                                            warn!(error = %e, "failed to hot-restart VideoPipeline onto virtual display");
                                         }
                                     }
                                     Err(e) => {
@@ -4417,8 +4806,7 @@ async fn handle_client_connection(
                                     .await;
                                 }
 
-                                // Hot-restart primary VideoPipeline back onto physical display 0 with immediate IDR
-                                stop_media_stream_async(&mut active_media_streams, 0).await;
+                                // Hot-restart shared primary VideoPipeline back onto physical display 0
                                 if let Some(mut vcfg) = active_video_cfg.clone() {
                                     vcfg.display_id = 0;
                                     if let Ok(displays) = shared.video_factory.probe_displays()
@@ -4428,26 +4816,13 @@ async fn handle_client_connection(
                                         vcfg.height = primary.height;
                                     }
                                     active_video_cfg = Some(vcfg.clone());
-                                    if let Ok((media_handle, pkt_rx)) =
-                                        spawn_video_media_thread_for_stream(
-                                            shared.video_factory.clone(),
-                                            vcfg,
-                                            0,
-                                        )
-                                    {
-                                        media_handle.request_idr();
-                                        let pacer = spawn_udp_video_pacer(
-                                            pkt_rx,
-                                            shared.udp_sock.clone(),
-                                            peer_udp_addr.clone(),
-                                            tx_cipher.clone(),
-                                            active_profile_state.clone(),
-                                            abr_state.clone(),
-                                            shared.webrtc.clone(),
-                                            tcp_tx.clone(),
-                                        );
-                                        active_media_streams.insert(0, (media_handle, pacer));
-                                    }
+                                    let hub = shared.media_hub.clone();
+                                    let factory = shared.video_factory.clone();
+                                    let webrtc = shared.webrtc.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        hub.reconfigure_video(0, vcfg, Some(factory), webrtc)
+                                    })
+                                    .await;
                                 }
                             }
                             None => {}
@@ -4591,6 +4966,24 @@ async fn handle_client_connection(
                             })
                             .to_string();
                             shared.webrtc.broadcast_chat_json(&ws_json);
+                            // Also fan out chat to all OTHER concurrent native sessions!
+                            {
+                                let peer_chat_txs: Vec<mpsc::UnboundedSender<crate::admin_http::ChatLogEntry>> =
+                                    shared
+                                        .admin_state
+                                        .active_sessions
+                                        .read()
+                                        .unwrap()
+                                        .iter()
+                                        .filter(|(sid, s)| {
+                                            **sid != session_id && s.info.transport == "native-udp"
+                                        })
+                                        .map(|(_, s)| s.chat_tx.clone())
+                                        .collect();
+                                for tx in peer_chat_txs {
+                                    let _ = tx.send(entry.clone());
+                                }
+                            }
                             if !permissions_rx.borrow().view_only {
                                 shared.admin_state.emit_event_notification(
                                     crate::HostEventNotification::ChatMessage {
@@ -4632,6 +5025,46 @@ async fn handle_client_connection(
                             shared.webrtc.broadcast_annotation_json(&ws_json);
                         }
                     }
+                    Some(control_envelope::Payload::ControlHandoffRequest(req)) => {
+                        let allow_handoff = shared
+                            .admin_state
+                            .settings
+                            .read()
+                            .unwrap()
+                            .allow_control_handoff;
+                        let _ = shared.admin_state.control_arbiter.request_handoff(
+                            session_id,
+                            req.reason,
+                            allow_handoff,
+                        );
+                    }
+                    Some(control_envelope::Payload::ControlHandoffDecision(dec)) => {
+                        let allow_handoff = shared
+                            .admin_state
+                            .settings
+                            .read()
+                            .unwrap()
+                            .allow_control_handoff;
+                        let _ = shared.admin_state.control_arbiter.respond_handoff(
+                            session_id,
+                            dec.request_id,
+                            dec.approve,
+                            dec.reason,
+                            allow_handoff,
+                        );
+                    }
+                    Some(control_envelope::Payload::ControlRelease(_)) => {
+                        let allow_handoff = shared
+                            .admin_state
+                            .settings
+                            .read()
+                            .unwrap()
+                            .allow_control_handoff;
+                        let _ = shared
+                            .admin_state
+                            .control_arbiter
+                            .release_control(session_id, allow_handoff);
+                    }
                     Some(control_envelope::Payload::Ping(ping)) => {
                         let pong = ControlEnvelope {
                             payload: Some(control_envelope::Payload::Pong(proto::KeepalivePong {
@@ -4656,7 +5089,78 @@ async fn handle_client_connection(
         }
     }
 
-    stop_all_media_streams_async(&mut active_media_streams).await;
+    if let Some((reason, detail)) = termination_notice {
+        let term_env = ControlEnvelope {
+            payload: Some(control_envelope::Payload::SessionTerminated(
+                proto::SessionTerminated {
+                    reason: reason as i32,
+                    detail,
+                    allow_reconnect: false,
+                },
+            )),
+        };
+        let tcp_frame = TcpMuxFrame::new(
+            ChannelId::ControlSignaling,
+            Bytes::from(term_env.encode_to_vec()),
+        );
+        let _ = tokio::time::timeout(Duration::from_millis(200), async {
+            let mut w = tcp_tx.lock().await;
+            let _ = write_tcp_mux_frame(&mut *w, &tcp_frame).await;
+            let _ = w.flush().await;
+        })
+        .await;
+
+        // Also transmit a 3x encrypted UDP keepalive termination burst `[0x03, reason_u8]` so
+        // clients receive an immediate non-retryable disconnect even if TCP FIN is lost during OS shutdown.
+        let peer_snap = *peer_udp_addr.read().unwrap();
+        if let Some(peer) = peer_snap {
+            let udp_payload = [0x03u8, reason as u8];
+            let sock = shared.udp_sock.read().unwrap().clone();
+            let mut relay_buf = Vec::with_capacity(64);
+            for i in 0..3u8 {
+                let sealed = {
+                    let mut c = tx_cipher.lock().unwrap();
+                    c.seal_packet(UdpPacketType::EncryptedKeepalive, 0, &udp_payload)
+                };
+                if let Ok((_, wire_term)) = sealed {
+                    if let Some(ticket) = peer.relay_ticket {
+                        wrap_relay_udp_packet_into(ticket, true, &wire_term, &mut relay_buf);
+                        let _ = sock.send_to(&relay_buf, peer.addr).await;
+                    } else {
+                        let _ = sock.send_to(&wire_term, peer.addr).await;
+                    }
+                }
+                if i < 2 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+        }
+    }
+
+    stop_all_media_streams_async(
+        session_id,
+        &shared.media_hub,
+        &shared.webrtc,
+        &mut active_media_streams,
+    )
+    .await;
+    // Unregister from authoritative ControlArbiter first: releases all held keys/mouse buttons
+    // ONLY if this session was the active controller (never disturbing another controller when
+    // an observer disconnects!).
+    let (auto_promote, allow_handoff) = {
+        let s = shared.admin_state.settings.read().unwrap();
+        (
+            s.auto_promote_observer_on_disconnect,
+            s.allow_control_handoff,
+        )
+    };
+    let _was_controller =
+        shared
+            .admin_state
+            .control_arbiter
+            .unregister(session_id, auto_promote, allow_handoff);
+    let is_last_session = shared.admin_state.control_arbiter.participant_count() == 0;
+
     // Retain a 30s resumable session token ONLY for unexpected drops (never clean StopStream/kick/shutdown),
     // recording live permissions + original auth trust source (C-1).
     if !clean_stop_requested
@@ -4672,19 +5176,20 @@ async fn handle_client_connection(
                 crate::pairing::ResumableSessionEntry {
                     client_node_id,
                     resume_token: session_resume_token,
-                    permissions: *permissions_rx.borrow(),
+                    permissions: initial_session_permissions,
                     via,
                     expires_at: now + Duration::from_secs(30),
                 },
             );
         }
     }
-    {
-        let webrtc = shared.webrtc.clone();
-        let _ = tokio::task::spawn_blocking(move || webrtc.set_native_stream_active(false)).await;
-    }
-    stop_active_audio_async(&mut active_audio).await;
+    stop_active_audio_async(session_id, &shared.media_hub, &mut active_audio).await;
     stop_active_vmic_async(&mut active_vmic, &vmic_pcm_tx).await;
+    if shared
+        .admin_state
+        .vcam_owner_session_id
+        .compare_exchange(session_id, 0, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
     {
         let vcam = shared.virtual_camera.clone();
         let _ = tokio::task::spawn_blocking(move || vcam.stop()).await;
@@ -4707,7 +5212,9 @@ async fn handle_client_connection(
             format!("quit_app_on_disconnect terminated pgid={pgid}"),
         );
     }
-    if let Some((hook_ctx, app_undo, app_cwd, global_undo)) = active_hook_ctx.take() {
+    if is_last_session
+        && let Some((hook_ctx, app_undo, app_cwd, global_undo)) = active_hook_ctx.take()
+    {
         if let Some(ref u) = app_undo {
             let res = run_lifecycle_hook("app_undo", u, app_cwd.as_deref(), &hook_ctx).await;
             shared.admin_state.audit_log.record(
@@ -4731,12 +5238,13 @@ async fn handle_client_connection(
             );
         }
     }
-    if shared
-        .admin_state
-        .settings
-        .read()
-        .unwrap()
-        .lock_on_disconnect
+    if is_last_session
+        && shared
+            .admin_state
+            .settings
+            .read()
+            .unwrap()
+            .lock_on_disconnect
         && let Ok(Err(e)) = tokio::task::spawn_blocking(lock_host_session).await
     {
         warn!(error = %e, "lock_on_disconnect failed");
@@ -4775,12 +5283,6 @@ async fn handle_client_connection(
         .remove(&session_id);
     shared.sessions.write().unwrap().remove(&session_id);
     input_task.abort();
-    // Always release any keys/modifiers held by the disconnecting client so shared OS input
-    // devices (Linux KWin/libeis `EisDevice`, uinput, Win32, macOS CGEvent) never leak stuck
-    // modifiers into subsequent sessions.
-    if let Err(e) = shared.input.release_all_keys() {
-        debug!(error = %e, "release_all_keys on disconnect failed");
-    }
     haptics_task.abort();
     if let Some(t) = clipboard_watch_task {
         t.abort();
@@ -4817,7 +5319,7 @@ impl ClipboardLazyFetcher for SessionClipboardLazyFetcher {
             self.clip_engine
                 .lock()
                 .unwrap()
-                .register_fetch_request(offer_id);
+                .register_fetch_request(offer_id, mime_type);
             let env = ControlEnvelope {
                 payload: Some(control_envelope::Payload::ClipboardFetchRequest(
                     proto::ClipboardFetchRequest {
@@ -4927,135 +5429,66 @@ async fn stop_active_vmic_async(
 }
 
 async fn stop_media_stream_async(
-    streams: &mut HashMap<u8, (MediaThreadHandle, VideoPacerHandle)>,
+    session_id: u64,
+    media_hub: &Arc<SharedMediaHub>,
+    webrtc: &Arc<dyn WebRtcGatewayHook>,
+    streams: &mut HashMap<u8, VideoPacerHandle>,
     stream_id: u8,
 ) {
-    if let Some((handle, pacer)) = streams.remove(&stream_id) {
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = handle.stop();
+    let pacer_opt = streams.remove(&stream_id);
+    let hub = media_hub.clone();
+    let webrtc_c = webrtc.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        hub.unsubscribe_video(session_id, stream_id, &webrtc_c);
+        if let Some(pacer) = pacer_opt {
             pacer.stop();
-        })
-        .await;
-    }
+        }
+    })
+    .await;
 }
 
 async fn stop_all_media_streams_async(
-    streams: &mut HashMap<u8, (MediaThreadHandle, VideoPacerHandle)>,
+    session_id: u64,
+    media_hub: &Arc<SharedMediaHub>,
+    webrtc: &Arc<dyn WebRtcGatewayHook>,
+    streams: &mut HashMap<u8, VideoPacerHandle>,
 ) {
-    let drained: Vec<(MediaThreadHandle, VideoPacerHandle)> =
-        streams.drain().map(|(_, v)| v).collect();
-    if !drained.is_empty() {
-        let _ = tokio::task::spawn_blocking(move || {
-            for (handle, pacer) in drained {
-                let _ = handle.stop();
-                pacer.stop();
-            }
-        })
-        .await;
-    }
+    let drained: Vec<VideoPacerHandle> = streams.drain().map(|(_, v)| v).collect();
+    let hub = media_hub.clone();
+    let webrtc_c = webrtc.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        hub.unsubscribe_all_video(session_id, &webrtc_c);
+        for pacer in drained {
+            pacer.stop();
+        }
+    })
+    .await;
 }
 
 async fn stop_active_audio_async(
-    active: &mut Option<(Box<dyn AudioStreamHandle>, tokio::task::JoinHandle<()>)>,
+    session_id: u64,
+    media_hub: &Arc<SharedMediaHub>,
+    active: &mut Option<tokio::task::JoinHandle<()>>,
 ) {
-    if let Some((handle, task)) = active.take() {
+    if let Some(task) = active.take() {
         task.abort();
-        let _ = tokio::task::spawn_blocking(move || handle.stop()).await;
     }
+    let hub = media_hub.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        hub.unsubscribe_audio(session_id);
+    })
+    .await;
 }
 
-/// Start system loopback audio capture + Opus Multistream (2.0/5.1/7.1) encoding -> encrypted UDP `AudioDown`.
-fn spawn_audio_downlink(
-    audio_backend: Arc<dyn AudioBackend>,
-    cfg: AudioCaptureConfig,
+/// Per-session encrypted UDP sender consuming O(1) `Bytes`-refcounted `EncodedAudioPacket`s from `SharedMediaHub`.
+fn spawn_audio_sender_task(
+    mut opus_rx: mpsc::Receiver<EncodedAudioPacket>,
     udp_sock_slot: Arc<RwLock<Arc<UdpSocket>>>,
     peer_udp_addr: Arc<RwLock<Option<PeerUdpDest>>>,
     cipher: Arc<Mutex<UdpTxCipher>>,
-    webrtc: Arc<dyn WebRtcGatewayHook>,
-) -> Option<(Box<dyn AudioStreamHandle>, tokio::task::JoinHandle<()>)> {
-    let (pcm_tx, pcm_rx) = crossbeam_channel::bounded::<AudioPcmFrame>(16);
-    let capture_handle = match audio_backend.start_system_capture(cfg.clone(), pcm_tx) {
-        Ok(h) => h,
-        Err(e) => {
-            warn!(error = %e, ?cfg.layout, "System audio capture unavailable; continuing video-only");
-            return None;
-        }
-    };
-
-    let (opus_tx, mut opus_rx) = mpsc::channel::<EncodedAudioPacket>(16);
-    let layout = cfg.layout;
-    let frame_ms = cfg.frame_duration_ms.clamp(5, 20);
-    let bitrate_kbps = cfg.bitrate_kbps.clamp(64, 512);
-
-    // Dedicated OS Opus encoder thread (accumulates arbitrary OS audio callback chunk sizes into exact 5ms/10ms Opus frames)
-    std::thread::Builder::new()
-        .name("prismlink-opus-enc".into())
-        .spawn(move || {
-            let Ok(mut enc) = OpusAudioEncoder::for_layout(layout, bitrate_kbps, 5) else {
-                warn!(?layout, "Failed to initialize Opus multistream encoder");
-                return;
-            };
-            let ch = usize::from(layout.channels());
-            let spc = 48 * usize::from(frame_ms);
-            let frame_floats = spc * ch;
-            let mut accum: Vec<f32> = Vec::with_capacity(frame_floats * 2);
-            let mut seq: u16 = 0;
-            let mut ts_48k: u32 = 0;
-
-            while let Ok(pcm) = pcm_rx.recv() {
-                let src_ch = usize::from(pcm.channels);
-                if src_ch == 0 {
-                    continue;
-                }
-                if src_ch == ch {
-                    accum.extend_from_slice(&pcm.samples);
-                } else {
-                    let remixed = remix_interleaved_f32(&pcm.samples, src_ch, ch);
-                    accum.extend_from_slice(&remixed);
-                }
-                while accum.len() >= frame_floats {
-                    let frame_slice = &accum[..frame_floats];
-                    let peak = frame_slice.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-                    seq = seq.wrapping_add(1);
-                    let pkt = if peak < 1e-6 {
-                        EncodedAudioPacket {
-                            seq,
-                            timestamp_48k: ts_48k,
-                            dtx_silence: true,
-                            opus_payload: Bytes::new(),
-                        }
-                    } else if let Ok(opus_payload) = enc.encode_f32(frame_slice) {
-                        EncodedAudioPacket {
-                            seq,
-                            timestamp_48k: ts_48k,
-                            dtx_silence: false,
-                            opus_payload,
-                        }
-                    } else {
-                        accum.drain(..frame_floats);
-                        ts_48k = ts_48k.wrapping_add(spc as u32);
-                        continue;
-                    };
-                    accum.drain(..frame_floats);
-                    ts_48k = ts_48k.wrapping_add(spc as u32);
-                    if opus_tx.blocking_send(pkt).is_err() {
-                        return;
-                    }
-                }
-            }
-        })
-        .ok();
-
-    info!(
-        ?layout,
-        frame_ms, bitrate_kbps, "Started multi-channel Opus audio downlink"
-    );
-
-    let sender_task = tokio::spawn(async move {
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
         while let Some(pkt) = opus_rx.recv().await {
-            if webrtc.is_enabled() && !pkt.dtx_silence {
-                webrtc.publish_encoded_audio(&pkt.opus_payload, pkt.timestamp_48k);
-            }
             let Some(peer) = *peer_udp_addr.read().unwrap() else {
                 continue;
             };
@@ -5074,9 +5507,7 @@ fn spawn_audio_downlink(
                 }
             }
         }
-    });
-
-    Some((capture_handle, sender_task))
+    })
 }
 
 /// Dedicated OS sub-millisecond token-bucket FEC-then-Encrypt video pacer.
@@ -5087,13 +5518,12 @@ fn spawn_audio_downlink(
 /// `sendmmsg` bursts smoothly spread across <= 2.5 ms for large keyframes & P-frames.
 #[allow(clippy::too_many_arguments)]
 fn spawn_udp_video_pacer(
-    pkt_rx: crossbeam_channel::Receiver<EncodedPacket>,
+    pkt_rx: LatestFrameQueue,
     udp_sock_slot: Arc<RwLock<Arc<UdpSocket>>>,
     peer_udp_addr: Arc<RwLock<Option<PeerUdpDest>>>,
     cipher: Arc<Mutex<UdpTxCipher>>,
     profile_state: Arc<RwLock<LinkProfile>>,
     abr_state: Arc<Mutex<AbrController>>,
-    webrtc: Arc<dyn WebRtcGatewayHook>,
     tcp_tx: Arc<AsyncMutex<tokio::io::WriteHalf<tokio_rustls::server::TlsStream<TcpStream>>>>,
 ) -> VideoPacerHandle {
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -5221,9 +5651,6 @@ fn spawn_udp_video_pacer(
                     tel_conv_us = 0;
                     tel_enc_us = 0;
                     tel_bytes = 0;
-                }
-                if webrtc.is_enabled() {
-                    webrtc.publish_encoded_video(&pkt);
                 }
 
                 let Some(peer) = *peer_udp_addr.read().unwrap() else {
@@ -5501,6 +5928,9 @@ fn build_host_capabilities(shared: &ServerShared) -> Capabilities {
         supports_relay_roaming: true,
         supports_high_res_scroll: true,
         supports_constant_fps: true,
+        supports_graceful_disconnect: true,
+        supports_control_handoff: true,
+        supports_cursor_capture_state: true,
     }
 }
 
@@ -5623,6 +6053,58 @@ fn session_permissions_to_proto(p: SessionPermissions) -> proto::SessionPermissi
         allow_file_transfer: p.allow_file_transfer,
         allow_remote_power: p.allow_remote_power,
         view_only: p.view_only,
+    }
+}
+
+fn control_state_to_proto(s: &crate::ControlStateSnapshot) -> proto::ControlStateUpdate {
+    proto::ControlStateUpdate {
+        controller_session_id: s.controller_session_id,
+        controller_name: s.controller_name.clone(),
+        your_role: s.your_role as i32,
+        connected_clients: s.connected_clients,
+        observer_count: s.observer_count,
+        handoff_available: s.handoff_available,
+        pending_handoff_request_id: s.pending_handoff_request_id,
+        pending_requester_name: s.pending_requester_name.clone(),
+    }
+}
+
+fn video_cfg_to_proto(cfg: &StreamVideoConfig) -> proto::VideoStreamConfig {
+    proto::VideoStreamConfig {
+        display_id: cfg.display_id,
+        width: cfg.width,
+        height: cfg.height,
+        fps: cfg.fps,
+        codec: match cfg.codec {
+            VideoCodec::H264 => proto::VideoCodec::H264 as i32,
+            VideoCodec::Hevc => proto::VideoCodec::Hevc as i32,
+            VideoCodec::Av1 => proto::VideoCodec::Av1 as i32,
+        },
+        chroma: match cfg.chroma {
+            ChromaSubsampling::Yuv444 => proto::ChromaSubsampling::Yuv444 as i32,
+            ChromaSubsampling::Yuv420 => proto::ChromaSubsampling::Yuv420 as i32,
+        },
+        color_space: match cfg.color_space {
+            ColorSpace::Bt2020Hdr10 => proto::ColorSpace::Bt2020Hdr10 as i32,
+            ColorSpace::Bt709Sdr => proto::ColorSpace::Bt709Sdr as i32,
+        },
+        target_bitrate_kbps: cfg.target_bitrate_kbps,
+        intra_refresh: cfg.intra_refresh,
+        static_frame_downclock: cfg.static_frame_downclock,
+        constant_fps: cfg.constant_fps,
+    }
+}
+
+fn audio_cfg_to_proto(cfg: &AudioCaptureConfig) -> proto::AudioStreamConfig {
+    proto::AudioStreamConfig {
+        layout: match cfg.layout {
+            AudioChannelLayout::Stereo20 => proto::AudioChannelLayout::Stereo20 as i32,
+            AudioChannelLayout::Surround51 => proto::AudioChannelLayout::Surround51 as i32,
+            AudioChannelLayout::Surround71 => proto::AudioChannelLayout::Surround71 as i32,
+        },
+        sample_rate_hz: cfg.sample_rate_hz,
+        frame_duration_ms: u32::from(cfg.frame_duration_ms),
+        bitrate_kbps: cfg.bitrate_kbps,
     }
 }
 

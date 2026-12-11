@@ -1,11 +1,13 @@
 pub mod admin_http;
 pub mod audit;
 pub mod config;
+pub mod control_arbiter;
 pub mod error;
 pub mod file_browser;
 pub mod hooks;
 pub mod host_settings;
 pub mod identity_store;
+pub mod media_hub;
 pub mod pairing;
 pub mod power;
 pub mod runtime;
@@ -18,10 +20,15 @@ pub mod webrtc_str0m;
 pub use admin_http::{
     ActiveSessionInfo, AdminHealthItem, AdminOverviewResponse, AdminSettingsPatch,
     AuthorizedClientPolicyPatch, BOOTSTRAP_TOKEN_TTL, ChatLogEntry, HostAdminHandle,
-    HostEventNotification, HostEventNotifier, RunningAdminServer, start_admin_http_server,
+    HostEventNotification, HostEventNotifier, HostShutdownKind, RunningAdminServer,
+    start_admin_http_server,
 };
 pub use audit::{AuditLogEntry, AuditLogStore};
 pub use config::{DEFAULT_ADMIN_PORT, DEFAULT_WEB_PORT, HostConfig, WaylandBackendMode};
+pub use control_arbiter::{
+    ControlArbiter, ControlArbiterEvent, ControlStateSnapshot, HANDOFF_REQUEST_COOLDOWN,
+    HANDOFF_REQUEST_TIMEOUT, HandoffResultNotice, PendingHandoffNotice,
+};
 pub use error::HostError;
 pub use file_browser::{FileBrowserEntryDto, FileBrowserListResult, FileBrowserService};
 pub use hooks::{
@@ -34,6 +41,7 @@ pub use host_settings::{
     default_host_settings_path, default_system_host_name,
 };
 pub use identity_store::{atomic_write_secret, load_or_create_identity};
+pub use media_hub::{LatestFrameQueue, SharedMediaHub, SharedStreamConfigEvent};
 pub use pairing::{
     ActivePinChallenge, ApprovalDecision, AuthClaim, AuthDecision, AuthorizedClient,
     DEFAULT_PIN_TTL, MAX_GLOBAL_PIN_FAILURES, PairingManager, PendingApprovalInfo, PinRateLimiter,
@@ -51,11 +59,12 @@ pub use server::{HostServer, RunningHostServer};
 pub use test_pattern::TestPatternPipelineFactory;
 pub use traits::{
     AudioBackend, AudioStreamHandle, CaptureCapabilities, CaptureConfig, CaptureEvent,
-    CaptureSource, ClipboardBackend, ClipboardLazyFetcher, CreatedVirtualDisplay, GamepadInjector,
-    HostPlatformBundle, InputInjector, NoopPrivacyModeBackend, NoopSessionUnlocker,
-    NoopVirtualCameraBackend, PipelineStep, PlatformHealthItem, PrivacyModeBackend,
-    SessionUnlocker, VideoEncoder, VideoPipeline, VideoPipelineFactory, VirtualCameraBackend,
-    VirtualCameraStatus, VirtualDisplayBackend, VirtualDisplaySpec, VirtualMicStatus,
+    CaptureSource, ClipboardBackend, ClipboardLazyFetcher, CreatedVirtualDisplay,
+    CursorCaptureSnapshot, GamepadInjector, HostPlatformBundle, InputInjector,
+    NoopPrivacyModeBackend, NoopSessionUnlocker, NoopVirtualCameraBackend, PipelineStep,
+    PlatformHealthItem, PrivacyModeBackend, SessionUnlocker, VideoEncoder, VideoPipeline,
+    VideoPipelineFactory, VirtualCameraBackend, VirtualCameraStatus, VirtualDisplayBackend,
+    VirtualDisplaySpec, VirtualMicStatus,
 };
 pub use webrtc::{DisabledWebRtcGateway, WebRtcGatewayHook};
 pub use webrtc_str0m::{RunningWebRtcGateway, Str0mWebRtcGateway};

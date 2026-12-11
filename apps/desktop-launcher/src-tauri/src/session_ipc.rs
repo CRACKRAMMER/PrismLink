@@ -92,6 +92,7 @@ enum WireIpcCommand<'a> {
     ToggleCamera {
         enabled: bool,
     },
+    FocusWindow,
     Cancel,
     Disconnect,
 }
@@ -524,6 +525,9 @@ pub fn start_session(
                             if let Some(active) = removed {
                                 terminate_active_child_async(active);
                             }
+                        } else if ev_type == "show_launcher" {
+                            crate::show_main_window(&app);
+                            let _ = app.emit("prismlink://session-event", val);
                         } else {
                             let _ = app.emit("prismlink://session-event", val);
                         }
@@ -639,6 +643,14 @@ pub fn toggle_session_camera(
         session_id.as_deref(),
         &WireIpcCommand::ToggleCamera { enabled },
     )
+}
+
+#[tauri::command]
+pub fn focus_session(
+    state: State<'_, SessionIpcState>,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    state.write_cmd(session_id.as_deref(), &WireIpcCommand::FocusWindow)
 }
 
 #[tauri::command]

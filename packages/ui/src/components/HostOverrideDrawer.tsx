@@ -896,6 +896,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                       }
                     >
                       <option value="">{zh ? "跟随全局" : "Follow Global"}</option>
+                      <option value="smart_hybrid">{zh ? "智能混合" : "Smart Hybrid"}</option>
                       <option value="relative_game">{zh ? "相对位移" : "Relative"}</option>
                       <option value="absolute_desktop">{zh ? "绝对坐标" : "Absolute"}</option>
                     </select>

@@ -196,11 +196,14 @@ static void vt_output_callback(
     if (type == SCStreamOutputTypeScreen && self.vtSession) {
         CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
         if (!imgBuf) return;
+        /* Always retain the latest GPU CVPixelBuffer (zero-copy CF retain) in both CFR and VFR
+         * modes so PLI/IDR requests on a completely static desktop can immediately re-encode a
+         * keyframe without waiting indefinitely for compositor damage. */
+        if (_lastPixelBuf) {
+            CFRelease(_lastPixelBuf);
+        }
+        _lastPixelBuf = (CVPixelBufferRef)CFRetain(imgBuf);
         if (self.constantFps) {
-            if (_lastPixelBuf) {
-                CFRelease(_lastPixelBuf);
-            }
-            _lastPixelBuf = (CVPixelBufferRef)CFRetain(imgBuf);
             uint64_t intervalNs = self.frameIntervalNs;
             if (intervalNs > 0) {
                 uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -597,6 +600,38 @@ void pl_sck_vt_force_idr(void *opaque) {
     if (!sess || !sess->delegatePtr) return;
     PlSckStreamDelegate *del = (__bridge PlSckStreamDelegate *)sess->delegatePtr;
     atomic_store_explicit(&del->_forceIdrFlag, 1, memory_order_release);
+    /* In VFR mode on a completely static desktop, ScreenCaptureKit delivers no new frames;
+     * dispatch onto captureQueue to immediately emit a forced IDR from `_lastPixelBuf`. */
+    if (sess->captureQueuePtr) {
+        dispatch_queue_t q = (__bridge dispatch_queue_t)sess->captureQueuePtr;
+        dispatch_async(q, ^{
+            if (atomic_load_explicit(&del->_stopped, memory_order_acquire)) return;
+            if (del.constantFps || !del.vtSession || !del->_lastPixelBuf) return;
+            uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (del->_lastSubmitNs > 0 && nowNs > del->_lastSubmitNs
+                && (nowNs - del->_lastSubmitNs) < 16000000ULL) {
+                return;
+            }
+            if (!atomic_exchange_explicit(&del->_forceIdrFlag, 0, memory_order_acq_rel)) return;
+            del->_lastSubmitNs = nowNs;
+            CMTime pts = CMClockGetTime(CMClockGetHostTimeClock());
+            if (del->_hasLastPts && CMTimeCompare(pts, del->_lastPts) <= 0) {
+                pts = CMTimeAdd(del->_lastPts, CMTimeMake(1, 1000));
+            }
+            del->_lastPts = pts;
+            del->_hasLastPts = YES;
+            NSDictionary *frameProps = @{ (__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES };
+            VTCompressionSessionEncodeFrame(
+                del.vtSession,
+                del->_lastPixelBuf,
+                pts,
+                kCMTimeInvalid,
+                (__bridge CFDictionaryRef)frameProps,
+                NULL,
+                NULL
+            );
+        });
+    }
 }
 
 void pl_sck_vt_destroy(void *opaque) {

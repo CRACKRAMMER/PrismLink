@@ -46,6 +46,7 @@ import type {
   SwRateControl,
   UnifiedSettingsCategory,
 } from "../types";
+import { AppUpdateCard } from "./AppUpdateCard";
 import { QrPairingPanel } from "./QrPairingPanel";
 
 export type AdminTab = "pair" | "network" | "capture" | "peripherals" | "ops" | "health";
@@ -772,20 +773,72 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                               >
                                 {sess.transport === "webrtc-str0m" ? "WebRTC" : "Native"}
                               </span>
+                              {sess.is_controller !== undefined && (
+                                <span
+                                  style={{
+                                    padding: "1px 7px",
+                                    borderRadius: "999px",
+                                    fontSize: "10.5px",
+                                    fontWeight: 620,
+                                    background: sess.is_controller
+                                      ? "var(--status-lan-soft)"
+                                      : "var(--status-derp-soft)",
+                                    color: sess.is_controller
+                                      ? "var(--status-lan)"
+                                      : "var(--status-derp)",
+                                  }}
+                                >
+                                  {sess.is_controller
+                                    ? zh
+                                      ? "主控端"
+                                      : "Controller"
+                                    : zh
+                                      ? "观看中"
+                                      : "Observer"}
+                                </span>
+                              )}
                             </div>
                             <div className="font-mono" style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
                               {sess.link_profile} · {sess.peer_addr}
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            className="pl-btn pl-btn-danger"
-                            disabled={busy}
-                            onClick={() => void handleDisconnectSession(sess.session_id)}
-                          >
-                            <PowerOff size={13} aria-hidden="true" />
-                            <span>{t("admin.sessions.disconnect")}</span>
-                          </button>
+                          <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                            {!sess.is_controller && adapter.grantControl && (
+                              <button
+                                type="button"
+                                className="pl-btn pl-btn-primary"
+                                disabled={busy}
+                                onClick={async () => {
+                                  setBusy(true);
+                                  try {
+                                    await adapter.grantControl!(sess.session_id);
+                                    setOverview(await adapter.getOverview());
+                                    announce(
+                                      zh
+                                        ? `已将控制权移交给 ${sess.client_name}`
+                                        : `Granted control to ${sess.client_name}`,
+                                    );
+                                  } catch (err) {
+                                    announce(err instanceof Error ? err.message : String(err));
+                                  } finally {
+                                    setBusy(false);
+                                  }
+                                }}
+                              >
+                                <Check size={13} aria-hidden="true" />
+                                <span>{zh ? "设为控端" : "Grant Control"}</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="pl-btn pl-btn-danger"
+                              disabled={busy}
+                              onClick={() => void handleDisconnectSession(sess.session_id)}
+                            >
+                              <PowerOff size={13} aria-hidden="true" />
+                              <span>{t("admin.sessions.disconnect")}</span>
+                            </button>
+                          </div>
                         </div>
                         {adapter.updateSessionPermissions && (
                           <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
@@ -2273,6 +2326,68 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 }
               />
             </label>
+
+            <div className="pl-row-divider" style={{ display: "grid", gap: "10px", paddingTop: "10px" }}>
+              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
+                <div>
+                  <div style={{ fontSize: "13px", fontWeight: 560 }}>
+                    {zh ? "最大并发客户端数（多观看端共享硬编流）" : "Max Concurrent Clients"}
+                  </div>
+                  <div style={{ fontSize: "11.5px", color: "var(--text-muted)", marginTop: "2px" }}>
+                    {zh
+                      ? "同时仅允许 1 个客户端控制输入，其余为只读观看端"
+                      : "Single authoritative controller; additional sessions join as observers"}
+                  </div>
+                </div>
+                <input
+                  type="number"
+                  className="pl-input font-mono"
+                  style={{ inlineSize: "76px", textAlign: "center" }}
+                  min={1}
+                  max={16}
+                  value={s.max_concurrent_sessions ?? 8}
+                  disabled={busy}
+                  onChange={(ev) => {
+                    const n = Math.max(1, Math.min(16, Math.round(Number(ev.target.value) || 1)));
+                    void handlePatch({ max_concurrent_sessions: n });
+                  }}
+                />
+              </label>
+
+              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", cursor: "pointer" }}>
+                <div>
+                  <div style={{ fontSize: "13px", fontWeight: 560 }}>
+                    {zh ? "允许观看端请求接管控制权" : "Allow Observer Control Handoff Requests"}
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  className="pl-switch"
+                  checked={s.allow_control_handoff ?? true}
+                  disabled={busy}
+                  onChange={(ev) => void handlePatch({ allow_control_handoff: ev.target.checked })}
+                />
+              </label>
+
+              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", cursor: "pointer" }}>
+                <div>
+                  <div style={{ fontSize: "13px", fontWeight: 560 }}>
+                    {zh ? "主控断开后自动递补给最早连入的观看端" : "Auto-Promote Observer on Controller Disconnect"}
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  className="pl-switch"
+                  checked={s.auto_promote_observer_on_disconnect ?? false}
+                  disabled={busy}
+                  onChange={(ev) =>
+                    void handlePatch({ auto_promote_observer_on_disconnect: ev.target.checked })
+                  }
+                />
+              </label>
+            </div>
           </section>
 
           <section className="pl-section">
@@ -2951,6 +3066,15 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
               );
             })}
           </div>
+          {mode === "full" && adapter.checkAppUpdate && (
+            <section className="pl-section" style={{ marginTop: "12px" }}>
+              <AppUpdateCard
+                currentVersion="0.1.4"
+                onCheckUpdate={(includePre) => adapter.checkAppUpdate!(includePre)}
+                onNotify={(msg) => announce(msg)}
+              />
+            </section>
+          )}
         </div>
       )}
 

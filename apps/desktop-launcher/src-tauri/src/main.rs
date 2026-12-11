@@ -82,6 +82,19 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
+#[tauri::command]
+async fn check_app_update(
+    mode: Option<String>,
+    include_prerelease: Option<bool>,
+) -> prismlink_net::AppUpdateCheckResult {
+    prismlink_net::check_github_app_update(
+        env!("CARGO_PKG_VERSION"),
+        mode.as_deref().unwrap_or("desktop"),
+        include_prerelease.unwrap_or(false),
+    )
+    .await
+}
+
 #[cfg(target_os = "linux")]
 struct GuiTrayLockGuard(std::sync::Mutex<Option<std::fs::File>>);
 
@@ -287,7 +300,9 @@ fn main() {
             session_ipc::send_session_file,
             session_ipc::cancel_session_file,
             session_ipc::toggle_session_camera,
+            session_ipc::focus_session,
             session_ipc::cancel_session,
+            check_app_update,
             local_host::local_host_status,
             local_host::start_local_host,
             local_host::stop_local_host,
@@ -352,12 +367,16 @@ fn main() {
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
+                    let has_active_streams = !win
+                        .state::<session_ipc::SessionIpcState>()
+                        .list_active()
+                        .is_empty();
                     let tray_available = win
                         .state::<TrayAvailable>()
                         .0
                         .load(std::sync::atomic::Ordering::Acquire);
-                    if host_running && hide_to_tray && tray_available {
-                        // Keep incoming remote control alive silently in the unified system tray.
+                    if (host_running || has_active_streams) && hide_to_tray && tray_available {
+                        // Keep incoming remote control or active remote streams alive silently in tray.
                         // Defer `hide()` onto the next main-thread turn so OS close callbacks finish cleanly.
                         api.prevent_close();
                         let app_handle = win.app_handle().clone();
@@ -367,6 +386,15 @@ fn main() {
                                     let _ = w.set_fullscreen(false);
                                 }
                                 let _ = w.hide();
+                            }
+                        });
+                    } else if has_active_streams {
+                        // Never silently kill active remote streams when closing the Launcher window.
+                        api.prevent_close();
+                        let app_handle = win.app_handle().clone();
+                        let _ = win.app_handle().run_on_main_thread(move || {
+                            if let Some(w) = app_handle.get_webview_window("main") {
+                                let _ = w.minimize();
                             }
                         });
                     } else {

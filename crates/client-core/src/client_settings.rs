@@ -131,6 +131,10 @@ pub enum MouseMode {
     #[default]
     RelativeGame,
     AbsoluteDesktop,
+    /// Smart Hybrid: 1:1 absolute office pointer on desktop, automatically engages exclusive
+    /// relative mouse lock when the remote OS hides/confines the cursor (e.g. entering an FPS game),
+    /// plus instant manual override via `Ctrl+Alt+Shift+Z`.
+    SmartHybrid,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -399,6 +403,9 @@ impl Default for ClientFileTransferSettings {
 #[serde(default)]
 pub struct ClientInputSettings {
     pub mouse_mode: MouseMode,
+    /// Confine the OS cursor to the remote stream window while in fullscreen Office/Absolute mode
+    /// (ideal for MOBA/RTS edge-panning on multi-monitor setups without engaging FPS relative lock).
+    pub confine_cursor_in_office_fullscreen: bool,
     pub capture_system_shortcuts: ShortcutCaptureScope,
     pub touchscreen_trackpad: bool,
     pub swap_mouse_buttons: bool,
@@ -421,6 +428,7 @@ impl Default for ClientInputSettings {
     fn default() -> Self {
         Self {
             mouse_mode: MouseMode::RelativeGame,
+            confine_cursor_in_office_fullscreen: false,
             capture_system_shortcuts: ShortcutCaptureScope::Fullscreen,
             touchscreen_trackpad: false,
             swap_mouse_buttons: false,
@@ -503,7 +511,7 @@ pub enum HotkeyProfile {
     Custom,
 }
 
-/// All 11 customizable in-stream hotkeys.
+/// All 12 customizable in-stream hotkeys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClientHotkeySettings {
@@ -511,6 +519,7 @@ pub struct ClientHotkeySettings {
     pub toggle_hud: KeyChord,
     pub toggle_hud_visibility: KeyChord,
     pub toggle_mouse_lock: KeyChord,
+    pub show_launcher: KeyChord,
     pub disconnect: KeyChord,
     pub toggle_mic_mute: KeyChord,
     pub push_to_talk: KeyChord,
@@ -534,6 +543,7 @@ impl ClientHotkeySettings {
             toggle_hud: KeyChord::new(true, true, true, false, "P"),
             toggle_hud_visibility: KeyChord::new(true, true, true, false, "H"),
             toggle_mouse_lock: KeyChord::new(true, true, true, false, "Z"),
+            show_launcher: KeyChord::new(true, true, true, false, "B"),
             disconnect: KeyChord::new(true, true, true, false, "Q"),
             toggle_mic_mute: KeyChord::new(true, true, true, false, "M"),
             push_to_talk: KeyChord::new(false, false, false, false, "RightAlt"),
@@ -555,6 +565,7 @@ impl ClientHotkeySettings {
             toggle_hud: KeyChord::new(true, false, true, false, "F1"),
             toggle_hud_visibility: KeyChord::new(true, false, true, false, "F10"),
             toggle_mouse_lock: KeyChord::new(true, false, true, false, "F2"),
+            show_launcher: KeyChord::new(true, false, true, false, "F11"),
             disconnect: KeyChord::new(true, false, true, false, "F3"),
             toggle_mic_mute: KeyChord::new(true, false, true, false, "F4"),
             push_to_talk: KeyChord::new(false, false, false, false, "RightAlt"),
@@ -566,11 +577,12 @@ impl ClientHotkeySettings {
         }
     }
 
-    pub fn named_bindings(&self) -> [(&'static str, &KeyChord); 11] {
+    pub fn named_bindings(&self) -> [(&'static str, &KeyChord); 12] {
         [
             ("toggle_hud", &self.toggle_hud),
             ("toggle_hud_visibility", &self.toggle_hud_visibility),
             ("toggle_mouse_lock", &self.toggle_mouse_lock),
+            ("show_launcher", &self.show_launcher),
             ("disconnect", &self.disconnect),
             ("toggle_mic_mute", &self.toggle_mic_mute),
             ("push_to_talk", &self.push_to_talk),

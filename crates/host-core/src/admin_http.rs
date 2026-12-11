@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +14,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use crate::audit::{AuditLogEntry, AuditLogStore};
@@ -46,6 +47,8 @@ pub struct ActiveSessionInfo {
     pub connected_since_unix: u64,
     #[serde(default)]
     pub permissions: SessionPermissions,
+    #[serde(default)]
+    pub is_controller: bool,
 }
 
 /// Single session text chat message exchanged between Host operator and remote Client.
@@ -64,6 +67,7 @@ pub(crate) struct ActiveNativeSessionEntry {
     pub client_node_id: NodeId,
     pub auth_source: crate::pairing::TrustSource,
     pub kick_tx: watch::Sender<bool>,
+    #[allow(dead_code)]
     pub permissions_tx: watch::Sender<SessionPermissions>,
     pub file_send_tx: mpsc::UnboundedSender<(PathBuf, u64, [u8; 32])>,
     pub chat_tx: mpsc::UnboundedSender<ChatLogEntry>,
@@ -228,6 +232,9 @@ pub struct AdminSettingsPatch {
     pub privacy_black_screen: Option<bool>,
     pub privacy_lock_physical_input: Option<bool>,
 
+    pub max_concurrent_sessions: Option<u32>,
+    pub allow_control_handoff: Option<bool>,
+    pub auto_promote_observer_on_disconnect: Option<bool>,
     pub preferred_audio_device: Option<Option<String>>,
     pub mute_host_on_connect: Option<bool>,
     pub virtual_mic_enabled: Option<bool>,
@@ -272,6 +279,24 @@ pub(crate) struct DynamicWebRtcSlot {
 }
 
 /// Shared control plane used by `admin_http.rs`, native System Tray, and `RunningHostServer`.
+/// Reason why the Host server is shutting down (propagated to connected clients via `SessionTerminated`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum HostShutdownKind {
+    #[default]
+    ServiceStopped = 0,
+    OsPowerOff = 1,
+}
+
+impl HostShutdownKind {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::OsPowerOff,
+            _ => Self::ServiceStopped,
+        }
+    }
+}
+
 pub struct HostAdminState {
     pub host_id: NodeId,
     pub platform_os: &'static str,
@@ -308,6 +333,11 @@ pub struct HostAdminState {
     pub(crate) admin_server_slot: tokio::sync::Mutex<Option<RunningAdminServer>>,
     pub tailscale_api: TailscaleLocalApi,
     pub shutdown_tx: watch::Sender<bool>,
+    pub shutdown_kind: AtomicU8,
+    pub active_native_tasks: AtomicUsize,
+    pub sessions_drained_notify: Notify,
+    pub control_arbiter: Arc<crate::ControlArbiter>,
+    pub vcam_owner_session_id: AtomicU64,
     bearer_token: String,
     cookie_token: String,
     bootstrap_tokens: Mutex<HashMap<String, Instant>>,
@@ -533,7 +563,21 @@ impl HostAdminHandle {
     }
 
     pub fn request_shutdown(&self) {
+        self.request_shutdown_with_kind(HostShutdownKind::ServiceStopped);
+    }
+
+    pub fn request_shutdown_with_kind(&self, kind: HostShutdownKind) {
+        // Never downgrade an OsPowerOff signal back to ServiceStopped if SIGTERM follows logind/OS poweroff.
+        if kind == HostShutdownKind::OsPowerOff {
+            self.state
+                .shutdown_kind
+                .store(HostShutdownKind::OsPowerOff as u8, Ordering::Release);
+        }
         let _ = self.state.shutdown_tx.send(true);
+    }
+
+    pub fn current_shutdown_kind(&self) -> HostShutdownKind {
+        HostShutdownKind::from_u8(self.state.shutdown_kind.load(Ordering::Acquire))
     }
 
     pub async fn wait_for_shutdown_request(&self) {
@@ -550,9 +594,28 @@ impl HostAdminHandle {
             .active_sessions
             .read()
             .unwrap()
-            .values()
-            .map(|e| e.info.clone())
+            .iter()
+            .map(|(&sid, e)| {
+                let mut info = e.info.clone();
+                info.is_controller = self.state.control_arbiter.is_controller(sid);
+                info
+            })
             .collect()
+    }
+
+    pub fn grant_control_to_session(&self, session_id_str: &str) -> Result<(), String> {
+        let id = session_id_str
+            .parse::<u64>()
+            .map_err(|_| "invalid session_id".to_owned())?;
+        let allow_handoff = self.state.settings.read().unwrap().allow_control_handoff;
+        self.state
+            .control_arbiter
+            .admin_grant_control(id, allow_handoff)?;
+        if let Some(entry) = self.state.active_sessions.write().unwrap().get_mut(&id) {
+            entry.info.permissions.view_only = false;
+            entry.info.is_controller = true;
+        }
+        Ok(())
     }
 
     pub fn disconnect_session(&self, session_id_str: &str) -> bool {
@@ -755,12 +818,23 @@ impl HostAdminHandle {
         let Ok(id) = session_id_str.parse::<u64>() else {
             return false;
         };
-        let mut sessions = self.state.active_sessions.write().unwrap();
-        let Some(entry) = sessions.get_mut(&id) else {
-            return false;
+        let (auto_promote, allow_handoff) = {
+            let s = self.state.settings.read().unwrap();
+            (
+                s.auto_promote_observer_on_disconnect,
+                s.allow_control_handoff,
+            )
         };
-        entry.info.permissions = perms;
-        let _ = entry.permissions_tx.send(perms);
+        {
+            let mut sessions = self.state.active_sessions.write().unwrap();
+            let Some(entry) = sessions.get_mut(&id) else {
+                return false;
+            };
+            entry.info.permissions = perms;
+        }
+        self.state
+            .control_arbiter
+            .update_base_permissions(id, perms, auto_promote, allow_handoff);
         true
     }
 
@@ -770,29 +844,41 @@ impl HostAdminHandle {
         patch: &serde_json::Value,
     ) -> Option<SessionPermissions> {
         let id = session_id_str.parse::<u64>().ok()?;
-        let mut sessions = self.state.active_sessions.write().unwrap();
-        let entry = sessions.get_mut(&id)?;
-        let mut perms = entry.info.permissions;
-        if let Some(v) = patch.get("allow_keyboard_mouse").and_then(|b| b.as_bool()) {
-            perms.allow_keyboard_mouse = v;
-        }
-        if let Some(v) = patch.get("allow_gamepad").and_then(|b| b.as_bool()) {
-            perms.allow_gamepad = v;
-        }
-        if let Some(v) = patch.get("allow_clipboard").and_then(|b| b.as_bool()) {
-            perms.allow_clipboard = v;
-        }
-        if let Some(v) = patch.get("allow_file_transfer").and_then(|b| b.as_bool()) {
-            perms.allow_file_transfer = v;
-        }
-        if let Some(v) = patch.get("allow_remote_power").and_then(|b| b.as_bool()) {
-            perms.allow_remote_power = v;
-        }
-        if let Some(v) = patch.get("view_only").and_then(|b| b.as_bool()) {
-            perms.view_only = v;
-        }
-        entry.info.permissions = perms;
-        let _ = entry.permissions_tx.send(perms);
+        let (auto_promote, allow_handoff) = {
+            let s = self.state.settings.read().unwrap();
+            (
+                s.auto_promote_observer_on_disconnect,
+                s.allow_control_handoff,
+            )
+        };
+        let perms = {
+            let mut sessions = self.state.active_sessions.write().unwrap();
+            let entry = sessions.get_mut(&id)?;
+            let mut perms = entry.info.permissions;
+            if let Some(v) = patch.get("allow_keyboard_mouse").and_then(|b| b.as_bool()) {
+                perms.allow_keyboard_mouse = v;
+            }
+            if let Some(v) = patch.get("allow_gamepad").and_then(|b| b.as_bool()) {
+                perms.allow_gamepad = v;
+            }
+            if let Some(v) = patch.get("allow_clipboard").and_then(|b| b.as_bool()) {
+                perms.allow_clipboard = v;
+            }
+            if let Some(v) = patch.get("allow_file_transfer").and_then(|b| b.as_bool()) {
+                perms.allow_file_transfer = v;
+            }
+            if let Some(v) = patch.get("allow_remote_power").and_then(|b| b.as_bool()) {
+                perms.allow_remote_power = v;
+            }
+            if let Some(v) = patch.get("view_only").and_then(|b| b.as_bool()) {
+                perms.view_only = v;
+            }
+            entry.info.permissions = perms;
+            perms
+        };
+        self.state
+            .control_arbiter
+            .update_base_permissions(id, perms, auto_promote, allow_handoff);
         Some(perms)
     }
 
@@ -839,16 +925,6 @@ impl HostAdminHandle {
             hist.push_back(entry_msg.clone());
         }
         let _ = sess.chat_tx.send(entry_msg.clone());
-        let ws_json = serde_json::json!({
-            "type": "chat",
-            "message_id": entry_msg.message_id,
-            "sender": entry_msg.sender_name,
-            "from_host": true,
-            "text": entry_msg.text,
-            "timestamp_unix": entry_msg.timestamp_unix,
-        })
-        .to_string();
-        self.state.dynamic_webrtc_hook.broadcast_chat_json(&ws_json);
         Ok(entry_msg)
     }
 
@@ -1509,6 +1585,16 @@ impl HostAdminHandle {
         if let Some(v) = patch.privacy_lock_physical_input {
             settings.privacy_lock_physical_input = v;
         }
+        if let Some(v) = patch.max_concurrent_sessions {
+            settings.max_concurrent_sessions = v.clamp(1, 16);
+        }
+        if let Some(v) = patch.allow_control_handoff {
+            settings.allow_control_handoff = v;
+            self.state.control_arbiter.broadcast_policy_refresh(v);
+        }
+        if let Some(v) = patch.auto_promote_observer_on_disconnect {
+            settings.auto_promote_observer_on_disconnect = v;
+        }
         if let Some(dev) = patch.preferred_audio_device {
             settings.preferred_audio_device = dev.filter(|s| !s.trim().is_empty());
         }
@@ -2074,6 +2160,9 @@ impl HostAdminHandle {
             auto_unlock_on_connect: Some(imported.auto_unlock_on_connect),
             privacy_black_screen: Some(imported.privacy_black_screen),
             privacy_lock_physical_input: Some(imported.privacy_lock_physical_input),
+            max_concurrent_sessions: Some(imported.max_concurrent_sessions),
+            allow_control_handoff: Some(imported.allow_control_handoff),
+            auto_promote_observer_on_disconnect: Some(imported.auto_promote_observer_on_disconnect),
             preferred_audio_device: Some(imported.preferred_audio_device),
             mute_host_on_connect: Some(imported.mute_host_on_connect),
             virtual_mic_enabled: Some(imported.virtual_mic_enabled),
@@ -2764,6 +2853,42 @@ async fn handle_admin_connection(mut stream: TcpStream, bound_port: u16, handle:
                 &[],
             )
             .await;
+        }
+        ("GET", "/admin/api/update-check") => {
+            let include_prerelease = query
+                .and_then(|q| extract_query_param(q, "include_prerelease"))
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let mode = query
+                .and_then(|q| extract_query_param(q, "mode"))
+                .unwrap_or_else(|| "manual".to_owned());
+            let res = prismlink_net::check_github_app_update(
+                env!("CARGO_PKG_VERSION"),
+                &mode,
+                include_prerelease,
+            )
+            .await;
+            let json = serde_json::to_vec(&res).unwrap_or_default();
+            let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
+        }
+        ("POST", p) if p.starts_with("/admin/api/sessions/") && p.ends_with("/grant-control") => {
+            let sid = p
+                .trim_start_matches("/admin/api/sessions/")
+                .trim_end_matches("/grant-control");
+            match handle.grant_control_to_session(sid) {
+                Ok(()) => {
+                    let json =
+                        serde_json::json!({ "granted": true, "session_id": sid }).to_string();
+                    let _ =
+                        write_response(&mut stream, 200, "application/json", json.as_bytes(), &[])
+                            .await;
+                }
+                Err(e) => {
+                    let json = serde_json::json!({ "error": e }).to_string();
+                    let _ =
+                        write_response(&mut stream, 404, "application/json", json.as_bytes(), &[])
+                            .await;
+                }
+            }
         }
         ("PATCH", p) if p.starts_with("/admin/api/sessions/") && p.ends_with("/permissions") => {
             let sid = p
@@ -3534,7 +3659,7 @@ pub(crate) fn build_admin_state(
         settings: RwLock::new(settings),
         pairing,
         video_factory,
-        input,
+        input: input.clone(),
         audio,
         audio_enabled,
         clipboard,
@@ -3560,6 +3685,11 @@ pub(crate) fn build_admin_state(
         admin_server_slot: tokio::sync::Mutex::new(None),
         tailscale_api: TailscaleLocalApi::default(),
         shutdown_tx,
+        shutdown_kind: AtomicU8::new(HostShutdownKind::ServiceStopped as u8),
+        active_native_tasks: AtomicUsize::new(0),
+        sessions_drained_notify: Notify::new(),
+        control_arbiter: Arc::new(crate::ControlArbiter::new(input)),
+        vcam_owner_session_id: AtomicU64::new(0),
         bearer_token,
         cookie_token,
         bootstrap_tokens: Mutex::new(HashMap::new()),
@@ -4165,6 +4295,7 @@ mod tests {
                         transport: "native-udp".into(),
                         connected_since_unix: 1,
                         permissions: SessionPermissions::default(),
+                        is_controller: true,
                     },
                     client_node_id: other_client_id,
                     auth_source: crate::pairing::TrustSource::UnattendedPassword,
@@ -4186,6 +4317,7 @@ mod tests {
                         transport: "native-udp".into(),
                         connected_since_unix: 1,
                         permissions: SessionPermissions::default(),
+                        is_controller: true,
                     },
                     client_node_id: client_id,
                     auth_source: crate::pairing::TrustSource::PairingPin,

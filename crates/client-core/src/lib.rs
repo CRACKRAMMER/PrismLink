@@ -19,10 +19,12 @@ pub use client_settings::{
 
 pub use connector::{
     ActiveClientSession, AudioReferenceTap, ClientAnnotationAction, ClientAnnotationEvent,
-    ClientChatMessage, ClientClipboardEvent, ClientCommand, ClientFileBrowserEntry,
-    ClientFileBrowserOp, ClientFileBrowserResponse, ClientFileTransferEvent, ClientPowerResult,
-    ClientPrivacyStatus, ClientSessionPermissions, ConnectOptions, ConnectOutcome,
-    ConnectProgressEvent, connect_to_host, connect_to_host_with_progress,
+    ClientChatMessage, ClientClipboardEvent, ClientCommand, ClientControlHandoffEvent,
+    ClientControlRole, ClientControlState, ClientCursorCaptureState, ClientDisconnectReason,
+    ClientFileBrowserEntry, ClientFileBrowserOp, ClientFileBrowserResponse,
+    ClientFileTransferEvent, ClientPowerResult, ClientPrivacyStatus, ClientSessionPermissions,
+    ConnectOptions, ConnectOutcome, ConnectProgressEvent, connect_to_host,
+    connect_to_host_with_progress,
 };
 pub use error::ClientError;
 pub use ffi::{FfiClientSummary, client_core_summary};
@@ -1774,6 +1776,184 @@ mod tests {
 
         session.disconnect();
         running.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn end_to_end_multi_client_shared_media_handoff_and_graceful_shutdown() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "prismlink-multi-client-e2e-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = HostConfig {
+            host_name: "MultiClient-Host".into(),
+            bind_ip: "127.0.0.1".parse().unwrap(),
+            tcp_port: 0,
+            udp_port: 0,
+            require_pin_always: true,
+            data_dir: tmp_dir.clone(),
+            settings_path: Some(tmp_dir.join("host.toml")),
+            admin_session_path: Some(tmp_dir.join("admin_session.json")),
+            enable_mdns: false,
+            enable_webrtc_gateway: false,
+            wayland_backend: prismlink_host_core::WaylandBackendMode::Auto,
+            test_pattern: true,
+            issue_pin_on_start: false,
+            ..HostConfig::default()
+        };
+
+        let recorder = Arc::new(RecordingInputInjector::default());
+        let host = HostServer::new(
+            cfg,
+            PlatformOs::Linux,
+            Arc::new(TestPatternPipelineFactory::new(1920, 1080, 60)),
+            recorder.clone(),
+        )
+        .unwrap();
+        let running = host.start().await.unwrap();
+
+        let client1_id = IdentityKeypair::generate();
+        let client2_id = IdentityKeypair::generate();
+
+        let pin1 = running.issue_pin();
+        let mut opts1 = ConnectOptions::direct_lan(
+            running.tcp_addr,
+            running.udp_addr.port(),
+            ScenePreset::FpsEsports,
+        );
+        opts1.client_name = "Controller-1".into();
+        opts1.pairing_pin = Some(pin1.pin);
+        let sess1 = match connect_to_host(&client1_id, opts1).await.unwrap() {
+            ConnectOutcome::Connected(s) => s,
+            _ => panic!("client 1 must connect"),
+        };
+
+        let pin2 = running.issue_pin();
+        let mut opts2 = ConnectOptions::direct_lan(
+            running.tcp_addr,
+            running.udp_addr.port(),
+            ScenePreset::FpsEsports,
+        );
+        opts2.client_name = "Observer-2".into();
+        opts2.pairing_pin = Some(pin2.pin);
+        let sess2 = match connect_to_host(&client2_id, opts2).await.unwrap() {
+            ConnectOutcome::Connected(s) => s,
+            _ => panic!("client 2 must connect"),
+        };
+
+        // 1. Both sessions receive shared-encoder video frames simultaneously
+        let f1 = sess1.video_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let f2 = sess2.video_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!f1.payload.is_empty() && !f2.payload.is_empty());
+
+        // 2. Client 1 is Controller, Client 2 is Observer with handoff available
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if sess1.control_state().your_role == ClientControlRole::Controller
+                && sess1.control_state().observer_count == 1
+                && sess2.control_state().your_role == ClientControlRole::Observer
+                && sess2.control_state().handoff_available
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            sess1.control_state().your_role,
+            ClientControlRole::Controller
+        );
+        assert_eq!(sess1.control_state().observer_count, 1);
+        assert_eq!(sess2.control_state().your_role, ClientControlRole::Observer);
+        assert!(sess2.control_state().handoff_available);
+
+        // 3. Observer-2 input MUST be ignored while Observer
+        recorder.relative_moves.lock().unwrap().clear();
+        sess2.send_relative_mouse(42, 42);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            recorder.relative_moves.lock().unwrap().is_empty(),
+            "observer mouse input must be blocked by ControlArbiter"
+        );
+
+        // 4. Observer-2 requests handoff -> Controller-1 approves -> roles atomically swap!
+        sess2.request_control_handoff("taking turn");
+        let req_id = match sess1
+            .control_handoff_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("controller should receive handoff request")
+        {
+            ClientControlHandoffEvent::IncomingRequest {
+                request_id,
+                requester_name,
+                ..
+            } => {
+                assert_eq!(requester_name, "Observer-2");
+                request_id
+            }
+            other => panic!("unexpected event on controller: {other:?}"),
+        };
+        sess1.respond_control_handoff(req_id, true, "approved");
+
+        let swap_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < swap_deadline {
+            if sess2.control_state().your_role == ClientControlRole::Controller
+                && sess1.control_state().your_role == ClientControlRole::Observer
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            sess2.control_state().your_role,
+            ClientControlRole::Controller
+        );
+        assert_eq!(sess1.control_state().your_role, ClientControlRole::Observer);
+
+        // 5. Client 2 now controls Host input!
+        sess2.send_relative_mouse(19, -5);
+        let input_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < input_deadline && recorder.relative_moves.lock().unwrap().is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !recorder.relative_moves.lock().unwrap().is_empty(),
+            "promoted controller mouse input must reach Host"
+        );
+
+        // 6. Host OS shutdown sends SessionTerminated(allow_reconnect=false) to BOTH clients!
+        running
+            .shutdown_with_kind(prismlink_host_core::HostShutdownKind::OsPowerOff)
+            .await;
+
+        let term_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < term_deadline
+            && (!sess1.is_disconnected() || !sess2.is_disconnected())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            sess1.is_disconnected(),
+            "sess1 must disconnect on OS shutdown"
+        );
+        assert!(
+            sess2.is_disconnected(),
+            "sess2 must disconnect on OS shutdown"
+        );
+        let r1 = sess1
+            .disconnect_reason()
+            .expect("sess1 must receive graceful disconnect reason");
+        let r2 = sess2
+            .disconnect_reason()
+            .expect("sess2 must receive graceful disconnect reason");
+        assert_eq!(r1.code, "host_shutting_down");
+        assert!(!r1.allow_reconnect);
+        assert_eq!(r2.code, "host_shutting_down");
+        assert!(!r2.allow_reconnect);
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

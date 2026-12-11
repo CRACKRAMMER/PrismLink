@@ -59,9 +59,11 @@ pub struct ClipboardSyncEngine {
     max_chunk_bytes: usize,
     /// Hard byte ceiling per clipboard item (derived from `clipboard_max_mb`).
     max_item_bytes: usize,
-    /// Offer IDs explicitly requested via outgoing `ClipboardFetchRequest`.
-    initiated_fetches: HashSet<u64>,
-    pending_fetches: HashMap<u64, PendingLazyFetch>,
+    /// `(offer_id, mime_type)` pairs explicitly requested via outgoing `ClipboardFetchRequest`.
+    /// Keying by both `offer_id` AND `mime_type` allows concurrent or sequential multi-format
+    /// lazy pastes (e.g., KDE Klipper / Office requesting `text/html` + `text/plain`) without conflict.
+    initiated_fetches: HashSet<(u64, String)>,
+    pending_fetches: HashMap<(u64, String), PendingLazyFetch>,
 }
 
 #[derive(Debug, Clone)]
@@ -133,12 +135,12 @@ impl ClipboardSyncEngine {
         self.active_local_offer.as_ref()
     }
 
-    /// Record that the local side explicitly initiated a `ClipboardFetchRequest` for `offer_id`.
-    pub fn register_fetch_request(&mut self, offer_id: u64) {
-        if self.initiated_fetches.len() >= 16 {
+    /// Record that the local side explicitly initiated a `ClipboardFetchRequest` for `(offer_id, mime_type)`.
+    pub fn register_fetch_request(&mut self, offer_id: u64, mime_type: impl Into<String>) {
+        if self.initiated_fetches.len() >= 32 {
             self.initiated_fetches.clear();
         }
-        self.initiated_fetches.insert(offer_id);
+        self.initiated_fetches.insert((offer_id, mime_type.into()));
     }
 
     /// Called when the OS clipboard observer fires locally.
@@ -240,11 +242,13 @@ impl ClipboardSyncEngine {
         self.pending_fetches
             .retain(|_, v| now.duration_since(v.updated_at) <= Self::PENDING_FETCH_TTL);
 
+        let fetch_key = (offer_id, mime_type.to_owned());
+
         // Strictly require an explicit outgoing fetch request — never allow unsolicited
         // chunks even if `offer_id` matches `active_remote_offer` (R2-H6).
-        if !self.initiated_fetches.contains(&offer_id) {
+        if !self.initiated_fetches.contains(&fetch_key) {
             return Err(format!(
-                "unsolicited clipboard fetch chunk rejected for unrequested offer_id={offer_id}"
+                "unsolicited clipboard fetch chunk rejected for unrequested offer_id={offer_id} mime={mime_type}"
             ));
         }
 
@@ -255,13 +259,13 @@ impl ClipboardSyncEngine {
 
         let max_bytes_u64 = self.max_item_bytes as u64;
         if total_bytes > max_bytes_u64 {
-            self.pending_fetches.remove(&offer_id);
+            self.pending_fetches.remove(&fetch_key);
             return Err(format!(
                 "clipboard payload {total_bytes} bytes exceeds limit {max_bytes_u64} bytes"
             ));
         }
 
-        if !self.pending_fetches.contains_key(&offer_id)
+        if !self.pending_fetches.contains_key(&fetch_key)
             && self.pending_fetches.len() >= Self::MAX_PENDING_FETCHES
         {
             return Err("too many concurrent clipboard fetches in progress".into());
@@ -272,7 +276,7 @@ impl ClipboardSyncEngine {
             .min(256 * 1024);
         let entry = self
             .pending_fetches
-            .entry(offer_id)
+            .entry(fetch_key.clone())
             .or_insert_with(|| PendingLazyFetch {
                 offer_id,
                 mime_type: mime_type.to_owned(),
@@ -281,12 +285,8 @@ impl ClipboardSyncEngine {
                 updated_at: now,
             });
 
-        if entry.mime_type != mime_type {
-            self.pending_fetches.remove(&offer_id);
-            return Err("mime_type mismatch in lazy clipboard chunk".into());
-        }
         if entry.total_bytes != total_bytes {
-            self.pending_fetches.remove(&offer_id);
+            self.pending_fetches.remove(&fetch_key);
             return Err("total_bytes mismatch in lazy clipboard chunk".into());
         }
         if offset != entry.buffer.len() as u64 {
@@ -303,7 +303,7 @@ impl ClipboardSyncEngine {
             .ok_or_else(|| "clipboard buffer size overflow".to_owned())?;
         let expected_total = entry.total_bytes;
         if next_len as u64 > expected_total || next_len > self.max_item_bytes {
-            self.pending_fetches.remove(&offer_id);
+            self.pending_fetches.remove(&fetch_key);
             return Err(format!(
                 "clipboard chunk overflow: {next_len} exceeds limit (total={}, max={})",
                 expected_total, self.max_item_bytes
@@ -314,8 +314,8 @@ impl ClipboardSyncEngine {
         entry.updated_at = now;
 
         if is_last {
-            let completed = self.pending_fetches.remove(&offer_id).unwrap();
-            self.initiated_fetches.remove(&offer_id);
+            let completed = self.pending_fetches.remove(&fetch_key).unwrap();
+            self.initiated_fetches.remove(&fetch_key);
             if completed.buffer.len() as u64 != completed.total_bytes {
                 return Err(format!(
                     "clipboard payload size mismatch: got {}, expected {}",

@@ -371,42 +371,52 @@ impl VideoPipeline for LinuxZeroCopyVideoPipeline {
             .next_frame_slot
             .map(|slot| slot + repeat_grace)
             .unwrap_or(t_cap + frame_interval);
-        let borrowed_opt = if self.config.constant_fps && self.frame_id > 0 {
+        let borrowed_opt = if (self.config.constant_fps || force_idr) && self.frame_id > 0 {
             let step_deadline = t_cap + timeout;
             let idr_fast_deadline = if force_idr && self.encoder.is_some() {
                 t_cap + Duration::from_millis(1)
             } else {
                 repeat_deadline
             };
-            let poll_deadline = step_deadline.min(repeat_deadline).min(idr_fast_deadline);
+            let poll_deadline = if self.config.constant_fps {
+                step_deadline.min(repeat_deadline).min(idr_fast_deadline)
+            } else {
+                step_deadline.min(idr_fast_deadline)
+            };
             self.capture.poll_frame_until(poll_deadline)?
         } else {
             self.capture.poll_frame(timeout)?
         };
         let Some(borrowed) = borrowed_opt else {
-            // Strict-slot Constant Frame Rate (CFR) pacing: only after waiting through
-            // `next_frame_slot + repeat_grace` AND performing a zero-timeout PipeWire re-poll
-            // with no new compositor frame, re-encode the GPU-resident last frame on the exact grid.
-            if self.config.constant_fps
-                && self.frame_id > 0
+            // Strict-slot Constant Frame Rate (CFR) pacing + VFR static-frame PLI/IDR recovery:
+            // - In CFR: after `next_frame_slot + repeat_grace` with no new compositor frame,
+            //   re-encode the GPU-resident last frame on the exact slot grid.
+            // - In VFR / 4:4:4: when `force_idr` is requested while the desktop is completely
+            //   static (e.g. packet loss recovery or an observer joining mid-stream), immediately
+            //   re-encode the cached GPU/SW frame as an IDR so clients never freeze permanently.
+            if self.frame_id > 0
                 && let Some(enc) = self.encoder.as_mut()
             {
                 let now = Instant::now();
+                let idr_min_gap = frame_interval.min(Duration::from_millis(16));
                 let idr_due = force_idr
                     && self
                         .last_encoded_at
-                        .is_none_or(|t| now.saturating_duration_since(t) >= frame_interval);
-                let due = self.next_frame_slot.is_none() || now >= repeat_deadline;
-                if due || idr_due {
+                        .is_none_or(|t| now.saturating_duration_since(t) >= idr_min_gap);
+                let cfr_due = self.config.constant_fps
+                    && (self.next_frame_slot.is_none() || now >= repeat_deadline);
+                if cfr_due || idr_due {
                     self.frame_id = self.frame_id.wrapping_add(1).max(1);
                     let ts_us = self.epoch.elapsed().as_micros() as u64;
                     let pkt_opt = enc.repeat_last_frame(self.frame_id, ts_us, force_idr)?;
                     self.last_encoded_at = Some(now);
-                    self.next_frame_slot = Some(advance_cfr_repeat_slot(
-                        self.next_frame_slot,
-                        now,
-                        frame_interval,
-                    ));
+                    if self.config.constant_fps {
+                        self.next_frame_slot = Some(advance_cfr_repeat_slot(
+                            self.next_frame_slot,
+                            now,
+                            frame_interval,
+                        ));
+                    }
                     if let Some(pkt) = pkt_opt {
                         return Ok(PipelineStep::Encoded(pkt));
                     }

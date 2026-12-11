@@ -345,6 +345,82 @@ message PathMigrationAck {
   string reason = 5;
 }
 
+enum DisconnectReason {
+  DISCONNECT_REASON_UNSPECIFIED = 0;
+  DISCONNECT_REASON_HOST_SHUTTING_DOWN = 1;
+  DISCONNECT_REASON_HOST_STOPPED = 2;
+  DISCONNECT_REASON_KICKED_BY_ADMIN = 3;
+  DISCONNECT_REASON_SESSION_REPLACED = 4;
+}
+
+// Host -> Client explicit termination notice so clients disconnect cleanly without reconnect loops.
+message SessionTerminated {
+  DisconnectReason reason = 1;
+  string detail = 2;
+  bool allow_reconnect = 3;
+}
+
+enum ControlRole {
+  CONTROL_ROLE_UNSPECIFIED = 0;
+  CONTROL_ROLE_CONTROLLER = 1;
+  CONTROL_ROLE_OBSERVER = 2;
+}
+
+// Host -> All Clients authoritative single-controller & multi-viewer status push.
+message ControlStateUpdate {
+  uint64 controller_session_id = 1;
+  string controller_name = 2;
+  ControlRole your_role = 3;
+  uint32 connected_clients = 4;
+  uint32 observer_count = 5;
+  bool handoff_available = 6;
+  uint64 pending_handoff_request_id = 7;
+  string pending_requester_name = 8;
+}
+
+// Observer -> Host (request_id = 0) AND forwarded Host -> Current Controller (authoritative fields).
+message ControlHandoffRequest {
+  uint64 request_id = 1;
+  uint64 requester_session_id = 2;
+  string requester_name = 3;
+  string reason = 4;
+  uint32 timeout_secs = 5;
+}
+
+// Current Controller -> Host approve/deny decision for an active handoff request.
+message ControlHandoffDecision {
+  uint64 request_id = 1;
+  bool approve = 2;
+  string reason = 3;
+}
+
+// Host -> Requester & Controller outcome of a control handoff attempt.
+message ControlHandoffResult {
+  uint64 request_id = 1;
+  bool approved = 2;
+  uint64 new_controller_session_id = 3;
+  string new_controller_name = 4;
+  string reason = 5;
+}
+
+// Current Controller -> Host voluntary step-down to Observer role.
+message ControlReleaseRequest {
+  string reason = 1;
+}
+
+// Host -> All Clients live broadcast of the shared stream's active codec/resolution/audio layout.
+message ActiveStreamConfigUpdate {
+  VideoStreamConfig video = 1;
+  AudioStreamConfig audio = 2;
+}
+
+// Host -> Controlling Client real-time OS cursor visibility / confinement state for Smart Hybrid mouse.
+message CursorCaptureState {
+  bool pointer_locked_or_hidden = 1;
+  bool cursor_visible = 2;
+  bool cursor_confined = 3;
+}
+
 message ControlEnvelope {
   oneof payload {
     StartStreamRequest start_stream = 1;
@@ -385,5 +461,13 @@ message ControlEnvelope {
     PathMigrationOffer path_migration_offer = 36;
     PathMigrationAck path_migration_ack = 37;
     VirtualDisplayResponse virtual_display_response = 38;
+    SessionTerminated session_terminated = 39;
+    ControlStateUpdate control_state = 40;
+    ControlHandoffRequest control_handoff_request = 41;
+    ControlHandoffDecision control_handoff_decision = 42;
+    ControlHandoffResult control_handoff_result = 43;
+    ControlReleaseRequest control_release = 44;
+    ActiveStreamConfigUpdate active_stream_config = 45;
+    CursorCaptureState cursor_capture_state = 46;
   }
 }

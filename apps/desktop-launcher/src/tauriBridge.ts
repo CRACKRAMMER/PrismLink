@@ -3,6 +3,7 @@ import {
   type AdminHealthItem,
   type AdminOverviewResponse,
   type AdminSettingsPatch,
+  type AppUpdateCheckResult,
   type AuditLogEntry,
   type AuthorizedClient,
   type ClientSettings,
@@ -53,6 +54,7 @@ export interface SessionIpcEvent {
     | "file_failed"
     | "camera_state"
     | "power_result"
+    | "show_launcher"
     | "error"
     | "disconnected";
   target?: string;
@@ -294,9 +296,36 @@ export async function toggleSessionCamera(enabled: boolean, sessionId?: string):
   await tauriInvoke("toggle_session_camera", { enabled, sessionId: sessionId ?? null });
 }
 
+export async function focusNativeSession(sessionId?: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke("focus_session", { sessionId: sessionId ?? null });
+}
+
 export async function cancelNativeSession(sessionId?: string): Promise<void> {
   if (!isTauriRuntime()) return;
   await tauriInvoke("cancel_session", { sessionId: sessionId ?? null });
+}
+
+export async function checkAppUpdate(
+  includePrerelease = false,
+  mode = "desktop",
+): Promise<AppUpdateCheckResult> {
+  if (!isTauriRuntime()) {
+    return {
+      current_version:
+        typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.4",
+      latest_version: null,
+      has_update: false,
+      status: "up_to_date",
+      platform: "preview",
+      mode,
+      checked_at: new Date().toISOString(),
+    };
+  }
+  return tauriInvoke<AppUpdateCheckResult>("check_app_update", {
+    mode,
+    includePrerelease,
+  });
 }
 
 export async function getClientSettings(): Promise<ClientSettings> {
@@ -372,7 +401,7 @@ export async function listLocalCameras(): Promise<LocalCameraDto[]> {
 }
 
 export async function getAppVersion(): Promise<string> {
-  const fallback = typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.3";
+  const fallback = typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.4";
   if (!isTauriRuntime()) {
     return fallback;
   }
@@ -758,6 +787,8 @@ export function createLocalHostAdminAdapter(): HostAdminAdapter {
         allow_remote_power: perms.allow_remote_power ?? false,
         view_only: perms.view_only ?? false,
       }),
+      grantControl: async () => true,
+      checkAppUpdate: async (includePre) => checkAppUpdate(Boolean(includePre), "host"),
     };
   }
 
@@ -824,6 +855,19 @@ export function createLocalHostAdminAdapter(): HostAdminAdapter {
       );
       return res.permissions;
     },
+    grantControl: async (sessionId) => {
+      const res = await proxy<{ granted: boolean }>(
+        "POST",
+        `/admin/api/sessions/${encodeURIComponent(sessionId)}/grant-control`,
+        {},
+      );
+      return res.granted;
+    },
+    checkAppUpdate: (includePrerelease) =>
+      proxy<AppUpdateCheckResult>(
+        "GET",
+        `/admin/api/update-check?mode=host&include_prerelease=${includePrerelease ? "1" : "0"}`,
+      ),
     listSessionChat: (sessionId) =>
       proxy<import("@prismlink/ui").ChatLogEntry[]>(
         "GET",

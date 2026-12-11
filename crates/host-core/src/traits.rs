@@ -124,6 +124,14 @@ pub trait VideoPipelineFactory: Send + Sync {
     }
 }
 
+/// Real-time OS cursor visibility / confinement probe reported by Host for Smart Hybrid mouse mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CursorCaptureSnapshot {
+    pub pointer_locked_or_hidden: bool,
+    pub cursor_visible: bool,
+    pub cursor_confined: bool,
+}
+
 /// Cross-platform input injection (Linux libei/KWin/Mutter/Portal | Win SendInput | macOS CGEventPost).
 pub trait InputInjector: Send + Sync {
     fn move_mouse_relative(&self, dx: f32, dy: f32) -> Result<(), HostError>;
@@ -141,6 +149,22 @@ pub trait InputInjector: Send + Sync {
     /// can never leave stuck modifiers across subsequent sessions.
     fn release_all_keys(&self) -> Result<(), HostError> {
         Ok(())
+    }
+    /// Release any mouse buttons currently tracked as held (left/right/middle/side) so control
+    /// handoffs and disconnects can never leave a mouse button stuck down.
+    fn release_all_mouse_buttons(&self) -> Result<(), HostError> {
+        Ok(())
+    }
+    /// Atomically release all held keyboard keys, modifiers, and mouse buttons.
+    fn release_all_inputs(&self) -> Result<(), HostError> {
+        let r1 = self.release_all_keys();
+        let r2 = self.release_all_mouse_buttons();
+        r1.and(r2)
+    }
+    /// Query OS cursor visibility / pointer confinement for Smart Hybrid mouse auto-switching.
+    /// Returns `None` when the active platform session does not expose cursor visibility.
+    fn query_cursor_capture_state(&self) -> Option<CursorCaptureSnapshot> {
+        None
     }
     /// Inject UTF-8 text directly into the active focused window (driverless local ASR voice typing).
     fn inject_utf8_text(&self, text: &str) -> Result<(), HostError>;

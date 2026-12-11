@@ -65,6 +65,7 @@ pub enum IpcCommand {
     ToggleCamera {
         enabled: bool,
     },
+    FocusWindow,
     Cancel,
     Disconnect,
     #[serde(skip)]
@@ -175,6 +176,7 @@ pub enum IpcEvent {
         accepted: bool,
         detail: String,
     },
+    ShowLauncher,
     Error {
         code: String,
         message: String,
@@ -315,5 +317,14 @@ mod tests {
         };
         let encoded_hs = serde_json::to_string(&hs).unwrap();
         assert!(encoded_hs.contains(r#""ev":"handshake_accepted""#));
+
+        let focus_cmd: IpcCommand = serde_json::from_str(r#"{"cmd":"focus_window"}"#).unwrap();
+        assert!(matches!(focus_cmd, IpcCommand::FocusWindow));
+
+        let show_ev = IpcEvent::ShowLauncher;
+        let show_json = serde_json::to_string(&show_ev).unwrap();
+        assert_eq!(show_json, r#"{"ev":"show_launcher"}"#);
+        let show_decoded: IpcEvent = serde_json::from_str(&show_json).unwrap();
+        assert_eq!(show_decoded, IpcEvent::ShowLauncher);
     }
 }

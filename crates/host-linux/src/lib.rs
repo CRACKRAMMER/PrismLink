@@ -771,8 +771,54 @@ pub mod linux_impl {
                 "PrismLink Linux Host ready; press Ctrl+C or choose Quit in system tray to exit"
             );
 
+            let admin_logind = running.admin_handle();
+            tokio::spawn(async move {
+                use futures_util::StreamExt;
+                let Ok(conn) = zbus::Connection::system().await else {
+                    return;
+                };
+                let Ok(rule) = zbus::MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .interface("org.freedesktop.login1.Manager")
+                    .and_then(|b| b.member("PrepareForShutdown"))
+                    .map(|b| b.build())
+                else {
+                    return;
+                };
+                let Ok(mut stream) =
+                    zbus::MessageStream::for_match_rule(rule, &conn, Some(4)).await
+                else {
+                    return;
+                };
+                while let Some(Ok(msg)) = stream.next().await {
+                    if let Ok(starting_shutdown) = msg.body().deserialize::<bool>()
+                        && starting_shutdown
+                    {
+                        info!("Received systemd-logind PrepareForShutdown(true); broadcasting graceful host shutdown");
+                        admin_logind
+                            .request_shutdown_with_kind(prismlink_host_core::HostShutdownKind::OsPowerOff);
+                        break;
+                    }
+                }
+            });
+
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
+                _ = tokio::signal::ctrl_c() => {
+                    running.admin_handle().request_shutdown();
+                }
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    info!("Received SIGTERM; shutting down PrismLink Linux Host gracefully");
+                    running.admin_handle().request_shutdown();
+                }
                 _ = running.wait_for_shutdown_request() => {}
             }
             info!("Shutting down PrismLink Linux Host...");

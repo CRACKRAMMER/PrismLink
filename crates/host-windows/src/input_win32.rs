@@ -1,9 +1,11 @@
 use std::collections::HashSet;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
-use prismlink_host_core::{HostError, InputInjector};
+use prismlink_host_core::{CursorCaptureSnapshot, HostError, InputInjector};
 use prismlink_media_common::MouseButton;
+use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
@@ -13,7 +15,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    CURSOR_SHOWING, CURSORINFO, GetClipCursor, GetCursorInfo, GetSystemMetrics, SM_CXSCREEN,
+    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 use crate::capture_dxgi::enumerate_all_dxgi_displays;
@@ -33,6 +36,7 @@ pub struct WindowsInputInjector {
     topology_cache: Mutex<Option<CachedTopology>>,
     scroll_v120_acc: Mutex<(f32, f32)>,
     pressed_keys: Mutex<HashSet<(u16, bool)>>,
+    pressed_buttons_mask: AtomicU8,
 }
 
 impl WindowsInputInjector {
@@ -149,6 +153,18 @@ impl InputInjector for WindowsInputInjector {
     }
 
     fn mouse_button(&self, button: MouseButton, pressed: bool) -> Result<(), HostError> {
+        let bit: u8 = match button {
+            MouseButton::Left => 1 << 0,
+            MouseButton::Right => 1 << 1,
+            MouseButton::Middle => 1 << 2,
+            MouseButton::SideBack => 1 << 3,
+            MouseButton::SideForward => 1 << 4,
+        };
+        if pressed {
+            self.pressed_buttons_mask.fetch_or(bit, Ordering::AcqRel);
+        } else {
+            self.pressed_buttons_mask.fetch_and(!bit, Ordering::AcqRel);
+        }
         let (flags, data) = match (button, pressed) {
             (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
             (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -291,6 +307,58 @@ impl InputInjector for WindowsInputInjector {
             let _ = Self::send_single(input);
         }
         Ok(())
+    }
+
+    fn release_all_mouse_buttons(&self) -> Result<(), HostError> {
+        let mask = self.pressed_buttons_mask.swap(0, Ordering::AcqRel);
+        for (bit, btn) in [
+            (1u8 << 0, MouseButton::Left),
+            (1u8 << 1, MouseButton::Right),
+            (1u8 << 2, MouseButton::Middle),
+            (1u8 << 3, MouseButton::SideBack),
+            (1u8 << 4, MouseButton::SideForward),
+        ] {
+            if (mask & bit) != 0 {
+                let _ = self.mouse_button(btn, false);
+            }
+        }
+        Ok(())
+    }
+
+    fn query_cursor_capture_state(&self) -> Option<CursorCaptureSnapshot> {
+        unsafe {
+            let mut ci = CURSORINFO {
+                cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            let got_ci = GetCursorInfo(&mut ci).is_ok();
+            let cursor_visible = if got_ci {
+                (ci.flags.0 & CURSOR_SHOWING.0) != 0
+            } else {
+                true
+            };
+            let mut clip = RECT::default();
+            let mut cursor_confined = false;
+            if GetClipCursor(&mut clip).is_ok() {
+                let clip_w = (clip.right - clip.left).max(0) as i64;
+                let clip_h = (clip.bottom - clip.top).max(0) as i64;
+                let scr_w = GetSystemMetrics(SM_CXSCREEN).max(1) as i64;
+                let scr_h = GetSystemMetrics(SM_CYSCREEN).max(1) as i64;
+                if clip_w > 0 && clip_h > 0 {
+                    let tiny_center_clip = clip_w <= 64 || clip_h <= 64;
+                    let sub_monitor_clip = clip_w * clip_h * 4 < scr_w * scr_h * 3;
+                    cursor_confined = tiny_center_clip || sub_monitor_clip;
+                }
+            }
+            if !got_ci && !cursor_confined {
+                return None;
+            }
+            Some(CursorCaptureSnapshot {
+                pointer_locked_or_hidden: !cursor_visible || cursor_confined,
+                cursor_visible,
+                cursor_confined,
+            })
+        }
     }
 
     fn inject_utf8_text(&self, text: &str) -> Result<(), HostError> {

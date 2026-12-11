@@ -115,6 +115,13 @@ pub struct PersistedHostSettings {
     pub privacy_lock_physical_input: bool,
 
     // --- Audio, Peripherals & Collaboration ---
+    /// Maximum simultaneous connected clients (native + WebRTC), clamped `1..=16` (default: 8).
+    pub max_concurrent_sessions: u32,
+    /// Allow observer clients to request control handoff from the active controller (default: true).
+    pub allow_control_handoff: bool,
+    /// When the active controller disconnects, automatically promote the earliest eligible observer
+    /// instead of leaving control vacant until someone clicks Take Control (default: false).
+    pub auto_promote_observer_on_disconnect: bool,
     pub preferred_audio_device: Option<String>,
     pub mute_host_on_connect: bool,
     pub virtual_mic_enabled: bool,
@@ -201,6 +208,9 @@ impl Default for PersistedHostSettings {
             auto_unlock_on_connect: false,
             privacy_black_screen: false,
             privacy_lock_physical_input: false,
+            max_concurrent_sessions: 8,
+            allow_control_handoff: true,
+            auto_promote_observer_on_disconnect: false,
             preferred_audio_device: None,
             mute_host_on_connect: false,
             virtual_mic_enabled: true,

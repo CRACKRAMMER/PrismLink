@@ -163,7 +163,7 @@ pub struct Str0mWebRtcGateway {
     next_peer_id: AtomicU64,
     active_peer_handles: Mutex<HashMap<u64, ActiveWebPeerHandle>>,
     peer_shutdown_tx: watch::Sender<u64>,
-    native_stream_active: AtomicBool,
+    native_stream_count: AtomicUsize,
     idr_requested: AtomicBool,
     standalone_media: Mutex<Option<StandaloneMediaGuard>>,
     argon2_sem: Arc<tokio::sync::Semaphore>,
@@ -191,6 +191,16 @@ impl Drop for PeerSlotGuard {
                 .as_ref()
                 .and_then(Weak::upgrade)
         {
+            let (auto_promote, allow_handoff) = {
+                let s = admin.settings.read().unwrap();
+                (
+                    s.auto_promote_observer_on_disconnect,
+                    s.allow_control_handoff,
+                )
+            };
+            admin
+                .control_arbiter
+                .unregister(sid, auto_promote, allow_handoff);
             admin.active_sessions.write().unwrap().remove(&sid);
         }
         let prev = self.gw.active_peers.fetch_sub(1, Ordering::AcqRel);
@@ -250,7 +260,7 @@ impl Str0mWebRtcGateway {
             next_peer_id: AtomicU64::new(1),
             active_peer_handles: Mutex::new(HashMap::new()),
             peer_shutdown_tx,
-            native_stream_active: AtomicBool::new(false),
+            native_stream_count: AtomicUsize::new(0),
             idr_requested: AtomicBool::new(false),
             standalone_media: Mutex::new(None),
             argon2_sem: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -467,7 +477,7 @@ impl Str0mWebRtcGateway {
         preferred_codec: VideoCodec,
         max_bitrate_kbps: u32,
     ) {
-        if self.native_stream_active.load(Ordering::Acquire) {
+        if self.native_stream_count.load(Ordering::Acquire) > 0 {
             return;
         }
         let mut guard = self.standalone_media.lock().unwrap();
@@ -966,8 +976,11 @@ impl Str0mWebRtcGateway {
                 kick_tx: peer_kick_tx.clone(),
             },
         );
-        // Register active WebRTC peer in unified `admin_state.active_sessions` so `/admin`
-        // can inspect, update permissions, chat with, and kick individual WebRTC peers (M2).
+        // Register active WebRTC peer in unified `admin_state.active_sessions` and `ControlArbiter`
+        // so `/admin`, Native clients, and WebRTC peers share one authoritative single controller.
+        let mut effective_perms = approved_perms;
+        let mut initial_control_snap: Option<crate::ControlStateSnapshot> = None;
+        let mut arbiter_ev_rx: Option<mpsc::UnboundedReceiver<crate::ControlArbiterEvent>> = None;
         let registered_admin_sid = if let Some(admin) = self
             .admin_state
             .read()
@@ -975,6 +988,37 @@ impl Str0mWebRtcGateway {
             .as_ref()
             .and_then(Weak::upgrade)
         {
+            let (max_sessions, allow_handoff) = {
+                let s = admin.settings.read().unwrap();
+                (
+                    s.max_concurrent_sessions.clamp(1, 16) as usize,
+                    s.allow_control_handoff,
+                )
+            };
+            if admin.control_arbiter.participant_count() >= max_sessions {
+                self.active_peer_handles.lock().unwrap().remove(&peer_id);
+                self.active_peers.fetch_sub(1, Ordering::AcqRel);
+                return Err((
+                    503,
+                    serde_json::json!({
+                        "error": "max_concurrent_sessions_reached",
+                        "limit": max_sessions
+                    })
+                    .to_string(),
+                ));
+            }
+            let (eff, snap, ev_rx) = admin.control_arbiter.register(
+                admin_session_id,
+                client_display_name.clone(),
+                approved_perms,
+                true,
+                permissions_tx.clone(),
+                allow_handoff,
+            );
+            effective_perms = eff;
+            initial_control_snap = Some(snap);
+            arbiter_ev_rx = Some(ev_rx);
+
             let synthetic_node = NodeId::from_ed25519_pubkey(&sha256_bytes(
                 format!("web:{peer_ip}:{peer_id}").as_bytes(),
             ));
@@ -994,6 +1038,7 @@ impl Str0mWebRtcGateway {
                         transport: "webrtc-str0m".to_owned(),
                         connected_since_unix: unix_now_secs(),
                         permissions: approved_perms,
+                        is_controller: admin.control_arbiter.is_controller(admin_session_id),
                     },
                     client_node_id: synthetic_node,
                     auth_source: trust_src,
@@ -1094,9 +1139,12 @@ impl Str0mWebRtcGateway {
                 primary_non_loopback,
                 negotiated_web_codec,
                 max_bitrate_kbps,
-                approved_perms,
+                effective_perms,
                 peer_ip,
                 client_display_name,
+                registered_admin_sid,
+                initial_control_snap,
+                arbiter_ev_rx,
                 peer_kick_rx,
                 permissions_rx,
                 admin_chat_rx,
@@ -1112,7 +1160,7 @@ impl Str0mWebRtcGateway {
         let body = serde_json::to_string(&WebRtcAnswerResponse {
             sdp: answer_sdp,
             codec: codec_label.to_owned(),
-            permissions: approved_perms,
+            permissions: effective_perms,
         })
         .unwrap_or_else(|_| "{}".to_owned());
         Ok((200, body))
@@ -1140,14 +1188,29 @@ impl WebRtcGatewayHook for Str0mWebRtcGateway {
     }
 
     fn set_native_stream_active(&self, active: bool) {
-        self.native_stream_active.store(active, Ordering::Release);
         if active {
+            self.native_stream_count.fetch_add(1, Ordering::AcqRel);
             // Native client owns the hardware GPU capture/encode loop; tear down standalone Web loop
             // so Web peers reuse the native EncodedPacket stream with zero duplication!
             self.stop_standalone_media();
-        } else if self.active_peers.load(Ordering::Acquire) > 0 {
-            // Native client disconnected while browser peers remain -> seamlessly spin up standalone loop
-            self.ensure_standalone_media_if_needed(VideoCodec::H264, 20_000);
+        } else {
+            let mut cur = self.native_stream_count.load(Ordering::Acquire);
+            let remaining = loop {
+                let next = cur.saturating_sub(1);
+                match self.native_stream_count.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break next,
+                    Err(actual) => cur = actual,
+                }
+            };
+            if remaining == 0 && self.active_peers.load(Ordering::Acquire) > 0 {
+                // Last native client disconnected while browser peers remain -> spin up standalone loop
+                self.ensure_standalone_media_if_needed(VideoCodec::H264, 20_000);
+            }
         }
     }
 
@@ -1284,6 +1347,9 @@ async fn run_str0m_peer_loop(
     approved_perms: SessionPermissions,
     peer_ip: IpAddr,
     client_name: String,
+    admin_session_id: Option<u64>,
+    mut initial_control_snap: Option<crate::ControlStateSnapshot>,
+    mut arbiter_ev_rx: Option<mpsc::UnboundedReceiver<crate::ControlArbiterEvent>>,
     mut peer_kick_rx: watch::Receiver<bool>,
     mut permissions_rx: watch::Receiver<SessionPermissions>,
     mut admin_chat_rx: mpsc::UnboundedReceiver<ChatLogEntry>,
@@ -1321,6 +1387,7 @@ async fn run_str0m_peer_loop(
     peer_state.host_perms = approved_perms;
     peer_state.peer_ip = Some(peer_ip);
     peer_state.client_name = client_name;
+    peer_state.admin_session_id = admin_session_id;
     peer_state.chat_history = Some(chat_history);
     peer_state.on_drop_gw = Some(gw.clone());
 
@@ -1390,6 +1457,10 @@ async fn run_str0m_peer_loop(
                                 })
                                 .to_string();
                                 let _ = ch.write(false, perms_msg.as_bytes());
+                                if let Some(snap) = initial_control_snap.take() {
+                                    let ctrl_msg = control_state_to_web_json(&snap);
+                                    let _ = ch.write(false, ctrl_msg.as_bytes());
+                                }
                             }
                         }
                     }
@@ -1567,6 +1638,50 @@ async fn run_str0m_peer_loop(
                     let _ = ch.write(false, msg.as_bytes());
                 }
             }
+            Some(arb_ev) = async {
+                if let Some(ref mut rx) = arbiter_ev_rx {
+                    rx.recv().await
+                } else {
+                    std::future::pending::<Option<crate::ControlArbiterEvent>>().await
+                }
+            } => {
+                if let Some(cid) = control_cid
+                    && let Some(mut ch) = rtc.channel(cid)
+                {
+                    match arb_ev {
+                        crate::ControlArbiterEvent::StateChanged(snap) => {
+                            let msg = control_state_to_web_json(&snap);
+                            let _ = ch.write(false, msg.as_bytes());
+                        }
+                        crate::ControlArbiterEvent::HandoffRequested(req) => {
+                            let msg = serde_json::json!({
+                                "type": "handoff_request",
+                                "request_id": req.request_id,
+                                "requester_session_id": req.requester_session_id.to_string(),
+                                "requester_name": req.requester_name,
+                                "reason": req.reason,
+                                "timeout_secs": req.timeout_secs,
+                            })
+                            .to_string();
+                            let _ = ch.write(false, msg.as_bytes());
+                        }
+                        crate::ControlArbiterEvent::HandoffResolved(res) => {
+                            let msg = serde_json::json!({
+                                "type": "handoff_result",
+                                "request_id": res.request_id,
+                                "approved": res.approved,
+                                "new_controller_session_id": res.new_controller_session_id.to_string(),
+                                "new_controller_name": res.new_controller_name,
+                                "reason": res.reason,
+                            })
+                            .to_string();
+                            let _ = ch.write(false, msg.as_bytes());
+                        }
+                        crate::ControlArbiterEvent::BecameObserver
+                        | crate::ControlArbiterEvent::BecameController => {}
+                    }
+                }
+            }
             Some(admin_chat) = admin_chat_rx.recv() => {
                 if let Some(cid) = control_cid
                     && let Some(mut ch) = rtc.channel(cid)
@@ -1742,6 +1857,7 @@ struct WebPeerState {
     host_perms: SessionPermissions,
     peer_ip: Option<IpAddr>,
     client_name: String,
+    admin_session_id: Option<u64>,
     active_display_id: u32,
     privacy_engaged: bool,
     attached_gamepad_slots: Vec<u8>,
@@ -1760,6 +1876,26 @@ impl WebPeerState {
     }
 }
 
+fn control_state_to_web_json(snap: &crate::ControlStateSnapshot) -> String {
+    let role = match snap.your_role {
+        proto::ControlRole::Controller => "controller",
+        proto::ControlRole::Observer => "observer",
+        _ => "observer",
+    };
+    serde_json::json!({
+        "type": "control_state",
+        "controller_session_id": snap.controller_session_id.to_string(),
+        "controller_name": snap.controller_name,
+        "your_role": role,
+        "connected_clients": snap.connected_clients,
+        "observer_count": snap.observer_count,
+        "handoff_available": snap.handoff_available,
+        "pending_handoff_request_id": snap.pending_handoff_request_id,
+        "pending_requester_name": snap.pending_requester_name,
+    })
+    .to_string()
+}
+
 impl Default for WebPeerState {
     fn default() -> Self {
         Self {
@@ -1767,6 +1903,7 @@ impl Default for WebPeerState {
             host_perms: SessionPermissions::default(),
             peer_ip: None,
             client_name: "Web Browser".to_owned(),
+            admin_session_id: None,
             active_display_id: 0,
             privacy_engaged: false,
             attached_gamepad_slots: Vec::new(),
@@ -2568,6 +2705,68 @@ fn handle_web_control_json(
                 })
                 .to_string(),
             );
+        }
+        "control_handoff_request" => {
+            let reason = val
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if let Some(sid) = state.admin_session_id
+                && let Some(admin) = gw
+                    .admin_state
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+            {
+                let allow_handoff = admin.settings.read().unwrap().allow_control_handoff;
+                let _ = admin
+                    .control_arbiter
+                    .request_handoff(sid, reason, allow_handoff);
+            }
+        }
+        "control_handoff_decision" => {
+            let request_id = val.get("request_id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let approve = val
+                .get("approve")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let reason = val
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if let Some(sid) = state.admin_session_id
+                && let Some(admin) = gw
+                    .admin_state
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+            {
+                let allow_handoff = admin.settings.read().unwrap().allow_control_handoff;
+                let _ = admin.control_arbiter.respond_handoff(
+                    sid,
+                    request_id,
+                    approve,
+                    reason,
+                    allow_handoff,
+                );
+            }
+        }
+        "control_release" => {
+            if let Some(sid) = state.admin_session_id
+                && let Some(admin) = gw
+                    .admin_state
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+            {
+                let allow_handoff = admin.settings.read().unwrap().allow_control_handoff;
+                let _ = admin.control_arbiter.release_control(sid, allow_handoff);
+            }
         }
         "chat" => {
             if let Some(text) = val.get("text").and_then(|v| v.as_str()) {

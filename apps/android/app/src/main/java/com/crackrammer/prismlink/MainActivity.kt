@@ -166,6 +166,8 @@ import uniffi.prismlink_client_ffi.AndroidAnnotationEvent
 import uniffi.prismlink_client_ffi.AndroidAnnotationPoint
 import uniffi.prismlink_client_ffi.AndroidChatMessage
 import uniffi.prismlink_client_ffi.AndroidConnectConfig
+import uniffi.prismlink_client_ffi.AndroidControlHandoffEvent
+import uniffi.prismlink_client_ffi.AndroidControlState
 import uniffi.prismlink_client_ffi.AndroidDiscoveredHost
 import uniffi.prismlink_client_ffi.AndroidDisplayInfo
 import uniffi.prismlink_client_ffi.AndroidFileEntry
@@ -894,6 +896,7 @@ private fun PrismLinkApp(
                     lang = lang,
                     onSelectLang = onSelectLang,
                     clientNodeId = clientNodeId,
+                    onCheckAppUpdate = { ver, pre -> client.checkAppUpdate(ver, pre) },
                     modifier = Modifier.padding(contentPadding),
                 )
             } else {
@@ -1602,7 +1605,11 @@ private fun StreamScreen(
         }
     }
 
-    val effectiveViewOnly = hostPerms.viewOnly || !hostPerms.allowKeyboardMouse
+    var controlState by remember { mutableStateOf<AndroidControlState?>(null) }
+    var pendingHandoff by remember { mutableStateOf<AndroidControlHandoffEvent?>(null) }
+    var handoffBannerMsg by remember { mutableStateOf<String?>(null) }
+    val effectiveViewOnly =
+        hostPerms.viewOnly || !hostPerms.allowKeyboardMouse || (controlState?.isController == false)
     val effectiveShowGamepad = (showGamepadManual || editGamepadLayout) && (!peripherals.hasHardwareGamepad || editGamepadLayout)
     val latestViewOnly by rememberUpdatedState(effectiveViewOnly)
     val latestHasExternalInput by rememberUpdatedState(peripherals.hasExternalMouseOrKeyboard)
@@ -1703,6 +1710,7 @@ private fun StreamScreen(
             while (isActive) {
                 val nextTelemetry = client.telemetrySnapshot()
                 val nextPerms = client.sessionPermissions()
+                val nextControlState = client.controlState()
                 val nextPrivacy = client.privacyStatus().blackScreen
                 val nextDisplays = client.displays()
                 val nextVdId = client.activeVirtualDisplayId()
@@ -1711,12 +1719,34 @@ private fun StreamScreen(
                 val newAnns = buildList { while (true) { add(client.pollAnnotation() ?: break) } }
                 val fbResps = buildList { while (true) { add(client.pollFileBrowserResponse() ?: break) } }
                 val ftEvents = buildList { while (true) { add(client.pollFileTransferEvent() ?: break) } }
+                val handoffEvents = buildList { while (true) { add(client.pollControlHandoffEvent() ?: break) } }
                 val isDisc = client.isDisconnected()
+                val discReason = if (isDisc) client.disconnectReason() else null
 
                 var refreshRemotePath: String? = null
                 val endedByUser = withContext(Dispatchers.Main) {
                     telemetry = nextTelemetry
                     hostPerms = nextPerms
+                    controlState = nextControlState
+                    if (!nextControlState.isController) {
+                        pendingHandoff = null
+                    }
+                    for (hev in handoffEvents) {
+                        if (hev.kind == "incoming_request") {
+                            pendingHandoff = hev
+                        } else if (hev.kind == "result") {
+                            if (pendingHandoff?.requestId == hev.requestId) {
+                                pendingHandoff = null
+                            }
+                            handoffBannerMsg = if (hev.approved) {
+                                if (zh) "控制权已移交给 ${hev.newControllerName.ifBlank { "对端" }}"
+                                else "Control transferred to ${hev.newControllerName.ifBlank { "peer" }}"
+                            } else {
+                                if (zh) "控制权请求未通过：${hev.reason.ifBlank { "拒绝或超时" }}"
+                                else "Control request declined: ${hev.reason.ifBlank { "denied" }}"
+                            }
+                        }
+                    }
                     privacyOn = nextPrivacy
                     activeVirtualDisplayId = nextVdId
                     if (nextDisplays.isNotEmpty()) displays = nextDisplays
@@ -1820,6 +1850,30 @@ private fun StreamScreen(
                 refreshRemotePath?.let { path -> client.fileBrowserList(path) }
 
                 if (!endedByUser && isDisc) {
+                    if (discReason != null && !discReason.allowReconnect) {
+                        withContext(Dispatchers.Main) {
+                            if (settings.notificationsEnabled && settings.notifyOnDisconnect) {
+                                val (ntitle, nbody) = when (discReason.code) {
+                                    "host_shutting_down" -> Pair(
+                                        if (zh) "PrismLink · 远程主机正在关机" else "PrismLink · Host Shutting Down",
+                                        if (zh) "被控主机已发送关机通知，已自动断开连接" else "Host is shutting down; disconnected automatically",
+                                    )
+                                    "host_stopped" -> Pair(
+                                        if (zh) "PrismLink · 远程主机服务已停止" else "PrismLink · Host Stopped",
+                                        if (zh) "被控服务已停止，已自动断开连接" else "Host service stopped; disconnected",
+                                    )
+                                    else -> Pair(
+                                        if (zh) "PrismLink · 远程会话已结束" else "PrismLink · Session Ended",
+                                        discReason.detail.ifBlank { if (zh) "主机已结束此次会话" else "Host ended the session" },
+                                    )
+                                }
+                                postPrismLinkNotification(context, 4103, ntitle, nbody)
+                            }
+                            reconnectingAttempt = 0
+                            onDisconnect()
+                        }
+                        break
+                    }
                     var recovered = false
                     for (attempt in 1..5) {
                         val abort = withContext(Dispatchers.Main) { userEnded }
@@ -2211,7 +2265,38 @@ private fun StreamScreen(
                     )
                 }
             }
-            if (hostPerms.viewOnly) {
+            val cs = controlState
+            if (cs != null && !cs.isController) {
+                Text(
+                    text = if (zh) "观看中" else "OBSERVER",
+                    color = colors.statusDerp,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                if (cs.handoffAvailable) {
+                    Text(
+                        text = if (cs.controllerSessionId == 0uL) {
+                            if (zh) "接管控制" else "Take Control"
+                        } else {
+                            if (zh) "请求控制" else "Request"
+                        },
+                        color = colors.accentPrimary,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clickable {
+                            scope.launch(Dispatchers.IO) { client.requestControlHandoff("") }
+                            handoffBannerMsg = if (zh) "已发送控制权请求…" else "Control request sent…"
+                        },
+                    )
+                }
+            } else if (cs != null && cs.observerCount > 0u) {
+                Text(
+                    text = if (zh) "控端(+${cs.observerCount})" else "CTRL(+${cs.observerCount})",
+                    color = colors.accentPrimary,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            } else if (hostPerms.viewOnly) {
                 Text(
                     text = if (zh) "仅观看" else "VIEW",
                     color = colors.statusDerp,
@@ -2230,6 +2315,74 @@ private fun StreamScreen(
                         zoomScale = 1f
                         panOffset = Offset.Zero
                     },
+                )
+            }
+        }
+
+        // Control Handoff Approval Dialog for active Android controller
+        pendingHandoff?.let { req ->
+            AlertDialog(
+                onDismissRequest = {},
+                title = {
+                    Text(if (zh) "控制权接管请求" else "Control Handoff Request")
+                },
+                text = {
+                    Text(
+                        if (zh) {
+                            "「${req.requesterName.ifBlank { "其他客户端" }}」请求接管此主机的远程控制权（25 秒未响应将自动拒绝）。"
+                        } else {
+                            "${req.requesterName.ifBlank { "Another client" }} is requesting control of this host (auto-denies after 25s)."
+                        },
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            val rid = req.requestId
+                            pendingHandoff = null
+                            scope.launch(Dispatchers.IO) {
+                                client.respondControlHandoff(rid, true, "approved")
+                            }
+                        },
+                    ) {
+                        Text(if (zh) "同意移交" else "Approve")
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            val rid = req.requestId
+                            pendingHandoff = null
+                            scope.launch(Dispatchers.IO) {
+                                client.respondControlHandoff(rid, false, "denied")
+                            }
+                        },
+                    ) {
+                        Text(if (zh) "拒绝" else "Deny")
+                    }
+                },
+            )
+        }
+
+        handoffBannerMsg?.let { msg ->
+            LaunchedEffect(msg) {
+                delay(3500)
+                if (handoffBannerMsg == msg) handoffBannerMsg = null
+            }
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .displayCutoutPadding()
+                    .padding(top = 44.dp),
+                shape = RoundedCornerShape(999.dp),
+                color = colors.hudGlass,
+                border = androidx.compose.foundation.BorderStroke(1.dp, colors.accentPrimary),
+            ) {
+                Text(
+                    text = msg,
+                    color = colors.textPrimary,
+                    fontSize = 11.5.sp,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
                 )
             }
         }
