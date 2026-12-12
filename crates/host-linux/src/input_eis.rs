@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, RwLock};
@@ -73,8 +73,10 @@ struct EisState {
     /// Evdev keycodes currently pressed on the EIS keyboard so disconnects can cleanly release
     /// all held keys/modifiers without wedging KWin/libeis across sessions.
     pressed_keys: HashSet<u32>,
-    /// Evdev mouse button codes currently pressed so control handoffs/disconnects release all held buttons.
-    pressed_buttons: HashSet<u32>,
+    /// Evdev mouse button codes currently pressed, mapped to the exact EIS `Device` that emitted
+    /// the press so Smart Hybrid transitions between `pointer_abs_dev` and `pointer_rel_dev` NEVER
+    /// release a button on the wrong device and leave it permanently stuck in KWin/Mutter.
+    pressed_buttons: HashMap<u32, Device>,
     emulation_seq: u32,
     last_pointer_abs: bool,
     last_abs_norm: Option<(f32, f32)>,
@@ -157,6 +159,7 @@ impl EisState {
         }
         self.resumed_devs.retain(|d| d != dev);
         self.emulating_devs.retain(|d| d != dev);
+        self.pressed_buttons.retain(|_, d| d != dev);
     }
 
     /// Ensure `dev` is in an active `start_emulating` state. Returns `false` if the server has
@@ -333,12 +336,7 @@ impl EisState {
                     if self.keyboard_dev.as_ref() == Some(&paused.device) {
                         self.pressed_keys.clear();
                     }
-                    if self.button_dev.as_ref() == Some(&paused.device)
-                        || self.pointer_rel_dev.as_ref() == Some(&paused.device)
-                        || self.pointer_abs_dev.as_ref() == Some(&paused.device)
-                    {
-                        self.pressed_buttons.clear();
-                    }
+                    self.pressed_buttons.retain(|_, d| d != &paused.device);
                     debug!(name = ?paused.device.name(), "EIS device paused");
                 }
                 EiEvent::DeviceRemoved(rem) => {
@@ -445,23 +443,39 @@ impl EisState {
                             tdev.device().frame(serial, ts);
                         }
                     }
-                    if let Some(dev) = self.pick_button_device()
-                        && let Some(btn) = dev.interface::<ei::Button>()
-                        && self.ensure_emulating(&dev)
-                    {
-                        if pressed {
-                            self.pressed_buttons.insert(code);
-                        } else {
-                            self.pressed_buttons.remove(&code);
+                    if pressed {
+                        if let Some(dev) = self.pick_button_device()
+                            && let Some(btn) = dev.interface::<ei::Button>()
+                            && self.ensure_emulating(&dev)
+                        {
+                            // If this button was previously pressed on a different EIS pointer
+                            // device (e.g. abs -> rel switch), cleanly release the old one first.
+                            if let Some(prev_dev) = self.pressed_buttons.insert(code, dev.clone())
+                                && prev_dev != dev
+                                && let Some(prev_btn) = prev_dev.interface::<ei::Button>()
+                                && self.ensure_emulating(&prev_dev)
+                            {
+                                prev_btn.button(code, ei::button::ButtonState::Released);
+                                let ts = self.now_us();
+                                prev_dev.device().frame(self.serial(), ts);
+                            }
+                            btn.button(code, ei::button::ButtonState::Press);
+                            let ts = self.now_us();
+                            dev.device().frame(self.serial(), ts);
                         }
-                        let state = if pressed {
-                            ei::button::ButtonState::Press
-                        } else {
-                            ei::button::ButtonState::Released
-                        };
-                        btn.button(code, state);
-                        let ts = self.now_us();
-                        dev.device().frame(self.serial(), ts);
+                    } else {
+                        let target_dev = self
+                            .pressed_buttons
+                            .remove(&code)
+                            .or_else(|| self.pick_button_device());
+                        if let Some(dev) = target_dev
+                            && let Some(btn) = dev.interface::<ei::Button>()
+                            && self.ensure_emulating(&dev)
+                        {
+                            btn.button(code, ei::button::ButtonState::Released);
+                            let ts = self.now_us();
+                            dev.device().frame(self.serial(), ts);
+                        }
                     }
                 }
                 EisCmd::MouseScroll(dx, dy) => {
@@ -555,20 +569,18 @@ impl EisState {
                     }
                 }
                 EisCmd::ReleaseAllButtons => {
-                    if !self.pressed_buttons.is_empty()
-                        && let Some(dev) = self.pick_button_device()
-                        && let Some(btn) = dev.interface::<ei::Button>()
-                        && self.ensure_emulating(&dev)
-                    {
-                        let held: Vec<u32> = self.pressed_buttons.drain().collect();
+                    if !self.pressed_buttons.is_empty() {
+                        let held: Vec<(u32, Device)> = self.pressed_buttons.drain().collect();
                         let serial = self.serial();
-                        for code in held {
-                            btn.button(code, ei::button::ButtonState::Released);
-                            let ts = self.now_us();
-                            dev.device().frame(serial, ts);
+                        for (code, dev) in held {
+                            if let Some(btn) = dev.interface::<ei::Button>()
+                                && self.ensure_emulating(&dev)
+                            {
+                                btn.button(code, ei::button::ButtonState::Released);
+                                let ts = self.now_us();
+                                dev.device().frame(serial, ts);
+                            }
                         }
-                    } else {
-                        self.pressed_buttons.clear();
                     }
                 }
                 EisCmd::PasteUtf8 { clip, text } => {
@@ -679,7 +691,7 @@ impl EisInputInjector {
                         resumed_devs: Vec::new(),
                         emulating_devs: Vec::new(),
                         pressed_keys: HashSet::new(),
-                        pressed_buttons: HashSet::new(),
+                        pressed_buttons: HashMap::new(),
                         emulation_seq: 0,
                         last_pointer_abs: false,
                         last_abs_norm: None,
@@ -1100,11 +1112,20 @@ pub(crate) fn probe_x11_cursor_capture_state() -> Option<CursorCaptureSnapshot> 
 
     type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
     type XFreeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type XGetInputFocusFn = unsafe extern "C" fn(*mut c_void, *mut c_ulong, *mut c_int) -> c_int;
+    type XErrorHandlerFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+    type XSetErrorHandlerFn =
+        unsafe extern "C" fn(Option<XErrorHandlerFn>) -> Option<XErrorHandlerFn>;
     type XFixesGetCursorImageFn = unsafe extern "C" fn(*mut c_void) -> *mut XFixesCursorImage;
+
+    unsafe extern "C" fn ignore_x11_error(_dpy: *mut c_void, _ev: *mut c_void) -> c_int {
+        0
+    }
 
     struct X11Probe {
         dpy: *mut c_void,
         x_free: XFreeFn,
+        get_input_focus: Option<XGetInputFocusFn>,
         get_cursor_image: XFixesGetCursorImageFn,
     }
     // SAFETY: Protected by a process-wide Mutex so only one thread ever touches `dpy` at a time.
@@ -1129,12 +1150,25 @@ pub(crate) fn probe_x11_cursor_capture_state() -> Option<CursorCaptureSnapshot> 
                 }
                 let open_sym = libc::dlsym(lib_x11, c"XOpenDisplay".as_ptr());
                 let free_sym = libc::dlsym(lib_x11, c"XFree".as_ptr());
+                let focus_sym = libc::dlsym(lib_x11, c"XGetInputFocus".as_ptr());
+                let err_sym = libc::dlsym(lib_x11, c"XSetErrorHandler".as_ptr());
                 let cursor_sym = libc::dlsym(lib_xfixes, c"XFixesGetCursorImage".as_ptr());
                 if open_sym.is_null() || free_sym.is_null() || cursor_sym.is_null() {
                     return None;
                 }
+                if !err_sym.is_null() {
+                    let set_err: XSetErrorHandlerFn = std::mem::transmute(err_sym);
+                    set_err(Some(ignore_x11_error));
+                }
                 let x_open: XOpenDisplayFn = std::mem::transmute(open_sym);
                 let x_free: XFreeFn = std::mem::transmute(free_sym);
+                let get_input_focus: Option<XGetInputFocusFn> = if focus_sym.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut c_void, XGetInputFocusFn>(
+                        focus_sym,
+                    ))
+                };
                 let get_cursor_image: XFixesGetCursorImageFn = std::mem::transmute(cursor_sym);
                 let dpy = x_open(std::ptr::null());
                 if dpy.is_null() {
@@ -1143,6 +1177,7 @@ pub(crate) fn probe_x11_cursor_capture_state() -> Option<CursorCaptureSnapshot> 
                 Some(Mutex::new(X11Probe {
                     dpy,
                     x_free,
+                    get_input_focus,
                     get_cursor_image,
                 }))
             }
@@ -1151,21 +1186,38 @@ pub(crate) fn probe_x11_cursor_capture_state() -> Option<CursorCaptureSnapshot> 
 
     let guard = probe_mutex.lock().ok()?;
     unsafe {
+        // Under Wayland + XWayland, when a native Wayland window/desktop has focus, XWayland's
+        // `XGetInputFocus` reports `None` (0) or `PointerRoot` (1) while `XFixesGetCursorImage`
+        // can return a blank 1x1 surface. Never falsely lock the client in Office/Wayland mode!
+        if let Some(get_focus) = guard.get_input_focus {
+            let mut focus_win: c_ulong = 0;
+            let mut revert_to: c_int = 0;
+            get_focus(guard.dpy, &mut focus_win, &mut revert_to);
+            if focus_win <= 1 {
+                return Some(CursorCaptureSnapshot {
+                    pointer_locked_or_hidden: false,
+                    cursor_visible: true,
+                    cursor_confined: false,
+                });
+            }
+        }
         let img = (guard.get_cursor_image)(guard.dpy);
         if img.is_null() {
             return None;
         }
         let w = usize::from((*img).width);
         let h = usize::from((*img).height);
+        if (*img).pixels.is_null() || w == 0 || h == 0 || w > 512 || h > 512 {
+            (guard.x_free)(img.cast());
+            return None;
+        }
         let mut any_opaque = false;
-        if !(*img).pixels.is_null() && w > 0 && h > 0 && w <= 512 && h <= 512 {
-            let count = w * h;
-            let slice = std::slice::from_raw_parts((*img).pixels, count);
-            for &argb in slice {
-                if ((argb >> 24) & 0xff) >= 8 {
-                    any_opaque = true;
-                    break;
-                }
+        let count = w * h;
+        let slice = std::slice::from_raw_parts((*img).pixels, count);
+        for &argb in slice {
+            if ((argb >> 24) & 0xff) >= 8 {
+                any_opaque = true;
+                break;
             }
         }
         (guard.x_free)(img.cast());

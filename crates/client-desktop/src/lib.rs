@@ -24,13 +24,13 @@ use clap::Parser;
 use egui_wgpu::ScreenDescriptor;
 use prismlink_client_core::{
     ActiveClientSession, ChromaPreference, ClientAnnotationAction, ClientClipboardEvent,
-    ClientControlHandoffEvent, ClientControlRole, ClientError, ClientFileBrowserOp,
-    ClientFileTransferEvent, ClientSessionPermissions, ClientSettings, ClipboardDirection,
-    CodecPreference, ConnectOptions, ConnectOutcome, ConnectProgressEvent, CursorMode,
-    DecoderPreference, DisplayWindowMode, FpsMode, FrameRateMode, KnownHostStore, MicInputMode,
-    MouseMode, RenderBackendPreference, ResolutionMode, ShortcutCaptureScope, TelemetryHudModel,
-    connect_to_host, connect_to_host_with_progress, default_client_settings_path,
-    discover_unified_hosts, wake_host_wol,
+    ClientControlHandoffEvent, ClientControlRole, ClientCursorCaptureState, ClientError,
+    ClientFileBrowserOp, ClientFileTransferEvent, ClientSessionPermissions, ClientSettings,
+    ClipboardDirection, CodecPreference, ConnectOptions, ConnectOutcome, ConnectProgressEvent,
+    CursorMode, DecoderPreference, DisplayWindowMode, FpsMode, FrameRateMode, KnownHostStore,
+    MicInputMode, MouseMode, RenderBackendPreference, ResolutionMode, ShortcutCaptureScope,
+    TelemetryHudModel, connect_to_host, connect_to_host_with_progress,
+    default_client_settings_path, discover_unified_hosts, wake_host_wol,
 };
 use prismlink_media_common::{
     AudioChannelLayout, AudioDspConfig, ChromaSubsampling, ClipboardFormatMeta, ColorSpace,
@@ -48,7 +48,7 @@ use sdl3::keyboard::{Keycode, Mod, Scancode};
 use sdl3::mouse::MouseButton as SdlMouseButton;
 use sdl3::sensor::SensorType;
 use sdl3::video::WindowPos;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
 
@@ -805,6 +805,298 @@ fn compute_want_show_cursor(
         && (mouse_captured
             || (abs_mouse_mode && pointer_in_window && pointer_over_video && !pointer_over_hud));
     !hide_local
+}
+
+/// Pure, unit-tested state machine governing `MouseMode::SmartHybrid` automatic Office <-> Game
+/// transitions with anti-flap cooldown (250ms, preventing macOS `CGWarpMouseCursorPosition`
+/// event-suppression storms and Wayland `zwp_pointer_constraints_v1` thrashing) and short
+/// click-in-flight deferral (120ms so ordinary button clicks release cleanly before SDL3 toggles
+/// relative mode, while genuine >120ms RMB/LMB camera-orbit drags still engage smoothly).
+#[derive(Debug, Default)]
+struct SmartHybridMouseState {
+    remote_locked: Option<bool>,
+    manual_override: Option<bool>,
+    last_auto_switch_at: Option<Instant>,
+    button_defer_since: Option<Instant>,
+}
+
+impl SmartHybridMouseState {
+    const AUTO_SWITCH_COOLDOWN: Duration = Duration::from_millis(250);
+    const CLICK_DEFER_MAX: Duration = Duration::from_millis(120);
+
+    fn reset(&mut self) {
+        self.remote_locked = None;
+        self.manual_override = None;
+        self.last_auto_switch_at = None;
+        self.button_defer_since = None;
+    }
+
+    fn on_remote_probe(&mut self, locked: bool) {
+        if self.remote_locked != Some(locked) {
+            self.remote_locked = Some(locked);
+            self.manual_override = None;
+        }
+    }
+
+    fn on_manual_toggle(&mut self, new_captured: bool) {
+        self.manual_override = Some(new_captured);
+        self.button_defer_since = None;
+    }
+
+    fn desired_auto_capture(
+        &mut self,
+        current_desired: bool,
+        now: Instant,
+        any_mouse_button_held: bool,
+    ) -> Option<bool> {
+        let target = self.manual_override.or(self.remote_locked)?;
+        if target == current_desired {
+            self.button_defer_since = None;
+            return None;
+        }
+        if self.manual_override.is_some() {
+            self.button_defer_since = None;
+            return Some(target);
+        }
+        if self
+            .last_auto_switch_at
+            .is_some_and(|t| now.saturating_duration_since(t) < Self::AUTO_SWITCH_COOLDOWN)
+        {
+            return None;
+        }
+        if any_mouse_button_held {
+            let since = *self.button_defer_since.get_or_insert(now);
+            if now.saturating_duration_since(since) < Self::CLICK_DEFER_MAX {
+                return None;
+            }
+        }
+        self.button_defer_since = None;
+        self.last_auto_switch_at = Some(now);
+        Some(target)
+    }
+}
+
+/// Single-source-of-truth SDL3 relative mouse / mouse-grab / cursor-visibility controller.
+///
+/// Guarantees:
+/// 1. Mutual exclusion between `window.set_mouse_grab(true)` and `SDL_SetWindowRelativeMouseMode(true)`
+///    (prevents Wayland `zwp_pointer_constraints_v1` `ALREADY_CONSTRAINED` and macOS Cocoa grab lockups).
+/// 2. Always checks the boolean return value of `SDL_SetWindowRelativeMouseMode` AND reconciles
+///    against `SDL_GetWindowRelativeMouseMode` every frame so a rejected or compositor-revoked lock
+///    NEVER desyncs `actual_relative` from OS truth and freezes input.
+/// 3. Emits `egui::Event::PointerGone` on every transition so stale pre-lock hover over HUD overlays
+///    never swallows Office-mode clicks.
+/// 4. Filters single-frame OS cursor-recenter warp spikes (`>500px` within 35ms of entering relative mode).
+#[derive(Debug, Default)]
+struct SdlMouseController {
+    desired_relative: bool,
+    actual_relative: bool,
+    last_mouse_grab: Option<bool>,
+    last_show_cursor: Option<bool>,
+    next_retry_at: Option<Instant>,
+    last_transition_at: Option<Instant>,
+}
+
+impl SdlMouseController {
+    const RETRY_BACKOFF: Duration = Duration::from_millis(150);
+    const WARP_SPIKE_GUARD_WINDOW: Duration = Duration::from_millis(35);
+    const WARP_SPIKE_THRESHOLD: f32 = 500.0;
+
+    fn set_desired(&mut self, relative: bool) {
+        self.desired_relative = relative;
+        self.next_retry_at = None;
+    }
+
+    fn reset_all(&mut self) {
+        self.desired_relative = false;
+        self.actual_relative = false;
+        self.last_mouse_grab = Some(false);
+        self.last_show_cursor = None;
+        self.next_retry_at = None;
+        self.last_transition_at = None;
+    }
+
+    fn force_release(
+        &mut self,
+        sdl: &sdl3::Sdl,
+        window: &mut sdl3::video::Window,
+        egui_events: Option<&mut Vec<egui::Event>>,
+        cursor_pos: Option<&mut egui::Pos2>,
+    ) {
+        self.desired_relative = false;
+        self.next_retry_at = None;
+        let _ = unsafe { sdl3::sys::mouse::SDL_SetWindowRelativeMouseMode(window.raw(), false) };
+        self.actual_relative = sdl.mouse().relative_mouse_mode(window);
+        window.set_mouse_grab(false);
+        self.last_mouse_grab = Some(false);
+        sdl.mouse().show_cursor(true);
+        self.last_show_cursor = Some(true);
+        self.last_transition_at = Some(Instant::now());
+        if let Some(ev) = egui_events {
+            ev.push(egui::Event::PointerGone);
+        }
+        if let Some(pos) = cursor_pos {
+            *pos = egui::pos2(-1000.0, -1000.0);
+        }
+    }
+
+    /// Temporarily disengage OS relative lock & grab on window focus loss while preserving
+    /// `desired_relative` so returning focus cleanly re-engages without freezing the OS pointer.
+    fn on_focus_lost(
+        &mut self,
+        sdl: &sdl3::Sdl,
+        window: &mut sdl3::video::Window,
+        egui_events: &mut Vec<egui::Event>,
+        cursor_pos: &mut egui::Pos2,
+    ) {
+        self.next_retry_at = None;
+        let _ = unsafe { sdl3::sys::mouse::SDL_SetWindowRelativeMouseMode(window.raw(), false) };
+        self.actual_relative = sdl.mouse().relative_mouse_mode(window);
+        window.set_mouse_grab(false);
+        self.last_mouse_grab = Some(false);
+        sdl.mouse().show_cursor(true);
+        self.last_show_cursor = Some(true);
+        self.last_transition_at = Some(Instant::now());
+        egui_events.push(egui::Event::PointerGone);
+        *cursor_pos = egui::pos2(-1000.0, -1000.0);
+    }
+
+    fn on_focus_gained(&mut self) {
+        self.last_show_cursor = None;
+        self.last_mouse_grab = None;
+        self.next_retry_at = None;
+    }
+
+    fn show_cursor_immediately(&mut self, sdl: &sdl3::Sdl) {
+        if self.last_show_cursor != Some(true) {
+            sdl.mouse().show_cursor(true);
+            self.last_show_cursor = Some(true);
+        }
+    }
+
+    fn should_ignore_warp_spike(&self, xrel: f32, yrel: f32, now: Instant) -> bool {
+        self.last_transition_at.is_some_and(|t| {
+            now.saturating_duration_since(t) < Self::WARP_SPIKE_GUARD_WINDOW
+                && (xrel.abs() > Self::WARP_SPIKE_THRESHOLD
+                    || yrel.abs() > Self::WARP_SPIKE_THRESHOLD)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync(
+        &mut self,
+        sdl: &sdl3::Sdl,
+        window: &mut sdl3::video::Window,
+        allow_relative: bool,
+        want_office_grab: bool,
+        want_show_cursor_when_unlocked: bool,
+        egui_events: &mut Vec<egui::Event>,
+        cursor_pos: &mut egui::Pos2,
+        now: Instant,
+    ) -> bool {
+        let mut transitioned = false;
+        // 1. Reconcile against actual OS/SDL3 truth in case compositor revoked lock externally.
+        let os_rel = sdl.mouse().relative_mouse_mode(window);
+        if os_rel != self.actual_relative {
+            self.actual_relative = os_rel;
+            self.last_show_cursor = None;
+            self.last_transition_at = Some(now);
+            transitioned = true;
+            egui_events.push(egui::Event::PointerGone);
+            if !os_rel {
+                *cursor_pos = egui::pos2(-1000.0, -1000.0);
+            }
+        }
+
+        // 2. Apply relative mouse mode transition with strict mutual exclusion against mouse_grab.
+        let target_rel = self.desired_relative && allow_relative;
+        if target_rel != self.actual_relative {
+            if target_rel {
+                if self.next_retry_at.is_none_or(|t| now >= t) {
+                    // Release confined pointer grab BEFORE requesting relative pointer lock!
+                    if self.last_mouse_grab != Some(false) {
+                        window.set_mouse_grab(false);
+                        self.last_mouse_grab = Some(false);
+                    }
+                    let ok = unsafe {
+                        sdl3::sys::mouse::SDL_SetWindowRelativeMouseMode(window.raw(), true)
+                    };
+                    let now_rel = sdl.mouse().relative_mouse_mode(window);
+                    self.actual_relative = now_rel;
+                    if ok && now_rel {
+                        self.next_retry_at = None;
+                        self.last_transition_at = Some(now);
+                        self.last_show_cursor = None;
+                        transitioned = true;
+                        egui_events.push(egui::Event::PointerGone);
+                    } else {
+                        self.next_retry_at = Some(now + Self::RETRY_BACKOFF);
+                        debug!(
+                            ok,
+                            now_rel,
+                            "SDL_SetWindowRelativeMouseMode(true) deferred; keeping Office mode responsive"
+                        );
+                    }
+                }
+            } else {
+                let _ = unsafe {
+                    sdl3::sys::mouse::SDL_SetWindowRelativeMouseMode(window.raw(), false)
+                };
+                let now_rel = sdl.mouse().relative_mouse_mode(window);
+                self.actual_relative = now_rel;
+                self.next_retry_at = None;
+                self.last_transition_at = Some(now);
+                self.last_show_cursor = None;
+                transitioned = true;
+                egui_events.push(egui::Event::PointerGone);
+                *cursor_pos = egui::pos2(-1000.0, -1000.0);
+            }
+        }
+
+        // 3. Apply Office fullscreen cursor confinement ONLY when relative mode is confirmed OFF.
+        let eff_grab = !self.actual_relative && want_office_grab;
+        if self.last_mouse_grab != Some(eff_grab) {
+            window.set_mouse_grab(eff_grab);
+            self.last_mouse_grab = Some(eff_grab);
+        }
+
+        // 4. Apply cursor visibility ONLY when relative mode is OFF (SDL3 relative mode natively
+        //    hides the cursor; avoiding redundant `SDL_HideCursor` calls prevents macOS/Wayland
+        //    cursor-visibility desyncs across rapid mode switches).
+        if !self.actual_relative {
+            if self.last_show_cursor != Some(want_show_cursor_when_unlocked) {
+                sdl.mouse().show_cursor(want_show_cursor_when_unlocked);
+                self.last_show_cursor = Some(want_show_cursor_when_unlocked);
+            }
+        } else {
+            self.last_show_cursor = None;
+        }
+
+        transitioned
+    }
+}
+
+fn is_wire_button_held_in_sdl(wire_btn: u8, swap_lr: bool, ms: &sdl3::mouse::MouseState) -> bool {
+    match wire_btn {
+        1 => {
+            if swap_lr {
+                ms.right()
+            } else {
+                ms.left()
+            }
+        }
+        2 => ms.middle(),
+        3 => {
+            if swap_lr {
+                ms.left()
+            } else {
+                ms.right()
+            }
+        }
+        4 => ms.x1(),
+        5 => ms.x2(),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3190,7 +3482,6 @@ where
     let mut scroll_acc = ScrollAccumulator::default();
     let mut prev_can_send_host_input = false;
     let mut prev_can_send_host_keyboard = false;
-    let mut restore_mouse_capture_after_ui = false;
     let mut shortcut_passthrough_paused = false;
     let mut macos_tcc_toast_shown = false;
     let mut hud_hide_hint_shown = false;
@@ -3223,8 +3514,7 @@ where
     let mut pending_power_confirm: Option<RemotePowerAction> = None;
     let mut power_status: Option<String> = None;
     let mut pending_handoff: Option<PendingHandoffUi> = None;
-    let mut smart_hybrid_manual_override: Option<bool> = None;
-    let mut last_remote_cursor_locked: Option<bool> = None;
+    let mut smart_hybrid = SmartHybridMouseState::default();
     let mut expect_non_retryable_disconnect = false;
 
     // Optional local ASR engine via safe `PRISMLINK_ASR_CMD` template (no shell injection)
@@ -3373,7 +3663,7 @@ where
     let mut active_preset = initial_preset;
     let mut osd_mode = initial_osd_mode;
     let mut show_health_drawer = false;
-    let mut mouse_captured = false;
+    let mut sdl_mouse = SdlMouseController::default();
     let mut pending_connect_opts: Option<ConnectOptions> = None;
 
     if let Some(sess) = &active_session {
@@ -3400,8 +3690,7 @@ where
         let initial_locked = !view_only
             && client_settings.input.mouse_mode == MouseMode::RelativeGame
             && sess.control_state.read().unwrap().your_role == ClientControlRole::Controller;
-        mouse_captured = initial_locked;
-        sdl.mouse().set_relative_mouse_mode(&window, mouse_captured);
+        sdl_mouse.set_desired(initial_locked);
         if client_settings.video.resolution_mode == ResolutionMode::MatchClient
             || client_settings.video.fps_mode == FpsMode::MatchDisplay
         {
@@ -3490,11 +3779,10 @@ where
                     gamepad_mgr.as_ref(),
                     &mut camera_pumper,
                     &mut window,
-                    &sdl,
                     &client_settings,
                     view_only,
                     cli.camera_test_pattern,
-                    &mut mouse_captured,
+                    &mut sdl_mouse,
                     &mut osd_mode,
                     &mut current_decoder_codec,
                 );
@@ -3511,9 +3799,7 @@ where
     let mut cursor_pos = egui::pos2(0.0, 0.0);
     let start_epoch = Instant::now();
     let mut last_render_at: Option<Instant> = None;
-    let mut last_show_cursor: Option<bool> = None;
     let mut last_kb_grab: Option<bool> = None;
-    let mut last_mouse_grab: Option<bool> = None;
     let mut ui_dirty = true;
 
     'main_loop: loop {
@@ -3544,7 +3830,6 @@ where
         // Both locked Game mode (`mouse_captured == true`, relative deltas) and unlocked Office
         // mode (`mouse_captured == false`, absolute coordinates) actively control the Host
         // whenever no HUD/modal/view-only/observer gate blocks input.
-        let active_office_abs = !mouse_captured;
         let can_send_host_input = !ui_blocks_host_input;
         // Decouple keyboard forwarding from `mouse_captured`: whenever the streaming window is
         // focused and no local HUD/modal/view-only gate blocks input, typing MUST always reach
@@ -3570,46 +3855,54 @@ where
         let any_floating_overlay = osd_mode != OsdDisplayMode::Hidden
             || pending_handoff.is_some()
             || active_toast.is_some();
-        let pointer_over_hud = !mouse_captured
+        let allow_relative = active_session.is_some()
             && !ui_blocks_host_input
-            && any_floating_overlay
-            && egui_ctx.is_pointer_over_area();
+            && window_focused
+            && !view_only
+            && !host_forces_view_only;
         let pointer_over_video = renderer.is_logical_point_in_video_rect(
             last_mouse_logical.0,
             last_mouse_logical.1,
             frame_win_w,
             frame_win_h,
         );
-        // Apply CursorMode (single remote cursor hides local OS cursor in BOTH FPS & Office modes
-        // when hovering the active remote video canvas; immediately shows local OS cursor over HUD,
-        // letterbox margins, focus loss, window exit, or modals).
-        let want_show_cursor = compute_want_show_cursor(
+        let pre_sync_over_hud = !sdl_mouse.actual_relative
+            && !ui_blocks_host_input
+            && any_floating_overlay
+            && egui_ctx.is_pointer_over_area();
+        let want_show_cursor_unlocked = compute_want_show_cursor(
             active_session.is_some(),
             ui_blocks_host_input,
             window_focused,
             client_settings.video.cursor_mode,
-            mouse_captured,
-            active_office_abs,
+            false,
+            true,
             pointer_in_window,
             pointer_over_video,
-            pointer_over_hud,
+            pre_sync_over_hud,
         );
-        if last_show_cursor != Some(want_show_cursor) {
-            sdl.mouse().show_cursor(want_show_cursor);
-            last_show_cursor = Some(want_show_cursor);
-        }
-        // Optional MOBA/RTS fullscreen pointer edge-confinement in unlocked Office/SmartHybrid mode:
-        // prevents cursor drift to adjacent monitors while preserving 1:1 absolute pointer precision.
-        let want_mouse_grab = active_session.is_some()
-            && !ui_blocks_host_input
-            && window_focused
+        let want_office_grab = allow_relative
             && is_fullscreen
-            && !mouse_captured
             && client_settings.input.confine_cursor_in_office_fullscreen;
-        if last_mouse_grab != Some(want_mouse_grab) {
-            window.set_mouse_grab(want_mouse_grab);
-            last_mouse_grab = Some(want_mouse_grab);
+        // Atomically reconcile SDL3 relative mouse mode, fullscreen mouse grab, and cursor
+        // visibility once per frame (enforcing strict mutual exclusion between grab & relative).
+        if sdl_mouse.sync(
+            &sdl,
+            &mut window,
+            allow_relative,
+            want_office_grab,
+            want_show_cursor_unlocked,
+            &mut egui_events,
+            &mut cursor_pos,
+            loop_iter_start,
+        ) {
+            ui_dirty = true;
         }
+        let mouse_captured = sdl_mouse.actual_relative;
+        let pointer_over_hud = !mouse_captured
+            && !ui_blocks_host_input
+            && any_floating_overlay
+            && egui_ctx.is_pointer_over_area();
         // Apply ShortcutCaptureScope (Never / Fullscreen / Always) — covers both Borderless &
         // Exclusive Fullscreen, and drives selective macOS CGEventTap interception for Cmd+Space/Tab.
         // Require `can_send_host_keyboard` so opening HUD/modals or losing focus immediately releases
@@ -3671,18 +3964,6 @@ where
             ui_dirty = true;
         }
         pending_hotkeys.clear();
-
-        if ui_blocks_host_input && mouse_captured {
-            restore_mouse_capture_after_ui = !view_only && !host_forces_view_only;
-            mouse_captured = false;
-            sdl.mouse().set_relative_mouse_mode(&window, false);
-        } else if !ui_blocks_host_input && restore_mouse_capture_after_ui && window_focused {
-            restore_mouse_capture_after_ui = false;
-            mouse_captured = true;
-            sdl.mouse().set_relative_mouse_mode(&window, true);
-        } else if active_session.is_none() || view_only || host_forces_view_only {
-            restore_mouse_capture_after_ui = false;
-        }
 
         let primary_win_id = window.id();
         for event in event_pump.poll_iter() {
@@ -3750,6 +4031,12 @@ where
                     if window_id == primary_win_id {
                         window_focused = false;
                         macos_key_grab.set_active(false);
+                        sdl_mouse.on_focus_lost(
+                            &sdl,
+                            &mut window,
+                            &mut egui_events,
+                            &mut cursor_pos,
+                        );
                     }
                     release_all_held_remote_inputs(
                         active_session.as_deref(),
@@ -3767,6 +4054,7 @@ where
                 } => {
                     if window_id == primary_win_id {
                         window_focused = true;
+                        sdl_mouse.on_focus_gained();
                         macos_key_grab.refresh_now();
                         ui_dirty = true;
                     }
@@ -3787,10 +4075,7 @@ where
                 } => {
                     if window_id == primary_win_id {
                         pointer_in_window = false;
-                        if last_show_cursor != Some(true) {
-                            sdl.mouse().show_cursor(true);
-                            last_show_cursor = Some(true);
-                        }
+                        sdl_mouse.show_cursor_immediately(&sdl);
                     }
                 }
                 Event::Window {
@@ -3981,7 +4266,7 @@ where
                             let (nx, ny) = renderer.map_logical_point_to_video_norm(x, y, ww, wh);
                             let did = sess.active_video_config.read().unwrap().display_id as u8;
                             sess.send_absolute_mouse(nx, ny, did);
-                        } else {
+                        } else if !sdl_mouse.should_ignore_warp_spike(xrel, yrel, Instant::now()) {
                             let dx =
                                 xrel.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
                             let dy =
@@ -4188,6 +4473,29 @@ where
             }
         }
 
+        // Physical button reconciliation watchdog: if SDL3/OS ever drops a `MouseButtonUp`
+        // across a relative-mode toggle or focus change, immediately release the stuck button
+        // on the remote Host instead of letting the desktop/game hang.
+        if !pressed_mouse_buttons.is_empty() {
+            let ms = event_pump.mouse_state();
+            let stale: Vec<u8> = pressed_mouse_buttons
+                .iter()
+                .copied()
+                .filter(|&btn| {
+                    !is_wire_button_held_in_sdl(btn, client_settings.input.swap_mouse_buttons, &ms)
+                })
+                .collect();
+            for btn in stale {
+                pressed_mouse_buttons.remove(&btn);
+                if let Some(sess) = &active_session {
+                    sess.send_discrete(DiscreteEventKind::MouseButton {
+                        button: btn,
+                        pressed: false,
+                    });
+                }
+            }
+        }
+
         // Drain selectively intercepted macOS system chords AFTER `event_pump.poll_iter()` so
         // SDL3 modifier press events (`Cmd`/`Ctrl`) from `FlagsChanged` are always sent to the
         // remote Host BEFORE the intercepted chord key (`Space`/`Tab`) in the same frame!
@@ -4283,15 +4591,14 @@ where
                         && !view_only
                         && !host_forces_view_only
                     {
-                        mouse_captured = !mouse_captured;
-                        restore_mouse_capture_after_ui = false;
+                        let next_locked = !sdl_mouse.desired_relative;
+                        sdl_mouse.set_desired(next_locked);
                         if client_settings.input.mouse_mode == MouseMode::SmartHybrid {
-                            smart_hybrid_manual_override = Some(mouse_captured);
+                            smart_hybrid.on_manual_toggle(next_locked);
                         }
-                        sdl.mouse().set_relative_mouse_mode(&window, mouse_captured);
                         let zh = hud_locale.is_zh();
                         active_toast = Some(ClientHudToast {
-                            title: if mouse_captured {
+                            title: if next_locked {
                                 if zh {
                                     "游戏鼠标模式（独占锁鼠）".to_owned()
                                 } else {
@@ -4302,7 +4609,7 @@ where
                             } else {
                                 "Office Mouse Mode (Absolute)".to_owned()
                             },
-                            body: if mouse_captured {
+                            body: if next_locked {
                                 if zh {
                                     "已启用相对原始位移，适合 FPS / 3D 视角游戏".to_owned()
                                 } else {
@@ -4328,11 +4635,15 @@ where
                         &mut macos_pressed_hids,
                         &mut pressed_mouse_buttons,
                     );
-                    mouse_captured = false;
-                    restore_mouse_capture_after_ui = false;
-                    sdl.mouse().set_relative_mouse_mode(&window, false);
-                    window.set_mouse_grab(false);
-                    last_mouse_grab = Some(false);
+                    sdl_mouse.force_release(
+                        &sdl,
+                        &mut window,
+                        Some(&mut egui_events),
+                        Some(&mut cursor_pos),
+                    );
+                    if client_settings.input.mouse_mode == MouseMode::SmartHybrid {
+                        smart_hybrid.on_manual_toggle(false);
+                    }
                     macos_key_grab.set_active(false);
                     if is_fullscreen {
                         is_fullscreen = false;
@@ -4447,10 +4758,9 @@ where
                     recording_started_at = None;
                     camera_pumper.stop(active_session.as_deref());
                     pending_handoff = None;
-                    smart_hybrid_manual_override = None;
+                    smart_hybrid.reset();
                     current_decoder_codec = None;
                     expect_non_retryable_disconnect = false;
-                    last_mouse_grab = Some(false);
                     disconnect_session(
                         &mut active_session,
                         &mut active_decoder,
@@ -4462,7 +4772,7 @@ where
                         &mut active_virtual_display_id,
                         &sdl,
                         &mut window,
-                        &mut mouse_captured,
+                        &mut sdl_mouse,
                     );
                     if ipc_bridge.is_some() {
                         IpcBridge::emit(&IpcEvent::Disconnected {
@@ -4987,27 +5297,25 @@ where
                 }
             }
 
-            // Drain Host cursor capture probes for Smart Hybrid Office <-> Game auto mouse switching
+            // Drain Host cursor capture probes (coalescing bursts to ONLY the latest state per
+            // frame) and evaluate the cooldown/click-deferred Smart Hybrid state machine.
+            let mut latest_cs: Option<ClientCursorCaptureState> = None;
             while let Ok(cs) = sess.cursor_capture_rx.try_recv() {
-                let remote_changed = last_remote_cursor_locked != Some(cs.pointer_locked_or_hidden);
-                last_remote_cursor_locked = Some(cs.pointer_locked_or_hidden);
-                if client_settings.input.mouse_mode == MouseMode::SmartHybrid {
-                    if remote_changed {
-                        smart_hybrid_manual_override = None;
-                    }
-                    let want_lock = smart_hybrid_manual_override
-                        .unwrap_or(cs.pointer_locked_or_hidden)
-                        && !ui_blocks_host_input
-                        && window_focused
-                        && !view_only
-                        && !host_forces_view_only;
-                    if mouse_captured != want_lock {
-                        mouse_captured = want_lock;
-                        restore_mouse_capture_after_ui = false;
-                        sdl.mouse().set_relative_mouse_mode(&window, mouse_captured);
-                        ui_dirty = true;
-                    }
-                }
+                latest_cs = Some(cs);
+            }
+            if let Some(cs) = latest_cs {
+                smart_hybrid.on_remote_probe(cs.pointer_locked_or_hidden);
+            }
+            if client_settings.input.mouse_mode == MouseMode::SmartHybrid
+                && allow_relative
+                && let Some(want_lock) = smart_hybrid.desired_auto_capture(
+                    sdl_mouse.desired_relative,
+                    Instant::now(),
+                    !pressed_mouse_buttons.is_empty(),
+                )
+            {
+                sdl_mouse.set_desired(want_lock);
+                ui_dirty = true;
             }
 
             // Poll one-shot PNG screenshot completion from DecodeWorker
@@ -5143,7 +5451,7 @@ where
                             &mut active_virtual_display_id,
                             &sdl,
                             &mut window,
-                            &mut mouse_captured,
+                            &mut sdl_mouse,
                         );
                         IpcBridge::emit(&IpcEvent::Disconnected {
                             reason: "parent_closed".into(),
@@ -5259,11 +5567,10 @@ where
                 gamepad_mgr.as_ref(),
                 &mut camera_pumper,
                 &mut window,
-                &sdl,
                 &client_settings,
                 view_only,
                 cli.camera_test_pattern,
-                &mut mouse_captured,
+                &mut sdl_mouse,
                 &mut osd_mode,
                 &mut current_decoder_codec,
             );
@@ -5283,8 +5590,7 @@ where
                 || disconnect_info.as_ref().is_some_and(|r| !r.allow_reconnect);
             expect_non_retryable_disconnect = false;
             pending_handoff = None;
-            smart_hybrid_manual_override = None;
-            last_remote_cursor_locked = None;
+            smart_hybrid.reset();
             current_decoder_codec = None;
             warn!(
                 host = %lost_host_name,
@@ -5310,9 +5616,8 @@ where
                 &mut active_virtual_display_id,
                 &sdl,
                 &mut window,
-                &mut mouse_captured,
+                &mut sdl_mouse,
             );
-            last_mouse_grab = Some(false);
             if skip_reconnect {
                 let reason_code = disconnect_info
                     .as_ref()
@@ -5520,9 +5825,12 @@ where
                                 active_decoder = Some(dec);
                                 active_session = Some(sess);
                                 reconnect_state = None;
-                                mouse_captured = !view_only
-                                    && client_settings.input.mouse_mode == MouseMode::RelativeGame;
-                                sdl.mouse().set_relative_mouse_mode(&window, mouse_captured);
+                                smart_hybrid.reset();
+                                sdl_mouse.set_desired(
+                                    !view_only
+                                        && client_settings.input.mouse_mode
+                                            == MouseMode::RelativeGame,
+                                );
                                 if ipc_bridge.is_some() {
                                     IpcBridge::emit(&IpcEvent::Reconnected {
                                         host_name: reconnected_host,
@@ -5789,7 +6097,11 @@ where
                             voice_typing_open: voice_typing.open,
                             file_browser_open: file_browser.open,
                             active_virtual_display_id,
-                            mouse_captured,
+                            mouse_captured: if osd_mode == OsdDisplayMode::ExpandedControlCenter {
+                                sdl_mouse.desired_relative
+                            } else {
+                                mouse_captured
+                            },
                             mouse_mode: client_settings.input.mouse_mode,
                             view_only,
                             host_session_permissions: live_perms,
@@ -6155,21 +6467,12 @@ where
                         match p {
                             ScenePreset::Studio444 => {
                                 client_settings.input.mouse_mode = MouseMode::AbsoluteDesktop;
-                                if mouse_captured {
-                                    mouse_captured = false;
-                                    restore_mouse_capture_after_ui = false;
-                                    sdl.mouse().set_relative_mouse_mode(&window, false);
-                                }
+                                sdl_mouse.set_desired(false);
                             }
                             _ => {
                                 client_settings.input.mouse_mode = MouseMode::RelativeGame;
                                 if !view_only && !host_forces_view_only {
-                                    if ui_blocks_host_input {
-                                        restore_mouse_capture_after_ui = true;
-                                    } else if !mouse_captured {
-                                        mouse_captured = true;
-                                        sdl.mouse().set_relative_mouse_mode(&window, true);
-                                    }
+                                    sdl_mouse.set_desired(true);
                                 }
                             }
                         }
@@ -6287,9 +6590,8 @@ where
                 }
                 UiAction::ToggleViewOnly(vo) => {
                     view_only = vo;
-                    if view_only && mouse_captured {
-                        mouse_captured = false;
-                        sdl.mouse().set_relative_mouse_mode(&window, false);
+                    if view_only {
+                        sdl_mouse.set_desired(false);
                     }
                 }
                 UiAction::ToggleCameraUplink(enable) => {
@@ -6701,12 +7003,12 @@ where
                 }
                 UiAction::ToggleMouseCapture => {
                     if active_session.is_some() && !view_only && !host_forces_view_only {
-                        mouse_captured = !mouse_captured;
-                        restore_mouse_capture_after_ui = false;
+                        let next_locked = !sdl_mouse.desired_relative;
+                        sdl_mouse.set_desired(next_locked);
                         if client_settings.input.mouse_mode == MouseMode::SmartHybrid {
-                            smart_hybrid_manual_override = Some(mouse_captured);
+                            smart_hybrid.on_manual_toggle(next_locked);
                         }
-                        sdl.mouse().set_relative_mouse_mode(&window, mouse_captured);
+                        ui_dirty = true;
                     }
                 }
                 UiAction::RequestControlHandoff => {
@@ -6755,11 +7057,15 @@ where
                         &mut macos_pressed_hids,
                         &mut pressed_mouse_buttons,
                     );
-                    mouse_captured = false;
-                    restore_mouse_capture_after_ui = false;
-                    sdl.mouse().set_relative_mouse_mode(&window, false);
-                    window.set_mouse_grab(false);
-                    last_mouse_grab = Some(false);
+                    sdl_mouse.force_release(
+                        &sdl,
+                        &mut window,
+                        Some(&mut egui_events),
+                        Some(&mut cursor_pos),
+                    );
+                    if client_settings.input.mouse_mode == MouseMode::SmartHybrid {
+                        smart_hybrid.on_manual_toggle(false);
+                    }
                     macos_key_grab.set_active(false);
                     if is_fullscreen {
                         is_fullscreen = false;
@@ -6910,10 +7216,6 @@ where
                 }
                 UiAction::ToggleWhiteboard => {
                     whiteboard_ui.active = !whiteboard_ui.active;
-                    if whiteboard_ui.active && mouse_captured {
-                        mouse_captured = false;
-                        sdl.mouse().set_relative_mouse_mode(&window, false);
-                    }
                     ui_dirty = true;
                 }
                 UiAction::SendAnnotation(ev) => {
@@ -6960,10 +7262,9 @@ where
                     recording_started_at = None;
                     camera_pumper.stop(active_session.as_deref());
                     pending_handoff = None;
-                    smart_hybrid_manual_override = None;
+                    smart_hybrid.reset();
                     current_decoder_codec = None;
                     expect_non_retryable_disconnect = false;
-                    last_mouse_grab = Some(false);
                     disconnect_session(
                         &mut active_session,
                         &mut active_decoder,
@@ -6975,7 +7276,7 @@ where
                         &mut active_virtual_display_id,
                         &sdl,
                         &mut window,
-                        &mut mouse_captured,
+                        &mut sdl_mouse,
                     );
                     if ipc_bridge.is_some() {
                         IpcBridge::emit(&IpcEvent::Disconnected {
@@ -7137,11 +7438,10 @@ fn apply_connect_outcome(
     gamepad_mgr: Option<&SdlGamepadManager>,
     camera_pumper: &mut crate::camera::CameraUplinkPumper,
     window: &mut sdl3::video::Window,
-    sdl: &sdl3::Sdl,
     client_settings: &ClientSettings,
     view_only: bool,
     cli_camera_test_pattern: bool,
-    mouse_captured: &mut bool,
+    sdl_mouse: &mut SdlMouseController,
     osd_mode: &mut OsdDisplayMode,
     current_decoder_codec: &mut Option<VideoCodec>,
 ) {
@@ -7229,9 +7529,9 @@ fn apply_connect_outcome(
                     if !is_cli_direct {
                         *osd_mode = OsdDisplayMode::MicroPill;
                     }
-                    *mouse_captured =
-                        !view_only && client_settings.input.mouse_mode == MouseMode::RelativeGame;
-                    sdl.mouse().set_relative_mouse_mode(window, *mouse_captured);
+                    sdl_mouse.set_desired(
+                        !view_only && client_settings.input.mouse_mode == MouseMode::RelativeGame,
+                    );
                 }
                 Err(e) => {
                     sess.disconnect();
@@ -7289,11 +7589,10 @@ fn try_start_session(
     gamepad_mgr: Option<&SdlGamepadManager>,
     camera_pumper: &mut crate::camera::CameraUplinkPumper,
     window: &mut sdl3::video::Window,
-    sdl: &sdl3::Sdl,
     client_settings: &ClientSettings,
     view_only: bool,
     cli_camera_test_pattern: bool,
-    mouse_captured: &mut bool,
+    sdl_mouse: &mut SdlMouseController,
     osd_mode: &mut OsdDisplayMode,
     current_decoder_codec: &mut Option<VideoCodec>,
 ) {
@@ -7315,11 +7614,10 @@ fn try_start_session(
         gamepad_mgr,
         camera_pumper,
         window,
-        sdl,
         client_settings,
         view_only,
         cli_camera_test_pattern,
-        mouse_captured,
+        sdl_mouse,
         osd_mode,
         current_decoder_codec,
     );
@@ -7417,7 +7715,7 @@ fn disconnect_session(
     active_virtual_display_id: &mut Option<u32>,
     sdl: &sdl3::Sdl,
     window: &mut sdl3::video::Window,
-    mouse_captured: &mut bool,
+    sdl_mouse: &mut SdlMouseController,
 ) {
     if let Some(sess) = active_session.take() {
         sess.disconnect();
@@ -7434,9 +7732,8 @@ fn disconnect_session(
     voice_typing.open = false;
     voice_typing.recording = false;
     *active_virtual_display_id = None;
-    *mouse_captured = false;
-    sdl.mouse().set_relative_mouse_mode(window, false);
-    window.set_mouse_grab(false);
+    sdl_mouse.force_release(sdl, window, None, None);
+    sdl_mouse.reset_all();
     let _ = window.set_title("PrismLink");
 }
 
@@ -8243,6 +8540,70 @@ mod tests {
             true,
             false
         ));
+    }
+
+    #[test]
+    fn smart_hybrid_state_enforces_cooldown_click_deferral_and_manual_override() {
+        let mut sh = SmartHybridMouseState::default();
+        let t0 = Instant::now();
+
+        // Remote enters game lock -> switches immediately on first transition when no button held.
+        sh.on_remote_probe(true);
+        assert_eq!(sh.desired_auto_capture(false, t0, false), Some(true));
+
+        // Rapid flip back within 250ms cooldown is held off (prevents macOS warp suppression storm).
+        sh.on_remote_probe(false);
+        assert_eq!(
+            sh.desired_auto_capture(true, t0 + Duration::from_millis(80), false),
+            None
+        );
+
+        // After cooldown elapses -> unlocks cleanly if no button held.
+        let t1 = t0 + Duration::from_millis(260);
+        assert_eq!(sh.desired_auto_capture(true, t1, false), Some(false));
+
+        // Remote locks again right while user is mid-click (button held) -> defers up to 120ms!
+        let t2 = t1 + Duration::from_millis(300);
+        sh.on_remote_probe(true);
+        assert_eq!(sh.desired_auto_capture(false, t2, true), None);
+        assert_eq!(
+            sh.desired_auto_capture(false, t2 + Duration::from_millis(60), true),
+            None
+        );
+        // If user keeps holding RMB past 120ms (3D camera orbit drag) -> engages smoothly!
+        assert_eq!(
+            sh.desired_auto_capture(false, t2 + Duration::from_millis(130), true),
+            Some(true)
+        );
+
+        // Manual Ctrl+Alt+Shift+Z override bypasses cooldown immediately and persists until remote changes.
+        let t3 = t2 + Duration::from_millis(140);
+        sh.on_manual_toggle(false);
+        assert_eq!(sh.desired_auto_capture(true, t3, false), Some(false));
+        sh.on_remote_probe(true); // same remote state -> manual override stays!
+        assert_eq!(
+            sh.desired_auto_capture(false, t3 + Duration::from_millis(500), false),
+            None
+        );
+        sh.on_remote_probe(false); // remote genuinely changed -> clears manual override
+        sh.on_remote_probe(true);
+        assert_eq!(
+            sh.desired_auto_capture(false, t3 + Duration::from_millis(520), false),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn sdl_mouse_controller_ignores_only_post_transition_warp_spikes() {
+        let mut ctrl = SdlMouseController::default();
+        let t0 = Instant::now();
+        ctrl.last_transition_at = Some(t0);
+        // Giant OS recenter jump right after transition -> ignored!
+        assert!(ctrl.should_ignore_warp_spike(960.0, -540.0, t0 + Duration::from_millis(10)));
+        // Normal fast FPS flick right after transition -> kept!
+        assert!(!ctrl.should_ignore_warp_spike(85.0, -12.0, t0 + Duration::from_millis(10)));
+        // Even huge motion after the 35ms guard window -> kept!
+        assert!(!ctrl.should_ignore_warp_spike(960.0, -540.0, t0 + Duration::from_millis(50)));
     }
 
     #[test]

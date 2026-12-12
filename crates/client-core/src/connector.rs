@@ -2505,6 +2505,12 @@ pub async fn connect_to_host_with_progress(
                                 }
                             }
                             P0UdpInput::AbsoluteMouse { norm_x_u16, norm_y_u16, display_id } => {
+                                // Drop any pending coalesced relative delta so an old relative tick
+                                // never fires AFTER switching into absolute Office mode.
+                                if coalescer.has_pending() {
+                                    coalescer.clear();
+                                    flush_armed = false;
+                                }
                                 input_seq = input_seq.wrapping_add(1);
                                 let ts = session_epoch.elapsed().as_micros() as u32;
                                 if let Ok(inner) = encode_high_freq_batch_into(

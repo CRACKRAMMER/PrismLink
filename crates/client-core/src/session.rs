@@ -59,6 +59,12 @@ impl MouseCoalescer {
         self.acc_dx != 0 || self.acc_dy != 0
     }
 
+    /// Discard any un-flushed relative deltas (called when transitioning to absolute Office mode).
+    pub fn clear(&mut self) {
+        self.acc_dx = 0;
+        self.acc_dy = 0;
+    }
+
     /// Accumulate a raw relative mouse movement; emits a coalesced `HighFreqInputRecord`
     /// once the active `LinkProfile` coalescing interval has elapsed.
     pub fn push(&mut self, now: Instant, dx: i16, dy: i16) -> Option<HighFreqInputRecord> {

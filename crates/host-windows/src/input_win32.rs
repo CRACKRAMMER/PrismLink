@@ -15,8 +15,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CURSOR_SHOWING, CURSORINFO, GetClipCursor, GetCursorInfo, GetSystemMetrics, SM_CXSCREEN,
-    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    CURSOR_SHOWING, CURSORINFO, GetClipCursor, GetCursorInfo, GetSystemMetrics, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 use crate::capture_dxgi::enumerate_all_dxgi_displays;
@@ -44,7 +44,7 @@ impl WindowsInputInjector {
         if let Ok(mut guard) = self.topology_cache.lock() {
             let needs_refresh = guard
                 .as_ref()
-                .is_none_or(|c| c.refreshed_at.elapsed() >= Duration::from_secs(2));
+                .is_none_or(|c| c.refreshed_at.elapsed() >= Duration::from_secs(10));
             if needs_refresh {
                 let vdesk = Self::virtual_desktop_rect();
                 let monitors = enumerate_all_dxgi_displays()
@@ -338,23 +338,27 @@ impl InputInjector for WindowsInputInjector {
                 true
             };
             let mut clip = RECT::default();
+            let mut tiny_center_clip = false;
             let mut cursor_confined = false;
             if GetClipCursor(&mut clip).is_ok() {
                 let clip_w = (clip.right - clip.left).max(0) as i64;
                 let clip_h = (clip.bottom - clip.top).max(0) as i64;
-                let scr_w = GetSystemMetrics(SM_CXSCREEN).max(1) as i64;
-                let scr_h = GetSystemMetrics(SM_CYSCREEN).max(1) as i64;
+                let vdesk_w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as i64;
+                let vdesk_h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as i64;
                 if clip_w > 0 && clip_h > 0 {
-                    let tiny_center_clip = clip_w <= 64 || clip_h <= 64;
-                    let sub_monitor_clip = clip_w * clip_h * 4 < scr_w * scr_h * 3;
-                    cursor_confined = tiny_center_clip || sub_monitor_clip;
+                    // Only a tiny pin-box clip (<=64x64) indicates FPS camera lock when cursor is
+                    // visible; normal window/monitor clips with a visible cursor (MOBA/RTS/multi-
+                    // monitor/window drag) MUST remain in absolute Office mode!
+                    tiny_center_clip = clip_w <= 64 && clip_h <= 64;
+                    let sub_vdesk_clip = clip_w < vdesk_w || clip_h < vdesk_h;
+                    cursor_confined = tiny_center_clip || (!cursor_visible && sub_vdesk_clip);
                 }
             }
             if !got_ci && !cursor_confined {
                 return None;
             }
             Some(CursorCaptureSnapshot {
-                pointer_locked_or_hidden: !cursor_visible || cursor_confined,
+                pointer_locked_or_hidden: !cursor_visible || tiny_center_clip,
                 cursor_visible,
                 cursor_confined,
             })

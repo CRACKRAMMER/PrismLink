@@ -2035,6 +2035,11 @@ async fn handle_client_connection(
     let vmic_pcm_tx: Arc<Mutex<Option<crossbeam_channel::Sender<AudioPcmFrame>>>> =
         Arc::new(Mutex::new(None));
     let vmic_pcm_tx_in = vmic_pcm_tx.clone();
+    let input_activity_epoch = Instant::now();
+    let last_key_activity_ms = Arc::new(AtomicU64::new(0));
+    let last_mouse_activity_ms = Arc::new(AtomicU64::new(0));
+    let last_key_ms_in = last_key_activity_ms.clone();
+    let last_mouse_ms_in = last_mouse_activity_ms.clone();
     let input_task = tokio::spawn(async move {
         let mut discrete_rx = DiscreteInputReceiver::new();
         let mut voice_dec: Option<OpusAudioDecoder> = None;
@@ -2222,6 +2227,11 @@ async fn handle_client_connection(
                             match rec {
                                 HighFreqInputRecord::RelativeMouse { dx, dy } => {
                                     if allow_km {
+                                        last_mouse_ms_in.store(
+                                            input_activity_epoch.elapsed().as_millis().max(1)
+                                                as u64,
+                                            Ordering::Relaxed,
+                                        );
                                         let _ = input_injector
                                             .move_mouse_relative(f32::from(dx), f32::from(dy));
                                     }
@@ -2232,11 +2242,14 @@ async fn handle_client_connection(
                                     display_id,
                                 } => {
                                     if allow_km {
-                                        let nx = f32::from(norm_x_u16) / 65535.0;
-                                        let ny = f32::from(norm_y_u16) / 65535.0;
+                                        last_mouse_ms_in.store(
+                                            input_activity_epoch.elapsed().as_millis().max(1)
+                                                as u64,
+                                            Ordering::Relaxed,
+                                        );
                                         let _ = input_injector.move_mouse_absolute(
-                                            nx,
-                                            ny,
+                                            f32::from(norm_x_u16) / 65535.0,
+                                            f32::from(norm_y_u16) / 65535.0,
                                             u32::from(display_id),
                                         );
                                     }
@@ -2297,6 +2310,12 @@ async fn handle_client_connection(
                             let is_gp =
                                 matches!(ev.event, DiscreteEventKind::GamepadButtons { .. });
                             if (is_gp && allow_gp) || (!is_gp && allow_km) {
+                                if matches!(ev.event, DiscreteEventKind::Key { .. }) {
+                                    last_key_ms_in.store(
+                                        input_activity_epoch.elapsed().as_millis().max(1) as u64,
+                                        Ordering::Relaxed,
+                                    );
+                                }
                                 if !logged_first_key
                                     && let DiscreteEventKind::Key { hid_usage, pressed } = ev.event
                                 {
@@ -2562,8 +2581,11 @@ async fn handle_client_connection(
     let mut clean_stop_requested = false;
     let mut did_auto_unlock = false;
     let mut termination_notice: Option<(proto::DisconnectReason, String)> = None;
-    let mut last_cursor_capture_sent: Option<crate::CursorCaptureSnapshot> = None;
-    let mut cursor_probe_tick = tokio::time::interval(Duration::from_millis(33));
+    let mut cursor_hysteresis = CursorCaptureHysteresis::default();
+    let mut cursor_probe_inflight: Option<
+        tokio::sync::oneshot::Receiver<Option<crate::CursorCaptureSnapshot>>,
+    > = None;
+    let mut cursor_probe_tick = tokio::time::interval(Duration::from_millis(50));
     cursor_probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // TCP Control, Clipboard, VirtualDisplay & FileTransfer loop
@@ -2685,7 +2707,8 @@ async fn handle_client_connection(
                         stop_active_vmic_async(&mut active_vmic, &vmic_pcm_tx).await;
                     }
                     crate::ControlArbiterEvent::BecameController => {
-                        last_cursor_capture_sent = None;
+                        cursor_hysteresis.reset();
+                        cursor_probe_inflight = None;
                         // Lazily activate virtual mic if this session requested voice uplink while observing.
                         let vmic_allowed = shared
                             .admin_state
@@ -2750,29 +2773,50 @@ async fn handle_client_connection(
                     .await;
                 }
             }
-            _ = cursor_probe_tick.tick(), if negotiated_cursor_capture_state && shared.admin_state.control_arbiter.is_controller(session_id) => {
-                if let Some(snap) = shared.input.query_cursor_capture_state()
-                    && last_cursor_capture_sent != Some(snap)
+            _ = cursor_probe_tick.tick(), if negotiated_cursor_capture_state && cursor_probe_inflight.is_none() && shared.admin_state.control_arbiter.is_controller(session_id) => {
+                // Run OS cursor probe off the Tokio worker pool (`spawn_blocking`, max 1 in-flight)
+                // so a slow XWayland/Win32/AppKit query can NEVER stall TCP control signaling.
+                let input_ref = shared.input.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                cursor_probe_inflight = Some(rx);
+                tokio::task::spawn_blocking(move || {
+                    let _ = tx.send(input_ref.query_cursor_capture_state());
+                });
+            }
+            probe_res = async {
+                match cursor_probe_inflight.as_mut() {
+                    Some(rx) => rx.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                cursor_probe_inflight = None;
+                if negotiated_cursor_capture_state
+                    && shared.admin_state.control_arbiter.is_controller(session_id)
+                    && let Ok(Some(raw_snap)) = probe_res
                 {
-                    last_cursor_capture_sent = Some(snap);
-                    let env = ControlEnvelope {
-                        payload: Some(control_envelope::Payload::CursorCaptureState(
-                            proto::CursorCaptureState {
-                                pointer_locked_or_hidden: snap.pointer_locked_or_hidden,
-                                cursor_visible: snap.cursor_visible,
-                                cursor_confined: snap.cursor_confined,
-                            },
-                        )),
-                    };
-                    let mut w = tcp_tx.lock().await;
-                    let _ = write_tcp_mux_frame(
-                        &mut *w,
-                        &TcpMuxFrame::new(
-                            ChannelId::ControlSignaling,
-                            Bytes::from(env.encode_to_vec()),
-                        ),
-                    )
-                    .await;
+                    let now_ms = input_activity_epoch.elapsed().as_millis().max(1) as u64;
+                    let key_ms = last_key_activity_ms.load(Ordering::Relaxed);
+                    let mouse_ms = last_mouse_activity_ms.load(Ordering::Relaxed);
+                    if let Some(snap) = cursor_hysteresis.observe(raw_snap, now_ms, key_ms, mouse_ms) {
+                        let env = ControlEnvelope {
+                            payload: Some(control_envelope::Payload::CursorCaptureState(
+                                proto::CursorCaptureState {
+                                    pointer_locked_or_hidden: snap.pointer_locked_or_hidden,
+                                    cursor_visible: snap.cursor_visible,
+                                    cursor_confined: snap.cursor_confined,
+                                },
+                            )),
+                        };
+                        let mut w = tcp_tx.lock().await;
+                        let _ = write_tcp_mux_frame(
+                            &mut *w,
+                            &TcpMuxFrame::new(
+                                ChannelId::ControlSignaling,
+                                Bytes::from(env.encode_to_vec()),
+                            ),
+                        )
+                        .await;
+                    }
                 }
             }
             Some((file_path, total_bytes, digest)) = file_send_rx.recv() => {
@@ -6196,6 +6240,82 @@ pub(crate) fn should_auto_unlock_session(
         && permissions.allow_keyboard_mouse
 }
 
+/// Debounces raw OS cursor visibility/confinement probes for `SmartHybrid` Office <-> Game mode
+/// switching and filters out OS "hide pointer while typing" (Windows / macOS) so normal typing
+/// never triggers rapid relative-mode lock/unlock storms.
+#[derive(Debug, Default)]
+struct CursorCaptureHysteresis {
+    settled: Option<crate::CursorCaptureSnapshot>,
+    candidate_locked: Option<bool>,
+    candidate_streak: u8,
+}
+
+impl CursorCaptureHysteresis {
+    const CONFIRM_SAMPLES: u8 = 2;
+    const TYPING_HIDE_WINDOW_MS: u64 = 1_500;
+
+    fn reset(&mut self) {
+        self.settled = None;
+        self.candidate_locked = None;
+        self.candidate_streak = 0;
+    }
+
+    fn observe(
+        &mut self,
+        snap: crate::CursorCaptureSnapshot,
+        now_ms: u64,
+        last_key_ms: u64,
+        last_mouse_ms: u64,
+    ) -> Option<crate::CursorCaptureSnapshot> {
+        let settled_locked = self.settled.is_some_and(|s| s.pointer_locked_or_hidden);
+        // Filter OS "hide pointer while typing" (Windows/macOS hide cursor on keystroke and
+        // immediately unhide on next mouse motion). Only suppress when transitioning from unlocked
+        // -> hidden-unconfined while the latest input was a recent keystroke with no subsequent
+        // mouse movement confirming the cursor stays hidden.
+        if !settled_locked
+            && snap.pointer_locked_or_hidden
+            && !snap.cursor_visible
+            && !snap.cursor_confined
+            && last_key_ms > 0
+            && now_ms.saturating_sub(last_key_ms) <= Self::TYPING_HIDE_WINDOW_MS
+            && last_mouse_ms <= last_key_ms
+        {
+            self.candidate_locked = None;
+            self.candidate_streak = 0;
+            return None;
+        }
+
+        if self.settled.is_none() {
+            self.settled = Some(snap);
+            self.candidate_locked = None;
+            self.candidate_streak = 0;
+            return Some(snap);
+        }
+
+        if settled_locked == snap.pointer_locked_or_hidden {
+            self.candidate_locked = None;
+            self.candidate_streak = 0;
+            return None;
+        }
+
+        if self.candidate_locked == Some(snap.pointer_locked_or_hidden) {
+            self.candidate_streak = self.candidate_streak.saturating_add(1);
+        } else {
+            self.candidate_locked = Some(snap.pointer_locked_or_hidden);
+            self.candidate_streak = 1;
+        }
+
+        if self.candidate_streak >= Self::CONFIRM_SAMPLES {
+            self.settled = Some(snap);
+            self.candidate_locked = None;
+            self.candidate_streak = 0;
+            Some(snap)
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod auto_unlock_tests {
     use super::*;
@@ -6254,5 +6374,51 @@ mod auto_unlock_tests {
         assert_eq!(prof.max_udp_payload_bytes, 1150);
         assert_eq!(prof.max_bitrate_kbps, 25_000);
         assert_eq!(prof.base_fec_ratio_permille, 200);
+    }
+
+    #[test]
+    fn cursor_capture_hysteresis_filters_typing_hide_and_single_frame_flicker() {
+        let visible = crate::CursorCaptureSnapshot {
+            pointer_locked_or_hidden: false,
+            cursor_visible: true,
+            cursor_confined: false,
+        };
+        let hidden_unconfined = crate::CursorCaptureSnapshot {
+            pointer_locked_or_hidden: true,
+            cursor_visible: false,
+            cursor_confined: false,
+        };
+        let hidden_confined = crate::CursorCaptureSnapshot {
+            pointer_locked_or_hidden: true,
+            cursor_visible: false,
+            cursor_confined: true,
+        };
+
+        let mut h = CursorCaptureHysteresis::default();
+        // Initial sample settles immediately
+        assert_eq!(h.observe(visible, 100, 0, 0), Some(visible));
+        // Duplicate settled state does not re-emit
+        assert_eq!(h.observe(visible, 150, 0, 0), None);
+        // Typing-induced cursor hide (key at t=200, no newer mouse motion) is suppressed
+        assert_eq!(h.observe(hidden_unconfined, 250, 200, 100), None);
+        assert_eq!(h.observe(hidden_unconfined, 300, 200, 100), None);
+        // Once mouse moves after keystroke AND cursor stays hidden for 2 samples -> switches!
+        assert_eq!(h.observe(hidden_unconfined, 350, 200, 320), None);
+        assert_eq!(
+            h.observe(hidden_unconfined, 400, 200, 320),
+            Some(hidden_unconfined)
+        );
+        // Single-frame flicker back to visible is ignored
+        assert_eq!(h.observe(visible, 450, 200, 320), None);
+        assert_eq!(h.observe(hidden_unconfined, 500, 200, 320), None);
+        // Sustained 2-sample return to visible unlocks cleanly
+        assert_eq!(h.observe(visible, 550, 200, 320), None);
+        assert_eq!(h.observe(visible, 600, 200, 320), Some(visible));
+        // Confined FPS game lock STILL triggers even right after a keypress (e.g. Esc -> back to game)
+        assert_eq!(h.observe(hidden_confined, 650, 620, 320), None);
+        assert_eq!(
+            h.observe(hidden_confined, 700, 620, 320),
+            Some(hidden_confined)
+        );
     }
 }
