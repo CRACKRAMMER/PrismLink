@@ -1829,8 +1829,8 @@ impl SdlMicRecorder {
             }
             match stream.read(&mut self.byte_scratch[..want_bytes]) {
                 Ok(n) if n >= 4 => {
-                    for chunk in self.byte_scratch[..(n & !3usize)].chunks_exact(4) {
-                        out.push(f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                    for chunk in self.byte_scratch[..n].as_chunks::<4>().0 {
+                        out.push(f32::from_ne_bytes(*chunk));
                     }
                 }
                 _ => break,
