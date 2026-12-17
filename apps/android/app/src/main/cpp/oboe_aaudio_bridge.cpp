@@ -97,6 +97,10 @@ struct AAudioBridgeState : public std::enable_shared_from_this<AAudioBridgeState
     AAudioStream* out_stream{nullptr};
     AAudioStream* in_stream{nullptr};
     int32_t out_channels{2};
+    std::atomic<int32_t> in_sample_rate{static_cast<int32_t>(kSampleRateHz)};
+    double capture_resample_phase{0.0};
+    float capture_prev_sample{0.0f};
+    bool capture_has_prev{false};
     std::atomic<bool> mic_enabled{false};
     std::atomic<bool> mic_opened{false};
     std::atomic<bool> shutting_down{false};
@@ -189,15 +193,54 @@ aaudio_data_callback_result_t capture_data_callback(
     void* audio_data,
     int32_t num_frames) {
     auto* state = static_cast<AAudioBridgeState*>(user_data);
-    if (!state->mic_enabled.load(std::memory_order_acquire)) {
+    if (!state->mic_enabled.load(std::memory_order_acquire) || num_frames <= 0) {
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
     const auto* in = static_cast<const float*>(audio_data);
-    const size_t total_samples = static_cast<size_t>(num_frames);
-    const size_t written = state->capture_ring.write(in, total_samples);
-    if (written < total_samples) {
-        state->capture_overruns.fetch_add(1, std::memory_order_relaxed);
+    const int32_t src_rate = state->in_sample_rate.load(std::memory_order_relaxed);
+    if (src_rate == static_cast<int32_t>(kSampleRateHz) || src_rate <= 0) {
+        const size_t total_samples = static_cast<size_t>(num_frames);
+        const size_t written = state->capture_ring.write(in, total_samples);
+        if (written < total_samples) {
+            state->capture_overruns.fetch_add(1, std::memory_order_relaxed);
+        }
+        return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
+
+    // Lock-free stateful linear resampler to 48 kHz when Android hardware grants a non-48kHz stream
+    // (e.g. 44.1 kHz or 16 kHz Bluetooth HFP), using stack scratch (zero heap allocations).
+    if (!state->capture_has_prev) {
+        state->capture_prev_sample = in[0];
+        state->capture_has_prev = true;
+    }
+    const double step = static_cast<double>(src_rate) / static_cast<double>(kSampleRateHz);
+    float scratch[512];
+    size_t scratch_len = 0;
+    double phase = state->capture_resample_phase;
+    const double limit = static_cast<double>(num_frames);
+    while (phase < limit) {
+        const int32_t idx = static_cast<int32_t>(phase);
+        const float frac = static_cast<float>(phase - static_cast<double>(idx));
+        const float a = (idx <= 0) ? state->capture_prev_sample : in[idx - 1];
+        const float b = in[(idx < num_frames) ? idx : (num_frames - 1)];
+        scratch[scratch_len++] = a + (b - a) * frac;
+        if (scratch_len == 512) {
+            const size_t written = state->capture_ring.write(scratch, scratch_len);
+            if (written < scratch_len) {
+                state->capture_overruns.fetch_add(1, std::memory_order_relaxed);
+            }
+            scratch_len = 0;
+        }
+        phase += step;
+    }
+    if (scratch_len > 0) {
+        const size_t written = state->capture_ring.write(scratch, scratch_len);
+        if (written < scratch_len) {
+            state->capture_overruns.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    state->capture_resample_phase = phase - limit;
+    state->capture_prev_sample = in[num_frames - 1];
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 
@@ -273,13 +316,17 @@ bool open_mic_stream_locked(AAudioBridgeState* state) noexcept {
         aaudio_result_t res = AAudioStreamBuilder_openStream(in_builder, &state->in_stream);
         AAudioStreamBuilder_delete(in_builder);
         if (res == AAUDIO_OK && state->in_stream != nullptr) {
+            const int32_t actual_sr = AAudioStream_getSampleRate(state->in_stream);
+            state->in_sample_rate.store(actual_sr, std::memory_order_release);
+            state->capture_resample_phase = 0.0;
+            state->capture_has_prev = false;
             state->mic_opened.store(true, std::memory_order_release);
             AAudioStream_requestStart(state->in_stream);
             __android_log_print(
                 ANDROID_LOG_INFO,
                 kLogTag,
                 "AAudio low-latency mono mic capture started (sr=%dHz)",
-                AAudioStream_getSampleRate(state->in_stream));
+                actual_sr);
             return true;
         }
         __android_log_print(

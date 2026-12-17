@@ -38,6 +38,8 @@ const MAX_KEEPALIVE_LINE_BYTES: usize = 1024;
 const MAX_RELAY_UDP_DATAGRAM: usize = 1280;
 const MAX_RATE_LIMIT_IPS: usize = 8192;
 const MAX_SEEN_NONCES: usize = 16_384;
+const MAX_SEEN_PUNCH_NONCES: usize = 8_192;
+const MAX_OPEN_RELAY_HOSTS_PER_IP: usize = 16;
 const NONCE_TTL: Duration = Duration::from_secs(610);
 const MAX_TCP_CONNS_PER_IP: usize = 32;
 
@@ -126,6 +128,18 @@ struct UdpRelayPair {
     last_challenge_client: Option<Instant>,
     last_challenge_host: Option<Instant>,
     last_activity: Instant,
+    tcp_tunnel_active: bool,
+}
+
+struct UdpPairGuard {
+    state: Arc<RelayState>,
+    ticket_id: u64,
+}
+
+impl Drop for UdpPairGuard {
+    fn drop(&mut self) {
+        self.state.udp_pairs.lock().unwrap().remove(&self.ticket_id);
+    }
 }
 
 struct RelayState {
@@ -136,6 +150,7 @@ struct RelayState {
     rate_limit: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     udp_rate_limit: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     seen_nonces: Mutex<HashMap<[u8; 16], Instant>>,
+    seen_punch_nonces: Mutex<HashMap<[u8; 16], Instant>>,
     per_ip_tcp: Mutex<HashMap<IpAddr, usize>>,
     active_tunnel_sem: Arc<Semaphore>,
     tcp_conn_sem: Arc<Semaphore>,
@@ -154,6 +169,7 @@ impl RelayState {
             rate_limit: Mutex::new(HashMap::new()),
             udp_rate_limit: Mutex::new(HashMap::new()),
             seen_nonces: Mutex::new(HashMap::new()),
+            seen_punch_nonces: Mutex::new(HashMap::new()),
             per_ip_tcp: Mutex::new(HashMap::new()),
             active_tunnel_sem: Arc::new(Semaphore::new(max_tunnels)),
             tcp_conn_sem: Arc::new(Semaphore::new(max_tcp)),
@@ -212,6 +228,20 @@ impl RelayState {
     }
 
     fn check_and_record_nonce(&self, tag: &[u8]) -> NonceCheckResult {
+        Self::check_and_record_nonce_in(&self.seen_nonces, MAX_SEEN_NONCES, tag)
+    }
+
+    /// Separate replay table for connectionless UDP `PLPN` hole-punch requests so unauthenticated
+    /// or bursty punch traffic can never starve authenticated `register_host`/`accept_tunnel` ops.
+    fn check_and_record_punch_nonce(&self, tag: &[u8]) -> NonceCheckResult {
+        Self::check_and_record_nonce_in(&self.seen_punch_nonces, MAX_SEEN_PUNCH_NONCES, tag)
+    }
+
+    fn check_and_record_nonce_in(
+        map: &Mutex<HashMap<[u8; 16], Instant>>,
+        max_entries: usize,
+        tag: &[u8],
+    ) -> NonceCheckResult {
         let mut h = Sha256::new();
         h.update(b"PRISMLINK-RELAY-NONCE");
         h.update(tag);
@@ -220,21 +250,28 @@ impl RelayState {
         key.copy_from_slice(&d[..16]);
 
         let now = Instant::now();
-        let mut seen = self.seen_nonces.lock().unwrap();
+        let mut seen = map.lock().unwrap();
         if let Some(prev) = seen.get(&key)
             && now.duration_since(*prev) < NONCE_TTL
         {
             return NonceCheckResult::Replayed;
         }
-        if seen.len() >= MAX_SEEN_NONCES {
+        if seen.len() >= max_entries {
             seen.retain(|_, t| now.duration_since(*t) < NONCE_TTL);
-            if seen.len() >= MAX_SEEN_NONCES {
+            if seen.len() >= max_entries {
                 // NEVER evict unexpired nonces (prevents replay attacks under nonce-flood; M-4).
                 return NonceCheckResult::CapacityFull;
             }
         }
         seen.insert(key, now);
         NonceCheckResult::Accepted
+    }
+
+    fn has_relay_key(&self) -> bool {
+        self.config
+            .relay_key
+            .as_deref()
+            .is_some_and(|k| !k.is_empty())
     }
 
     fn verify_auth(&self, op: &str, scope: &str, ts: u64, sig_hex: Option<&str>) -> bool {
@@ -260,11 +297,14 @@ impl RelayState {
             .lock()
             .unwrap()
             .retain(|_, t| now.duration_since(t.created_at) < TUNNEL_WAIT_TIMEOUT);
-        self.udp_pairs
+        self.udp_pairs.lock().unwrap().retain(|_, p| {
+            p.tcp_tunnel_active || now.duration_since(p.last_activity) < Duration::from_secs(120)
+        });
+        self.seen_nonces
             .lock()
             .unwrap()
-            .retain(|_, p| now.duration_since(p.last_activity) < Duration::from_secs(120));
-        self.seen_nonces
+            .retain(|_, t| now.duration_since(*t) < NONCE_TTL);
+        self.seen_punch_nonces
             .lock()
             .unwrap()
             .retain(|_, t| now.duration_since(*t) < NONCE_TTL);
@@ -351,12 +391,19 @@ pub async fn start_relay_server(config: RelayConfig) -> std::io::Result<RunningR
     let state = Arc::new(RelayState::new(config));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+    let auth_enabled = state.has_relay_key();
     info!(
         %tcp_addr,
         %udp_addr,
-        auth_enabled = state.config.relay_key.as_deref().is_some_and(|k| !k.is_empty()),
+        auth_enabled,
         "PrismLink zero-knowledge relay server listening"
     );
+    if !auth_enabled && !tcp_addr.ip().is_loopback() {
+        warn!(
+            %tcp_addr,
+            "Relay bound to non-loopback address without --relay-key; configure a shared relay key for public deployments"
+        );
+    }
 
     let udp_task = {
         let st = state.clone();
@@ -495,7 +542,15 @@ async fn handle_udp_packet(state: &RelayState, sock: &UdpSocket, pkt: &[u8], fro
             }
             {
                 let mut hosts = state.hosts.lock().unwrap();
-                if hosts.len() < state.config.max_hosts || hosts.contains_key(&host_id) {
+                let is_existing = hosts.contains_key(&host_id);
+                let per_ip_ok = is_existing
+                    || state.has_relay_key()
+                    || hosts
+                        .values()
+                        .filter(|h| h.public_udp_addr.is_some_and(|a| a.ip() == from.ip()))
+                        .count()
+                        < MAX_OPEN_RELAY_HOSTS_PER_IP;
+                if per_ip_ok && (hosts.len() < state.config.max_hosts || is_existing) {
                     let entry = hosts
                         .entry(host_id.clone())
                         .or_insert_with(|| RegisteredHost {
@@ -546,9 +601,8 @@ async fn handle_udp_packet(state: &RelayState, sock: &UdpSocket, pkt: &[u8], fro
             if !state.verify_auth("udp_punch", &scope, ts, sig) {
                 return;
             }
-            if state.check_and_record_nonce(&pkt[..36]) != NonceCheckResult::Accepted {
-                return;
-            }
+            // Verify target host exists BEFORE recording punch nonce so spoofed/unknown host_ids
+            // cannot consume replay table capacity (H-2).
             let target_udp = state
                 .hosts
                 .lock()
@@ -561,21 +615,25 @@ async fn handle_udp_packet(state: &RelayState, sock: &UdpSocket, pkt: &[u8], fro
                         && !addr.ip().is_unspecified()
                         && (!addr.ip().is_loopback() || from.ip().is_loopback())
                 });
-            if let Some(host_udp) = target_udp {
-                // Tell Host where Client is, and tell Client where Host is -> simultaneous NAT punch!
-                let host_hint_nonce = rand::rngs::OsRng.next_u64();
-                let mut to_host = Vec::with_capacity(32);
-                to_host.extend_from_slice(MAGIC_PUNCH_HINT);
-                to_host.extend_from_slice(&host_hint_nonce.to_be_bytes());
-                encode_udp_addr(from, &mut to_host);
-                let _ = sock.send_to(&to_host, host_udp).await;
-
-                let mut to_client = Vec::with_capacity(32);
-                to_client.extend_from_slice(MAGIC_PUNCH_HINT);
-                to_client.extend_from_slice(&nonce.to_be_bytes());
-                encode_udp_addr(host_udp, &mut to_client);
-                let _ = sock.send_to(&to_client, from).await;
+            let Some(host_udp) = target_udp else {
+                return;
+            };
+            if state.check_and_record_punch_nonce(&pkt[..36]) != NonceCheckResult::Accepted {
+                return;
             }
+            // Tell Host where Client is, and tell Client where Host is -> simultaneous NAT punch!
+            let host_hint_nonce = rand::rngs::OsRng.next_u64();
+            let mut to_host = Vec::with_capacity(32);
+            to_host.extend_from_slice(MAGIC_PUNCH_HINT);
+            to_host.extend_from_slice(&host_hint_nonce.to_be_bytes());
+            encode_udp_addr(from, &mut to_host);
+            let _ = sock.send_to(&to_host, host_udp).await;
+
+            let mut to_client = Vec::with_capacity(32);
+            to_client.extend_from_slice(MAGIC_PUNCH_HINT);
+            to_client.extend_from_slice(&nonce.to_be_bytes());
+            encode_udp_addr(host_udp, &mut to_client);
+            let _ = sock.send_to(&to_client, from).await;
         }
         MAGIC_RELAY_RESPONSE => {
             if !state.check_udp_control_rate(from.ip()) {
@@ -1060,8 +1118,13 @@ async fn handle_tcp_connection(state: Arc<RelayState>, mut stream: TcpStream, pe
                     last_challenge_client: None,
                     last_challenge_host: None,
                     last_activity: Instant::now(),
+                    tcp_tunnel_active: false,
                 },
             );
+            let _udp_pair_guard = UdpPairGuard {
+                state: Arc::clone(&state),
+                ticket_id,
+            };
             let invite = serde_json::json!({
                 "op": "incoming_tunnel",
                 "ticket_id": ticket_id,
@@ -1118,10 +1181,15 @@ async fn handle_tcp_connection(state: Arc<RelayState>, mut stream: TcpStream, pe
                 state.udp_pairs.lock().unwrap().remove(&ticket_id);
                 return;
             }
-            // Hold `tunnel_permit` across the entire tunnel pump lifetime (H-2 / H20).
+            // Hold `tunnel_permit` and keep `udp_pairs[ticket_id]` pinned across the entire live
+            // TCP tunnel lifetime so idle static-desktop periods never lose UDP relay state (M-4).
+            if let Some(pair) = state.udp_pairs.lock().unwrap().get_mut(&ticket_id) {
+                pair.tcp_tunnel_active = true;
+                pair.last_activity = Instant::now();
+            }
             let _hold_permit = tunnel_permit;
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut host_stream).await;
-            state.udp_pairs.lock().unwrap().remove(&ticket_id);
+            drop(_udp_pair_guard);
         }
         "accept_tunnel" => {
             let scope = format!("{}:{}", req.ticket_id, req.nonce_hex);
@@ -1579,6 +1647,61 @@ mod tests {
         assert!(
             state.try_acquire_per_ip_tcp(ip).is_some(),
             "dropping one guard frees one per-IP TCP slot"
+        );
+    }
+
+    #[test]
+    fn relay_punch_nonce_table_isolated_and_active_tunnel_udp_pair_preserved() {
+        let state = Arc::new(RelayState::new(RelayConfig::default()));
+        // Saturate the separate PLPN punch nonce table; core control nonce table MUST stay healthy!
+        for i in 0..MAX_SEEN_PUNCH_NONCES {
+            let tag = format!("punch-{i}");
+            assert_eq!(
+                state.check_and_record_punch_nonce(tag.as_bytes()),
+                NonceCheckResult::Accepted
+            );
+        }
+        assert_eq!(
+            state.check_and_record_punch_nonce(b"punch-overflow"),
+            NonceCheckResult::CapacityFull
+        );
+        assert_eq!(
+            state.check_and_record_nonce(b"register-host-critical-nonce"),
+            NonceCheckResult::Accepted,
+            "PLPN flood must never starve authenticated control nonces"
+        );
+
+        // Active TCP tunnel's UDP pair MUST survive prune_stale() even past 120s idle!
+        let ticket_id = 0x4242u64;
+        let old_ts = Instant::now() - Duration::from_secs(300);
+        state.udp_pairs.lock().unwrap().insert(
+            ticket_id,
+            UdpRelayPair {
+                client_udp_token: [1u8; 16],
+                host_udp_token: [2u8; 16],
+                host_addr: None,
+                client_addr: None,
+                pending_client: None,
+                pending_host: None,
+                last_challenge_client: None,
+                last_challenge_host: None,
+                last_activity: old_ts,
+                tcp_tunnel_active: true,
+            },
+        );
+        let guard = UdpPairGuard {
+            state: state.clone(),
+            ticket_id,
+        };
+        state.prune_stale();
+        assert!(
+            state.udp_pairs.lock().unwrap().contains_key(&ticket_id),
+            "active TCP tunnel must pin UDP pair against 120s idle eviction"
+        );
+        drop(guard);
+        assert!(
+            !state.udp_pairs.lock().unwrap().contains_key(&ticket_id),
+            "UDP pair must be immediately reclaimed when TCP tunnel guard drops"
         );
     }
 }

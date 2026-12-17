@@ -510,6 +510,10 @@ impl WgpuVideoRenderer {
         }
     }
 
+    pub fn has_video_frame(&self) -> bool {
+        self.has_video_frame
+    }
+
     pub fn clear_video_frame(&mut self) {
         self.has_video_frame = false;
         #[cfg(target_os = "linux")]
@@ -1429,7 +1433,7 @@ fn pollster_block<F: std::future::Future>(fut: F) -> F::Output {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn create_test_device(need_16bit: bool) -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -1637,8 +1641,13 @@ mod tests {
         slice.get_mapped_range().to_vec()
     }
 
+    /// Serialize headless Vulkan/wgpu test creation so concurrent Mesa ICD loader threads
+    /// never race in sandboxed/headless CI environments.
+    pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn wgsl_nv12_bt709_limited_renders_exact_red_and_grey_not_green() {
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some((device, queue)) = create_test_device(false) else {
             return;
         };
@@ -1756,6 +1765,7 @@ mod tests {
 
     #[test]
     fn wgsl_p010_hdr10_bt2020_pq_tonemaps_vivid_red_not_washed_out() {
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some((device, queue)) = create_test_device(true) else {
             return;
         };
@@ -1882,6 +1892,7 @@ mod tests {
 
     #[test]
     fn wgsl_yuv444p_preserves_crisp_1px_alternating_red_and_blue_columns() {
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some((device, queue)) = create_test_device(false) else {
             return;
         };

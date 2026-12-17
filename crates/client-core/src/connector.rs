@@ -663,9 +663,11 @@ pub struct ActiveClientSession {
     audio_recorder_tap: AudioRecorderTapSlot,
     voice_aec: Arc<Mutex<AdaptiveVoiceAec>>,
     voice_tx_active: Arc<AtomicBool>,
+    external_aec_far_end: Arc<AtomicBool>,
     last_voice_tx_ms: Arc<AtomicU64>,
     session_epoch: Instant,
     voice_encoder: Mutex<Option<OpusAudioEncoder>>,
+    voice_dtx_hangover: std::sync::atomic::AtomicU32,
     voice_seq: std::sync::atomic::AtomicU16,
     voice_ts_48k: std::sync::atomic::AtomicU32,
     asr_seq: std::sync::atomic::AtomicU64,
@@ -682,12 +684,29 @@ pub struct ActiveClientSession {
     cmd_tx: mpsc::UnboundedSender<ClientCommand>,
     shutdown_tx: watch::Sender<bool>,
     disconnected: Arc<AtomicBool>,
+    first_video_frame_received: Arc<AtomicBool>,
+    udp_rx_packets: Arc<AtomicU64>,
 }
 
 impl ActiveClientSession {
     /// Returns `true` once the underlying TCP control channel has closed or failed.
     pub fn is_disconnected(&self) -> bool {
         self.disconnected.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` once at least one complete video frame has been reassembled on stream 0.
+    pub fn first_video_frame_received(&self) -> bool {
+        self.first_video_frame_received.load(Ordering::Acquire)
+    }
+
+    /// Total authenticated UDP datagrams received from Host on this session (0 indicates UDP blocked).
+    pub fn udp_rx_packets(&self) -> u64 {
+        self.udp_rx_packets.load(Ordering::Acquire)
+    }
+
+    /// Wall-clock duration elapsed since the session stream started.
+    pub fn elapsed_since_start(&self) -> Duration {
+        self.session_epoch.elapsed()
     }
 
     /// Structured graceful termination reason (if Host sent `SessionTerminated` or UDP `[0x03, reason]`).
@@ -863,7 +882,40 @@ impl ActiveClientSession {
 
     /// Explicitly gate AEC3 far-end reference feeding based on whether mic transmission is active.
     pub fn set_voice_tx_active(&self, active: bool) {
-        self.voice_tx_active.store(active, Ordering::Release);
+        let prev = self.voice_tx_active.swap(active, Ordering::AcqRel);
+        if prev && !active {
+            self.flush_voice_dsp();
+        }
+    }
+
+    pub fn is_voice_tx_active(&self) -> bool {
+        self.voice_tx_active.load(Ordering::Acquire)
+    }
+
+    /// Select whether the caller (e.g. `client-desktop` `SdlAudioPlayer`) supplies post-mute,
+    /// post-volume speaker PCM directly to `feed_aec_far_end_interleaved` instead of Task 1
+    /// tapping pre-mute decoded PCM.
+    pub fn set_external_aec_reference(&self, external: bool) {
+        self.external_aec_far_end.store(external, Ordering::Release);
+    }
+
+    /// Feed exact post-mute, post-volume rendered speaker PCM (interleaved 48 kHz) into AEC3
+    /// while microphone capture is active.
+    pub fn feed_aec_far_end_interleaved(&self, interleaved_48k: &[f32], channels: u16) {
+        if !self.voice_tx_active.load(Ordering::Acquire) || interleaved_48k.is_empty() {
+            return;
+        }
+        self.voice_aec
+            .lock()
+            .unwrap()
+            .feed_far_end_interleaved(interleaved_48k, channels);
+    }
+
+    /// Flush residual partial DSP/FIFO samples when closing or muting the microphone so
+    /// subsequent talkspurts never splice stale pre-mute audio.
+    pub fn flush_voice_dsp(&self) {
+        self.voice_aec.lock().unwrap().flush_near_fifo();
+        self.voice_dtx_hangover.store(0, Ordering::Release);
     }
 
     pub fn aec_backend_name(&self) -> &'static str {
@@ -1143,61 +1195,91 @@ impl ActiveClientSession {
         });
     }
 
-    /// Push locally captured 48 kHz mono microphone samples through WebRTC AEC3 (aligned with
-    /// downlink system audio) + 10ms mono Opus encoding -> encrypted UDP `ChannelId::VoiceUp`.
-    pub fn push_mic_pcm_48k_mono(&self, near_mono_48k: &[f32]) {
+    /// Run raw 48 kHz mono microphone samples through HPF + AEC3 + Noise Suppression + AGC,
+    /// returning clean 10ms (`480`-sample) frames ready for post-DSP VAD, soft-knee gain, and Opus VOIP.
+    pub fn process_mic_dsp_48k_mono(
+        &self,
+        near_mono_48k: &[f32],
+    ) -> Vec<[f32; prismlink_media_common::AEC_FRAME_SAMPLES_48K]> {
         if near_mono_48k.is_empty() {
+            return Vec::new();
+        }
+        self.voice_aec
+            .lock()
+            .unwrap()
+            .process_near_end_48k(near_mono_48k)
+    }
+
+    /// Encode and send one clean 10ms (`480`-sample) 48 kHz mono voice frame via Opus VOIP
+    /// (`OPUS_APPLICATION_VOIP` + In-Band FEC + smooth 4-frame DTX hangover) over `ChannelId::VoiceUp`.
+    pub fn send_clean_voice_frame_48k_mono(
+        &self,
+        frame: &[f32; prismlink_media_common::AEC_FRAME_SAMPLES_48K],
+        transmit: bool,
+    ) {
+        if !transmit {
             return;
         }
         self.last_voice_tx_ms.store(
             self.session_epoch.elapsed().as_millis() as u64 + 1,
             Ordering::Release,
         );
-        let clean_frames = self
-            .voice_aec
-            .lock()
-            .unwrap()
-            .process_near_end_48k(near_mono_48k);
-        if clean_frames.is_empty() {
-            return;
-        }
         let mut enc_guard = self.voice_encoder.lock().unwrap();
         if enc_guard.is_none() {
-            *enc_guard = OpusAudioEncoder::new(48_000, 1, 64, 10).ok();
+            *enc_guard = OpusAudioEncoder::new_voice(48_000, 1, 64, 15).ok();
         }
         let Some(enc) = enc_guard.as_mut() else {
             return;
         };
-        for frame in clean_frames {
-            let seq = self
-                .voice_seq
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                .wrapping_add(1);
-            let ts = self
-                .voice_ts_48k
-                .fetch_add(480, std::sync::atomic::Ordering::Relaxed);
-            let peak = frame.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-            let pkt = if peak < 1e-5 {
-                EncodedAudioPacket {
-                    seq,
-                    timestamp_48k: ts,
-                    dtx_silence: true,
-                    opus_payload: Bytes::new(),
-                }
-            } else if let Ok(opus_payload) = enc.encode_f32(&frame) {
-                EncodedAudioPacket {
-                    seq,
-                    timestamp_48k: ts,
-                    dtx_silence: false,
-                    opus_payload,
-                }
+        let seq = self
+            .voice_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
+        let ts = self
+            .voice_ts_48k
+            .fetch_add(480, std::sync::atomic::Ordering::Relaxed);
+        let peak = frame.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        let emit_dtx = if peak >= 1e-4 {
+            // Keep encoding 4 frames (40ms) after speech drops so word endings never clip
+            self.voice_dtx_hangover.store(4, Ordering::Relaxed);
+            false
+        } else {
+            let prev = self.voice_dtx_hangover.load(Ordering::Relaxed);
+            if prev > 0 {
+                self.voice_dtx_hangover.store(prev - 1, Ordering::Relaxed);
+                false
             } else {
-                continue;
-            };
-            let datagram = encode_audio_datagram(ChannelId::VoiceUp, &pkt);
-            let _ = self
-                .p0_udp_tx
-                .try_send(P0UdpInput::VoiceOpusDatagram(Bytes::from(datagram)));
+                true
+            }
+        };
+        let pkt = if emit_dtx {
+            EncodedAudioPacket {
+                seq,
+                timestamp_48k: ts,
+                dtx_silence: true,
+                opus_payload: Bytes::new(),
+            }
+        } else if let Ok(opus_payload) = enc.encode_f32(frame) {
+            EncodedAudioPacket {
+                seq,
+                timestamp_48k: ts,
+                dtx_silence: false,
+                opus_payload,
+            }
+        } else {
+            return;
+        };
+        let datagram = encode_audio_datagram(ChannelId::VoiceUp, &pkt);
+        let _ = self
+            .p0_udp_tx
+            .try_send(P0UdpInput::VoiceOpusDatagram(Bytes::from(datagram)));
+    }
+
+    /// Push locally captured 48 kHz mono microphone samples through WebRTC AEC3 (aligned with
+    /// downlink system audio) + 10ms mono Opus VOIP encoding -> encrypted UDP `ChannelId::VoiceUp`.
+    pub fn push_mic_pcm_48k_mono(&self, near_mono_48k: &[f32]) {
+        for frame in self.process_mic_dsp_48k_mono(near_mono_48k) {
+            self.send_clean_voice_frame_48k_mono(&frame, true);
         }
     }
 
@@ -1936,6 +2018,24 @@ pub async fn connect_to_host_with_progress(
     )
     .await?;
 
+    // Send a second UDP PATH_MIGRATION registration datagram right after StartStreamRequest
+    // to absorb single first-hop UDP loss on cold Wi-Fi / Tailscale / NAT paths.
+    let ping_wire2 = {
+        tx_cipher
+            .lock()
+            .unwrap()
+            .seal_packet(
+                UdpPacketType::EncryptedKeepalive,
+                outer_flags::PATH_MIGRATION,
+                &[],
+            )
+            .ok()
+            .map(|(_, w)| w)
+    };
+    if let Some(wire) = ping_wire2 {
+        send_client_udp_datagram(&udp_target, &wire).await;
+    }
+
     let tcp_tx = Arc::new(tokio::sync::Mutex::new(tcp_tx));
 
     info!(
@@ -1985,6 +2085,7 @@ pub async fn connect_to_host_with_progress(
     let active_virtual_display_id: Arc<RwLock<Option<u32>>> = Arc::new(RwLock::new(None));
     let voice_aec = Arc::new(Mutex::new(AdaptiveVoiceAec::new(48_000)));
     let voice_tx_active = Arc::new(AtomicBool::new(false));
+    let external_aec_far_end = Arc::new(AtomicBool::new(false));
     let last_voice_tx_ms = Arc::new(AtomicU64::new(0));
     let session_epoch = Instant::now();
     let camera_latest: Arc<Mutex<Option<Vec<Bytes>>>> = Arc::new(Mutex::new(None));
@@ -2032,7 +2133,7 @@ pub async fn connect_to_host_with_progress(
         let aud_tap = audio_ref_tap.clone();
         let aud_aec = voice_aec.clone();
         let aud_voice_active = voice_tx_active.clone();
-        let aud_last_voice_ms = last_voice_tx_ms.clone();
+        let aud_external_aec = external_aec_far_end.clone();
         let mut aud_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             let mut audio_jitter = AudioJitterDecoder::new(audio_layout, audio_frame_ms).ok();
@@ -2051,10 +2152,8 @@ pub async fn connect_to_host_with_progress(
                                 t.audio_fec_recovered = jitter.packets_fec_recovered;
                             }
                             let tap = aud_tap.read().unwrap().clone();
-                            let now_ms = session_epoch.elapsed().as_millis() as u64 + 1;
-                            let last_v = aud_last_voice_ms.load(Ordering::Acquire);
-                            let feed_aec = aud_voice_active.load(Ordering::Acquire)
-                                || (last_v > 0 && now_ms.saturating_sub(last_v) <= 2_000);
+                            let feed_aec = !aud_external_aec.load(Ordering::Acquire)
+                                && aud_voice_active.load(Ordering::Acquire);
                             for pcm in frames {
                                 if feed_aec {
                                     aud_aec
@@ -2081,6 +2180,8 @@ pub async fn connect_to_host_with_progress(
     }
 
     let disconnected = Arc::new(AtomicBool::new(false));
+    let first_video_frame_received = Arc::new(AtomicBool::new(false));
+    let udp_rx_packets = Arc::new(AtomicU64::new(0));
     let disconnect_reason: Arc<RwLock<Option<ClientDisconnectReason>>> =
         Arc::new(RwLock::new(None));
     let control_state = Arc::new(RwLock::new(ClientControlState::default()));
@@ -2103,6 +2204,8 @@ pub async fn connect_to_host_with_progress(
     let rx_udp_rtt_pending = udp_rtt_pending.clone();
     let rx_last_udp_pong_at = last_udp_pong_at.clone();
     let rx_disconnected = disconnected.clone();
+    let rx_first_video = first_video_frame_received.clone();
+    let rx_udp_pkts = udp_rx_packets.clone();
     let rx_disconnect_reason = disconnect_reason.clone();
     let rx_shutdown_tx = shutdown_tx.clone();
     let rx_session_epoch = session_epoch;
@@ -2175,6 +2278,7 @@ pub async fn connect_to_host_with_progress(
                         // Always account for EVERY verified outer packet_seq (including EncryptedKeepalive
                         // RTT Pongs and PathChallenges) BEFORE early `continue`, so control/keepalive
                         // packets never create 1-packet phantom loss gaps on static/VFR screens (Bug #1).
+                        rx_udp_pkts.fetch_add(1, Ordering::Relaxed);
                         window_rx_pkts = window_rx_pkts.saturating_add(1);
                         match max_rx_seq {
                             None => {
@@ -2298,6 +2402,7 @@ pub async fn connect_to_host_with_progress(
                                                     ));
                                                 }
                                                 if let Some(frame) = outcome.frame {
+                                                    rx_first_video.store(true, Ordering::Release);
                                                     let now = Instant::now();
                                                     if let Some(prev) = last_frame_at {
                                                         let dt_ms = now
@@ -2449,6 +2554,13 @@ pub async fn connect_to_host_with_progress(
             let mut flush_armed = false;
             let flush_sleep = tokio::time::sleep(Duration::from_secs(3600));
             tokio::pin!(flush_sleep);
+            // Bounded tail-retransmit timer so a lost final KeyUp/ButtonUp is recovered without
+            // waiting for another discrete event (H-4).
+            let mut discrete_retry_armed = false;
+            let mut discrete_retry_seq: Option<u16> = None;
+            let mut discrete_retry_attempts: u8 = 0;
+            let discrete_retry_sleep = tokio::time::sleep(Duration::from_secs(3600));
+            tokio::pin!(discrete_retry_sleep);
 
             loop {
                 tokio::select! {
@@ -2563,6 +2675,12 @@ pub async fn connect_to_host_with_progress(
                                 ).is_ok() {
                                     send_client_udp_datagram(&p0_udp_target, &wire_buf).await;
                                 }
+                                discrete_retry_armed = true;
+                                discrete_retry_attempts = 0;
+                                discrete_retry_seq = p0_discrete.lock().unwrap().oldest_unacked_seq();
+                                discrete_retry_sleep.as_mut().reset(
+                                    tokio::time::Instant::now() + Duration::from_millis(60),
+                                );
                             }
                             P0UdpInput::GamepadAnalog { slot, lx, ly, rx, ry, lt, rt } => {
                                 input_seq = input_seq.wrapping_add(1);
@@ -2617,6 +2735,39 @@ pub async fn connect_to_host_with_progress(
                             }
                         }
                     }
+                    _ = &mut discrete_retry_sleep, if discrete_retry_armed => {
+                        let (oldest_seq, retransmit_pkt) = {
+                            let d = p0_discrete.lock().unwrap();
+                            (d.oldest_unacked_seq(), d.build_tail_retransmit(0, 0))
+                        };
+                        match (oldest_seq, retransmit_pkt) {
+                            (Some(seq), Some(inner)) => {
+                                if discrete_retry_seq != Some(seq) {
+                                    discrete_retry_seq = Some(seq);
+                                    discrete_retry_attempts = 0;
+                                }
+                                if discrete_retry_attempts < 6 {
+                                    discrete_retry_attempts += 1;
+                                    if p0_cipher.lock().unwrap().seal_packet_into(
+                                        UdpPacketType::EncryptedData, 0, &inner, &mut wire_buf
+                                    ).is_ok() {
+                                        send_client_udp_datagram(&p0_udp_target, &wire_buf).await;
+                                    }
+                                    let backoff_ms = 60u64 * u64::from(discrete_retry_attempts);
+                                    discrete_retry_sleep.as_mut().reset(
+                                        tokio::time::Instant::now() + Duration::from_millis(backoff_ms),
+                                    );
+                                } else {
+                                    discrete_retry_armed = false;
+                                }
+                            }
+                            _ => {
+                                discrete_retry_armed = false;
+                                discrete_retry_seq = None;
+                                discrete_retry_attempts = 0;
+                            }
+                        }
+                    }
                     _ = p0_cam_notify.notified() => {
                         let chunks = p0_cam_latest.lock().unwrap().take();
                         if let Some(chunks) = chunks {
@@ -2651,6 +2802,7 @@ pub async fn connect_to_host_with_progress(
     let tx_session_perms = session_permissions.clone();
     let tcp_virtual_display_id = active_virtual_display_id.clone();
     let tx_disconnected = disconnected.clone();
+    let tx_first_video = first_video_frame_received.clone();
     let tx_disconnect_reason = disconnect_reason.clone();
     let tx_control_state = control_state.clone();
     let tx_cursor_capture_state = cursor_capture_state.clone();
@@ -2687,19 +2839,47 @@ pub async fn connect_to_host_with_progress(
                 _ = udp_rtt_tick.tick() => {
                     // 500ms encrypted UDP data-path Ping (`[0x01, nonce_u64_be]`) for accurate
                     // media-path RTT completely independent of TCP control locks & HoL blocking.
+                    // Until the first video frame arrives, also set PATH_MIGRATION and nudge TCP
+                    // RequestIdr so startup UDP loss / static desktops recover automatically.
+                    let awaiting_first = !tx_first_video.load(Ordering::Acquire);
                     let unonce = udp_ping_nonce;
                     udp_ping_nonce = udp_ping_nonce.wrapping_add(1).max(1);
                     let mut ping_body = [0u8; 9];
                     ping_body[0] = 0x01;
                     ping_body[1..9].copy_from_slice(&unonce.to_be_bytes());
+                    let flags = if awaiting_first {
+                        outer_flags::PATH_MIGRATION
+                    } else {
+                        0
+                    };
                     let sealed = tx_cipher_ctrl.lock().unwrap().seal_packet(
                         UdpPacketType::EncryptedKeepalive,
-                        0,
+                        flags,
                         &ping_body,
                     );
                     if let Ok((_, wire)) = sealed {
                         *tx_udp_rtt_pending.lock().unwrap() = Some((unonce, Instant::now()));
                         send_client_udp_datagram(&tx_udp_target, &wire).await;
+                    }
+                    if awaiting_first && session_epoch.elapsed() <= Duration::from_secs(10) {
+                        let req = ControlEnvelope {
+                            payload: Some(control_envelope::Payload::RequestIdr(
+                                proto::RequestIdr {
+                                    stream_id: 0,
+                                    last_received_frame_id: 0,
+                                    reason: "awaiting-first-frame".into(),
+                                },
+                            )),
+                        };
+                        let mut w = tcp_tx.lock().await;
+                        let _ = write_tcp_mux_frame(
+                            &mut *w,
+                            &TcpMuxFrame::new(
+                                ChannelId::ControlSignaling,
+                                Bytes::from(req.encode_to_vec()),
+                            ),
+                        )
+                        .await;
                     }
                 }
                 _ = keepalive_tick.tick() => {
@@ -4669,9 +4849,11 @@ pub async fn connect_to_host_with_progress(
         audio_recorder_tap,
         voice_aec,
         voice_tx_active,
+        external_aec_far_end,
         last_voice_tx_ms,
         session_epoch,
         voice_encoder: Mutex::new(None),
+        voice_dtx_hangover: std::sync::atomic::AtomicU32::new(0),
         voice_seq: std::sync::atomic::AtomicU16::new(0),
         voice_ts_48k: std::sync::atomic::AtomicU32::new(0),
         asr_seq: std::sync::atomic::AtomicU64::new(0),
@@ -4688,6 +4870,8 @@ pub async fn connect_to_host_with_progress(
         cmd_tx,
         shutdown_tx,
         disconnected,
+        first_video_frame_received,
+        udp_rx_packets,
     })))
 }
 

@@ -89,7 +89,7 @@ fun AndroidSettingsScreen(
     val installedVersion = remember(context) {
         runCatching {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "0.1.4"
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "0.1.5"
     }
     var checkingUpdate by remember { mutableStateOf(false) }
     var includePrerelease by remember { mutableStateOf(false) }

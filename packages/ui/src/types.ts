@@ -16,6 +16,7 @@ export type LinkBadgeKind =
   | "tailscale_derp"
   | "relay_p2p"
   | "relay_tunnel"
+  | "udp_restricted"
   | "offline";
 
 export type HostOsKind = "linux" | "windows" | "macos" | "unknown";
@@ -218,8 +219,10 @@ export interface PersistedHostSettings {
   persist_tailscale_whois_trust?: boolean;
   allow_remote_power?: boolean;
   max_concurrent_sessions?: number;
+  control_mode?: "exclusive" | "shared" | string;
   allow_control_handoff?: boolean;
   auto_promote_observer_on_disconnect?: boolean;
+  max_video_streams?: number;
   enable_webrtc_gateway: boolean;
   web_tls_cert: string | null;
   web_tls_key: string | null;
@@ -381,8 +384,10 @@ export interface AdminSettingsPatch {
   persist_tailscale_whois_trust?: boolean;
   allow_remote_power?: boolean;
   max_concurrent_sessions?: number;
+  control_mode?: "exclusive" | "shared" | string;
   allow_control_handoff?: boolean;
   auto_promote_observer_on_disconnect?: boolean;
+  max_video_streams?: number;
   enable_webrtc_gateway?: boolean;
   web_tls_cert?: string | null;
   web_tls_key?: string | null;
@@ -658,11 +663,15 @@ export interface ClientUiSettings {
   show_self_in_host_list?: boolean;
 }
 
+export type ToastPosition = "top_right" | "bottom_right";
+
 export interface ClientNotificationSettings {
   enabled: boolean;
   notify_chat: boolean;
   notify_file_transfer: boolean;
   notify_disconnect: boolean;
+  toast_position: ToastPosition;
+  toast_duration_secs: number;
 }
 
 export interface ClientProfile {
@@ -933,6 +942,8 @@ export function defaultClientSettings(): ClientSettings {
       notify_chat: true,
       notify_file_transfer: true,
       notify_disconnect: true,
+      toast_position: "top_right",
+      toast_duration_secs: 5,
     },
     ui: {
       theme: "system",

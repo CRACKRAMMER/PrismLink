@@ -235,6 +235,7 @@ pub fn spawn_detached_app_launch(
             std::thread::spawn(move || {
                 #[cfg(unix)]
                 {
+                    let pgid = pid as libc::pid_t;
                     loop {
                         // SAFETY: Zeroed `siginfo_t` filled by POSIX `waitid(..., WEXITED | WNOWAIT)`.
                         let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -254,9 +255,18 @@ pub fn spawn_detached_app_launch(
                         }
                         break;
                     }
+                    let _ = child.wait();
+                    // If a `/bin/sh -c` wrapper backgrounded child processes inside `-pgid`, the
+                    // kernel holds `pgid` non-recyclable while any member stays alive. Keep the
+                    // map entry active so `terminate_launched_app_group` can still clean up the
+                    // surviving process group on disconnect (L-4).
+                    if pgid > 1 {
+                        while unsafe { libc::kill(-pgid, 0) } == 0 {
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
+                    }
                     let mut exited = exited_guard.lock().unwrap();
                     *exited = true;
-                    let _ = child.wait();
                     drop(exited);
                 }
                 #[cfg(not(unix))]

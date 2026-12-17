@@ -363,8 +363,8 @@ pub fn summarize_rtt_samples_ms(samples: &mut [f32]) -> Option<f32> {
 
 /// Multi-sample UDP discovery probe returning `(Option<ProbeHostInfo>, robust_rtt_ms)`.
 ///
-/// Sends an initial discovery ping (retrieving `ProbeHostInfo` and warming ARP/WireGuard/socket paths)
-/// followed by up to 2 lightweight warm RTT samples within `timeout`, returning the median RTT.
+/// Retries up to 3 times within `timeout` (absorbing single-packet loss and cold Tailscale/ZeroTier
+/// disco wakeups), then takes up to 2 lightweight warm RTT samples while budget remains.
 /// Works seamlessly against both newer Hosts (returns `Some(ProbeHostInfo)` with the true Ed25519
 /// `HostID` for multi-IP deduplication) and legacy v0.1.0/v0.1.1 Hosts (returns `None` + RTT).
 pub async fn probe_udp_host_info(
@@ -382,22 +382,63 @@ pub async fn probe_udp_host_info(
     sock.connect(udp_addr).await.ok()?;
     let overall_deadline = Instant::now() + timeout;
 
-    let nonce = rand::random::<u64>();
-    let wire = ProbePacket::encode_discovery_ping(nonce, 0);
-    let start = Instant::now();
-    sock.send(&wire).await.ok()?;
+    let base_nonce = rand::random::<u64>();
+    let mut sent_pings: [(u64, Instant); 3] = [(0, Instant::now()); 3];
+    let mut sent_count = 0usize;
     let mut buf = [0u8; 512];
-    let n = tokio::time::timeout(timeout, sock.recv(&mut buf))
-        .await
-        .ok()?
-        .ok()?;
-    let pkt = ProbePacket::decode(&buf[..n]).ok()?;
-    if pkt.pkt_type != UdpPacketType::ProbePong || pkt.probe_nonce != nonce {
-        return None;
+    let mut matched: Option<(Option<ProbeHostInfo>, f32)> = None;
+
+    // Retry intervals scaled to timeout (up to 3 total attempts) so a single lost datagram or
+    // cold ARP/WireGuard wakeup never causes a false-offline host card.
+    let retry_slice = (timeout / 3).clamp(Duration::from_millis(120), Duration::from_millis(320));
+    for attempt in 0..3usize {
+        let rem = overall_deadline.saturating_duration_since(Instant::now());
+        if rem < Duration::from_millis(10) {
+            break;
+        }
+        let nonce = base_nonce.wrapping_add((attempt as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
+        let wire = ProbePacket::encode_discovery_ping(nonce, 0);
+        let sent_at = Instant::now();
+        if sock.send(&wire).await.is_ok() {
+            sent_pings[sent_count] = (nonce, sent_at);
+            sent_count += 1;
+        }
+        let wait_budget = if attempt < 2 {
+            rem.min(retry_slice)
+        } else {
+            rem
+        };
+        let attempt_deadline = Instant::now() + wait_budget;
+        loop {
+            let step_rem = attempt_deadline.saturating_duration_since(Instant::now());
+            if step_rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(step_rem, sock.recv(&mut buf)).await {
+                Ok(Ok(n)) => {
+                    if let Ok(pkt) = ProbePacket::decode(&buf[..n])
+                        && pkt.pkt_type == UdpPacketType::ProbePong
+                        && let Some((_, t0)) = sent_pings[..sent_count]
+                            .iter()
+                            .find(|(sn, _)| *sn == pkt.probe_nonce)
+                    {
+                        let info = ProbeHostInfo::decode_from_pong(&buf[..n]);
+                        matched = Some((info, t0.elapsed().as_secs_f32() * 1000.0));
+                        break;
+                    }
+                }
+                Ok(Err(_)) => break,
+                Err(_) => break,
+            }
+        }
+        if matched.is_some() {
+            break;
+        }
     }
+
+    let (info, first_rtt) = matched?;
     let mut samples = Vec::with_capacity(3);
-    samples.push(start.elapsed().as_secs_f32() * 1000.0);
-    let info = ProbeHostInfo::decode_from_pong(&buf[..n]);
+    samples.push(first_rtt);
 
     // Take up to 2 warm follow-up samples while remaining timeout budget allows, rejecting
     // single cold-start ARP/scheduler spikes without delaying offline detection.
@@ -407,7 +448,7 @@ pub async fn probe_udp_host_info(
             break;
         }
         let sample_budget = rem.min(Duration::from_millis(120));
-        let warm_nonce = nonce.wrapping_add(extra * 0x9E37_79B9);
+        let warm_nonce = base_nonce.wrapping_add(extra * 0x9E37_79B9);
         let warm_ping = ProbePacket {
             pkt_type: UdpPacketType::ProbePing,
             probe_nonce: warm_nonce,
@@ -429,6 +470,44 @@ pub async fn probe_udp_host_info(
 
     let rtt_ms = summarize_rtt_samples_ms(&mut samples)?;
     Some((info, rtt_ms))
+}
+
+/// Authenticated TLS 1.3 TCP liveness fallback probe for hosts whose UDP probe port is blocked.
+///
+/// Unlike a bare TCP connect (which Clash/Mihomo/Surge TUN proxies falsely ACK on powered-off
+/// machines), this verifies the Host's Ed25519 certificate matches `expected_host_id` via TLS 1.3
+/// ServerHello + CertificateVerify before immediately closing the socket without consuming auth
+/// rate limits. Returns measured handshake RTT in milliseconds when verified.
+pub async fn probe_tcp_tls_host_id(
+    tcp_addr: SocketAddr,
+    expected_host_id: prismlink_protocol::NodeId,
+    timeout: Duration,
+) -> Option<f32> {
+    if crate::discovery::is_unscoped_ipv6_link_local(tcp_addr) {
+        return None;
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    let start = Instant::now();
+    let stream = tokio::time::timeout_at(deadline, tokio::net::TcpStream::connect(tcp_addr))
+        .await
+        .ok()?
+        .ok()?;
+    let _ = stream.set_nodelay(true);
+    let ephemeral = prismlink_protocol::IdentityKeypair::generate();
+    let tls_cfg = crate::tls::build_tls13_client_config(
+        &ephemeral,
+        crate::tls::PeerTrustPolicy::Pinned(expected_host_id),
+    )
+    .ok()?;
+    let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+    let sni = rustls_pki_types::ServerName::try_from("prismlink.local").ok()?;
+    let tls_stream = tokio::time::timeout_at(deadline, connector.connect(sni, stream))
+        .await
+        .ok()?
+        .ok()?;
+    let rtt_ms = start.elapsed().as_secs_f32() * 1000.0;
+    drop(tls_stream);
+    Some(rtt_ms)
 }
 
 pub fn is_tailscale_cgnat_ip(ip: IpAddr) -> bool {

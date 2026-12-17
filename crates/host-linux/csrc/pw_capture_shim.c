@@ -37,6 +37,8 @@ typedef struct PlPwCapture {
     struct spa_hook stream_listener;
 
     int allow_shm_fallback;
+    int ever_streaming;
+    int stream_error; /* 0 = ok, -1 = stream error/unconnected, -2 = compositor delivered SHM while strict DMA-BUF */
     struct spa_video_info_raw video_info;
     uint32_t drm_fourcc;
     int has_format;
@@ -59,6 +61,27 @@ static uint32_t pl_spa_format_to_drm_fourcc(enum spa_video_format fmt) {
             return DRM_FORMAT_NV12;
         default:
             return DRM_FORMAT_XRGB8888;
+    }
+}
+
+static void on_stream_state_changed(
+    void *userdata,
+    enum pw_stream_state old,
+    enum pw_stream_state state,
+    const char *error
+) {
+    (void)old;
+    (void)error;
+    PlPwCapture *cap = (PlPwCapture *)userdata;
+    if (!cap) {
+        return;
+    }
+    if (state == PW_STREAM_STATE_STREAMING) {
+        cap->ever_streaming = 1;
+    } else if (state == PW_STREAM_STATE_ERROR) {
+        cap->stream_error = -1;
+    } else if (state == PW_STREAM_STATE_UNCONNECTED && cap->ever_streaming) {
+        cap->stream_error = -1;
     }
 }
 
@@ -141,6 +164,11 @@ static void on_process(void *userdata) {
     uint32_t dt = sb->datas[0].type;
     if (!cap->allow_shm_fallback) {
         if (dt != SPA_DATA_DmaBuf || sb->datas[0].fd < 0) {
+            if (dt == SPA_DATA_MemFd || dt == SPA_DATA_MemPtr) {
+                /* Compositor delivered CPU/SHM buffers instead of DMA-BUF; signal caller
+                 * to cleanly reconnect with SHM/SW fallback instead of dropping silently forever. */
+                cap->stream_error = -2;
+            }
             pw_stream_queue_buffer(cap->stream, newest);
             return;
         }
@@ -192,6 +220,7 @@ static void on_process(void *userdata) {
 
 static const struct pw_stream_events PL_PW_STREAM_EVENTS = {
     .version = PW_VERSION_STREAM_EVENTS,
+    .state_changed = on_stream_state_changed,
     .param_changed = on_param_changed,
     .process = on_process,
 };
@@ -408,6 +437,9 @@ int pl_pw_cap_poll(PlPwCapture *cap, int timeout_ms, PlDmaBufDesc *out_desc) {
     if (!cap || !cap->loop || !out_desc) {
         return -1;
     }
+    if (cap->stream_error < 0) {
+        return cap->stream_error;
+    }
     if (cap->frame_ready) {
         *out_desc = cap->active_desc;
         cap->frame_ready = 0;
@@ -415,6 +447,9 @@ int pl_pw_cap_poll(PlPwCapture *cap, int timeout_ms, PlDmaBufDesc *out_desc) {
     }
 
     int ret = pw_loop_iterate(cap->loop, timeout_ms);
+    if (cap->stream_error < 0) {
+        return cap->stream_error;
+    }
     if (ret < 0 && ret != -EINTR) {
         return ret;
     }

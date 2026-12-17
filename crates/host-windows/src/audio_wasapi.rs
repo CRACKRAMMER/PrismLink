@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -68,35 +69,61 @@ impl Drop for WasapiHandle {
     }
 }
 
-fn linear_resample_interleaved(
-    input: &[f32],
+struct StatefulLinearResampler {
     channels: usize,
-    src_hz: u32,
-    dst_hz: u32,
-) -> Vec<f32> {
-    if input.is_empty() || channels == 0 || src_hz == dst_hz || src_hz == 0 {
-        return input.to_vec();
-    }
-    let in_frames = input.len() / channels;
-    if in_frames <= 1 {
-        return input.to_vec();
-    }
-    let out_frames = (((in_frames as u64) * u64::from(dst_hz)) / u64::from(src_hz)).max(1) as usize;
-    let mut out = Vec::with_capacity(out_frames * channels);
-    let step = f64::from(src_hz) / f64::from(dst_hz);
-    let max_idx = in_frames - 1;
-    for oi in 0..out_frames {
-        let pos = (oi as f64) * step;
-        let idx0 = (pos.floor() as usize).min(max_idx);
-        let idx1 = (idx0 + 1).min(max_idx);
-        let frac = (pos - idx0 as f64) as f32;
-        for ch in 0..channels {
-            let a = input[idx0 * channels + ch];
-            let b = input[idx1 * channels + ch];
-            out.push(a + (b - a) * frac);
+    step: f64,
+    phase: f64,
+    prev_frame: Vec<f32>,
+    has_prev: bool,
+}
+
+impl StatefulLinearResampler {
+    fn new(channels: usize, src_hz: u32, dst_hz: u32) -> Self {
+        let step = if src_hz > 0 && dst_hz > 0 {
+            f64::from(src_hz) / f64::from(dst_hz)
+        } else {
+            1.0
+        };
+        Self {
+            channels: channels.max(1),
+            step,
+            phase: 0.0,
+            prev_frame: vec![0.0; channels.max(1)],
+            has_prev: false,
         }
     }
-    out
+
+    fn process(&mut self, input: &[f32]) -> Vec<f32> {
+        let ch = self.channels;
+        let in_frames = input.len() / ch;
+        if in_frames == 0 {
+            return Vec::new();
+        }
+        if !self.has_prev {
+            self.prev_frame.copy_from_slice(&input[..ch]);
+            self.has_prev = true;
+        }
+        let est_out = ((in_frames as f64) / self.step).ceil() as usize + 2;
+        let mut out = Vec::with_capacity(est_out * ch);
+        while self.phase < in_frames as f64 {
+            let idx = self.phase.floor() as isize;
+            let frac = (self.phase - idx as f64) as f32;
+            for c in 0..ch {
+                let a = if idx <= 0 {
+                    self.prev_frame[c]
+                } else {
+                    input[((idx as usize) - 1) * ch + c]
+                };
+                let b = input[(idx.max(0) as usize).min(in_frames - 1) * ch + c];
+                out.push(a + (b - a) * frac);
+            }
+            self.phase += self.step;
+        }
+        self.phase -= in_frames as f64;
+        self.prev_frame
+            .copy_from_slice(&input[(in_frames - 1) * ch..in_frames * ch]);
+        out
+    }
 }
 
 fn adapt_pcm_channels(samples: &[f32], in_ch: usize, out_ch: usize) -> Vec<f32> {
@@ -204,6 +231,15 @@ impl AudioBackend for WindowsWasapiAudioBackend {
                     "WASAPI Loopback system audio capture active"
                 );
                 let mut ts_48k: u32 = 0;
+                let mut resampler = if src_sample_rate != 48_000 {
+                    Some(StatefulLinearResampler::new(
+                        usize::from(channels),
+                        src_sample_rate,
+                        48_000,
+                    ))
+                } else {
+                    None
+                };
                 while !stop_bg.load(Ordering::Acquire) {
                     let mut pkt_frames = cap_client.GetNextPacketSize().unwrap_or(0);
                     if pkt_frames == 0 {
@@ -257,13 +293,8 @@ impl AudioBackend for WindowsWasapiAudioBackend {
                             vec![0.0f32; total_samples]
                         };
                         let _ = cap_client.ReleaseBuffer(num_frames);
-                        let samples = if src_sample_rate != 48_000 {
-                            linear_resample_interleaved(
-                                &raw_samples,
-                                ch_usize,
-                                src_sample_rate,
-                                48_000,
-                            )
+                        let samples = if let Some(rs) = resampler.as_mut() {
+                            rs.process(&raw_samples)
                         } else {
                             raw_samples
                         };
@@ -350,28 +381,79 @@ impl AudioBackend for WindowsWasapiAudioBackend {
                     "WASAPI virtual microphone render thread active"
                 );
                 let out_ch = usize::from(config.channels.max(1));
+                let rate = config.sample_rate_hz.max(48_000) as usize;
+                let target_samples = (rate * 30 / 1000) * out_ch;
+                let high_water_samples = (rate * 80 / 1000) * out_ch;
+                let mut pending_pcm: VecDeque<f32> =
+                    VecDeque::with_capacity(high_water_samples * 2);
+                let mut primed = false;
                 while !stop_bg.load(Ordering::Acquire) {
-                    let Ok(frame) = pcm_rx.recv_timeout(Duration::from_millis(20)) else {
-                        continue;
-                    };
-                    if let Some((ref client, ref render, buf_frames)) = render_ctx {
+                    // Wait briefly for incoming PCM, then drain all queued packets into our ring
+                    // so we never truncate tail samples when WASAPI's buffer is momentarily full.
+                    if let Ok(frame) = pcm_rx.recv_timeout(Duration::from_millis(5)) {
                         let in_ch = usize::from(frame.channels.max(1));
                         let adapted = adapt_pcm_channels(&frame.samples, in_ch, out_ch);
-                        let in_frames = (adapted.len() / out_ch) as u32;
-                        if in_frames == 0 {
-                            continue;
+                        pending_pcm.extend(adapted);
+                        while let Ok(extra) = pcm_rx.try_recv() {
+                            let ech = usize::from(extra.channels.max(1));
+                            pending_pcm.extend(adapt_pcm_channels(&extra.samples, ech, out_ch));
                         }
+                        if pending_pcm.len() > high_water_samples {
+                            let drop_samples =
+                                (pending_pcm.len() - target_samples) / out_ch * out_ch;
+                            pending_pcm.drain(..drop_samples);
+                        }
+                    }
+                    if let Some((ref client, ref render, buf_frames)) = render_ctx {
                         let padding = client.GetCurrentPadding().unwrap_or(0);
                         let avail = buf_frames.saturating_sub(padding);
-                        let write_frames = in_frames.min(avail);
+                        if avail == 0 {
+                            continue;
+                        }
+                        if !primed {
+                            if pending_pcm.len() >= target_samples {
+                                primed = true;
+                            } else {
+                                // Feed clean silence while idle so WASAPI shared engine stays glitch-free
+                                let sil_frames = avail.min(240);
+                                if sil_frames > 0
+                                    && let Ok(ptr) = render.GetBuffer(sil_frames)
+                                {
+                                    let dst = std::slice::from_raw_parts_mut(
+                                        ptr.cast::<f32>(),
+                                        (sil_frames as usize) * out_ch,
+                                    );
+                                    dst.fill(0.0);
+                                    let _ = render.ReleaseBuffer(sil_frames, 0);
+                                }
+                                continue;
+                            }
+                        }
+                        let queued_frames = (pending_pcm.len() / out_ch) as u32;
+                        if queued_frames == 0 {
+                            primed = false;
+                            let sil_frames = avail.min(240);
+                            if sil_frames > 0
+                                && let Ok(ptr) = render.GetBuffer(sil_frames)
+                            {
+                                let dst = std::slice::from_raw_parts_mut(
+                                    ptr.cast::<f32>(),
+                                    (sil_frames as usize) * out_ch,
+                                );
+                                dst.fill(0.0);
+                                let _ = render.ReleaseBuffer(sil_frames, 0);
+                            }
+                            continue;
+                        }
+                        let write_frames = queued_frames.min(avail);
                         if write_frames > 0
                             && let Ok(ptr) = render.GetBuffer(write_frames)
                         {
-                            let dst = std::slice::from_raw_parts_mut(
-                                ptr.cast::<f32>(),
-                                (write_frames as usize) * out_ch,
-                            );
-                            dst.copy_from_slice(&adapted[..(write_frames as usize) * out_ch]);
+                            let count = (write_frames as usize) * out_ch;
+                            let dst = std::slice::from_raw_parts_mut(ptr.cast::<f32>(), count);
+                            for slot in dst {
+                                *slot = pending_pcm.pop_front().unwrap_or(0.0);
+                            }
                             let _ = render.ReleaseBuffer(write_frames, 0);
                         }
                     }

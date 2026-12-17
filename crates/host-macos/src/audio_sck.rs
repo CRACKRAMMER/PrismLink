@@ -172,6 +172,16 @@ impl AudioBackend for MacOsSckAudioBackend {
                     COREAUDIO_SHM_DIR,
                     std::fs::Permissions::from_mode(0o755),
                 );
+                let my_uid = unsafe { libc::geteuid() };
+                if let Ok(dir_meta) = std::fs::symlink_metadata(COREAUDIO_SHM_DIR)
+                    && (dir_meta.mode() & 0o002) != 0
+                {
+                    warn!(
+                        dir = COREAUDIO_SHM_DIR,
+                        "Refusing world-writable CoreAudio SHM directory; re-run install-hal-plugin.sh"
+                    );
+                    return;
+                }
                 let shm_res = OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -182,10 +192,10 @@ impl AudioBackend for MacOsSckAudioBackend {
                     .open(COREAUDIO_SHM_PATH)
                     .and_then(|f| {
                         let meta = f.metadata()?;
-                        if !meta.file_type().is_file() || meta.nlink() > 1 {
+                        if !meta.file_type().is_file() || meta.nlink() > 1 || meta.uid() != my_uid {
                             return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                "refusing non-regular or hardlinked SHM file",
+                                std::io::ErrorKind::PermissionDenied,
+                                "refusing non-regular, hardlinked, or foreign-owned SHM file",
                             ));
                         }
                         // Ensure `_coreaudiod` (uid 202) can open SHM `O_RDONLY` regardless of umask (H11).
@@ -235,6 +245,8 @@ impl AudioBackend for MacOsSckAudioBackend {
                         layout.write_idx.store(write_idx, Ordering::Release);
                     }
                 }
+                // Clear SHM sample ring cleanly on shutdown so no stale voice tail can replay.
+                layout.samples.fill(0.0);
                 unsafe {
                     libc::munmap(ptr, COREAUDIO_SHM_TOTAL_BYTES);
                 }

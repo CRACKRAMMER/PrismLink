@@ -105,11 +105,14 @@ void pl_opus_enc_destroy(PlOpusEncoder *enc) {
     free(enc);
 }
 
-PlOpusEncoder *pl_opus_enc_create(
+static PlOpusEncoder *pl_opus_enc_create_internal(
     int sample_rate,
     int channels,
     int bitrate_bps,
     int expected_loss_perc,
+    int application,
+    int signal_hint,
+    int complexity,
     char *err_buf,
     size_t err_cap
 ) {
@@ -128,7 +131,7 @@ PlOpusEncoder *pl_opus_enc_create(
         streams,
         coupled,
         mapping,
-        OPUS_APPLICATION_RESTRICTED_LOWDELAY,
+        application,
         &err
     );
     if (!ms || err != OPUS_OK) {
@@ -137,10 +140,10 @@ PlOpusEncoder *pl_opus_enc_create(
     }
 
     (void)opus_multistream_encoder_ctl(ms, OPUS_SET_BITRATE((opus_int32)bitrate_bps));
-    (void)opus_multistream_encoder_ctl(ms, OPUS_SET_COMPLEXITY(5));
+    (void)opus_multistream_encoder_ctl(ms, OPUS_SET_COMPLEXITY(complexity));
     (void)opus_multistream_encoder_ctl(ms, OPUS_SET_INBAND_FEC(1));
     (void)opus_multistream_encoder_ctl(ms, OPUS_SET_PACKET_LOSS_PERC(expected_loss_perc));
-    (void)opus_multistream_encoder_ctl(ms, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
+    (void)opus_multistream_encoder_ctl(ms, OPUS_SET_SIGNAL(signal_hint));
 
     PlOpusEncoder *out = (PlOpusEncoder *)calloc(1, sizeof(PlOpusEncoder));
     if (!out) {
@@ -152,6 +155,51 @@ PlOpusEncoder *pl_opus_enc_create(
     out->channels = channels;
     out->sample_rate = sample_rate;
     return out;
+}
+
+PlOpusEncoder *pl_opus_enc_create(
+    int sample_rate,
+    int channels,
+    int bitrate_bps,
+    int expected_loss_perc,
+    char *err_buf,
+    size_t err_cap
+) {
+    return pl_opus_enc_create_internal(
+        sample_rate,
+        channels,
+        bitrate_bps,
+        expected_loss_perc,
+        OPUS_APPLICATION_RESTRICTED_LOWDELAY,
+        OPUS_SIGNAL_MUSIC,
+        5,
+        err_buf,
+        err_cap
+    );
+}
+
+/* Dedicated speech/microphone uplink encoder: uses OPUS_APPLICATION_VOIP + OPUS_SIGNAL_VOICE
+ * so Opus engages SILK/Hybrid mode where OPUS_SET_INBAND_FEC(1) actually emits LBRR FEC frames
+ * (RESTRICTED_LOWDELAY forces CELT-only which silently ignores In-Band FEC!). */
+PlOpusEncoder *pl_opus_enc_create_voice(
+    int sample_rate,
+    int channels,
+    int bitrate_bps,
+    int expected_loss_perc,
+    char *err_buf,
+    size_t err_cap
+) {
+    return pl_opus_enc_create_internal(
+        sample_rate,
+        channels,
+        bitrate_bps,
+        expected_loss_perc,
+        OPUS_APPLICATION_VOIP,
+        OPUS_SIGNAL_VOICE,
+        7,
+        err_buf,
+        err_cap
+    );
 }
 
 int pl_opus_enc_set_bitrate(PlOpusEncoder *enc, int bitrate_bps) {

@@ -30,7 +30,7 @@ use prismlink_client_core::{
     CursorMode, DecoderPreference, DisplayWindowMode, FpsMode, FrameRateMode, KnownHostStore,
     MicInputMode, MouseMode, RenderBackendPreference, ResolutionMode, ShortcutCaptureScope,
     TelemetryHudModel, connect_to_host, connect_to_host_with_progress,
-    default_client_settings_path, discover_unified_hosts, wake_host_wol,
+    default_client_settings_path, discover_unified_hosts_with_relay, wake_host_wol,
 };
 use prismlink_media_common::{
     AudioChannelLayout, AudioDspConfig, ChromaSubsampling, ClipboardFormatMeta, ColorSpace,
@@ -38,7 +38,9 @@ use prismlink_media_common::{
     VoiceActivityDetector, VoiceSegmenter, apply_soft_clip_gain, compute_rms_dbfs, sha256_bytes,
 };
 use prismlink_net::{DEFAULT_UDP_PORT, format_mac};
-use prismlink_protocol::{DiscreteEventKind, IdentityKeypair, proto::RemotePowerAction};
+use prismlink_protocol::{
+    DiscreteEventKind, IdentityKeypair, LinkProfileKind, proto::RemotePowerAction,
+};
 use rand::RngCore;
 use sdl3::audio::{AudioFormat, AudioSpec, AudioStreamOwner};
 use sdl3::event::{Event, WindowEvent};
@@ -141,7 +143,9 @@ impl DecodeWorker {
         let join = std::thread::Builder::new()
             .name("prismlink-video-decode".into())
             .spawn(move || {
-                let mut awaiting_idr = false;
+                // Require an initial IDR keyframe before feeding P-frames to FFmpeg/HW decoders
+                // so a lost Frame 1 immediately triggers PLI instead of silently stalling on EAGAIN.
+                let mut awaiting_idr = true;
                 let mut last_decoded_frame_id: Option<u32> = None;
                 while !stop_bg.load(Ordering::Acquire) {
                     let vf = match video_rx.recv_timeout(Duration::from_millis(20)) {
@@ -262,8 +266,13 @@ impl DecodeWorker {
                         Ok(None) => {
                             if vf.is_idr {
                                 awaiting_idr = false;
+                                last_decoded_frame_id = Some(vf.frame_id);
+                            } else if last_decoded_frame_id.is_none() {
+                                awaiting_idr = true;
+                                pli_tx("decoder-awaiting-idr");
+                            } else {
+                                last_decoded_frame_id = Some(vf.frame_id);
                             }
-                            last_decoded_frame_id = Some(vf.frame_id);
                             let hw_recovs = decoder.take_hw_recoveries();
                             if hw_recovs > 0
                                 && let Some(tel) = &telemetry
@@ -1616,8 +1625,8 @@ impl SdlAudioPlayer {
             Some(s) => Ok(s),
             None => self
                 .audio
-                .open_playback_device(&spec)
-                .and_then(|dev| dev.open_device_stream(Some(&spec))),
+                .default_playback_device()
+                .open_device_stream(Some(&spec)),
         };
         match stream_res {
             Ok(stream) => {
@@ -1640,7 +1649,12 @@ impl SdlAudioPlayer {
         }
     }
 
-    fn push_pcm(&mut self, channels: u16, samples: &[f32]) -> f32 {
+    fn push_pcm(
+        &mut self,
+        channels: u16,
+        samples: &[f32],
+        aec_session: Option<&ActiveClientSession>,
+    ) -> f32 {
         self.ensure_channels(channels);
         let Some(stream) = &self.stream else {
             return 0.0;
@@ -1658,14 +1672,23 @@ impl SdlAudioPlayer {
             self.scratch.clear();
             self.scratch.resize(samples.len(), 0.0);
             let _ = stream.put_data_f32(&self.scratch);
+            if let Some(sess) = aec_session {
+                sess.feed_aec_far_end_interleaved(&self.scratch, channels);
+            }
         } else if (self.volume - 1.0).abs() < 0.005 {
             let _ = stream.put_data_f32(samples);
+            if let Some(sess) = aec_session {
+                sess.feed_aec_far_end_interleaved(samples, channels);
+            }
         } else {
             self.scratch.clear();
             self.scratch.extend_from_slice(samples);
-            // Smooth 0–200% gain with tanh soft-clipping above 100% (prevents harsh digital clipping!)
+            // Smooth 0–200% gain with C1 soft-knee limiter above ±0.85 (zero wavefolder buzz!)
             apply_soft_clip_gain(&mut self.scratch, self.volume.clamp(0.0, 2.0));
             let _ = stream.put_data_f32(&self.scratch);
+            if let Some(sess) = aec_session {
+                sess.feed_aec_far_end_interleaved(&self.scratch, channels);
+            }
         }
 
         stream
@@ -1682,12 +1705,13 @@ impl SdlAudioPlayer {
 }
 
 /// Lazy-initialized SDL3 48 kHz mono F32 microphone capture for full-duplex Virtual Mic & Local ASR.
+/// Fully releases the OS recording stream on pause/mute so macOS extinguishes its orange mic badge!
 struct SdlMicRecorder {
     audio: sdl3::AudioSubsystem,
     preferred_device: String,
     stream: Option<AudioStreamOwner>,
     active: bool,
-    scratch: Vec<f32>,
+    byte_scratch: Vec<u8>,
     retry_gate: MicRetryGate,
 }
 
@@ -1698,7 +1722,7 @@ impl SdlMicRecorder {
             preferred_device,
             stream: None,
             active: false,
-            scratch: vec![0.0f32; 1920],
+            byte_scratch: vec![0u8; 1920 * 4],
             retry_gate: MicRetryGate::new(Duration::from_secs(5)),
         }
     }
@@ -1746,8 +1770,8 @@ impl SdlMicRecorder {
             Some(s) => Ok(s),
             None => self
                 .audio
-                .open_recording_device(&spec)
-                .and_then(|dev| dev.open_device_stream(Some(&spec))),
+                .default_recording_device()
+                .open_device_stream(Some(&spec)),
         };
         match stream_res {
             Ok(stream) => {
@@ -1774,17 +1798,22 @@ impl SdlMicRecorder {
         }
     }
 
+    /// Completely closes and drops the underlying SDL3 recording `AudioStreamOwner` so macOS
+    /// CoreAudio immediately releases the microphone and clears the orange Control Center indicator.
     fn pause_and_clear(&mut self) {
-        if self.active
-            && let Some(stream) = &self.stream
-        {
+        if let Some(stream) = self.stream.take() {
             let _ = stream.pause();
             let _ = stream.clear();
-            self.active = false;
+            drop(stream);
+            info!("SDL3 microphone capture stream closed and hardware released");
         }
+        self.active = false;
     }
 
+    /// Bulk-drain 48 kHz mono `f32` samples via a single `std::io::Read::read` syscall instead of
+    /// per-sample `read_f32_samples()` (which acquires SDL's audio mutex 48,000 times/sec!).
     fn drain_mono_48k(&mut self, out: &mut Vec<f32>) {
+        use std::io::Read;
         out.clear();
         let Some(stream) = &mut self.stream else {
             return;
@@ -1794,9 +1823,16 @@ impl SdlMicRecorder {
             if avail < 4 {
                 break;
             }
-            let want = ((avail as usize) / 4).min(self.scratch.len());
-            match stream.read_f32_samples(&mut self.scratch[..want]) {
-                Ok(n) if n > 0 => out.extend_from_slice(&self.scratch[..n]),
+            let want_bytes = ((avail as usize) & !3usize).min(self.byte_scratch.len());
+            if want_bytes < 4 {
+                break;
+            }
+            match stream.read(&mut self.byte_scratch[..want_bytes]) {
+                Ok(n) if n >= 4 => {
+                    for chunk in self.byte_scratch[..(n & !3usize)].chunks_exact(4) {
+                        out.push(f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                    }
+                }
                 _ => break,
             }
             if out.len() >= 9600 {
@@ -3074,11 +3110,14 @@ where
                                     tel.derp_region.clone(),
                                 )
                             };
-                            let resolved_udp = opts
-                                .candidates
-                                .first()
-                                .map(|c| c.udp_addr.port())
-                                .unwrap_or(udp_port);
+                            let resolved_udp = if sess.negotiated.host_udp_port > 0 {
+                                sess.negotiated.host_udp_port as u16
+                            } else {
+                                opts.candidates
+                                    .first()
+                                    .map(|c| c.udp_addr.port())
+                                    .unwrap_or(udp_port)
+                            };
                             known_hosts.upsert_connected(
                                 sess.host_id,
                                 &sess.host_name,
@@ -3514,6 +3553,7 @@ where
     let mut pending_power_confirm: Option<RemotePowerAction> = None;
     let mut power_status: Option<String> = None;
     let mut pending_handoff: Option<PendingHandoffUi> = None;
+    let mut prev_control_role: Option<ClientControlRole> = None;
     let mut smart_hybrid = SmartHybridMouseState::default();
     let mut expect_non_retryable_disconnect = false;
 
@@ -3603,8 +3643,27 @@ where
     struct ClientHudToast {
         title: String,
         body: String,
-        expires_at: Instant,
+        remaining: Option<Duration>,
+        last_tick: Instant,
+        hovered: bool,
         open_chat_on_click: bool,
+    }
+    impl ClientHudToast {
+        fn new(
+            title: String,
+            body: String,
+            open_chat_on_click: bool,
+            notif: &prismlink_client_core::ClientNotificationSettings,
+        ) -> Self {
+            Self {
+                title,
+                body,
+                remaining: notif.toast_timeout(),
+                last_tick: Instant::now(),
+                hovered: false,
+                open_chat_on_click,
+            }
+        }
     }
     let mut active_toast: Option<ClientHudToast> = None;
     struct ReconnectController {
@@ -3631,6 +3690,9 @@ where
     let mut secondary_windows: Vec<SecondaryDisplayWindow> = Vec::new();
     let mut privacy_black_screen = false;
     let mut match_client_resize_pending: Option<(Instant, u32, u32)> = None;
+    let mut auto_relay_attempted_for_session = false;
+    let mut voice_was_transmitting = false;
+    let mut ptt_released_at: Option<Instant> = None;
 
     let mut dashboard = DashboardState {
         selected_preset: initial_preset,
@@ -3646,10 +3708,13 @@ where
         dashboard.direct_addr = addr.clone();
         dashboard.direct_udp_port = cli.udp_port;
     } else if !cli.session_ipc {
-        // Initial LAN mDNS + Tailscale LocalAPI + Saved KnownHosts discovery
-        dashboard.host_cards = rt.block_on(discover_unified_hosts(
+        // Initial LAN mDNS + Tailscale LocalAPI + Relay + Saved KnownHosts discovery
+        dashboard.host_cards = rt.block_on(discover_unified_hosts_with_relay(
             &known_hosts,
-            Duration::from_millis(450),
+            Duration::from_millis(750),
+            true,
+            client_settings.session.relay_server.as_deref(),
+            client_settings.session.relay_key.as_deref(),
         ));
     }
 
@@ -3687,9 +3752,11 @@ where
                 client_settings.camera.fps,
             );
         }
+        let initial_role = sess.control_state.read().unwrap().your_role;
+        prev_control_role = Some(initial_role);
         let initial_locked = !view_only
             && client_settings.input.mouse_mode == MouseMode::RelativeGame
-            && sess.control_state.read().unwrap().your_role == ClientControlRole::Controller;
+            && initial_role == ClientControlRole::Controller;
         sdl_mouse.set_desired(initial_locked);
         if client_settings.video.resolution_mode == ResolutionMode::MatchClient
             || client_settings.video.fps_mode == FpsMode::MatchDisplay
@@ -3947,20 +4014,20 @@ where
         if macos_accessibility_needed && want_kb_grab && !macos_tcc_toast_shown {
             macos_tcc_toast_shown = true;
             let zh = hud_locale.is_zh();
-            active_toast = Some(ClientHudToast {
-                title: if zh {
+            active_toast = Some(ClientHudToast::new(
+                if zh {
                     "需授予 macOS 辅助功能权限".to_owned()
                 } else {
                     "macOS Accessibility Permission Needed".to_owned()
                 },
-                body: if zh {
+                if zh {
                     "授予后即可在无边框/全屏下拦截 Win/Cmd+Space、Cmd+Tab 并透传到远端；打开悬浮控制面板可一键授权。".to_owned()
                 } else {
                     "Grant Accessibility in System Settings to capture Cmd+Space / Cmd+Tab in fullscreen; open the HUD drawer to authorize.".to_owned()
                 },
-                expires_at: Instant::now() + Duration::from_secs(9),
-                open_chat_on_click: false,
-            });
+                false,
+                &client_settings.notifications,
+            ));
             ui_dirty = true;
         }
         pending_hotkeys.clear();
@@ -4562,20 +4629,20 @@ where
                                 .toggle_hud_visibility
                                 .display_label();
                             let zh = hud_locale.is_zh();
-                            active_toast = Some(ClientHudToast {
-                                title: if zh {
+                            active_toast = Some(ClientHudToast::new(
+                                if zh {
                                     "悬浮球 HUD 已隐藏".to_owned()
                                 } else {
                                     "Floating HUD Hidden".to_owned()
                                 },
-                                body: if zh {
+                                if zh {
                                     format!("随时按 {chord} 重新显示悬浮球")
                                 } else {
                                     format!("Press {chord} anytime to show the HUD again")
                                 },
-                                expires_at: Instant::now() + Duration::from_millis(2600),
-                                open_chat_on_click: false,
-                            });
+                                false,
+                                &client_settings.notifications,
+                            ));
                         }
                     }
                 }
@@ -4597,8 +4664,8 @@ where
                             smart_hybrid.on_manual_toggle(next_locked);
                         }
                         let zh = hud_locale.is_zh();
-                        active_toast = Some(ClientHudToast {
-                            title: if next_locked {
+                        active_toast = Some(ClientHudToast::new(
+                            if next_locked {
                                 if zh {
                                     "游戏鼠标模式（独占锁鼠）".to_owned()
                                 } else {
@@ -4609,7 +4676,7 @@ where
                             } else {
                                 "Office Mouse Mode (Absolute)".to_owned()
                             },
-                            body: if next_locked {
+                            if next_locked {
                                 if zh {
                                     "已启用相对原始位移，适合 FPS / 3D 视角游戏".to_owned()
                                 } else {
@@ -4622,9 +4689,9 @@ where
                                 "1:1 absolute pointer active for desktop & HUD interaction"
                                     .to_owned()
                             },
-                            expires_at: Instant::now() + Duration::from_millis(1900),
-                            open_chat_on_click: false,
-                        });
+                            false,
+                            &client_settings.notifications,
+                        ));
                     }
                 }
                 HotkeyAction::ShowLauncher => {
@@ -4709,8 +4776,8 @@ where
                 HotkeyAction::ToggleShortcutPassthrough => {
                     shortcut_passthrough_paused = !shortcut_passthrough_paused;
                     let zh = hud_locale.is_zh();
-                    active_toast = Some(ClientHudToast {
-                        title: if shortcut_passthrough_paused {
+                    active_toast = Some(ClientHudToast::new(
+                        if shortcut_passthrough_paused {
                             if zh {
                                 "已暂停系统热键透传".to_owned()
                             } else {
@@ -4721,7 +4788,7 @@ where
                         } else {
                             "System Shortcut Capture Resumed".to_owned()
                         },
-                        body: if shortcut_passthrough_paused {
+                        if shortcut_passthrough_paused {
                             if zh {
                                 "Cmd/Win+Space、Alt/Cmd+Tab 等热键现将由本机系统响应".to_owned()
                             } else {
@@ -4733,9 +4800,9 @@ where
                         } else {
                             "System shortcuts will be forwarded to the remote host".to_owned()
                         },
-                        expires_at: Instant::now() + Duration::from_secs(3),
-                        open_chat_on_click: false,
-                    });
+                        false,
+                        &client_settings.notifications,
+                    ));
                     ui_dirty = true;
                 }
                 HotkeyAction::Disconnect => {
@@ -4758,6 +4825,7 @@ where
                     recording_started_at = None;
                     camera_pumper.stop(active_session.as_deref());
                     pending_handoff = None;
+                    prev_control_role = None;
                     smart_hybrid.reset();
                     current_decoder_codec = None;
                     expect_non_retryable_disconnect = false;
@@ -4823,69 +4891,112 @@ where
                 }
             }
 
-            // Drain decoded Opus multi-channel PCM into SDL3 AudioStream (honoring mute_when_unfocused!)
+            // Drain decoded Opus multi-channel PCM into SDL3 AudioStream (honoring mute_when_unfocused
+            // and supplying exact post-mute, post-volume far-end reference into AEC3!)
             if let Some(player) = &mut audio_player {
+                sess.set_external_aec_reference(true);
                 let prev_muted = player.muted;
                 if client_settings.audio.mute_when_unfocused && !window_focused {
                     player.muted = true;
                 }
                 let mut last_buf_ms = None;
                 while let Ok(pcm) = sess.audio_rx.try_recv() {
-                    last_buf_ms = Some(player.push_pcm(pcm.channels, &pcm.samples));
+                    last_buf_ms = Some(player.push_pcm(pcm.channels, &pcm.samples, Some(sess)));
                 }
                 player.muted = prev_muted;
                 if let Some(buf_ms) = last_buf_ms {
                     sess.telemetry.write().unwrap().waterfall.audio_buffer_ms = buf_ms;
-                    sess.set_aec_delay_ms(buf_ms.round() as i32);
+                    // Include ~30ms OS audio pipeline + acoustic hardware baseline latency
+                    sess.set_aec_delay_ms((buf_ms.round() as i32) + 30);
                 }
             }
 
-            // Full-duplex virtual mic capture (Gain + RMS + VAD + WebRTC AEC3/NS/AGC/HPF + Opus uplink)
+            // Full-duplex virtual mic capture in proper DSP order:
+            // Raw 48kHz mono -> WebRTC/Pure-Rust HPF+AEC3+NS+AGC (10ms) -> Post-DSP VAD ->
+            // Smooth 5ms gate fade-out -> C1 soft-knee Gain -> Opus VOIP (+ In-Band FEC).
             let mic_gain =
                 (client_settings.audio.input_gain_percent as f32 / 100.0).clamp(0.0, 2.0);
+            let ptt_grace_active = if voice_mode == VoiceInputMode::PushToTalk {
+                if ptt_held {
+                    ptt_released_at = None;
+                    true
+                } else if voice_was_transmitting {
+                    ptt_released_at = Some(Instant::now());
+                    true
+                } else {
+                    ptt_released_at.is_some_and(|t| t.elapsed() < Duration::from_millis(800))
+                }
+            } else {
+                ptt_released_at = None;
+                false
+            };
             let need_mic_hw = voice_typing.recording
                 || match voice_mode {
                     VoiceInputMode::Muted => false,
-                    VoiceInputMode::PushToTalk => ptt_held,
+                    VoiceInputMode::PushToTalk => ptt_grace_active,
                     VoiceInputMode::Vad | VoiceInputMode::OpenMic => true,
                 };
             if let Some(mic) = &mut mic_recorder {
                 if need_mic_hw {
                     if mic.ensure_started() {
+                        sess.set_voice_tx_active(true);
                         mic.drain_mono_48k(&mut mic_pcm_scratch);
                         if !mic_pcm_scratch.is_empty() {
-                            if (mic_gain - 1.0).abs() > 0.01 {
-                                apply_soft_clip_gain(&mut mic_pcm_scratch, mic_gain);
-                            }
-                            mic_rms_dbfs = compute_rms_dbfs(&mic_pcm_scratch);
-                            if voice_typing.recording {
-                                if let Some(utt_16k) = voice_segmenter.push_48k(&mic_pcm_scratch)
-                                    && let Some(engine) = &asr_engine
-                                {
-                                    let eng = Arc::clone(engine);
-                                    let tx = asr_result_tx.clone();
-                                    voice_typing.status =
-                                        Some("Transcribing utterance locally...".to_owned());
-                                    std::thread::spawn(move || {
-                                        let _ = tx.send(eng.transcribe_16k_mono(&utt_16k));
-                                    });
-                                }
-                            } else {
-                                let should_send = match voice_mode {
-                                    VoiceInputMode::Muted => false,
-                                    VoiceInputMode::PushToTalk => ptt_held,
-                                    VoiceInputMode::Vad => vad_detector.evaluate(&mic_pcm_scratch),
-                                    VoiceInputMode::OpenMic => true,
-                                };
-                                sess.set_voice_tx_active(should_send);
-                                if should_send {
-                                    sess.push_mic_pcm_48k_mono(&mic_pcm_scratch);
+                            let clean_frames = sess.process_mic_dsp_48k_mono(&mic_pcm_scratch);
+                            for mut frame in clean_frames {
+                                if voice_typing.recording {
+                                    if (mic_gain - 1.0).abs() > 0.01 {
+                                        apply_soft_clip_gain(&mut frame, mic_gain);
+                                    }
+                                    mic_rms_dbfs = compute_rms_dbfs(&frame);
+                                    if let Some(utt_16k) = voice_segmenter.push_48k(&frame)
+                                        && let Some(engine) = &asr_engine
+                                    {
+                                        let eng = Arc::clone(engine);
+                                        let tx = asr_result_tx.clone();
+                                        voice_typing.status =
+                                            Some("Transcribing utterance locally...".to_owned());
+                                        std::thread::spawn(move || {
+                                            let _ = tx.send(eng.transcribe_16k_mono(&utt_16k));
+                                        });
+                                    }
+                                } else {
+                                    // Evaluate VAD strictly AFTER AEC3 + HPF + NS so room hum /
+                                    // speaker echo never false-triggers voice transmission.
+                                    let want_tx = match voice_mode {
+                                        VoiceInputMode::Muted => false,
+                                        VoiceInputMode::PushToTalk => ptt_held,
+                                        VoiceInputMode::Vad => vad_detector.evaluate(&frame),
+                                        VoiceInputMode::OpenMic => true,
+                                    };
+                                    if (mic_gain - 1.0).abs() > 0.01 {
+                                        apply_soft_clip_gain(&mut frame, mic_gain);
+                                    }
+                                    mic_rms_dbfs = compute_rms_dbfs(&frame);
+                                    if want_tx {
+                                        sess.send_clean_voice_frame_48k_mono(&frame, true);
+                                        voice_was_transmitting = true;
+                                    } else if voice_was_transmitting {
+                                        // Smooth 5ms linear fade-out on closing gate frame (zero click)
+                                        let fade_len = 240usize.min(frame.len());
+                                        for (i, s) in frame.iter_mut().enumerate() {
+                                            if i < fade_len {
+                                                *s *= 1.0 - ((i + 1) as f32 / fade_len as f32);
+                                            } else {
+                                                *s = 0.0;
+                                            }
+                                        }
+                                        sess.send_clean_voice_frame_48k_mono(&frame, true);
+                                        voice_was_transmitting = false;
+                                    }
                                 }
                             }
                         }
                     }
                 } else {
                     sess.set_voice_tx_active(false);
+                    vad_detector.reset();
+                    voice_was_transmitting = false;
                     mic.pause_and_clear();
                     mic_rms_dbfs = -80.0;
                 }
@@ -5004,12 +5115,12 @@ where
                                     },
                                 )
                             };
-                            active_toast = Some(ClientHudToast {
-                                title: ntitle.clone(),
-                                body: nbody.clone(),
-                                expires_at: Instant::now() + Duration::from_secs(5),
-                                open_chat_on_click: false,
-                            });
+                            active_toast = Some(ClientHudToast::new(
+                                ntitle.clone(),
+                                nbody.clone(),
+                                false,
+                                &client_settings.notifications,
+                            ));
                             send_client_os_notification(&ntitle, &nbody);
                         }
                         if ipc_bridge.is_some() {
@@ -5123,12 +5234,12 @@ where
                     } else {
                         format!("Message from {sender}")
                     };
-                    active_toast = Some(ClientHudToast {
-                        title: ntitle.clone(),
-                        body: preview.clone(),
-                        expires_at: Instant::now() + Duration::from_secs(6),
-                        open_chat_on_click: true,
-                    });
+                    active_toast = Some(ClientHudToast::new(
+                        ntitle.clone(),
+                        preview.clone(),
+                        true,
+                        &client_settings.notifications,
+                    ));
                     send_client_os_notification(&format!("PrismLink · {ntitle}"), &preview);
                 }
                 chat_ui.messages.push(cmsg);
@@ -5259,15 +5370,110 @@ where
                                 },
                             )
                         };
-                        active_toast = Some(ClientHudToast {
+                        active_toast = Some(ClientHudToast::new(
                             title,
                             body,
-                            expires_at: Instant::now() + Duration::from_secs(4),
-                            open_chat_on_click: false,
-                        });
+                            false,
+                            &client_settings.notifications,
+                        ));
                     }
                 }
             }
+
+            // Detect live Observer <-> Controller role transitions (auto-promote on disconnect,
+            // accepted handoff, or host hot-switch to Shared control mode) so input capture,
+            // gamepads, and this client's preferred resolution/FPS/bitrate engage seamlessly!
+            let live_role = sess.control_state.read().unwrap().your_role;
+            if prev_control_role == Some(ClientControlRole::Observer)
+                && live_role == ClientControlRole::Controller
+            {
+                let live_perms = *sess.session_permissions.read().unwrap();
+                let want_rel = !view_only
+                    && !live_perms.view_only
+                    && live_perms.allow_keyboard_mouse
+                    && client_settings.input.mouse_mode == MouseMode::RelativeGame;
+                sdl_mouse.set_desired(want_rel);
+
+                let local_specs: Vec<LocalDisplaySpec> =
+                    local_sdl_displays.iter().map(|d| d.spec.clone()).collect();
+                let (target_w, target_h, target_fps, constant_fps) =
+                    resolve_video_targets_for_display(
+                        &client_settings,
+                        &local_specs,
+                        active_local_display_idx,
+                        cli.width,
+                        cli.height,
+                        cli.fps,
+                    );
+                let mut desired_vcfg = sess.active_video_config.read().unwrap().clone();
+                let mut need_reconfig = false;
+                if client_settings.video.resolution_mode == ResolutionMode::MatchClient {
+                    let (pw, ph) = window.size_in_pixels();
+                    let mw = pw.clamp(640, 7680) & !1;
+                    let mh = ph.clamp(480, 4320) & !1;
+                    if desired_vcfg.width != mw || desired_vcfg.height != mh {
+                        desired_vcfg.width = mw;
+                        desired_vcfg.height = mh;
+                        need_reconfig = true;
+                    }
+                } else if target_w > 0
+                    && target_h > 0
+                    && (desired_vcfg.width != target_w || desired_vcfg.height != target_h)
+                {
+                    desired_vcfg.width = target_w;
+                    desired_vcfg.height = target_h;
+                    need_reconfig = true;
+                }
+                if target_fps > 0 && desired_vcfg.fps != target_fps {
+                    desired_vcfg.fps = target_fps;
+                    need_reconfig = true;
+                }
+                if desired_vcfg.constant_fps != constant_fps {
+                    desired_vcfg.constant_fps = constant_fps;
+                    need_reconfig = true;
+                }
+                let preferred_kbps = cli
+                    .bitrate_kbps
+                    .unwrap_or(client_settings.video.bitrate_kbps);
+                if preferred_kbps >= 1_000 && desired_vcfg.target_bitrate_kbps != preferred_kbps {
+                    desired_vcfg.target_bitrate_kbps = preferred_kbps;
+                    need_reconfig = true;
+                }
+                if need_reconfig {
+                    sess.reconfigure_stream(active_preset, desired_vcfg, None);
+                }
+                if let Some(mgr) = gamepad_mgr.as_ref() {
+                    mgr.attach_all_to_session(sess);
+                }
+                if active_toast.is_none() {
+                    let zh = hud_locale.is_zh();
+                    active_toast = Some(ClientHudToast::new(
+                        if zh {
+                            "已接管远程控制权".to_owned()
+                        } else {
+                            "Control Acquired".to_owned()
+                        },
+                        if zh {
+                            "键盘、鼠标与画面分辨率/刷新率已自动恢复为本机偏好".to_owned()
+                        } else {
+                            "Keyboard, mouse, and preferred resolution/FPS are now active"
+                                .to_owned()
+                        },
+                        false,
+                        &client_settings.notifications,
+                    ));
+                }
+                ui_dirty = true;
+                info!(
+                    "Promoted from Observer to Controller: unlocked input and synced client video profile"
+                );
+            } else if prev_control_role == Some(ClientControlRole::Controller)
+                && live_role == ClientControlRole::Observer
+            {
+                sdl_mouse.set_desired(false);
+                ui_dirty = true;
+            }
+            prev_control_role = Some(live_role);
 
             // Drain Host broadcast stream config changes (hot-recreate decoder if controller switched codec)
             while let Ok(new_vcfg) = sess.active_stream_config_rx.try_recv() {
@@ -5590,6 +5796,7 @@ where
                 || disconnect_info.as_ref().is_some_and(|r| !r.allow_reconnect);
             expect_non_retryable_disconnect = false;
             pending_handoff = None;
+            prev_control_role = None;
             smart_hybrid.reset();
             current_decoder_codec = None;
             warn!(
@@ -5823,6 +6030,8 @@ where
                                     window.set_title(&format!("PrismLink — {reconnected_host}"));
                                 current_decoder_codec = Some(sess.negotiated_codec);
                                 active_decoder = Some(dec);
+                                prev_control_role =
+                                    Some(sess.control_state.read().unwrap().your_role);
                                 active_session = Some(sess);
                                 reconnect_state = None;
                                 smart_hybrid.reset();
@@ -5926,18 +6135,105 @@ where
             }
         }
 
+        // 4s no-first-frame watchdog:
+        // If control TCP succeeded but 0 video UDP packets arrive within 4 seconds and a Relay
+        // server is configured (and we are not already on RelayTunnel), automatically switch
+        // to RelayTunnel once instead of leaving the user staring at a silent black screen.
+        let mut auto_relay_switch_opts: Option<(ConnectOptions, String)> = None;
+        if let Some(sess) = &active_session
+            && !renderer.has_video_frame()
+        {
+            let elapsed = sess.elapsed_since_start();
+            let udp_rx = sess.udp_rx_packets();
+            let link_kind = sess.telemetry.read().unwrap().link_kind;
+            if elapsed >= Duration::from_secs(4)
+                && udp_rx == 0
+                && !auto_relay_attempted_for_session
+                && link_kind != LinkProfileKind::RelayTunnel
+                && client_settings
+                    .session
+                    .relay_server
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                && let Some(mut relay_opts) = last_connected_opts.clone()
+            {
+                auto_relay_attempted_for_session = true;
+                relay_opts.candidates.clear();
+                relay_opts.expected_host_id = Some(sess.host_id);
+                relay_opts.relay_server = client_settings.session.relay_server.clone();
+                relay_opts.relay_key = client_settings.session.relay_key.clone();
+                auto_relay_switch_opts = Some((relay_opts, sess.host_name.clone()));
+            }
+        }
+        if let Some((relay_opts, host_name)) = auto_relay_switch_opts {
+            warn!(
+                host = %host_name,
+                "No video UDP packets received within 4s; automatically falling back to Relay tunnel"
+            );
+            disconnect_session(
+                &mut active_session,
+                &mut active_decoder,
+                &mut renderer,
+                audio_player.as_mut(),
+                mic_recorder.as_mut(),
+                &mut clipboard_bridge,
+                &mut voice_typing,
+                &mut active_virtual_display_id,
+                &sdl,
+                &mut window,
+                &mut sdl_mouse,
+            );
+            if ipc_bridge.is_some() {
+                IpcBridge::emit(&IpcEvent::Reconnecting {
+                    host_name: host_name.clone(),
+                    attempt: 1,
+                    max_attempts: 3,
+                    retry_in_secs: 0,
+                });
+            }
+            reconnect_state = Some(ReconnectController {
+                opts: relay_opts,
+                host_name,
+                attempt: 1,
+                max_attempts: 3,
+                base_interval_secs: 2,
+                next_retry_at: Instant::now(),
+                last_error: Some(if hud_locale.is_zh() {
+                    "直连 UDP 无响应（4 秒 0 收包），正在自动切换中继链路".to_owned()
+                } else {
+                    "Direct UDP received 0 packets in 4s; switching to Relay tunnel".to_owned()
+                }),
+                last_tick_secs: 0,
+                inflight: None,
+            });
+            ui_dirty = true;
+        }
+
         // Zero performance regression & Event-Driven Render Gate:
         // - When streaming with `OsdDisplayMode::Hidden`, Voice Typing closed, and no pending file prompt,
         //   SKIP egui layout & paint completely!
         // - Only present a swapchain frame when a new decoded video frame arrived, UI input changed,
         //   or the 200ms HUD telemetry refresh timer elapsed (eliminates 1000-2000 FPS idle GPU spin!).
-        if let Some(toast) = &active_toast
-            && Instant::now() >= toast.expires_at
-        {
-            active_toast = None;
-            ui_dirty = true;
+        if let Some(toast) = &mut active_toast {
+            let tick_now = Instant::now();
+            let dt = tick_now.saturating_duration_since(toast.last_tick);
+            toast.last_tick = tick_now;
+            if !toast.hovered
+                && let Some(rem) = &mut toast.remaining
+            {
+                if *rem <= dt {
+                    active_toast = None;
+                    ui_dirty = true;
+                } else {
+                    *rem = rem.saturating_sub(dt);
+                }
+            }
         }
+        let show_no_video_overlay = active_session.as_ref().is_some_and(|sess| {
+            !renderer.has_video_frame() && sess.elapsed_since_start() >= Duration::from_secs(4)
+        });
         let needs_egui = active_session.is_none()
+            || show_no_video_overlay
             || osd_mode != OsdDisplayMode::Hidden
             || voice_typing.open
             || file_browser.open
@@ -6192,19 +6488,41 @@ where
                                 ctx, ph, now, hud_theme, hud_locale,
                             ));
                         }
-                        if let Some(toast) = &active_toast {
-                            let (t_actions, dismissed) = ui::draw_notification_toast(
+                        if let Some(toast) = &mut active_toast {
+                            let (t_actions, dismissed, hovered) = ui::draw_notification_toast(
                                 ctx,
                                 &toast.title,
                                 &toast.body,
                                 toast.open_chat_on_click,
+                                client_settings.notifications.normalized_toast_position(),
+                                client_settings.ui.hud_position.as_str(),
+                                pending_handoff.is_some(),
                                 hud_theme,
                                 hud_locale,
                             );
+                            toast.hovered = hovered;
                             pending_actions.extend(t_actions);
                             if dismissed {
                                 active_toast = None;
                             }
+                        }
+                        if show_no_video_overlay {
+                            pending_actions.extend(ui::draw_no_video_diagnostic_overlay(
+                                ctx,
+                                &sess.host_name,
+                                sess.negotiated.host_udp_port as u16,
+                                tel.link_kind,
+                                sess.udp_rx_packets(),
+                                sess.elapsed_since_start().as_secs(),
+                                client_settings
+                                    .session
+                                    .relay_server
+                                    .as_deref()
+                                    .is_some_and(|s| !s.trim().is_empty()),
+                                auto_relay_attempted_for_session,
+                                hud_theme,
+                                hud_locale,
+                            ));
                         }
                         pending_actions.extend(ui::draw_whiteboard_overlay(
                             ctx,
@@ -6266,9 +6584,18 @@ where
                 UiAction::RefreshDiscovery => {
                     if inflight_discovery.is_none() {
                         let kh_snap = known_hosts.clone();
+                        let relay_srv = client_settings.session.relay_server.clone();
+                        let relay_key = client_settings.session.relay_key.clone();
                         dashboard.status_banner = Some("Refreshing hosts...".to_owned());
                         inflight_discovery = Some(rt.spawn(async move {
-                            discover_unified_hosts(&kh_snap, Duration::from_millis(600)).await
+                            discover_unified_hosts_with_relay(
+                                &kh_snap,
+                                Duration::from_millis(850),
+                                true,
+                                relay_srv.as_deref(),
+                                relay_key.as_deref(),
+                            )
+                            .await
                         }));
                     }
                 }
@@ -6744,8 +7071,9 @@ where
                     }
                 }
                 UiAction::SetAecEnabled(enabled) => {
+                    client_settings.audio.aec3_enabled = enabled;
                     if let Some(sess) = &active_session {
-                        sess.set_aec_enabled(enabled);
+                        sess.apply_audio_dsp_config(settings_to_dsp_config(&client_settings));
                     }
                 }
                 UiAction::SetClipboardSync(enabled) => {
@@ -7015,21 +7343,21 @@ where
                     if let Some(sess) = &active_session {
                         sess.request_control_handoff("");
                         let zh = hud_locale.is_zh();
-                        active_toast = Some(ClientHudToast {
-                            title: if zh {
+                        active_toast = Some(ClientHudToast::new(
+                            if zh {
                                 "已发送控制权请求".to_owned()
                             } else {
                                 "Control Request Sent".to_owned()
                             },
-                            body: if zh {
+                            if zh {
                                 "正在等待当前控制端同意，若控权空闲将立即接管".to_owned()
                             } else {
                                 "Waiting for active controller approval (or taking vacant seat)"
                                     .to_owned()
                             },
-                            expires_at: Instant::now() + Duration::from_secs(4),
-                            open_chat_on_click: false,
-                        });
+                            false,
+                            &client_settings.notifications,
+                        ));
                         ui_dirty = true;
                     }
                 }
@@ -7237,7 +7565,42 @@ where
                         break 'main_loop;
                     }
                 }
+                UiAction::ReconnectNow => {
+                    if let Some(opts) = last_connected_opts.clone() {
+                        let host_name = active_session
+                            .as_ref()
+                            .map(|s| s.host_name.clone())
+                            .unwrap_or_else(|| "Host".to_owned());
+                        auto_relay_attempted_for_session = false;
+                        disconnect_session(
+                            &mut active_session,
+                            &mut active_decoder,
+                            &mut renderer,
+                            audio_player.as_mut(),
+                            mic_recorder.as_mut(),
+                            &mut clipboard_bridge,
+                            &mut voice_typing,
+                            &mut active_virtual_display_id,
+                            &sdl,
+                            &mut window,
+                            &mut sdl_mouse,
+                        );
+                        reconnect_state = Some(ReconnectController {
+                            opts,
+                            host_name,
+                            attempt: 1,
+                            max_attempts: 3,
+                            base_interval_secs: 2,
+                            next_retry_at: Instant::now(),
+                            last_error: None,
+                            last_tick_secs: 0,
+                            inflight: None,
+                        });
+                        ui_dirty = true;
+                    }
+                }
                 UiAction::Disconnect => {
+                    auto_relay_attempted_for_session = false;
                     macos_key_grab.set_active(false);
                     release_all_held_remote_inputs(
                         active_session.as_deref(),
@@ -7262,6 +7625,7 @@ where
                     recording_started_at = None;
                     camera_pumper.stop(active_session.as_deref());
                     pending_handoff = None;
+                    prev_control_role = None;
                     smart_hybrid.reset();
                     current_decoder_codec = None;
                     expect_non_retryable_disconnect = false;
@@ -7462,11 +7826,14 @@ fn apply_connect_outcome(
                     if let Some(mgr) = gamepad_mgr {
                         mgr.attach_all_to_session(&sess);
                     }
-                    let udp_port = opts
-                        .candidates
-                        .first()
-                        .map(|c| c.udp_addr.port())
-                        .unwrap_or(DEFAULT_UDP_PORT);
+                    let udp_port = if sess.negotiated.host_udp_port > 0 {
+                        sess.negotiated.host_udp_port as u16
+                    } else {
+                        opts.candidates
+                            .first()
+                            .map(|c| c.udp_addr.port())
+                            .unwrap_or(DEFAULT_UDP_PORT)
+                    };
                     known_hosts.upsert_connected(
                         sess.host_id,
                         &sess.host_name,

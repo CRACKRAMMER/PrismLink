@@ -187,6 +187,26 @@ impl DiscreteInputSender {
         ))
     }
 
+    /// Build a bounded tail-retransmit packet for any unacked events (e.g., when a final `KeyUp`
+    /// datagram was lost in flight and no subsequent discrete event arrives to elicit a SACK).
+    pub fn build_tail_retransmit(&self, our_ack_seq: u16, our_ack_bitmap: u32) -> Option<Vec<u8>> {
+        if self.unacked.is_empty() {
+            return None;
+        }
+        let count = self.unacked.len().min(8);
+        Some(self.encode_slice(
+            self.unacked.iter().take(count).copied(),
+            count as u8,
+            our_ack_seq,
+            our_ack_bitmap,
+        ))
+    }
+
+    /// Sequence number of the oldest currently unacknowledged discrete event, if any.
+    pub fn oldest_unacked_seq(&self) -> Option<u16> {
+        self.unacked.front().map(|e| e.seq)
+    }
+
     fn encode_slice<I: Iterator<Item = SequencedDiscreteEvent>>(
         &self,
         events: I,
@@ -301,11 +321,29 @@ impl DiscreteInputReceiver {
             return true;
         }
 
-        // Compute distance ahead of expected_next (1-based into sack_bitmap, wait: bit 0 is contiguous+1)
-        let dist = non_zero_distance(self.contiguous_ack_seq, seq);
-        if dist == 0 || dist > 32 {
-            // Too far ahead or duplicate; skip without corrupting bitmap
+        // Compute exact forward distance in the non-zero 1..=65535 sequence space.
+        let dist = non_zero_forward_distance(self.contiguous_ack_seq, seq);
+        if dist == 0 || dist > 16_384 {
+            // Duplicate or stale behind window in RFC 1982 half-space.
             return false;
+        }
+        if dist > 32 {
+            // Sender evicted an unacked gap beyond our 32-bit SACK bitmap (e.g. brief UDP outage
+            // with >64 queued events). Slide the window forward instead of permanently deadlocking
+            // all future keyboard/mouse-button inputs for the remainder of the session.
+            let shift = dist - 32;
+            self.contiguous_ack_seq = advance_non_zero(self.contiguous_ack_seq, shift);
+            self.sack_bitmap = if shift >= 32 {
+                0
+            } else {
+                self.sack_bitmap >> shift
+            };
+            self.sack_bitmap |= 1u32 << 31;
+            while (self.sack_bitmap & 1) != 0 {
+                self.sack_bitmap >>= 1;
+                self.contiguous_ack_seq = next_non_zero(self.contiguous_ack_seq);
+            }
+            return true;
         }
         let bit = 1u32 << (dist - 1);
         if (self.sack_bitmap & bit) != 0 {
@@ -323,13 +361,116 @@ fn next_non_zero(seq: u16) -> u16 {
 }
 
 #[inline]
-fn non_zero_distance(base: u16, target: u16) -> u16 {
-    let mut cur = base;
-    for step in 1..=33u16 {
-        cur = next_non_zero(cur);
-        if cur == target {
-            return step;
-        }
+fn advance_non_zero(base: u16, steps: u16) -> u16 {
+    if steps == 0 {
+        return base;
     }
-    0
+    if base == 0 {
+        return steps;
+    }
+    let idx = u32::from(base - 1);
+    let next_idx = (idx + u32::from(steps)) % 65_535;
+    (next_idx + 1) as u16
+}
+
+#[inline]
+fn non_zero_forward_distance(base: u16, target: u16) -> u16 {
+    if target == 0 {
+        return 0;
+    }
+    if base == 0 {
+        return target;
+    }
+    if target > base {
+        target - base
+    } else if target < base {
+        (65_535 - base) + target
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn non_zero_distance(base: u16, target: u16) -> u16 {
+    let d = non_zero_forward_distance(base, target);
+    if d <= 33 { d } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gap_beyond_32_recovers_without_deadlock_and_tail_retransmit_works() {
+        let mut tx = DiscreteInputSender::new();
+        let mut rx = DiscreteInputReceiver::new();
+
+        // Deliver event 1 normally.
+        let p1 = tx.push_and_build_packet(
+            DiscreteEventKind::Key {
+                hid_usage: 0x04,
+                pressed: true,
+            },
+            0,
+            0,
+        );
+        let (evs1, _) = rx.receive_packet(&p1).expect("p1");
+        assert_eq!(evs1.len(), 1);
+        let (ack1, bm1) = rx.ack_state();
+        tx.on_peer_ack(ack1, bm1, 0, 0);
+        assert_eq!(tx.unacked_len(), 0);
+
+        // Simulate severe burst loss: drop events 2..=38 (gap > 32!).
+        for i in 2..=38u16 {
+            let _dropped = tx.push_and_build_packet(
+                DiscreteEventKind::Key {
+                    hid_usage: i,
+                    pressed: true,
+                },
+                0,
+                0,
+            );
+        }
+        // Send event 39 and deliver it to rx — previously deadlocked forever because gap > 32!
+        let p39 = tx.push_and_build_packet(
+            DiscreteEventKind::Key {
+                hid_usage: 0x27,
+                pressed: false,
+            },
+            0,
+            0,
+        );
+        let (evs39, _) = rx.receive_packet(&p39).expect("p39 recovers after >32 gap");
+        assert!(
+            evs39.iter().any(|e| e.seq == 39),
+            "event 39 must be delivered cleanly after >32 gap"
+        );
+        let (ack_after, bm_after) = rx.ack_state();
+        assert!(ack_after >= 39 || bm_after != 0);
+
+        // Verify tail retransmit emits pending unacked event when idle.
+        let mut tx2 = DiscreteInputSender::new();
+        let _lost = tx2.push_and_build_packet(
+            DiscreteEventKind::Key {
+                hid_usage: 0x28,
+                pressed: false,
+            },
+            0,
+            0,
+        );
+        assert_eq!(tx2.unacked_len(), 1);
+        let retransmit = tx2
+            .build_tail_retransmit(0, 0)
+            .expect("tail retransmit packet");
+        let mut rx2 = DiscreteInputReceiver::new();
+        let (delivered, _) = rx2.receive_packet(&retransmit).expect("decode retransmit");
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(
+            delivered[0].event,
+            DiscreteEventKind::Key {
+                hid_usage: 0x28,
+                pressed: false
+            }
+        );
+    }
 }

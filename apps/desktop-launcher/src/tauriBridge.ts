@@ -313,7 +313,7 @@ export async function checkAppUpdate(
   if (!isTauriRuntime()) {
     return {
       current_version:
-        typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.4",
+        typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.5",
       latest_version: null,
       has_update: false,
       status: "up_to_date",
@@ -330,15 +330,30 @@ export async function checkAppUpdate(
 
 export async function getClientSettings(): Promise<ClientSettings> {
   if (!isTauriRuntime()) {
+    const defaults = defaultClientSettings();
     try {
       const raw = localStorage.getItem(PREVIEW_SETTINGS_KEY);
       if (raw) {
-        return { ...defaultClientSettings(), ...(JSON.parse(raw) as Partial<ClientSettings>) };
+        const parsed = JSON.parse(raw) as Partial<ClientSettings>;
+        return {
+          ...defaults,
+          ...parsed,
+          video: { ...defaults.video, ...(parsed.video ?? {}) },
+          session: { ...defaults.session, ...(parsed.session ?? {}) },
+          audio: { ...defaults.audio, ...(parsed.audio ?? {}) },
+          camera: { ...defaults.camera, ...(parsed.camera ?? {}) },
+          clipboard: { ...defaults.clipboard, ...(parsed.clipboard ?? {}) },
+          file_transfer: { ...defaults.file_transfer, ...(parsed.file_transfer ?? {}) },
+          input: { ...defaults.input, ...(parsed.input ?? {}) },
+          hotkeys: { ...defaults.hotkeys, ...(parsed.hotkeys ?? {}) },
+          notifications: { ...defaults.notifications!, ...(parsed.notifications ?? {}) },
+          ui: { ...defaults.ui, ...(parsed.ui ?? {}) },
+        };
       }
     } catch {
       // ignore
     }
-    return defaultClientSettings();
+    return defaults;
   }
   return tauriInvoke<ClientSettings>("get_client_settings");
 }
@@ -401,7 +416,7 @@ export async function listLocalCameras(): Promise<LocalCameraDto[]> {
 }
 
 export async function getAppVersion(): Promise<string> {
-  const fallback = typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.4";
+  const fallback = typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.5";
   if (!isTauriRuntime()) {
     return fallback;
   }

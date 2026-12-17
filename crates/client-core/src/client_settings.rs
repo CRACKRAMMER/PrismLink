@@ -661,7 +661,8 @@ impl Default for ClientUiSettings {
     }
 }
 
-/// Client-side notification preferences for chat, file transfer, and unexpected disconnect alerts.
+/// Client-side notification preferences for chat, file transfer, unexpected disconnect alerts,
+/// and floating popup toast behavior across the Launcher and native streaming window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClientNotificationSettings {
@@ -669,6 +670,10 @@ pub struct ClientNotificationSettings {
     pub notify_chat: bool,
     pub notify_file_transfer: bool,
     pub notify_disconnect: bool,
+    /// Floating popup notification anchor corner: `"top_right"` (default) | `"bottom_right"`.
+    pub toast_position: String,
+    /// Auto-dismiss duration in seconds (`5` default; `0` = manual dismiss / sticky; max `30`).
+    pub toast_duration_secs: u32,
 }
 
 impl Default for ClientNotificationSettings {
@@ -678,6 +683,29 @@ impl Default for ClientNotificationSettings {
             notify_chat: true,
             notify_file_transfer: true,
             notify_disconnect: true,
+            toast_position: "top_right".to_owned(),
+            toast_duration_secs: 5,
+        }
+    }
+}
+
+impl ClientNotificationSettings {
+    /// Normalized floating toast position (`"top_right"` or `"bottom_right"`).
+    pub fn normalized_toast_position(&self) -> &'static str {
+        match self.toast_position.trim() {
+            "bottom_right" => "bottom_right",
+            _ => "top_right",
+        }
+    }
+
+    /// Auto-dismiss timeout (`None` when `0` = manual dismiss; otherwise `1..=30` seconds).
+    pub fn toast_timeout(&self) -> Option<std::time::Duration> {
+        if self.toast_duration_secs == 0 {
+            None
+        } else {
+            Some(std::time::Duration::from_secs(u64::from(
+                self.toast_duration_secs.clamp(1, 30),
+            )))
         }
     }
 }
@@ -1301,6 +1329,28 @@ profile = "moonlight_coexist"
             parsed_legacy.video.render_backend,
             RenderBackendPreference::Auto
         );
+        // Notification floating toast defaults are preserved for legacy TOML files
+        assert_eq!(parsed_legacy.notifications.toast_position, "top_right");
+        assert_eq!(parsed_legacy.notifications.toast_duration_secs, 5);
+        assert_eq!(
+            parsed_legacy.notifications.toast_timeout(),
+            Some(std::time::Duration::from_secs(5))
+        );
+
+        let mut custom_notif = ClientNotificationSettings {
+            toast_position: "bottom_right".to_owned(),
+            toast_duration_secs: 0,
+            ..Default::default()
+        };
+        assert_eq!(custom_notif.normalized_toast_position(), "bottom_right");
+        assert_eq!(custom_notif.toast_timeout(), None);
+        custom_notif.toast_duration_secs = 99;
+        assert_eq!(
+            custom_notif.toast_timeout(),
+            Some(std::time::Duration::from_secs(30))
+        );
+        custom_notif.toast_position = "invalid".to_owned();
+        assert_eq!(custom_notif.normalized_toast_position(), "top_right");
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

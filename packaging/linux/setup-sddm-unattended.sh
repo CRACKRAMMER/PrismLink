@@ -159,7 +159,7 @@ setup_greeter_kms() {
   unit_src="$(find_asset prismlink-greeter.service || true)"
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "[dry-run] install -Dm644 ${unit_src:-prismlink-greeter.service} /usr/lib/systemd/system/prismlink-greeter.service"
-    echo "[dry-run] sync $TARGET_HOME/.local/share/prismlink/host/{identity_ed25519.key,authorized_clients.toml} -> /var/lib/prismlink/"
+    echo "[dry-run] sync $TARGET_HOME/.local/share/prismlink/host/{host_identity.key,authorized_clients.toml} -> /var/lib/prismlink/"
     echo "[dry-run] systemctl daemon-reload && systemctl enable --now prismlink-greeter.service"
     return
   fi
@@ -175,8 +175,10 @@ setup_greeter_kms() {
   chmod 0750 /var/lib/prismlink
 
   local user_data="$TARGET_HOME/.local/share/prismlink/host"
-  if [ -f "$user_data/identity_ed25519.key" ]; then
-    install -Dm600 "$user_data/identity_ed25519.key" /var/lib/prismlink/identity_ed25519.key
+  if [ -f "$user_data/host_identity.key" ]; then
+    install -Dm600 "$user_data/host_identity.key" /var/lib/prismlink/host_identity.key
+  elif [ -f "$user_data/identity_ed25519.key" ]; then
+    install -Dm600 "$user_data/identity_ed25519.key" /var/lib/prismlink/host_identity.key
   fi
   if [ -f "$user_data/authorized_clients.toml" ]; then
     install -Dm600 "$user_data/authorized_clients.toml" /var/lib/prismlink/authorized_clients.toml

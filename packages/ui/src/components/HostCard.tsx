@@ -92,6 +92,7 @@ function badgeStyle(kind: LinkBadgeKind): { color: string; bg: string; dot: stri
       return { color: "var(--status-p2p)", bg: "var(--status-p2p-soft)", dot: "var(--status-p2p)", live: true };
     case "tailscale_derp":
     case "relay_tunnel":
+    case "udp_restricted":
       return {
         color: "var(--status-derp)",
         bg: "var(--status-derp-soft)",
@@ -192,6 +193,8 @@ export const HostCard: React.FC<HostCardProps> = ({
         return `${t("badge.derp")}${host.derpRegion ? ` (${host.derpRegion})` : ""}${rttSuffix}`;
       case "relay_tunnel":
         return `${t("badge.relay_tunnel")}${rttSuffix}`;
+      case "udp_restricted":
+        return `${t("badge.udp_restricted")}${rttSuffix}`;
       case "offline":
         return host.wolMac ? t("badge.offline_wol") : t("badge.offline");
     }

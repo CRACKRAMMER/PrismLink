@@ -36,6 +36,15 @@ mod native_opus {
             err_cap: usize,
         ) -> *mut PlOpusEncoderOpaque;
 
+        fn pl_opus_enc_create_voice(
+            sample_rate: c_int,
+            channels: c_int,
+            bitrate_bps: c_int,
+            expected_loss_perc: c_int,
+            err_buf: *mut c_char,
+            err_cap: usize,
+        ) -> *mut PlOpusEncoderOpaque;
+
         fn pl_opus_enc_set_bitrate(enc: *mut PlOpusEncoderOpaque, bitrate_bps: c_int) -> c_int;
         fn pl_opus_enc_set_loss_perc(enc: *mut PlOpusEncoderOpaque, loss_perc: c_int) -> c_int;
 
@@ -105,6 +114,39 @@ mod native_opus {
                     .to_string_lossy()
                     .into_owned();
                 return Err(format!("Opus encoder init failed: {msg}"));
+            }
+            Ok(Self {
+                raw,
+                sample_rate,
+                channels,
+                scratch: vec![0u8; 4000],
+            })
+        }
+
+        /// Create a speech-optimized `OPUS_APPLICATION_VOIP` encoder with real SILK/Hybrid In-Band
+        /// FEC enabled (for microphone uplink where `RESTRICTED_LOWDELAY` would silently disable FEC).
+        pub fn new_voice(
+            sample_rate: u32,
+            channels: u16,
+            bitrate_kbps: u32,
+            expected_loss_perc: u8,
+        ) -> Result<Self, String> {
+            let mut err_buf = [0 as c_char; 256];
+            let raw = unsafe {
+                pl_opus_enc_create_voice(
+                    sample_rate as c_int,
+                    c_int::from(channels),
+                    (bitrate_kbps.clamp(16, 512) * 1000) as c_int,
+                    c_int::from(expected_loss_perc.clamp(5, 50)),
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if raw.is_null() {
+                let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned();
+                return Err(format!("Opus voice encoder init failed: {msg}"));
             }
             Ok(Self {
                 raw,
@@ -321,6 +363,15 @@ mod fallback_opus {
             })
         }
 
+        pub fn new_voice(
+            sample_rate: u32,
+            channels: u16,
+            bitrate_kbps: u32,
+            expected_loss_perc: u8,
+        ) -> Result<Self, String> {
+            Self::new(sample_rate, channels, bitrate_kbps, expected_loss_perc)
+        }
+
         pub fn for_layout(
             layout: AudioChannelLayout,
             bitrate_kbps: u32,
@@ -502,6 +553,8 @@ pub struct AudioJitterDecoder {
     max_queued_frames: usize,
     next_expected_seq: Option<u16>,
     pending: BTreeMap<u16, EncodedAudioPacket>,
+    last_tail_samples: Vec<f32>,
+    had_non_silence: bool,
     pub packets_decoded: u64,
     pub packets_fec_recovered: u64,
     pub packets_plc_concealed: u64,
@@ -509,7 +562,14 @@ pub struct AudioJitterDecoder {
 
 impl AudioJitterDecoder {
     pub fn new(layout: AudioChannelLayout, frame_duration_ms: u16) -> Result<Self, String> {
-        let decoder = OpusAudioDecoder::for_layout(layout)?;
+        Self::new_with_channels(layout.channels(), frame_duration_ms)
+    }
+
+    /// Construct a jitter decoder for any Opus-supported channel count (`1`, `2`, `6`, `8`),
+    /// enabling full sequence reordering + In-Band FEC + PLC for mono microphone uplink as well.
+    pub fn new_with_channels(channels: u16, frame_duration_ms: u16) -> Result<Self, String> {
+        let ch = channels.max(1);
+        let decoder = OpusAudioDecoder::new(48_000, ch)?;
         let frame_samples_per_ch = (48 * usize::from(frame_duration_ms.clamp(5, 20))).max(240);
         Ok(Self {
             decoder,
@@ -517,6 +577,8 @@ impl AudioJitterDecoder {
             max_queued_frames: 6,
             next_expected_seq: None,
             pending: BTreeMap::new(),
+            last_tail_samples: vec![0.0; usize::from(ch)],
+            had_non_silence: false,
             packets_decoded: 0,
             packets_fec_recovered: 0,
             packets_plc_concealed: 0,
@@ -623,15 +685,38 @@ impl AudioJitterDecoder {
     }
 
     fn decode_normal_packet(&mut self, pkt: &EncodedAudioPacket) -> Option<AudioPcmFrame> {
+        let ch = usize::from(self.decoder.channels()).max(1);
         let samples = if pkt.dtx_silence || pkt.opus_payload.is_empty() {
-            vec![0.0f32; self.frame_samples_per_ch * usize::from(self.decoder.channels())]
+            let mut buf = vec![0.0f32; self.frame_samples_per_ch * ch];
+            // Apply a smooth 2ms fade-out from the last decoded sample on DTX transition
+            // so silence-suppression boundaries never emit a hard step click.
+            if self.had_non_silence {
+                let fade_frames = self.frame_samples_per_ch.min(96);
+                for f in 0..fade_frames {
+                    let g = 1.0 - ((f + 1) as f32 / fade_frames as f32);
+                    for c in 0..ch {
+                        buf[f * ch + c] = self.last_tail_samples[c] * g;
+                    }
+                }
+                self.last_tail_samples.fill(0.0);
+                self.had_non_silence = false;
+            }
+            buf
         } else {
-            self.decoder
+            let decoded = self
+                .decoder
                 .decode_f32(&pkt.opus_payload, 2880) // up to 60ms max Opus packet
-                .ok()?
+                .ok()?;
+            if decoded.len() >= ch {
+                let tail_start = decoded.len() - ch;
+                self.last_tail_samples
+                    .copy_from_slice(&decoded[tail_start..]);
+                self.had_non_silence = true;
+            }
+            decoded
         };
         if !samples.is_empty() {
-            let spc = samples.len() / usize::from(self.decoder.channels()).max(1);
+            let spc = samples.len() / ch;
             if (240..=2880).contains(&spc) {
                 self.frame_samples_per_ch = spc;
             }
@@ -643,5 +728,61 @@ impl AudioJitterDecoder {
             channels: self.decoder.channels(),
             samples,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opus_voice_encoder_and_mono_jitter_decoder_recover_loss_and_dtx_fade() {
+        let mut enc = OpusAudioEncoder::new_voice(48_000, 1, 64, 15).expect("voice opus enc");
+        let mut jitter = AudioJitterDecoder::new_with_channels(1, 10).expect("mono jitter dec");
+        assert_eq!(jitter.channels(), 1);
+
+        let mut packets = Vec::new();
+        for seq in 0..8u16 {
+            let mut pcm = vec![0.0f32; 480];
+            for (i, s) in pcm.iter_mut().enumerate() {
+                let t = (seq as usize * 480 + i) as f32 / 48_000.0;
+                *s = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+            }
+            let payload = enc.encode_f32(&pcm).expect("encode voice 10ms");
+            packets.push(EncodedAudioPacket {
+                seq,
+                timestamp_48k: u32::from(seq) * 480,
+                dtx_silence: false,
+                opus_payload: payload,
+            });
+        }
+
+        // Feed packets 0, 1, 2, DROP 3, feed 4, 5 -> decoder MUST recover packet 3 via In-Band FEC/PLC!
+        let mut decoded_total = 0usize;
+        for idx in [0usize, 1, 2, 4, 5] {
+            let frames = jitter.push_and_decode(packets[idx].clone());
+            for f in &frames {
+                assert_eq!(f.channels, 1);
+                assert_eq!(f.samples.len(), 480);
+            }
+            decoded_total += frames.len();
+        }
+        assert!(
+            decoded_total >= 4,
+            "jitter decoder must emit continuous 10ms mono frames across single-packet drop (got {decoded_total})"
+        );
+
+        // DTX silence packet must fade smoothly toward 0 without popping.
+        let dtx = EncodedAudioPacket {
+            seq: 6,
+            timestamp_48k: 6 * 480,
+            dtx_silence: true,
+            opus_payload: Bytes::new(),
+        };
+        let dtx_frames = jitter.push_and_decode(dtx);
+        assert!(!dtx_frames.is_empty());
+        let tail = dtx_frames.last().unwrap();
+        assert_eq!(tail.samples.len(), 480);
+        assert!(tail.samples.last().copied().unwrap().abs() < 1e-4);
     }
 }

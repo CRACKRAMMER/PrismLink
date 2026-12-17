@@ -233,6 +233,8 @@ pub struct AdminSettingsPatch {
     pub privacy_lock_physical_input: Option<bool>,
 
     pub max_concurrent_sessions: Option<u32>,
+    pub control_mode: Option<String>,
+    pub max_video_streams: Option<u32>,
     pub allow_control_handoff: Option<bool>,
     pub auto_promote_observer_on_disconnect: Option<bool>,
     pub preferred_audio_device: Option<Option<String>>,
@@ -337,6 +339,7 @@ pub struct HostAdminState {
     pub active_native_tasks: AtomicUsize,
     pub sessions_drained_notify: Notify,
     pub control_arbiter: Arc<crate::ControlArbiter>,
+    pub vmic_mixer: Arc<crate::SharedVirtualMicMixer>,
     pub vcam_owner_session_id: AtomicU64,
     bearer_token: String,
     cookie_token: String,
@@ -832,6 +835,10 @@ impl HostAdminHandle {
             };
             entry.info.permissions = perms;
         }
+        // Keep any cached 30s resume token synchronized with admin restrictions (H-1).
+        if let Some(resumable) = self.state.resumable_sessions.lock().unwrap().get_mut(&id) {
+            resumable.permissions = perms;
+        }
         self.state
             .control_arbiter
             .update_base_permissions(id, perms, auto_promote, allow_handoff);
@@ -876,6 +883,9 @@ impl HostAdminHandle {
             entry.info.permissions = perms;
             perms
         };
+        if let Some(resumable) = self.state.resumable_sessions.lock().unwrap().get_mut(&id) {
+            resumable.permissions = perms;
+        }
         self.state
             .control_arbiter
             .update_base_permissions(id, perms, auto_promote, allow_handoff);
@@ -1588,6 +1598,20 @@ impl HostAdminHandle {
         if let Some(v) = patch.max_concurrent_sessions {
             settings.max_concurrent_sessions = v.clamp(1, 16);
         }
+        if let Some(ref mode) = patch.control_mode {
+            let normalized = match mode.trim().to_ascii_lowercase().as_str() {
+                "shared" => "shared",
+                _ => "exclusive",
+            };
+            settings.control_mode = normalized.to_owned();
+            let allow_handoff = settings.allow_control_handoff;
+            self.state
+                .control_arbiter
+                .set_shared_control_mode(normalized == "shared", allow_handoff);
+        }
+        if let Some(v) = patch.max_video_streams {
+            settings.max_video_streams = v.clamp(1, 4);
+        }
         if let Some(v) = patch.allow_control_handoff {
             settings.allow_control_handoff = v;
             self.state.control_arbiter.broadcast_policy_refresh(v);
@@ -1603,6 +1627,9 @@ impl HostAdminHandle {
         }
         if let Some(v) = patch.virtual_mic_enabled {
             settings.virtual_mic_enabled = v;
+            if !v {
+                self.state.vmic_mixer.stop_all();
+            }
         }
         if let Some(v) = patch.virtual_camera_enabled {
             settings.virtual_camera_enabled = v;
@@ -2043,44 +2070,10 @@ impl HostAdminHandle {
         allow_privileged_commands: bool,
     ) -> Result<(AdminOverviewResponse, Option<PendingAdminRebind>), HostError> {
         let mut imported = PersistedHostSettings::import_json(raw)?;
-        let (
-            global_prep_cmd,
-            global_undo_cmd,
-            web_tls_cert,
-            web_tls_key,
-            bind_ip,
-            relay_server,
-            require_pin_always,
-            require_session_approval,
-            skip_approval_for_paired,
-            persist_tailscale_whois_trust,
-            allow_remote_power,
-            enable_webrtc_gateway,
-            file_save_dir,
-            file_browser_enabled,
-            file_browser_root,
-            allow_file_browser_delete,
-        ) = if allow_privileged_commands {
-            (
-                Some(imported.global_prep_cmd),
-                Some(imported.global_undo_cmd),
-                Some(imported.web_tls_cert),
-                Some(imported.web_tls_key),
-                Some(imported.bind_ip),
-                Some(imported.relay_server),
-                Some(imported.require_pin_always),
-                Some(imported.require_session_approval),
-                Some(imported.skip_approval_for_paired),
-                Some(imported.persist_tailscale_whois_trust),
-                Some(imported.allow_remote_power),
-                Some(imported.enable_webrtc_gateway),
-                Some(imported.file_save_dir),
-                Some(imported.file_browser_enabled),
-                Some(imported.file_browser_root),
-                Some(imported.allow_file_browser_delete),
-            )
-        } else {
-            let existing = self.state.settings.read().unwrap().clone();
+        let existing = self.state.settings.read().unwrap().clone();
+        if !allow_privileged_commands {
+            // Safe-mode import: preserve ALL security-relevant policy, peripheral, autostart,
+            // and port-binding fields from existing Host config; only apply safe tuning/UI values (M-6).
             for app in &mut imported.apps {
                 if let Some(prev) = existing.apps.iter().find(|a| a.id == app.id) {
                     app.launch_cmd = prev.launch_cmd.clone();
@@ -2094,46 +2087,73 @@ impl HostAdminHandle {
                     app.working_dir = None;
                 }
             }
-            (
-                None,
-                None,
-                None,
-                None,
-                Some(existing.bind_ip),
-                Some(existing.relay_server),
-                Some(existing.require_pin_always),
-                Some(existing.require_session_approval),
-                Some(existing.skip_approval_for_paired),
-                Some(existing.persist_tailscale_whois_trust),
-                Some(existing.allow_remote_power),
-                Some(existing.enable_webrtc_gateway),
-                Some(existing.file_save_dir),
-                Some(existing.file_browser_enabled),
-                Some(existing.file_browser_root),
-                Some(existing.allow_file_browser_delete),
-            )
-        };
+            imported.autostart_enabled = existing.autostart_enabled;
+            imported.bind_ip = existing.bind_ip.clone();
+            imported.tcp_port = existing.tcp_port;
+            imported.udp_port = existing.udp_port;
+            imported.web_port = existing.web_port;
+            imported.admin_port = existing.admin_port;
+            imported.relay_server = existing.relay_server.clone();
+            imported.require_pin_always = existing.require_pin_always;
+            imported.require_session_approval = existing.require_session_approval;
+            imported.skip_approval_for_paired = existing.skip_approval_for_paired;
+            imported.persist_tailscale_whois_trust = existing.persist_tailscale_whois_trust;
+            imported.allow_remote_power = existing.allow_remote_power;
+            imported.enable_webrtc_gateway = existing.enable_webrtc_gateway;
+            imported.lock_on_disconnect = existing.lock_on_disconnect;
+            imported.auto_unlock_on_connect = existing.auto_unlock_on_connect;
+            imported.privacy_lock_physical_input = existing.privacy_lock_physical_input;
+            imported.max_concurrent_sessions = existing.max_concurrent_sessions;
+            imported.control_mode = existing.control_mode.clone();
+            imported.max_video_streams = existing.max_video_streams;
+            imported.allow_control_handoff = existing.allow_control_handoff;
+            imported.auto_promote_observer_on_disconnect =
+                existing.auto_promote_observer_on_disconnect;
+            imported.virtual_mic_enabled = existing.virtual_mic_enabled;
+            imported.virtual_camera_enabled = existing.virtual_camera_enabled;
+            imported.allow_keyboard_mouse = existing.allow_keyboard_mouse;
+            imported.allow_gamepad = existing.allow_gamepad;
+            imported.clipboard_enabled = existing.clipboard_enabled;
+            imported.clipboard_direction = existing.clipboard_direction.clone();
+            imported.file_transfer_enabled = existing.file_transfer_enabled;
+            imported.file_save_dir = existing.file_save_dir.clone();
+            imported.file_max_mb = existing.file_max_mb;
+            imported.file_browser_enabled = existing.file_browser_enabled;
+            imported.file_browser_root = existing.file_browser_root.clone();
+            imported.allow_file_browser_delete = existing.allow_file_browser_delete;
+        }
+        let (global_prep_cmd, global_undo_cmd, web_tls_cert, web_tls_key) =
+            if allow_privileged_commands {
+                (
+                    Some(imported.global_prep_cmd),
+                    Some(imported.global_undo_cmd),
+                    Some(imported.web_tls_cert),
+                    Some(imported.web_tls_key),
+                )
+            } else {
+                (None, None, None, None)
+            };
         let patch = AdminSettingsPatch {
             host_name: Some(imported.host_name),
             ui_language: Some(imported.ui_language),
             log_level: Some(imported.log_level),
             autostart_enabled: Some(imported.autostart_enabled),
             start_minimized_tray: Some(imported.start_minimized_tray),
-            bind_ip,
+            bind_ip: Some(imported.bind_ip),
             tcp_port: Some(imported.tcp_port),
             udp_port: Some(imported.udp_port),
             web_port: Some(imported.web_port),
             admin_port: Some(imported.admin_port),
             enable_mdns: Some(imported.enable_mdns),
             enable_tailscale_discovery: Some(imported.enable_tailscale_discovery),
-            relay_server,
+            relay_server: Some(imported.relay_server),
             relay_key: None,
-            require_pin_always,
-            require_session_approval,
-            skip_approval_for_paired,
-            persist_tailscale_whois_trust,
-            allow_remote_power,
-            enable_webrtc_gateway,
+            require_pin_always: Some(imported.require_pin_always),
+            require_session_approval: Some(imported.require_session_approval),
+            skip_approval_for_paired: Some(imported.skip_approval_for_paired),
+            persist_tailscale_whois_trust: Some(imported.persist_tailscale_whois_trust),
+            allow_remote_power: Some(imported.allow_remote_power),
+            enable_webrtc_gateway: Some(imported.enable_webrtc_gateway),
             web_tls_cert,
             web_tls_key,
             max_bitrate_kbps: Some(imported.max_bitrate_kbps),
@@ -2161,6 +2181,8 @@ impl HostAdminHandle {
             privacy_black_screen: Some(imported.privacy_black_screen),
             privacy_lock_physical_input: Some(imported.privacy_lock_physical_input),
             max_concurrent_sessions: Some(imported.max_concurrent_sessions),
+            control_mode: Some(imported.control_mode),
+            max_video_streams: Some(imported.max_video_streams),
             allow_control_handoff: Some(imported.allow_control_handoff),
             auto_promote_observer_on_disconnect: Some(imported.auto_promote_observer_on_disconnect),
             preferred_audio_device: Some(imported.preferred_audio_device),
@@ -2174,12 +2196,12 @@ impl HostAdminHandle {
             clipboard_direction: Some(imported.clipboard_direction),
             clipboard_max_mb: Some(imported.clipboard_max_mb),
             file_transfer_enabled: Some(imported.file_transfer_enabled),
-            file_save_dir,
+            file_save_dir: Some(imported.file_save_dir),
             file_max_mb: Some(imported.file_max_mb),
             file_rate_limit_mbps: Some(imported.file_rate_limit_mbps),
-            file_browser_enabled,
-            file_browser_root,
-            allow_file_browser_delete,
+            file_browser_enabled: Some(imported.file_browser_enabled),
+            file_browser_root: Some(imported.file_browser_root),
+            allow_file_browser_delete: Some(imported.allow_file_browser_delete),
             notifications_enabled: Some(imported.notifications_enabled),
             notify_on_connect: Some(imported.notify_on_connect),
             notify_on_disconnect: Some(imported.notify_on_disconnect),
@@ -3642,6 +3664,10 @@ pub(crate) fn build_admin_state(
     shutdown_tx: watch::Sender<bool>,
 ) -> Arc<HostAdminState> {
     let (bearer_token, cookie_token) = new_admin_tokens();
+    let settings_shared_mode_init = (
+        settings.control_mode.eq_ignore_ascii_case("shared"),
+        settings.allow_control_handoff,
+    );
     let audit_path = settings_path
         .parent()
         .map(|p| p.join("audit_log.jsonl"))
@@ -3688,7 +3714,15 @@ pub(crate) fn build_admin_state(
         shutdown_kind: AtomicU8::new(HostShutdownKind::ServiceStopped as u8),
         active_native_tasks: AtomicUsize::new(0),
         sessions_drained_notify: Notify::new(),
-        control_arbiter: Arc::new(crate::ControlArbiter::new(input)),
+        control_arbiter: {
+            let arbiter = Arc::new(crate::ControlArbiter::new(input));
+            let s = settings_shared_mode_init;
+            if s.0 {
+                arbiter.set_shared_control_mode(true, s.1);
+            }
+            arbiter
+        },
+        vmic_mixer: Arc::new(crate::SharedVirtualMicMixer::new()),
         vcam_owner_session_id: AtomicU64::new(0),
         bearer_token,
         cookie_token,
@@ -4502,6 +4536,21 @@ mod tests {
             text: "msg-2".into(),
         });
         assert_eq!(notif_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Verify hot-switching control_mode & max_video_streams + safe-mode import preservation (M-6)
+        let patched_multi = handle
+            .update_settings(AdminSettingsPatch {
+                control_mode: Some("shared".into()),
+                max_video_streams: Some(99), // clamps to 4
+                auto_promote_observer_on_disconnect: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .settings;
+        assert_eq!(patched_multi.control_mode, "shared");
+        assert_eq!(patched_multi.max_video_streams, 4);
+        assert!(patched_multi.auto_promote_observer_on_disconnect);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

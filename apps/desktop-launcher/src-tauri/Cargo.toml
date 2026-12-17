@@ -1,6 +1,6 @@
 [package]
 name = "prismlink-launcher"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 license = "MPL-2.0"
 default-run = "prismlink"
@@ -37,3 +37,28 @@ libc = "0.2"
 # For live Vite HMR development, run with `--no-default-features`.
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+
+# Strip debuginfo from third-party crates while keeping symbols for PrismLink's cross-platform crates.
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.package.prismlink-client-core]
+debug = true
+
+[profile.dev.package.prismlink-client-desktop]
+debug = true
+
+[profile.dev.package.prismlink-host-bin]
+debug = true
+
+[profile.dev.package.prismlink-host-core]
+debug = true
+
+[profile.dev.package.prismlink-media-common]
+debug = true
+
+[profile.dev.package.prismlink-net]
+debug = true
+
+[profile.dev.package.prismlink-protocol]
+debug = true

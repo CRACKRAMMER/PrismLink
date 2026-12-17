@@ -17,7 +17,7 @@ members = [
 exclude = ["apps/desktop-launcher/src-tauri"]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 license = "MPL-2.0"
 authors = ["PrismLink Contributors"]
@@ -69,3 +69,7 @@ rustls-pki-types = "1"
 socket2 = { version = "0.5", features = ["all"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
 x509-parser = "0.16"
+
+# Strip debuginfo from third-party dependencies while preserving full symbols for workspace crates.
+[profile.dev.package."*"]
+debug = false

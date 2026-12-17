@@ -322,21 +322,37 @@ impl AudioBackend for PipeWireAudioBackend {
                     "PipeWire Audio/Source/Virtual microphone active"
                 );
                 while !stop_clone.load(Ordering::Acquire) {
-                    while let Ok(frame) = pcm_rx.try_recv() {
-                        if !frame.samples.is_empty() {
-                            unsafe {
-                                pl_pw_vmic_push_f32(
-                                    raw,
-                                    frame.samples.as_ptr(),
-                                    frame.samples.len() as u32,
-                                );
+                    match pcm_rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                        Ok(frame) => {
+                            if !frame.samples.is_empty() {
+                                unsafe {
+                                    pl_pw_vmic_push_f32(
+                                        raw,
+                                        frame.samples.as_ptr(),
+                                        frame.samples.len() as u32,
+                                    );
+                                }
+                            }
+                            // Immediately drain any additional queued frames without sleeping
+                            while let Ok(extra) = pcm_rx.try_recv() {
+                                if !extra.samples.is_empty() {
+                                    unsafe {
+                                        pl_pw_vmic_push_f32(
+                                            raw,
+                                            extra.samples.as_ptr(),
+                                            extra.samples.len() as u32,
+                                        );
+                                    }
+                                }
                             }
                         }
-                    }
-                    let rc = unsafe { pl_pw_vmic_iterate(raw, 10) };
-                    if rc < 0 {
-                        warn!(rc, "PipeWire virtual mic loop error");
-                        break;
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                            if unsafe { pl_pw_vmic_iterate(raw, 0) } < 0 {
+                                warn!("PipeWire virtual mic loop terminated");
+                                break;
+                            }
+                        }
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                     }
                 }
             })

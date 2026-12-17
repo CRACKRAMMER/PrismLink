@@ -762,6 +762,9 @@ mod tests {
 
     #[test]
     fn vulkan_device_explicitly_injects_all_three_dmabuf_extensions_on_linux() {
+        let _gpu_guard = crate::renderer::tests::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

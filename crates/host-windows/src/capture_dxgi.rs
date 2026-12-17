@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use prismlink_host_core::{
     CaptureCapabilities, CaptureConfig, CaptureEvent, CaptureSource, HostError,
@@ -121,6 +121,8 @@ pub struct DxgiCaptureSource {
     gpu_copy_tex: Option<ID3D11Texture2D>,
     displays: Vec<WindowsDisplayDescriptor>,
     active_display: WindowsDisplayDescriptor,
+    has_real_frame: bool,
+    gdi_entered_at: Option<Instant>,
 }
 
 impl DxgiCaptureSource {
@@ -202,6 +204,8 @@ impl DxgiCaptureSource {
                 }
             };
 
+            let gdi_entered_at =
+                matches!(backend, WindowsCaptureBackend::GdiFallback { .. }).then(Instant::now);
             Ok(Self {
                 device,
                 context,
@@ -209,6 +213,8 @@ impl DxgiCaptureSource {
                 gpu_copy_tex: None,
                 displays,
                 active_display,
+                has_real_frame: false,
+                gdi_entered_at,
             })
         }
     }
@@ -321,6 +327,14 @@ impl CaptureSource for DxgiCaptureSource {
     fn acquire_frame(&mut self, timeout: Duration) -> Result<CaptureEvent<Self::Frame>, HostError> {
         match &mut self.backend {
             WindowsCaptureBackend::GdiFallback { rect, bgra_buf } => {
+                // Periodically probe for DXGI recovery (e.g. after UAC/lockscreen/RDP clears)
+                // so the host never stays permanently stuck on software GDI BitBlt.
+                let entered = *self.gdi_entered_at.get_or_insert_with(Instant::now);
+                if entered.elapsed() >= Duration::from_secs(3) {
+                    self.gdi_entered_at = None;
+                    let _ = crate::service_scm::ensure_active_input_desktop();
+                    return Ok(CaptureEvent::SourceLost);
+                }
                 let tex = Self::capture_gdi_to_gpu_texture(&self.device, *rect, bgra_buf)?;
                 Ok(CaptureEvent::Frame(tex))
             }
@@ -355,6 +369,15 @@ impl CaptureSource for DxgiCaptureSource {
                     }
                 }
                 let _frame_guard = DxgiFrameGuard(duplication);
+
+                // Skip pointer-only updates before the first real desktop present arrives;
+                // otherwise `AcquireNextFrame` yields an uninitialized black desktop surface.
+                if !self.has_real_frame
+                    && frame_info.LastPresentTime == 0
+                    && frame_info.AccumulatedFrames == 0
+                {
+                    return Ok(CaptureEvent::Timeout);
+                }
 
                 let src_tex: ID3D11Texture2D = resource
                     .ok_or_else(|| HostError::Capture("DXGI returned null resource".into()))?
@@ -404,6 +427,7 @@ impl CaptureSource for DxgiCaptureSource {
                 let dst_tex = self.gpu_copy_tex.as_ref().unwrap().clone();
 
                 self.context.CopyResource(&dst_tex, &src_tex);
+                self.has_real_frame = true;
                 Ok(CaptureEvent::Frame(dst_tex))
             },
         }

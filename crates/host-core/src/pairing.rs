@@ -402,6 +402,7 @@ pub struct PairingManager {
     last_pin_consumed: bool,
     rate_limiter: PinRateLimiter,
     global_password_failures: VecDeque<Instant>,
+    global_pin_failures: VecDeque<Instant>,
 }
 
 impl PairingManager {
@@ -415,6 +416,7 @@ impl PairingManager {
             last_pin_consumed: false,
             rate_limiter: PinRateLimiter::default(),
             global_password_failures: VecDeque::new(),
+            global_pin_failures: VecDeque::new(),
         }
     }
 
@@ -491,6 +493,66 @@ impl PairingManager {
                 break;
             }
         }
+    }
+
+    fn prune_global_pin_failures(&mut self, now: Instant) {
+        while let Some(&ts) = self.global_pin_failures.front() {
+            if now.duration_since(ts) > PinRateLimiter::WINDOW {
+                self.global_pin_failures.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record_pin_failure(
+        &mut self,
+        primary_ip: IpAddr,
+        secondary_ip: Option<IpAddr>,
+        now: Instant,
+    ) {
+        self.prune_global_pin_failures(now);
+        self.rate_limiter.record_failure(primary_ip, now);
+        if let Some(sec) = secondary_ip
+            && sec != primary_ip
+        {
+            self.rate_limiter.record_failure(sec, now);
+        }
+        self.global_pin_failures.push_back(now);
+    }
+
+    fn check_pin_rate_limit(
+        &mut self,
+        primary_ip: IpAddr,
+        secondary_ip: Option<IpAddr>,
+        now: Instant,
+    ) -> Option<u64> {
+        self.prune_global_pin_failures(now);
+        let mut retry: Option<u64> = None;
+        if self.rate_limiter.is_blocked(primary_ip, now) {
+            retry = Some(self.rate_limiter.retry_after_secs(primary_ip, now));
+        }
+        if let Some(sec) = secondary_ip
+            && sec != primary_ip
+            && self.rate_limiter.is_blocked(sec, now)
+        {
+            let r = self.rate_limiter.retry_after_secs(sec, now);
+            retry = Some(retry.map_or(r, |prev| prev.max(r)));
+        }
+        if self.global_pin_failures.len() >= MAX_GLOBAL_PASSWORD_FAILURES {
+            let r = self
+                .global_pin_failures
+                .front()
+                .map(|oldest| {
+                    PinRateLimiter::WINDOW
+                        .saturating_sub(now.duration_since(*oldest))
+                        .as_secs()
+                        .max(1)
+                })
+                .unwrap_or_else(|| PinRateLimiter::WINDOW.as_secs());
+            retry = Some(retry.map_or(r, |prev| prev.max(r)));
+        }
+        retry
     }
 
     /// Dual-bucket + host-wide sliding-window rate check for unattended password attempts (H-4).
@@ -741,6 +803,37 @@ impl PairingManager {
         host_is_tagged: bool,
         persist_tailscale_whois: bool,
     ) -> AuthDecision {
+        self.evaluate_client_with_policy_and_secondary_ip(
+            now,
+            peer_ip,
+            None,
+            client_pubkey,
+            client_name,
+            claim,
+            peer_tailscale_whois,
+            host_tailscale_user_id,
+            host_is_tagged,
+            persist_tailscale_whois,
+        )
+    }
+
+    /// Dual-bucket policy-aware authorization enforcing PIN rate limits against both `peer_ip`
+    /// (direct IP or relayed client NodeId bucket) and optional `secondary_ip` (relay-reported
+    /// client IP) plus a host-wide PIN failure window (H-5).
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_client_with_policy_and_secondary_ip(
+        &mut self,
+        now: Instant,
+        peer_ip: IpAddr,
+        secondary_ip: Option<IpAddr>,
+        client_pubkey: &[u8; 32],
+        client_name: &str,
+        claim: &AuthClaim,
+        peer_tailscale_whois: Option<&TailscaleWhoIs>,
+        host_tailscale_user_id: Option<i64>,
+        host_is_tagged: bool,
+        persist_tailscale_whois: bool,
+    ) -> AuthDecision {
         let client_id = NodeId::from_ed25519_pubkey(client_pubkey);
 
         // 1. Already in persistent TrustStore -> immediate accept.
@@ -785,22 +878,22 @@ impl PairingManager {
             };
         }
 
-        // 3. One-time 6-digit PIN verification (TOFU) with unified rate limiting & 5-failure burn.
+        // 3. One-time 6-digit PIN verification (TOFU) with unified dual-bucket rate limiting & 5-failure burn.
         match claim {
             AuthClaim::PairingPin(submitted_pin) => {
-                if self.rate_limiter.is_blocked(peer_ip, now) {
-                    return AuthDecision::RateLimited {
-                        retry_after_secs: self.rate_limiter.retry_after_secs(peer_ip, now),
-                    };
+                if let Some(retry_after_secs) =
+                    self.check_pin_rate_limit(peer_ip, secondary_ip, now)
+                {
+                    return AuthDecision::RateLimited { retry_after_secs };
                 }
                 let Some(active) = &self.active_pin else {
-                    self.rate_limiter.record_failure(peer_ip, now);
+                    self.record_pin_failure(peer_ip, secondary_ip, now);
                     return AuthDecision::PinRequired;
                 };
                 if now > active.expires_at {
                     self.active_pin = None;
                     self.active_pin_failed_attempts = 0;
-                    self.rate_limiter.record_failure(peer_ip, now);
+                    self.record_pin_failure(peer_ip, secondary_ip, now);
                     return AuthDecision::PinInvalid;
                 }
                 if constant_time_eq_str(submitted_pin.trim(), &active.pin) {
@@ -809,6 +902,11 @@ impl PairingManager {
                     self.active_pin_failed_attempts = 0;
                     self.last_pin_consumed = true;
                     self.rate_limiter.record_success(peer_ip);
+                    if let Some(sec) = secondary_ip
+                        && sec != peer_ip
+                    {
+                        self.rate_limiter.record_success(sec);
+                    }
                     self.trust_store.insert(AuthorizedClient {
                         client_id,
                         client_name: client_name.to_owned(),
@@ -823,7 +921,7 @@ impl PairingManager {
                         via: TrustSource::PairingPin,
                     }
                 } else {
-                    self.rate_limiter.record_failure(peer_ip, now);
+                    self.record_pin_failure(peer_ip, secondary_ip, now);
                     self.active_pin_failed_attempts += 1;
                     if self.active_pin_failed_attempts >= MAX_GLOBAL_PIN_FAILURES {
                         self.active_pin = None;
@@ -861,4 +959,48 @@ pub(crate) fn constant_time_eq_str(a: &str, b: &str) -> bool {
         diff |= usize::from(std::hint::black_box(x ^ y));
     }
     std::hint::black_box(diff) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn relayed_pin_rate_limit_dual_bucket_blocks_rotating_node_ids_and_tracks_secondary_ip() {
+        let host_id = NodeId::from_ed25519_pubkey(&[0x11u8; 32]);
+        let mut mgr = PairingManager::new(host_id, true, TrustStore::new());
+        let now = Instant::now();
+        let _active = mgr.issue_pin(now);
+
+        let relay_client_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
+        let mut got_rate_limited = false;
+        // Simulate an attacker rotating Ed25519 keys (different primary pseudo-IP per attempt)
+        // behind the SAME relay-reported client IP (secondary_ip) -> must hit rate limit!
+        for i in 0..8u8 {
+            let mut pk = [0xA0u8; 32];
+            pk[0] = i;
+            let primary_pseudo_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, i + 1));
+            let decision = mgr.evaluate_client_with_policy_and_secondary_ip(
+                now,
+                primary_pseudo_ip,
+                Some(relay_client_ip),
+                &pk,
+                "rotating-attacker",
+                &AuthClaim::PairingPin("000000".to_owned()),
+                None,
+                None,
+                false,
+                false,
+            );
+            if matches!(decision, AuthDecision::RateLimited { .. }) {
+                got_rate_limited = true;
+                break;
+            }
+        }
+        assert!(
+            got_rate_limited,
+            "rotating NodeIds behind the same secondary_ip must trigger PIN rate limit"
+        );
+    }
 }

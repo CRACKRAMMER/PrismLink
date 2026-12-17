@@ -9,7 +9,7 @@ const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), 
 export default defineConfig({
   plugins: [react()],
   define: {
-    __PRISMLINK_VERSION__: JSON.stringify(pkg.version ?? "0.1.4"),
+    __PRISMLINK_VERSION__: JSON.stringify(pkg.version ?? "0.1.5"),
   },
   clearScreen: false,
   server: {

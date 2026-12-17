@@ -30,7 +30,7 @@ pub use error::ClientError;
 pub use ffi::{FfiClientSummary, client_core_summary};
 pub use known_hosts::{
     KnownHostEntry, KnownHostStore, SavedHostEndpoint, UnifiedHostCard, discover_unified_hosts,
-    discover_unified_hosts_with_options, wake_host_wol,
+    discover_unified_hosts_with_options, discover_unified_hosts_with_relay, wake_host_wol,
 };
 pub use session::{
     ClientCore, ClientSessionState, MouseCoalescer, VideoIngestOutcome, VideoReceiveEngine,

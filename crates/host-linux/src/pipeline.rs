@@ -15,7 +15,7 @@ use crate::encoder::{
     find_render_node_for_dmabuf, has_hw_yuv444, probe_nvenc_capabilities, probe_sw_capabilities,
     probe_vaapi_capabilities,
 };
-use crate::pw_capture::PipeWireDmaBufCapture;
+use crate::pw_capture::{PipeWireDmaBufCapture, PwPollOutcome};
 use crate::session::DisplayNodeOpener;
 
 /// Software 4:4:4 ("Sharp Text") frame rate ceiling to prevent static office CPU saturation.
@@ -214,6 +214,7 @@ impl VideoPipelineFactory for LinuxLivePipelineFactory {
             next_frame_slot: None,
             last_encoded_at: None,
             last_frame_hash: None,
+            reconfigure_idle_since: None,
             _extra_pw_fd: extra_pw_fd,
             _extra_stream_guard: extra_guard,
         }))
@@ -262,6 +263,7 @@ struct LinuxZeroCopyVideoPipeline {
     next_frame_slot: Option<Instant>,
     last_encoded_at: Option<Instant>,
     last_frame_hash: Option<u64>,
+    reconfigure_idle_since: Option<Instant>,
     _extra_pw_fd: Option<OwnedFd>,
     _extra_stream_guard: Option<Box<dyn Send>>,
 }
@@ -353,8 +355,12 @@ impl VideoPipeline for LinuxZeroCopyVideoPipeline {
         self.config = config;
         self.next_frame_slot = None;
         self.last_encoded_at = None;
-        // Recreate GPU/SW encoder cleanly on next frame so render node & target FPS/res/chroma match
+        // Recreate GPU/SW encoder cleanly on next frame so render node & target FPS/res/chroma match.
+        // Track idle start so a completely static Wayland desktop after reconfigure triggers a
+        // PipeWire stream reconnect to push an initial frame rather than deadlocking on `encoder = None`.
         self.encoder = None;
+        self.frame_id = 0;
+        self.reconfigure_idle_since = Some(Instant::now());
         Ok(())
     }
 
@@ -371,7 +377,7 @@ impl VideoPipeline for LinuxZeroCopyVideoPipeline {
             .next_frame_slot
             .map(|slot| slot + repeat_grace)
             .unwrap_or(t_cap + frame_interval);
-        let borrowed_opt = if (self.config.constant_fps || force_idr) && self.frame_id > 0 {
+        let poll_outcome = if (self.config.constant_fps || force_idr) && self.frame_id > 0 {
             let step_deadline = t_cap + timeout;
             let idr_fast_deadline = if force_idr && self.encoder.is_some() {
                 t_cap + Duration::from_millis(1)
@@ -387,42 +393,102 @@ impl VideoPipeline for LinuxZeroCopyVideoPipeline {
         } else {
             self.capture.poll_frame(timeout)?
         };
-        let Some(borrowed) = borrowed_opt else {
-            // Strict-slot Constant Frame Rate (CFR) pacing + VFR static-frame PLI/IDR recovery:
-            // - In CFR: after `next_frame_slot + repeat_grace` with no new compositor frame,
-            //   re-encode the GPU-resident last frame on the exact slot grid.
-            // - In VFR / 4:4:4: when `force_idr` is requested while the desktop is completely
-            //   static (e.g. packet loss recovery or an observer joining mid-stream), immediately
-            //   re-encode the cached GPU/SW frame as an IDR so clients never freeze permanently.
-            if self.frame_id > 0
-                && let Some(enc) = self.encoder.as_mut()
-            {
-                let now = Instant::now();
-                let idr_min_gap = frame_interval.min(Duration::from_millis(16));
-                let idr_due = force_idr
+        let borrowed = match poll_outcome {
+            PwPollOutcome::Frame(desc) => {
+                self.reconfigure_idle_since = None;
+                self.capture.borrow_frame(desc)
+            }
+            PwPollOutcome::StreamLost => {
+                warn!(
+                    node_id = self.target_node_id,
+                    "PipeWire screencast stream entered ERROR/UNCONNECTED; requesting RecoverableReset"
+                );
+                return Ok(PipelineStep::RecoverableReset);
+            }
+            PwPollOutcome::ShmFallbackRequired => {
+                warn!(
+                    node_id = self.target_node_id,
+                    "Compositor delivered SHM buffers instead of DMA-BUF; automatically switching to SHM/SW capture fallback"
+                );
+                let raw_fd = self
+                    ._extra_pw_fd
+                    .as_ref()
+                    .map(AsRawFd::as_raw_fd)
+                    .or_else(|| self.primary_pipewire_fd.as_ref().map(|f| f.as_raw_fd()));
+                self.capture = PipeWireDmaBufCapture::connect(raw_fd, self.target_node_id, true)?;
+                self.capture_shm_fallback = true;
+                self.use_sw_fallback = true;
+                self.use_nvenc = false;
+                self.encoder = None;
+                self.frame_id = 0;
+                self.next_frame_slot = None;
+                self.last_encoded_at = None;
+                self.reconfigure_idle_since = None;
+                return Ok(PipelineStep::Idle);
+            }
+            PwPollOutcome::Timeout => {
+                // If we recently cleared `self.encoder` during `reconfigure()` and the compositor
+                // has emitted no damage frame for >= 300ms (static desktop), reconnect PipeWire
+                // once so the compositor immediately pushes a fresh frame to initialize the encoder.
+                if self.encoder.is_none()
                     && self
-                        .last_encoded_at
-                        .is_none_or(|t| now.saturating_duration_since(t) >= idr_min_gap);
-                let cfr_due = self.config.constant_fps
-                    && (self.next_frame_slot.is_none() || now >= repeat_deadline);
-                if cfr_due || idr_due {
-                    self.frame_id = self.frame_id.wrapping_add(1).max(1);
-                    let ts_us = self.epoch.elapsed().as_micros() as u64;
-                    let pkt_opt = enc.repeat_last_frame(self.frame_id, ts_us, force_idr)?;
-                    self.last_encoded_at = Some(now);
-                    if self.config.constant_fps {
-                        self.next_frame_slot = Some(advance_cfr_repeat_slot(
-                            self.next_frame_slot,
-                            now,
-                            frame_interval,
-                        ));
+                        .reconfigure_idle_since
+                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(300))
+                {
+                    let raw_fd = self
+                        ._extra_pw_fd
+                        .as_ref()
+                        .map(AsRawFd::as_raw_fd)
+                        .or_else(|| self.primary_pipewire_fd.as_ref().map(|f| f.as_raw_fd()));
+                    if let Ok(reconnected) = PipeWireDmaBufCapture::connect(
+                        raw_fd,
+                        self.target_node_id,
+                        self.capture_shm_fallback,
+                    ) {
+                        info!(
+                            node_id = self.target_node_id,
+                            "Reconnected PipeWire capture after static-desktop reconfigure to solicit initial frame"
+                        );
+                        self.capture = reconnected;
                     }
-                    if let Some(pkt) = pkt_opt {
-                        return Ok(PipelineStep::Encoded(pkt));
+                    self.reconfigure_idle_since = None;
+                }
+                // Strict-slot Constant Frame Rate (CFR) pacing + VFR static-frame PLI/IDR recovery:
+                // - In CFR: after `next_frame_slot + repeat_grace` with no new compositor frame,
+                //   re-encode the GPU-resident last frame on the exact slot grid.
+                // - In VFR / 4:4:4: when `force_idr` is requested while the desktop is completely
+                //   static (e.g. packet loss recovery or an observer joining mid-stream), immediately
+                //   re-encode the cached GPU/SW frame as an IDR so clients never freeze permanently.
+                if self.frame_id > 0
+                    && let Some(enc) = self.encoder.as_mut()
+                {
+                    let now = Instant::now();
+                    let idr_min_gap = frame_interval.min(Duration::from_millis(16));
+                    let idr_due = force_idr
+                        && self
+                            .last_encoded_at
+                            .is_none_or(|t| now.saturating_duration_since(t) >= idr_min_gap);
+                    let cfr_due = self.config.constant_fps
+                        && (self.next_frame_slot.is_none() || now >= repeat_deadline);
+                    if cfr_due || idr_due {
+                        self.frame_id = self.frame_id.wrapping_add(1).max(1);
+                        let ts_us = self.epoch.elapsed().as_micros() as u64;
+                        let pkt_opt = enc.repeat_last_frame(self.frame_id, ts_us, force_idr)?;
+                        self.last_encoded_at = Some(now);
+                        if self.config.constant_fps {
+                            self.next_frame_slot = Some(advance_cfr_repeat_slot(
+                                self.next_frame_slot,
+                                now,
+                                frame_interval,
+                            ));
+                        }
+                        if let Some(pkt) = pkt_opt {
+                            return Ok(PipelineStep::Encoded(pkt));
+                        }
                     }
                 }
+                return Ok(PipelineStep::Idle);
             }
-            return Ok(PipelineStep::Idle);
         };
         let capture_us = t_cap.elapsed().as_micros().min(50_000) as u32;
         let frame_arrived_at = Instant::now();

@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle,
   ArrowUpDown,
   Check,
   Copy,
@@ -29,7 +28,6 @@ import {
   X,
 } from "lucide-react";
 import {
-  ErrorGuideCard,
   HostAdminConsole,
   HostCard,
   HostOverrideDrawer,
@@ -50,6 +48,7 @@ import {
   shouldRunAutoUpdateCheck,
   translateErrorToGuide,
   usePrismUi,
+  useToast,
   type AdminOverviewResponse,
   type AdminTab,
   type ClientSettings,
@@ -194,6 +193,7 @@ function readLocalPref(key: string, fallback: string): string {
 
 export const App: React.FC = () => {
   const { locale, localeMode, resolvedTheme, themeMode, setThemeMode, setLocaleMode, t } = usePrismUi();
+  const toast = useToast();
 
   const initialNav = useMemo(resolveInitialNav, []);
   const [page, setPage] = useState<NavPage>(initialNav.page);
@@ -221,7 +221,7 @@ export const App: React.FC = () => {
   const [cameras, setCameras] = useState<LocalCameraDto[]>([]);
   const [localMonitors, setLocalMonitors] = useState<LocalMonitorDto[]>([]);
   const [appVersion, setAppVersion] = useState<string>(
-    typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.4",
+    typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.5",
   );
   const [macosAccessibility, setMacosAccessibility] = useState<MacosAccessibilityDto | null>(null);
   const [editingHost, setEditingHost] = useState<UnifiedHostCardDto | null>(null);
@@ -1180,13 +1180,87 @@ export const App: React.FC = () => {
     };
   }, [handleRefreshHostPin, localHost.running, toggleLocalHostCore]);
 
-  const openQuickPair = () => {
+  const lastConfigWarnRef = useRef<string | null>(null);
+  const openQuickPair = useCallback(() => {
     setQuickInput("");
     setQuickPin("");
     setQuickPassword("");
     setQuickParsed(null);
     quickPairDialogRef.current?.showModal();
-  };
+  }, []);
+
+  // Sync user's persisted floating-toast preferences (`top_right` / `bottom_right` + duration)
+  // into the global ToastViewport whenever client settings load or change.
+  const toastPositionPref =
+    clientSettings.notifications?.toast_position === "bottom_right" ? "bottom_right" : "top_right";
+  const toastDurationPref =
+    typeof clientSettings.notifications?.toast_duration_secs === "number"
+      ? clientSettings.notifications.toast_duration_secs
+      : 5;
+  useEffect(() => {
+    toast.configure({
+      position: toastPositionPref,
+      durationSecs: toastDurationPref,
+    });
+  }, [toast, toastDurationPref, toastPositionPref]);
+
+  // Route connection/action errors into floating corner toasts instead of pushing main content down.
+  useEffect(() => {
+    if (!errorGuide) return;
+    toast.pushToast({
+      id: "launcher-error-guide",
+      guide: errorGuide,
+      onGuidePrimaryAction: (kind) => {
+        if (kind === "switch_saver") {
+          persistClientSettings({
+            ...clientSettings,
+            video: {
+              ...clientSettings.video,
+              width: 1280,
+              height: 720,
+              fps: 60,
+              bitrate_kbps: 12_000,
+              chroma: "yuv420",
+            },
+          });
+        } else if (kind === "open_health") {
+          setPage("this_device");
+        } else if (kind === "open_pin") {
+          openQuickPair();
+        } else {
+          void refreshHosts();
+        }
+      },
+    });
+    setErrorGuide(null);
+  }, [clientSettings, errorGuide, openQuickPair, persistClientSettings, refreshHosts, toast]);
+
+  // Route non-blocking video/bitrate configuration hints into a floating warn toast.
+  useEffect(() => {
+    if (!configWarningMsg) {
+      if (lastConfigWarnRef.current) {
+        toast.dismissToast("launcher-config-warning");
+        lastConfigWarnRef.current = null;
+      }
+      return;
+    }
+    if (lastConfigWarnRef.current === configWarningMsg) return;
+    lastConfigWarnRef.current = configWarningMsg;
+    toast.pushToast({
+      id: "launcher-config-warning",
+      tone: "warn",
+      title: zh ? "画质配置提示" : "Stream Config Advisory",
+      message: configWarningMsg,
+      action: {
+        label: zh ? "调整设置" : "Adjust",
+        onClick: () => {
+          setDismissedConfigWarn(true);
+          setSettingsCategory("display");
+          setPage("settings");
+        },
+      },
+    });
+  }, [configWarningMsg, toast, zh]);
 
   return (
     <div className="pl-app-shell" data-collapsed={sidebarCollapsed ? "true" : "false"}>
@@ -1517,39 +1591,6 @@ export const App: React.FC = () => {
 
       {/* Main Independent Scrollable Viewport */}
       <main ref={mainScrollRef} className="pl-main-scroll">
-        {errorGuide && (
-          <div style={{ padding: "18px 30px 0" }}>
-            <ErrorGuideCard
-              guide={errorGuide}
-              onDismiss={() => setErrorGuide(null)}
-              onPrimaryAction={(kind) => {
-                if (kind === "switch_saver") {
-                  persistClientSettings({
-                    ...clientSettings,
-                    video: {
-                      ...clientSettings.video,
-                      width: 1280,
-                      height: 720,
-                      fps: 60,
-                      bitrate_kbps: 12_000,
-                      chroma: "yuv420",
-                    },
-                  });
-                  setErrorGuide(null);
-                } else if (kind === "open_health") {
-                  setPage("this_device");
-                  setErrorGuide(null);
-                } else if (kind === "open_pin") {
-                  openQuickPair();
-                } else {
-                  void refreshHosts();
-                  setErrorGuide(null);
-                }
-              }}
-            />
-          </div>
-        )}
-
         {/* Page 1: Hosts — Precision Command Bar + Unified Filter/Sort/View Toolbar + 2-Tier Host Cards */}
         {page === "hosts" && (
           <div className="pl-main-pad pl-view-enter">
@@ -1923,51 +1964,6 @@ export const App: React.FC = () => {
                 </button>
               </div>
             </section>
-
-            {configWarningMsg && (
-              <div
-                role="status"
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: "12px",
-                  padding: "10px 14px",
-                  borderRadius: "var(--radius-md)",
-                  border: "1px solid rgb(245 158 11 / 0.35)",
-                  background: "var(--status-derp-soft)",
-                  color: "var(--text-primary)",
-                  fontSize: "12.5px",
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                  <AlertTriangle size={15} style={{ color: "var(--status-derp)", flexShrink: 0 }} aria-hidden="true" />
-                  <span>{configWarningMsg}</span>
-                </div>
-                <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    className="pl-btn"
-                    style={{ padding: "2px 8px", minBlockSize: "24px", fontSize: "11.5px" }}
-                    onClick={() => {
-                      setSettingsCategory("display");
-                      setPage("settings");
-                    }}
-                  >
-                    {zh ? "调整设置" : "Adjust"}
-                  </button>
-                  <button
-                    type="button"
-                    className="pl-btn pl-btn-ghost"
-                    aria-label={t("common.close")}
-                    onClick={() => setDismissedConfigWarn(true)}
-                    style={{ padding: "2px", minInlineSize: "24px", minBlockSize: "24px" }}
-                  >
-                    <X size={13} aria-hidden="true" />
-                  </button>
-                </div>
-              </div>
-            )}
 
             {pendingApproval && (
               <div

@@ -120,6 +120,7 @@ static void convert_sample_buffer_to_annexb(
 @public
     _Atomic int _forceIdrFlag;
     _Atomic int _stopped;
+    _Atomic int _streamError;
     CVPixelBufferRef _lastPixelBuf;
     uint64_t _lastSubmitNs;
     uint64_t _nextSlotNs;
@@ -188,6 +189,14 @@ static void vt_output_callback(
 }
 
 @implementation PlSckStreamDelegate
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    (void)stream;
+    (void)error;
+    if (!atomic_load_explicit(&_stopped, memory_order_acquire)) {
+        atomic_store_explicit(&_streamError, 1, memory_order_release);
+    }
+}
+
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
     (void)stream;
     if (atomic_load_explicit(&_stopped, memory_order_acquire)) return;
@@ -584,6 +593,13 @@ void *pl_sck_vt_create(
         return sess;
     }
     return NULL;
+}
+
+int pl_sck_vt_take_stream_error(void *opaque) {
+    PlMacSckSession *sess = (PlMacSckSession *)opaque;
+    if (!sess || !sess->delegatePtr) return 0;
+    PlSckStreamDelegate *del = (__bridge PlSckStreamDelegate *)sess->delegatePtr;
+    return atomic_exchange_explicit(&del->_streamError, 0, memory_order_acq_rel);
 }
 
 void pl_sck_vt_update_bitrate(void *opaque, uint32_t bitrate_kbps) {

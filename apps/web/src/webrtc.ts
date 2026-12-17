@@ -717,7 +717,12 @@ export class PrismLinkWebRtcSession {
             if (isLast) {
               this.activeDownloads.delete(reqId);
               const actualHex = dl.hasher.digestHex();
-              const ok = !dl.expectedShaHex || actualHex.toLowerCase() === dl.expectedShaHex.toLowerCase();
+              const hasExpectedHash = Boolean(
+                dl.expectedShaHex && /^[0-9a-f]{64}$/i.test(dl.expectedShaHex),
+              );
+              const ok =
+                !hasExpectedHash ||
+                actualHex.toLowerCase() === dl.expectedShaHex.toLowerCase();
               if (ok) {
                 const blob = new Blob(dl.chunks as BlobPart[]);
                 dl.chunks.length = 0;
@@ -736,8 +741,10 @@ export class PrismLinkWebRtcSession {
                   bytesTransferred: dl.totalBytes,
                   totalBytes: dl.totalBytes,
                   status: "completed",
-                  sha256Verified: true,
-                  detail: "SHA-256 Verified · Downloaded",
+                  sha256Verified: hasExpectedHash,
+                  detail: hasExpectedHash
+                    ? "SHA-256 Verified · Downloaded"
+                    : "Downloaded (no server digest)",
                 });
               } else {
                 dl.chunks.length = 0;

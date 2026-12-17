@@ -49,9 +49,11 @@ import type {
   ScaleMode,
   ShortcutCaptureScope,
   ThemeMode,
+  ToastPosition,
 } from "../types";
 import { HotkeyRecorder } from "./HotkeyRecorder";
 import { ProfileDropdown } from "./ProfileDropdown";
+import { useToast } from "./ToastViewport";
 
 export type ClientSettingsTab =
   | "video"
@@ -181,6 +183,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
   onResetDefault,
 }) => {
   const { locale, localeMode, setLocaleMode, themeMode, setThemeMode, t } = usePrismUi();
+  const toast = useToast();
   const zh = locale === "zh-CN";
   const [tab, setTab] = useState<ClientSettingsTab>(initialTab);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -231,11 +234,14 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
   const ft = settings.file_transfer;
   const sess = settings.session;
   const ui = settings.ui;
-  const notif = settings.notifications ?? {
+  const notif = {
     enabled: true,
     notify_chat: true,
     notify_file_transfer: true,
     notify_disconnect: true,
+    toast_position: "top_right" as ToastPosition,
+    toast_duration_secs: 5,
+    ...(settings.notifications ?? {}),
   };
 
   const maxBitrateMbps = v.unlock_bitrate_limit ? 200 : 150;
@@ -266,6 +272,14 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
     onChange({ ...settings, ui: { ...ui, ...p } });
 
   const flash = (msg: string) => {
+    if (toast.hasProvider) {
+      toast.pushToast({
+        id: "client-settings-status",
+        tone: "success",
+        message: msg,
+      });
+      return;
+    }
     setStatusMsg(msg);
     window.setTimeout(() => setStatusMsg(null), 3000);
   };
@@ -295,7 +309,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
           <ProfileDropdown settings={settings} onChange={onChange} />
-          {statusMsg && (
+          {!toast.hasProvider && statusMsg && (
             <span
               role="status"
               style={{
@@ -1509,6 +1523,49 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   />
                 </div>
               )}
+              <div className="pl-grid-2" style={{ paddingBlockStart: "6px" }}>
+                <label style={{ display: "grid", gap: "5px" }}>
+                  <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                    {zh ? "悬浮弹出通知位置" : "Popup Notification Corner"}
+                  </span>
+                  <select
+                    className="pl-select"
+                    value={notif.toast_position === "bottom_right" ? "bottom_right" : "top_right"}
+                    onChange={(ev) => {
+                      const pos: ToastPosition =
+                        ev.target.value === "bottom_right" ? "bottom_right" : "top_right";
+                      patchNotifications({ toast_position: pos });
+                      toast.setPosition(pos);
+                    }}
+                  >
+                    <option value="top_right">{zh ? "右上角（默认）" : "Top Right (Default)"}</option>
+                    <option value="bottom_right">{zh ? "右下角" : "Bottom Right"}</option>
+                  </select>
+                </label>
+                <label style={{ display: "grid", gap: "5px" }}>
+                  <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                    {zh ? "通知自动消失时长" : "Auto-Dismiss Duration"}
+                  </span>
+                  <select
+                    className="pl-select"
+                    value={String(notif.toast_duration_secs ?? 5)}
+                    onChange={(ev) => {
+                      const secs = Math.max(0, Math.min(30, Math.round(Number(ev.target.value) || 0)));
+                      patchNotifications({ toast_duration_secs: secs });
+                      toast.setDurationSecs(secs);
+                    }}
+                  >
+                    <option value="2">{zh ? "2 秒" : "2 seconds"}</option>
+                    <option value="3">{zh ? "3 秒" : "3 seconds"}</option>
+                    <option value="5">{zh ? "5 秒（默认）" : "5 seconds (Default)"}</option>
+                    <option value="8">{zh ? "8 秒" : "8 seconds"}</option>
+                    <option value="10">{zh ? "10 秒" : "10 seconds"}</option>
+                    <option value="15">{zh ? "15 秒" : "15 seconds"}</option>
+                    <option value="30">{zh ? "30 秒" : "30 seconds"}</option>
+                    <option value="0">{zh ? "不自动消失（手动关闭）" : "Manual dismiss (sticky)"}</option>
+                  </select>
+                </label>
+              </div>
             </div>
             <div
               className="pl-grid-2"

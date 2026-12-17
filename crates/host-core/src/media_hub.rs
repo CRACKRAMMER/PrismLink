@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use crossbeam_channel::RecvTimeoutError;
 use prismlink_media_common::{
-    AudioCaptureConfig, AudioPcmFrame, EncodedAudioPacket, EncodedPacket, OpusAudioEncoder,
-    StreamVideoConfig, remix_interleaved_f32,
+    AudioCaptureConfig, AudioPcmFrame, ChromaSubsampling, ColorSpace, EncodedAudioPacket,
+    EncodedPacket, OpusAudioEncoder, StreamVideoConfig, VideoCodec, VirtualMicConfig,
+    remix_interleaved_f32, soft_limit_sample,
 };
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
@@ -19,12 +20,57 @@ use crate::{
 };
 
 const IDR_JOIN_THROTTLE: Duration = Duration::from_millis(200);
-const IDR_PLI_THROTTLE: Duration = Duration::from_millis(25);
+const IDR_PLI_THROTTLE: Duration = Duration::from_millis(200);
+const IDR_OBSERVER_PLI_THROTTLE: Duration = Duration::from_millis(1500);
+
+/// Deduplication key identifying a unique GPU video encoder profile.
+/// Clients matching on all fields share 1 GPU encoder with zero extra VRAM/encode cost;
+/// clients requesting distinct resolution, refresh rate, codec, chroma, HDR, or display get
+/// independent encoder slots (up to Host's `max_video_streams` ceiling).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VideoStreamProfileKey {
+    pub display_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub codec: VideoCodec,
+    pub chroma: ChromaSubsampling,
+    pub color_space: ColorSpace,
+    pub constant_fps: bool,
+}
+
+impl VideoStreamProfileKey {
+    pub fn from_config(cfg: &StreamVideoConfig) -> Self {
+        Self {
+            display_id: cfg.display_id,
+            width: cfg.width,
+            height: cfg.height,
+            fps: cfg.fps,
+            codec: cfg.codec,
+            chroma: cfg.chroma,
+            color_space: cfg.color_space,
+            constant_fps: cfg.constant_fps,
+        }
+    }
+
+    /// Distance metric used when `max_video_streams` is full to select the closest existing slot.
+    fn distance_to(&self, other: &Self) -> (u8, u8, u64) {
+        let disp_penalty = u8::from(self.display_id != other.display_id);
+        let codec_penalty = u8::from(self.codec != other.codec);
+        let px_self = u64::from(self.width) * u64::from(self.height);
+        let px_other = u64::from(other.width) * u64::from(other.height);
+        let px_diff = px_self.abs_diff(px_other);
+        let fps_diff = u64::from(self.fps.abs_diff(other.fps)) * 50_000;
+        (disp_penalty, codec_penalty, px_diff + fps_diff)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum SharedStreamConfigEvent {
     Video {
         stream_id: u8,
+        /// Sessions subscribed to the affected encoder slot (empty = broadcast to all on `stream_id`).
+        target_sessions: Vec<u64>,
         config: StreamVideoConfig,
     },
     Audio {
@@ -118,6 +164,7 @@ type AudioSubscriberMap = Arc<Mutex<HashMap<u64, mpsc::Sender<EncodedAudioPacket
 struct SharedVideoRunner {
     media_handle: MediaThreadHandle,
     fanout_stop: Arc<AtomicBool>,
+    webrtc_publish: Arc<AtomicBool>,
     fanout_join: Option<JoinHandle<()>>,
 }
 
@@ -131,12 +178,14 @@ impl SharedVideoRunner {
     }
 }
 
-struct SharedVideoStream {
+struct SharedVideoSlot {
     runner: Option<SharedVideoRunner>,
     current_config: StreamVideoConfig,
     subscribers: VideoSubscriberMap,
+    session_bitrates_kbps: HashMap<u64, u32>,
     last_join_idr_at: Option<Instant>,
     last_pli_at: Option<Instant>,
+    last_observer_pli_at: Option<Instant>,
 }
 
 struct SharedAudioStream {
@@ -159,14 +208,17 @@ impl SharedAudioStream {
     }
 }
 
-/// Host-wide single-capture / single-encode media fan-out hub.
+/// Host-wide profile-deduplicated multi-stream media fan-out hub.
 ///
-/// Shares one zero-copy `VideoPipeline` per `stream_id` (`0..=3`) and one `AudioBackend` +
-/// Opus encoder across all simultaneous native sessions and the built-in `str0m` WebRTC gateway.
-/// Each native subscriber receives O(1) `Bytes`-refcounted packets into its own bounded drop-oldest
-/// queue feeding an independent `VideoPacerHandle` (per-client AES-128-GCM, LinkProfile MTU, RS-FEC).
+/// - Clients requesting identical `(display_id, width, height, fps, codec, chroma, color_space)`
+///   deduplicate onto 1 zero-copy `VideoPipeline` with O(1) `Bytes`-refcounted fan-out.
+/// - Clients requesting distinct resolution / refresh rate / codec allocate independent GPU
+///   encoder slots up to `max_video_streams` (`1..=4`, default `3`), with independent ABR bitrate
+///   control per slot (and conservative minimum ABR among clients sharing a slot).
+/// - Shares one `AudioBackend` + Opus encoder across all simultaneous native & WebRTC sessions.
 pub struct SharedMediaHub {
-    video_streams: Mutex<HashMap<u8, SharedVideoStream>>,
+    video_slots: Mutex<HashMap<(u8, VideoStreamProfileKey), SharedVideoSlot>>,
+    session_video_profiles: Mutex<HashMap<(u64, u8), VideoStreamProfileKey>>,
     audio_stream: Mutex<Option<SharedAudioStream>>,
     config_tx: broadcast::Sender<SharedStreamConfigEvent>,
 }
@@ -175,7 +227,8 @@ impl SharedMediaHub {
     pub fn new() -> Self {
         let (config_tx, _) = broadcast::channel(32);
         Self {
-            video_streams: Mutex::new(HashMap::new()),
+            video_slots: Mutex::new(HashMap::new()),
+            session_video_profiles: Mutex::new(HashMap::new()),
             audio_stream: Mutex::new(None),
             config_tx,
         }
@@ -186,11 +239,61 @@ impl SharedMediaHub {
     }
 
     pub fn current_video_config(&self, stream_id: u8) -> Option<StreamVideoConfig> {
-        self.video_streams
+        self.video_slots
             .lock()
             .unwrap()
-            .get(&stream_id)
+            .iter()
+            .find(|((sid, _), _)| *sid == stream_id)
+            .map(|(_, s)| s.current_config.clone())
+    }
+
+    pub fn current_video_config_for_session(
+        &self,
+        session_id: u64,
+        stream_id: u8,
+    ) -> Option<StreamVideoConfig> {
+        let key = *self
+            .session_video_profiles
+            .lock()
+            .unwrap()
+            .get(&(session_id, stream_id))?;
+        self.video_slots
+            .lock()
+            .unwrap()
+            .get(&(stream_id, key))
             .map(|s| s.current_config.clone())
+    }
+
+    /// Number of active GPU video encoder slots currently running for `stream_id`.
+    pub fn active_video_slot_count(&self, stream_id: u8) -> usize {
+        self.video_slots
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(sid, _)| *sid == stream_id)
+            .count()
+    }
+
+    /// Returns `true` when `session_id` is the sole subscriber on its current `stream_id` slot
+    /// (so its independent ABR cannot degrade any other client).
+    pub fn is_sole_video_subscriber(&self, session_id: u64, stream_id: u8) -> bool {
+        let Some(key) = self
+            .session_video_profiles
+            .lock()
+            .unwrap()
+            .get(&(session_id, stream_id))
+            .copied()
+        else {
+            return false;
+        };
+        self.video_slots
+            .lock()
+            .unwrap()
+            .get(&(stream_id, key))
+            .is_some_and(|slot| {
+                let subs = slot.subscribers.lock().unwrap();
+                subs.len() == 1 && subs.contains_key(&session_id)
+            })
     }
 
     pub fn current_audio_config(&self) -> Option<AudioCaptureConfig> {
@@ -207,21 +310,36 @@ impl SharedMediaHub {
         config: StreamVideoConfig,
         subscribers: VideoSubscriberMap,
         webrtc: Arc<dyn WebRtcGatewayHook>,
+        publish_to_webrtc: bool,
     ) -> Result<SharedVideoRunner, HostError> {
         let (media_handle, pkt_rx) =
             spawn_video_media_thread_for_stream(factory, config, stream_id)?;
+        let webrtc_idr_flag = media_handle.idr_flag();
         let fanout_stop = Arc::new(AtomicBool::new(false));
+        let webrtc_publish = Arc::new(AtomicBool::new(publish_to_webrtc));
         let stop_bg = fanout_stop.clone();
+        let webrtc_pub_bg = webrtc_publish.clone();
         let join = thread::Builder::new()
             .name(format!("prismlink-video-fanout-{stream_id}"))
             .spawn(move || {
+                let mut last_webrtc_idr = Option::<Instant>::None;
                 while !stop_bg.load(Ordering::Acquire) {
+                    let is_web_feed = stream_id == 0 && webrtc_pub_bg.load(Ordering::Acquire);
+                    // Poll WebRTC peer IDR requests on the designated stream-0 feed slot (Issue 1 + M-5).
+                    if is_web_feed
+                        && webrtc.is_enabled()
+                        && webrtc.take_idr_request()
+                        && last_webrtc_idr.is_none_or(|t| t.elapsed() >= IDR_OBSERVER_PLI_THROTTLE)
+                    {
+                        webrtc_idr_flag.store(true, Ordering::Release);
+                        last_webrtc_idr = Some(Instant::now());
+                    }
                     let pkt = match pkt_rx.recv_timeout(Duration::from_millis(25)) {
                         Ok(p) => p,
                         Err(RecvTimeoutError::Timeout) => continue,
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
-                    if stream_id == 0 && webrtc.is_enabled() {
+                    if is_web_feed && webrtc.is_enabled() {
                         webrtc.publish_encoded_video(&pkt);
                     }
                     let queues: Vec<LatestFrameQueue> = {
@@ -238,14 +356,45 @@ impl SharedMediaHub {
         Ok(SharedVideoRunner {
             media_handle,
             fanout_stop,
+            webrtc_publish,
             fanout_join: join,
         })
     }
 
-    /// Subscribe `session_id` to shared video `stream_id`.
-    ///
-    /// Starts the platform `VideoPipeline` when the first subscriber joins; subsequent subscribers
-    /// attach with zero extra GPU capture/encode sessions and trigger one throttled IDR keyframe.
+    /// Ensure exactly one stream-0 slot (preferring H.264/AV1 over HEVC) owns the WebRTC fan-out.
+    fn assign_webrtc_feed_locked(slots: &HashMap<(u8, VideoStreamProfileKey), SharedVideoSlot>) {
+        let mut best_key: Option<(u8, VideoStreamProfileKey)> = None;
+        for (k, slot) in slots {
+            if k.0 != 0 || slot.runner.is_none() {
+                continue;
+            }
+            let pref = k.1.codec != VideoCodec::Hevc;
+            let best_pref = best_key.is_some_and(|bk| bk.1.codec != VideoCodec::Hevc);
+            if best_key.is_none() || (pref && !best_pref) {
+                best_key = Some(*k);
+            }
+        }
+        for (k, slot) in slots {
+            if k.0 == 0
+                && let Some(ref runner) = slot.runner
+            {
+                runner
+                    .webrtc_publish
+                    .store(best_key == Some(*k), Ordering::Release);
+            }
+        }
+    }
+
+    fn apply_slot_conservative_bitrate(slot: &mut SharedVideoSlot) {
+        if let Some(&min_kbps) = slot.session_bitrates_kbps.values().min() {
+            slot.current_config.target_bitrate_kbps = min_kbps;
+            if let Some(ref runner) = slot.runner {
+                runner.media_handle.set_target_bitrate_kbps(min_kbps);
+            }
+        }
+    }
+
+    /// Subscribe `session_id` to video `stream_id` with default multi-stream cap (`3`).
     pub fn subscribe_video(
         &self,
         session_id: u64,
@@ -254,9 +403,34 @@ impl SharedMediaHub {
         factory: Arc<dyn VideoPipelineFactory>,
         webrtc: Arc<dyn WebRtcGatewayHook>,
     ) -> Result<(LatestFrameQueue, StreamVideoConfig, bool), HostError> {
+        self.subscribe_video_with_cap(session_id, stream_id, requested_config, factory, webrtc, 3)
+    }
+
+    /// Profile-deduplicated multi-stream video subscription:
+    /// - Reuses an existing encoder slot when `(stream_id, profile)` matches identically.
+    /// - Spawns an independent GPU encoder slot for distinct resolution/FPS/codec while under `max_video_streams`.
+    /// - Falls back cleanly to the closest existing slot if `max_video_streams` is reached.
+    pub fn subscribe_video_with_cap(
+        &self,
+        session_id: u64,
+        stream_id: u8,
+        requested_config: StreamVideoConfig,
+        factory: Arc<dyn VideoPipelineFactory>,
+        webrtc: Arc<dyn WebRtcGatewayHook>,
+        max_video_streams: usize,
+    ) -> Result<(LatestFrameQueue, StreamVideoConfig, bool), HostError> {
+        // Ensure any stale prior subscription for `(session_id, stream_id)` is cleaned up first.
+        self.unsubscribe_video(session_id, stream_id, &webrtc);
+
+        let max_slots = max_video_streams.clamp(1, 4);
+        let req_key = VideoStreamProfileKey::from_config(&requested_config);
         let queue = LatestFrameQueue::new();
-        let mut streams = self.video_streams.lock().unwrap();
-        if let Some(existing) = streams.get_mut(&stream_id) {
+
+        let mut slots = self.video_slots.lock().unwrap();
+        let mut sess_profiles = self.session_video_profiles.lock().unwrap();
+
+        // 1. Exact profile deduplication hit -> attach with zero extra GPU cost!
+        if let Some(existing) = slots.get_mut(&(stream_id, req_key)) {
             if let Some(prev) = existing
                 .subscribers
                 .lock()
@@ -265,6 +439,10 @@ impl SharedMediaHub {
             {
                 prev.close();
             }
+            existing
+                .session_bitrates_kbps
+                .insert(session_id, requested_config.target_bitrate_kbps);
+            Self::apply_slot_conservative_bitrate(existing);
             let should_idr = existing
                 .last_join_idr_at
                 .is_none_or(|t| t.elapsed() >= IDR_JOIN_THROTTLE);
@@ -272,10 +450,55 @@ impl SharedMediaHub {
                 runner.media_handle.request_idr();
                 existing.last_join_idr_at = Some(Instant::now());
             }
-            let active_cfg = existing.current_config.clone();
-            return Ok((queue, active_cfg, false));
+            sess_profiles.insert((session_id, stream_id), req_key);
+            return Ok((queue, existing.current_config.clone(), false));
         }
 
+        let current_stream_slots = slots.keys().filter(|(sid, _)| *sid == stream_id).count();
+        let had_any_stream0 = slots.keys().any(|(sid, _)| *sid == 0);
+
+        // 2. Cap reached -> attach cleanly to the closest existing profile slot!
+        if current_stream_slots >= max_slots
+            && let Some(closest_key) = slots
+                .keys()
+                .filter(|(sid, _)| *sid == stream_id)
+                .min_by_key(|(_, pk)| pk.distance_to(&req_key))
+                .copied()
+        {
+            let existing = slots.get_mut(&closest_key).unwrap();
+            if let Some(prev) = existing
+                .subscribers
+                .lock()
+                .unwrap()
+                .insert(session_id, queue.clone())
+            {
+                prev.close();
+            }
+            existing
+                .session_bitrates_kbps
+                .insert(session_id, requested_config.target_bitrate_kbps);
+            Self::apply_slot_conservative_bitrate(existing);
+            let should_idr = existing
+                .last_join_idr_at
+                .is_none_or(|t| t.elapsed() >= IDR_JOIN_THROTTLE);
+            if should_idr && let Some(ref runner) = existing.runner {
+                runner.media_handle.request_idr();
+                existing.last_join_idr_at = Some(Instant::now());
+            }
+            sess_profiles.insert((session_id, stream_id), closest_key.1);
+            info!(
+                session_id = format_args!("0x{session_id:016x}"),
+                stream_id,
+                max_slots,
+                matched_w = existing.current_config.width,
+                matched_h = existing.current_config.height,
+                matched_fps = existing.current_config.fps,
+                "max_video_streams reached; sharing closest active GPU video profile slot"
+            );
+            return Ok((queue, existing.current_config.clone(), false));
+        }
+
+        // 3. Allocate a new independent GPU encoder slot for this profile!
         let subscribers: VideoSubscriberMap = Arc::new(Mutex::new(HashMap::new()));
         subscribers
             .lock()
@@ -287,30 +510,115 @@ impl SharedMediaHub {
             requested_config.clone(),
             subscribers.clone(),
             webrtc.clone(),
+            false,
         )?;
-        if stream_id == 0 {
-            webrtc.set_native_stream_active(true);
-        }
-        streams.insert(
-            stream_id,
-            SharedVideoStream {
+        let mut session_bitrates_kbps = HashMap::new();
+        session_bitrates_kbps.insert(session_id, requested_config.target_bitrate_kbps);
+        slots.insert(
+            (stream_id, req_key),
+            SharedVideoSlot {
                 runner: Some(runner),
                 current_config: requested_config.clone(),
                 subscribers,
+                session_bitrates_kbps,
                 last_join_idr_at: Some(Instant::now()),
                 last_pli_at: None,
+                last_observer_pli_at: None,
             },
         );
+        sess_profiles.insert((session_id, stream_id), req_key);
+        if stream_id == 0 {
+            Self::assign_webrtc_feed_locked(&slots);
+            if !had_any_stream0 {
+                webrtc.set_native_stream_active(true);
+            }
+        }
         let _ = self.config_tx.send(SharedStreamConfigEvent::Video {
             stream_id,
+            target_sessions: vec![session_id],
             config: requested_config.clone(),
         });
         Ok((queue, requested_config, true))
     }
 
-    /// Reconfigure an active shared video stream (controller-only). If `override_factory` is
-    /// provided (e.g. a newly created virtual display with its own PipeWire node), swaps the
-    /// underlying runner cleanly while keeping all connected subscribers attached.
+    /// Reconfigure video for a specific `session_id`:
+    /// - If `session_id` is the sole subscriber on its current slot (and `override_factory` is
+    ///   `None` and no other slot already matches `new_config`), reconfigures that encoder slot
+    ///   in-place and returns `(None, new_config)` with zero pacer disruption!
+    /// - Otherwise migrates ONLY `session_id` to a matching/new profile slot (up to
+    ///   `max_video_streams`) without disturbing other clients on their own slots, returning
+    ///   `(Some(new_queue), actual_config)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconfigure_video_for_session(
+        &self,
+        session_id: u64,
+        stream_id: u8,
+        new_config: StreamVideoConfig,
+        factory: Arc<dyn VideoPipelineFactory>,
+        override_factory: Option<Arc<dyn VideoPipelineFactory>>,
+        webrtc: Arc<dyn WebRtcGatewayHook>,
+        max_video_streams: usize,
+    ) -> Result<(Option<LatestFrameQueue>, StreamVideoConfig), HostError> {
+        let new_key = VideoStreamProfileKey::from_config(&new_config);
+        let in_place_result = {
+            let mut slots = self.video_slots.lock().unwrap();
+            let mut sess_profiles = self.session_video_profiles.lock().unwrap();
+            let cur_key = sess_profiles.get(&(session_id, stream_id)).copied();
+            if let Some(old_key) = cur_key
+                && override_factory.is_none()
+            {
+                let sole_sub = slots.get(&(stream_id, old_key)).is_some_and(|s| {
+                    let subs = s.subscribers.lock().unwrap();
+                    subs.len() == 1 && subs.contains_key(&session_id)
+                });
+                let collision = old_key != new_key && slots.contains_key(&(stream_id, new_key));
+                if sole_sub && !collision {
+                    let mut slot = slots.remove(&(stream_id, old_key)).unwrap();
+                    slot.current_config = new_config.clone();
+                    slot.session_bitrates_kbps
+                        .insert(session_id, new_config.target_bitrate_kbps);
+                    if let Some(ref runner) = slot.runner {
+                        runner.media_handle.reconfigure(new_config.clone());
+                    }
+                    slots.insert((stream_id, new_key), slot);
+                    sess_profiles.insert((session_id, stream_id), new_key);
+                    if stream_id == 0 {
+                        Self::assign_webrtc_feed_locked(&slots);
+                    }
+                    Some(new_config.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(applied_cfg) = in_place_result {
+            let _ = self.config_tx.send(SharedStreamConfigEvent::Video {
+                stream_id,
+                target_sessions: vec![session_id],
+                config: applied_cfg.clone(),
+            });
+            return Ok((None, applied_cfg));
+        }
+
+        // Shared slot, factory override, or collision with an existing profile slot:
+        // cleanly subscribe `session_id` to its target slot (detaching from old slot without
+        // disturbing remaining peers on the old slot!).
+        let target_factory = override_factory.unwrap_or(factory);
+        let (new_queue, actual_cfg, _) = self.subscribe_video_with_cap(
+            session_id,
+            stream_id,
+            new_config,
+            target_factory,
+            webrtc,
+            max_video_streams,
+        )?;
+        Ok((Some(new_queue), actual_cfg))
+    }
+
+    /// Reconfigure all active slots on `stream_id` (legacy global helper, e.g. virtual display swap).
     pub fn reconfigure_video(
         &self,
         stream_id: u8,
@@ -318,89 +626,256 @@ impl SharedMediaHub {
         override_factory: Option<Arc<dyn VideoPipelineFactory>>,
         webrtc: Arc<dyn WebRtcGatewayHook>,
     ) -> Result<(), HostError> {
-        let old_runner_to_stop = {
-            let mut streams = self.video_streams.lock().unwrap();
-            let Some(stream) = streams.get_mut(&stream_id) else {
-                return Ok(());
-            };
-            stream.current_config = new_config.clone();
-            if let Some(factory) = override_factory {
-                let new_runner = Self::spawn_video_runner(
-                    stream_id,
-                    factory,
-                    new_config.clone(),
-                    stream.subscribers.clone(),
-                    webrtc,
-                )?;
-                stream.runner.replace(new_runner)
-            } else {
-                if let Some(ref runner) = stream.runner {
-                    runner.media_handle.reconfigure(new_config.clone());
+        let mut old_runners = Vec::new();
+        let mut affected_sessions = Vec::new();
+        {
+            let mut slots = self.video_slots.lock().unwrap();
+            let mut sess_profiles = self.session_video_profiles.lock().unwrap();
+            let keys: Vec<(u8, VideoStreamProfileKey)> = slots
+                .keys()
+                .filter(|(sid, _)| *sid == stream_id)
+                .copied()
+                .collect();
+            for k in keys {
+                if let Some(mut slot) = slots.remove(&k) {
+                    let sub_ids: Vec<u64> =
+                        slot.subscribers.lock().unwrap().keys().copied().collect();
+                    affected_sessions.extend_from_slice(&sub_ids);
+                    let mut cfg_for_slot = new_config.clone();
+                    if let Some(&min_br) = slot.session_bitrates_kbps.values().min() {
+                        cfg_for_slot.target_bitrate_kbps = min_br;
+                    }
+                    let next_key = VideoStreamProfileKey::from_config(&cfg_for_slot);
+                    for sid in &sub_ids {
+                        sess_profiles.insert((*sid, stream_id), next_key);
+                    }
+                    if let Some(existing) = slots.get_mut(&(stream_id, next_key)) {
+                        // Collision after unifying slots onto `new_config`: merge subscribers
+                        // into the surviving slot (preserving their existing `LatestFrameQueue`s!)
+                        // and retire the redundant encoder runner cleanly.
+                        let drained_subs: Vec<(u64, LatestFrameQueue)> =
+                            slot.subscribers.lock().unwrap().drain().collect();
+                        {
+                            let mut dst_subs = existing.subscribers.lock().unwrap();
+                            for (sid, q) in drained_subs {
+                                dst_subs.insert(sid, q);
+                            }
+                        }
+                        for (sid, br) in slot.session_bitrates_kbps.drain() {
+                            existing.session_bitrates_kbps.insert(sid, br);
+                        }
+                        Self::apply_slot_conservative_bitrate(existing);
+                        if let Some(old) = slot.runner.take() {
+                            old_runners.push(old);
+                        }
+                    } else {
+                        slot.current_config = cfg_for_slot.clone();
+                        if let Some(ref factory) = override_factory {
+                            let new_runner = Self::spawn_video_runner(
+                                stream_id,
+                                factory.clone(),
+                                cfg_for_slot.clone(),
+                                slot.subscribers.clone(),
+                                webrtc.clone(),
+                                false,
+                            )?;
+                            if let Some(old) = slot.runner.replace(new_runner) {
+                                old_runners.push(old);
+                            }
+                        } else if let Some(ref runner) = slot.runner {
+                            runner.media_handle.reconfigure(cfg_for_slot.clone());
+                        }
+                        slots.insert((stream_id, next_key), slot);
+                    }
                 }
-                None
             }
-        };
-        if let Some(old_runner) = old_runner_to_stop {
+            if stream_id == 0 {
+                Self::assign_webrtc_feed_locked(&slots);
+            }
+        }
+        for old_runner in old_runners {
             old_runner.stop();
         }
         let _ = self.config_tx.send(SharedStreamConfigEvent::Video {
             stream_id,
+            target_sessions: affected_sessions,
             config: new_config,
         });
         Ok(())
     }
 
-    /// Update live encoder target bitrate for `stream_id` (driven by controller ABR).
+    /// Update live ABR target bitrate for `session_id`'s subscribed encoder slot.
+    /// When a slot has 1 subscriber, ABR is 100% independent; when multiple clients share the same
+    /// profile slot, applies the conservative minimum target bitrate across its subscribers.
+    pub fn update_video_bitrate_for_session(
+        &self,
+        session_id: u64,
+        stream_id: u8,
+        bitrate_kbps: u32,
+    ) {
+        let key_opt = self
+            .session_video_profiles
+            .lock()
+            .unwrap()
+            .get(&(session_id, stream_id))
+            .copied();
+        if let Some(key) = key_opt {
+            let mut slots = self.video_slots.lock().unwrap();
+            if let Some(slot) = slots.get_mut(&(stream_id, key)) {
+                slot.session_bitrates_kbps.insert(session_id, bitrate_kbps);
+                Self::apply_slot_conservative_bitrate(slot);
+            }
+        }
+    }
+
+    /// Update live encoder target bitrate across active slots for `stream_id`.
     pub fn update_video_bitrate(&self, stream_id: u8, bitrate_kbps: u32) {
-        let streams = self.video_streams.lock().unwrap();
-        if let Some(stream) = streams.get(&stream_id)
-            && let Some(ref runner) = stream.runner
-        {
-            runner.media_handle.set_target_bitrate_kbps(bitrate_kbps);
+        let mut slots = self.video_slots.lock().unwrap();
+        for ((sid, _), slot) in slots.iter_mut() {
+            if *sid == stream_id
+                && let Some(ref runner) = slot.runner
+            {
+                slot.current_config.target_bitrate_kbps = bitrate_kbps;
+                runner.media_handle.set_target_bitrate_kbps(bitrate_kbps);
+            }
         }
     }
 
     /// Request an IDR keyframe on `stream_id` in response to an explicit client PLI.
     pub fn request_video_idr(&self, stream_id: u8) {
-        let mut streams = self.video_streams.lock().unwrap();
-        if let Some(stream) = streams.get_mut(&stream_id) {
-            let ok = stream
-                .last_pli_at
-                .is_none_or(|t| t.elapsed() >= IDR_PLI_THROTTLE);
-            if ok && let Some(ref runner) = stream.runner {
+        self.request_video_idr_for_role(stream_id, true);
+    }
+
+    /// Role-aware IDR keyframe request targeting `session_id`'s subscribed profile slot.
+    pub fn request_video_idr_for_session(
+        &self,
+        session_id: u64,
+        stream_id: u8,
+        is_controller: bool,
+    ) {
+        let key_opt = self
+            .session_video_profiles
+            .lock()
+            .unwrap()
+            .get(&(session_id, stream_id))
+            .copied();
+        let mut slots = self.video_slots.lock().unwrap();
+        let now = Instant::now();
+        let apply_to_slot = |slot: &mut SharedVideoSlot| {
+            let allowed = if is_controller {
+                slot.last_pli_at
+                    .is_none_or(|t| now.duration_since(t) >= IDR_PLI_THROTTLE)
+            } else {
+                slot.last_observer_pli_at
+                    .is_none_or(|t| now.duration_since(t) >= IDR_OBSERVER_PLI_THROTTLE)
+                    && slot
+                        .last_pli_at
+                        .is_none_or(|t| now.duration_since(t) >= IDR_PLI_THROTTLE)
+            };
+            if allowed && let Some(ref runner) = slot.runner {
                 runner.media_handle.request_idr();
-                stream.last_pli_at = Some(Instant::now());
+                slot.last_pli_at = Some(now);
+                if !is_controller {
+                    slot.last_observer_pli_at = Some(now);
+                }
+            }
+        };
+        if let Some(key) = key_opt {
+            if let Some(slot) = slots.get_mut(&(stream_id, key)) {
+                apply_to_slot(slot);
+            }
+        } else {
+            for ((sid, _), slot) in slots.iter_mut() {
+                if *sid == stream_id {
+                    apply_to_slot(slot);
+                }
             }
         }
     }
 
-    /// Unsubscribe `session_id` from `stream_id`. Stops the shared `VideoPipeline` only when the
-    /// last subscriber disconnects.
+    /// Role-aware IDR keyframe request across `stream_id` slots (M-5).
+    pub fn request_video_idr_for_role(&self, stream_id: u8, is_controller: bool) {
+        self.request_video_idr_for_session(0, stream_id, is_controller);
+    }
+
+    /// Force an immediate IDR keyframe on `session_id`'s subscribed slot (e.g. when UDP peer first binds).
+    pub fn request_video_idr_immediate_for_session(&self, session_id: u64, stream_id: u8) {
+        let key_opt = self
+            .session_video_profiles
+            .lock()
+            .unwrap()
+            .get(&(session_id, stream_id))
+            .copied();
+        let mut slots = self.video_slots.lock().unwrap();
+        if let Some(key) = key_opt {
+            if let Some(slot) = slots.get_mut(&(stream_id, key))
+                && let Some(ref runner) = slot.runner
+            {
+                runner.media_handle.request_idr();
+                slot.last_pli_at = Some(Instant::now());
+            }
+        } else {
+            for ((sid, _), slot) in slots.iter_mut() {
+                if *sid == stream_id
+                    && let Some(ref runner) = slot.runner
+                {
+                    runner.media_handle.request_idr();
+                    slot.last_pli_at = Some(Instant::now());
+                }
+            }
+        }
+    }
+
+    /// Force an immediate IDR keyframe on all active slots of `stream_id`.
+    pub fn request_video_idr_immediate(&self, stream_id: u8) {
+        self.request_video_idr_immediate_for_session(0, stream_id);
+    }
+
+    /// Unsubscribe `session_id` from `stream_id`. Stops that profile's `VideoPipeline` only when
+    /// its last subscriber disconnects.
     pub fn unsubscribe_video(
         &self,
         session_id: u64,
         stream_id: u8,
         webrtc: &Arc<dyn WebRtcGatewayHook>,
     ) {
-        let runner_to_stop = {
-            let mut streams = self.video_streams.lock().unwrap();
-            let mut remove_stream = false;
-            if let Some(stream) = streams.get(&stream_id) {
-                let mut subs = stream.subscribers.lock().unwrap();
-                if let Some(q) = subs.remove(&session_id) {
-                    q.close();
+        let (runner_to_stop, last_stream0_ended) = {
+            let mut slots = self.video_slots.lock().unwrap();
+            let mut sess_profiles = self.session_video_profiles.lock().unwrap();
+            let key_opt = sess_profiles.remove(&(session_id, stream_id));
+            let Some(profile_key) = key_opt else {
+                return;
+            };
+            let mut remove_slot = false;
+            if let Some(slot) = slots.get_mut(&(stream_id, profile_key)) {
+                {
+                    let mut subs = slot.subscribers.lock().unwrap();
+                    if let Some(q) = subs.remove(&session_id) {
+                        q.close();
+                    }
+                    remove_slot = subs.is_empty();
                 }
-                remove_stream = subs.is_empty();
+                slot.session_bitrates_kbps.remove(&session_id);
+                if !remove_slot {
+                    Self::apply_slot_conservative_bitrate(slot);
+                }
             }
-            if remove_stream {
-                streams.remove(&stream_id).and_then(|mut s| s.runner.take())
+            let runner = if remove_slot {
+                slots
+                    .remove(&(stream_id, profile_key))
+                    .and_then(|mut s| s.runner.take())
             } else {
                 None
+            };
+            let any_stream0_left = slots.keys().any(|(sid, _)| *sid == 0);
+            if stream_id == 0 {
+                Self::assign_webrtc_feed_locked(&slots);
             }
+            (runner, stream_id == 0 && !any_stream0_left)
         };
         if let Some(runner) = runner_to_stop {
             runner.stop();
-            if stream_id == 0 {
+            if last_stream0_ended {
                 webrtc.set_native_stream_active(false);
             }
         }
@@ -408,7 +883,15 @@ impl SharedMediaHub {
 
     /// Unsubscribe `session_id` from every active video stream (`0..=3`).
     pub fn unsubscribe_all_video(&self, session_id: u64, webrtc: &Arc<dyn WebRtcGatewayHook>) {
-        let active_ids: Vec<u8> = { self.video_streams.lock().unwrap().keys().copied().collect() };
+        let active_ids: Vec<u8> = {
+            self.session_video_profiles
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|(sid, _)| *sid == session_id)
+                .map(|(_, stream_id)| *stream_id)
+                .collect()
+        };
         for sid in active_ids {
             self.unsubscribe_video(session_id, sid, webrtc);
         }
@@ -563,6 +1046,285 @@ impl Default for SharedMediaHub {
     }
 }
 
+/// 10ms mono frame length at 48 kHz for the host-wide virtual microphone mixer.
+const VMIC_MIX_FRAME_SAMPLES: usize = 480;
+/// Cap per-session queued voice PCM to 100ms so a bursty peer never adds multi-second lag.
+const VMIC_PER_SESSION_MAX_SAMPLES: usize = 4_800;
+
+struct VmicSourceBuffer {
+    samples: VecDeque<f32>,
+    last_sample: f32,
+    was_active: bool,
+    last_push_at: Instant,
+}
+
+struct ActiveVmicRunner {
+    stop_flag: Arc<AtomicBool>,
+    mixer_join: Option<JoinHandle<()>>,
+    /// Kept behind `Arc<Mutex<Option<...>>>` so `stop_runner()` can join cleanly without holding `state` lock.
+    vmic_handle: Option<Box<dyn AudioStreamHandle>>,
+}
+
+impl ActiveVmicRunner {
+    fn stop(mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(j) = self.mixer_join.take() {
+            let _ = j.join();
+        }
+        if let Some(h) = self.vmic_handle.take() {
+            h.stop();
+        }
+    }
+}
+
+/// Host-wide on-demand multi-controller voice mixer feeding the single `PrismLink Virtual Microphone`.
+///
+/// - **On-demand lifecycle**: never opens PipeWire/WASAPI/CoreAudio virtual mic on connect while
+///   clients are muted; starts lazily on the first authorized voice frame, enters zero-CPU silent
+///   idle when nobody is speaking, and destroys the virtual mic cleanly when all voice sessions
+///   disconnect or `virtual_mic_enabled` is toggled off.
+/// - **Multi-controller mixing**: sums all active authorized speakers (both Native UDP and WebRTC
+///   peers) on a synchronized 10ms (480-sample) 48 kHz mono clock with C1-continuous soft-knee
+///   peak limiting (`soft_limit_sample`) so 2–4 simultaneous speakers never clip or fight over
+///   duplicate virtual mic devices.
+pub struct SharedVirtualMicMixer {
+    sources: Arc<Mutex<HashMap<u64, VmicSourceBuffer>>>,
+    runner: Mutex<Option<ActiveVmicRunner>>,
+    last_init_error_at: Mutex<Option<Instant>>,
+}
+
+impl SharedVirtualMicMixer {
+    pub fn new() -> Self {
+        Self {
+            sources: Arc::new(Mutex::new(HashMap::new())),
+            runner: Mutex::new(None),
+            last_init_error_at: Mutex::new(None),
+        }
+    }
+
+    /// Push decoded 48 kHz mono voice PCM from `session_id` into the host-wide mixer.
+    /// Lazily activates the platform `PrismLink Virtual Microphone` on the first speaking frame.
+    pub fn push_session_pcm(
+        &self,
+        session_id: u64,
+        samples_48k_mono: &[f32],
+        audio_backend: &Arc<dyn AudioBackend>,
+    ) {
+        if samples_48k_mono.is_empty() {
+            return;
+        }
+        let peak = samples_48k_mono.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        let is_silent = peak < 1e-6;
+
+        let should_start_runner = {
+            let mut map = self.sources.lock().unwrap();
+            // Do not spin up the OS virtual mic on pure DTX silence before any real speech arrives.
+            if is_silent && !map.contains_key(&session_id) {
+                return;
+            }
+            let entry = map.entry(session_id).or_insert_with(|| VmicSourceBuffer {
+                samples: VecDeque::with_capacity(VMIC_MIX_FRAME_SAMPLES * 4),
+                last_sample: 0.0,
+                was_active: false,
+                last_push_at: Instant::now(),
+            });
+            if !is_silent || entry.was_active {
+                entry.samples.extend(samples_48k_mono.iter().copied());
+                if entry.samples.len() > VMIC_PER_SESSION_MAX_SAMPLES {
+                    let excess = entry.samples.len() - (VMIC_MIX_FRAME_SAMPLES * 4);
+                    entry.samples.drain(..excess);
+                }
+                entry.last_push_at = Instant::now();
+            }
+            !is_silent
+        };
+
+        if should_start_runner {
+            self.ensure_runner_started(audio_backend);
+        }
+    }
+
+    fn ensure_runner_started(&self, audio_backend: &Arc<dyn AudioBackend>) {
+        let mut runner_slot = self.runner.lock().unwrap();
+        if runner_slot.is_some() {
+            return;
+        }
+        // Throttle retry spam if virtual mic driver is absent (e.g. Windows without VB-CABLE).
+        {
+            let mut last_err = self.last_init_error_at.lock().unwrap();
+            if last_err.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+                return;
+            }
+            *last_err = None;
+        }
+        let (pcm_tx, pcm_rx) = crossbeam_channel::bounded::<AudioPcmFrame>(24);
+        let vmic_handle = match audio_backend.start_virtual_mic(VirtualMicConfig::default(), pcm_rx)
+        {
+            Ok(h) => h,
+            Err(e) => {
+                warn!(error = %e, "SharedVirtualMicMixer: virtual microphone unavailable");
+                *self.last_init_error_at.lock().unwrap() = Some(Instant::now());
+                return;
+            }
+        };
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop_flag.clone();
+        let sources_bg = self.sources.clone();
+        let mixer_join = thread::Builder::new()
+            .name("prismlink-vmic-mixer".into())
+            .spawn(move || {
+                let tick = Duration::from_millis(10);
+                let mut next_tick = Instant::now() + tick;
+                let mut ts_48k: u32 = 0;
+
+                while !stop_bg.load(Ordering::Acquire) {
+                    let now = Instant::now();
+                    if now < next_tick {
+                        thread::sleep(next_tick.saturating_duration_since(now).min(tick));
+                        continue;
+                    }
+                    // Prevent runaway catch-up if OS scheduler stalled
+                    if now.saturating_duration_since(next_tick) > Duration::from_millis(40) {
+                        next_tick = now + tick;
+                    } else {
+                        next_tick += tick;
+                    }
+
+                    let mut mixed = vec![0.0f32; VMIC_MIX_FRAME_SAMPLES];
+                    let mut active_speakers: usize = 0;
+                    {
+                        let mut map = sources_bg.lock().unwrap();
+                        for src in map.values_mut() {
+                            if !src.samples.is_empty() {
+                                active_speakers += 1;
+                                src.was_active = true;
+                                let take = src.samples.len().min(VMIC_MIX_FRAME_SAMPLES);
+                                for dst in mixed.iter_mut().take(take) {
+                                    let s = src.samples.pop_front().unwrap_or(0.0);
+                                    *dst += s;
+                                    src.last_sample = s;
+                                }
+                                // If this session ran dry mid-frame, smoothly fade its tail over 2ms
+                                // so talkspurt endings never inject step pops into the mix.
+                                if take < VMIC_MIX_FRAME_SAMPLES && src.last_sample.abs() > 1e-5 {
+                                    let fade_len = (VMIC_MIX_FRAME_SAMPLES - take).min(96);
+                                    for i in 0..fade_len {
+                                        let g = 1.0 - ((i + 1) as f32 / fade_len as f32);
+                                        mixed[take + i] += src.last_sample * g;
+                                    }
+                                    src.last_sample = 0.0;
+                                    src.was_active = false;
+                                }
+                            } else if src.was_active {
+                                // Talkspurt ended on an exact frame boundary: emit a 2ms fade-out tail
+                                if src.last_sample.abs() > 1e-5 {
+                                    active_speakers += 1;
+                                    let fade_len = 96usize;
+                                    for (i, dst) in mixed.iter_mut().take(fade_len).enumerate() {
+                                        let g = 1.0 - ((i + 1) as f32 / fade_len as f32);
+                                        *dst += src.last_sample * g;
+                                    }
+                                }
+                                src.last_sample = 0.0;
+                                src.was_active = false;
+                            }
+                        }
+                        // Prune completely silent buffers idle for > 2s so dead entries never linger
+                        map.retain(|_, src| {
+                            !src.samples.is_empty()
+                                || src.was_active
+                                || src.last_push_at.elapsed() < Duration::from_secs(2)
+                        });
+                    }
+
+                    if active_speakers > 0 {
+                        // C1-continuous soft-knee peak limiter guarantees 1 speaker is unity-clean
+                        // while 2–4 simultaneous speakers mix naturally without harsh digital clipping.
+                        for s in &mut mixed {
+                            *s = soft_limit_sample(*s);
+                        }
+                        let _ = pcm_tx.try_send(AudioPcmFrame {
+                            timestamp_48k: ts_48k,
+                            sample_rate_hz: 48_000,
+                            channels: 1,
+                            samples: mixed,
+                        });
+                        ts_48k = ts_48k.wrapping_add(VMIC_MIX_FRAME_SAMPLES as u32);
+                    }
+                }
+            })
+            .ok();
+
+        info!("Started Host-wide SharedVirtualMicMixer (on-demand multi-controller 48kHz mono)");
+        *runner_slot = Some(ActiveVmicRunner {
+            stop_flag,
+            mixer_join,
+            vmic_handle: Some(vmic_handle),
+        });
+    }
+
+    /// Remove a session from the virtual mic mixer (on disconnect, StopStream, or demotion to Observer).
+    /// Tears down the OS virtual mic cleanly when no active voice sessions remain.
+    pub fn remove_session(&self, session_id: u64) {
+        let should_stop = {
+            let mut map = self.sources.lock().unwrap();
+            map.remove(&session_id);
+            map.is_empty()
+        };
+        if should_stop {
+            self.stop_runner_only();
+        }
+    }
+
+    /// Immediately stop the virtual mic mixer and clear all buffered session voices
+    /// (called when Host disables `virtual_mic_enabled` or shuts down).
+    pub fn stop_all(&self) {
+        self.sources.lock().unwrap().clear();
+        self.stop_runner_only();
+    }
+
+    fn stop_runner_only(&self) {
+        let to_stop = self.runner.lock().unwrap().take();
+        if let Some(runner) = to_stop {
+            info!("Stopping Host-wide SharedVirtualMicMixer (no active voice sessions)");
+            runner.stop();
+        }
+    }
+
+    /// Helper for unit tests: mix a single 10ms frame synchronously from currently buffered sources.
+    #[cfg(test)]
+    pub(crate) fn mix_one_frame_for_test(&self) -> Option<Vec<f32>> {
+        let mut mixed = vec![0.0f32; VMIC_MIX_FRAME_SAMPLES];
+        let mut active = 0usize;
+        {
+            let mut map = self.sources.lock().unwrap();
+            for src in map.values_mut() {
+                if !src.samples.is_empty() {
+                    active += 1;
+                    let take = src.samples.len().min(VMIC_MIX_FRAME_SAMPLES);
+                    for dst in mixed.iter_mut().take(take) {
+                        *dst += src.samples.pop_front().unwrap_or(0.0);
+                    }
+                }
+            }
+        }
+        if active == 0 {
+            return None;
+        }
+        for s in &mut mixed {
+            *s = soft_limit_sample(*s);
+        }
+        Some(mixed)
+    }
+}
+
+impl Default for SharedVirtualMicMixer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
@@ -683,5 +1445,140 @@ mod tests {
         assert!(hub.current_video_config(0).is_some());
         hub.unsubscribe_video(2, 0, &webrtc);
         assert!(hub.current_video_config(0).is_none());
+    }
+
+    #[test]
+    fn shared_media_hub_profile_deduplicates_spawns_multi_stream_and_respects_cap() {
+        let created = Arc::new(AtomicUsize::new(0));
+        let factory: Arc<dyn VideoPipelineFactory> = Arc::new(CountingPipelineFactory {
+            created: created.clone(),
+        });
+        let webrtc: Arc<dyn WebRtcGatewayHook> = Arc::new(DisabledWebRtcGateway);
+        let hub = SharedMediaHub::new();
+
+        let cfg_1080 = StreamVideoConfig {
+            display_id: 0,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            constant_fps: false,
+            codec: VideoCodec::H264,
+            chroma: ChromaSubsampling::Yuv420,
+            color_space: ColorSpace::Bt709Sdr,
+            target_bitrate_kbps: 20_000,
+            intra_refresh: false,
+            static_frame_downclock: false,
+        };
+        let mut cfg_1440 = cfg_1080.clone();
+        cfg_1440.width = 2560;
+        cfg_1440.height = 1440;
+        cfg_1440.fps = 120;
+        cfg_1440.target_bitrate_kbps = 60_000;
+
+        let mut cfg_4k = cfg_1080.clone();
+        cfg_4k.width = 3840;
+        cfg_4k.height = 2160;
+        cfg_4k.fps = 60;
+
+        // Sessions 1 & 2 share identical 1080p60 profile -> deduplicated onto 1 GPU encoder!
+        let (q1, a1, s1) = hub
+            .subscribe_video_with_cap(1, 0, cfg_1080.clone(), factory.clone(), webrtc.clone(), 2)
+            .unwrap();
+        let (_q2, a2, s2) = hub
+            .subscribe_video_with_cap(2, 0, cfg_1080.clone(), factory.clone(), webrtc.clone(), 2)
+            .unwrap();
+        assert!(s1);
+        assert!(!s2);
+        assert_eq!(a1.width, 1920);
+        assert_eq!(a2.width, 1920);
+        assert!(q1.recv_timeout(Duration::from_millis(500)).is_ok());
+        assert_eq!(hub.active_video_slot_count(0), 1);
+        assert_eq!(created.load(Ordering::Acquire), 1);
+
+        // Session 3 requests 1440p120 -> spawns independent 2nd GPU encoder!
+        let (q3, a3, s3) = hub
+            .subscribe_video_with_cap(3, 0, cfg_1440.clone(), factory.clone(), webrtc.clone(), 2)
+            .unwrap();
+        assert!(s3);
+        assert_eq!(a3.width, 2560);
+        assert_eq!(a3.fps, 120);
+        assert!(q3.recv_timeout(Duration::from_millis(500)).is_ok());
+        assert_eq!(hub.active_video_slot_count(0), 2);
+        assert_eq!(created.load(Ordering::Acquire), 2);
+        assert!(hub.is_sole_video_subscriber(3, 0));
+        assert!(!hub.is_sole_video_subscriber(1, 0));
+
+        // Session 4 requests 4K60 while cap = 2 -> cleanly shares closest slot (1440p120 or 1080p60) without spawning a 3rd!
+        let (_q4, _a4, s4) = hub
+            .subscribe_video_with_cap(4, 0, cfg_4k, factory.clone(), webrtc.clone(), 2)
+            .unwrap();
+        assert!(!s4);
+        assert_eq!(hub.active_video_slot_count(0), 2);
+        assert_eq!(created.load(Ordering::Acquire), 2);
+
+        // Reconfigure Session 2 independently onto 1440p120 -> migrates without disturbing Session 1!
+        let (new_q2, actual2) = hub
+            .reconfigure_video_for_session(2, 0, cfg_1440, factory, None, webrtc.clone(), 2)
+            .unwrap();
+        assert!(new_q2.is_some());
+        assert_eq!(actual2.width, 2560);
+        assert_eq!(
+            hub.current_video_config_for_session(1, 0).unwrap().width,
+            1920
+        );
+        // Once Session 4 leaves, Session 1 becomes sole subscriber on 1080p60.
+        hub.unsubscribe_video(4, 0, &webrtc);
+        assert!(hub.is_sole_video_subscriber(1, 0));
+
+        for sid in [1, 2, 3] {
+            hub.unsubscribe_video(sid, 0, &webrtc);
+        }
+        assert_eq!(hub.active_video_slot_count(0), 0);
+    }
+
+    #[test]
+    fn shared_virtual_mic_mixer_sums_multiple_controllers_with_soft_limiting() {
+        let mixer = SharedVirtualMicMixer::new();
+        let frame_a = vec![0.60f32; VMIC_MIX_FRAME_SAMPLES];
+        let frame_b = vec![0.60f32; VMIC_MIX_FRAME_SAMPLES];
+
+        // Buffer two simultaneous speakers directly into source queues (sum = 1.20 > 1.0).
+        {
+            let mut map = mixer.sources.lock().unwrap();
+            let now = Instant::now();
+            map.insert(
+                101,
+                VmicSourceBuffer {
+                    samples: frame_a.into_iter().collect(),
+                    last_sample: 0.60,
+                    was_active: true,
+                    last_push_at: now,
+                },
+            );
+            map.insert(
+                202,
+                VmicSourceBuffer {
+                    samples: frame_b.into_iter().collect(),
+                    last_sample: 0.60,
+                    was_active: true,
+                    last_push_at: now,
+                },
+            );
+        }
+        let mixed = mixer
+            .mix_one_frame_for_test()
+            .expect("expected mixed 10ms mono frame");
+        assert_eq!(mixed.len(), VMIC_MIX_FRAME_SAMPLES);
+        for &s in &mixed {
+            assert!(
+                s > 0.85 && s < 1.0,
+                "summed 1.20 speech must be soft-limited into (0.85, 1.0), got {s}"
+            );
+        }
+
+        // Removing both sessions leaves mixer idle.
+        mixer.remove_session(101);
+        mixer.remove_session(202);
+        assert!(mixer.mix_one_frame_for_test().is_none());
     }
 }

@@ -671,6 +671,7 @@ pub enum UiAction {
     ToggleWhiteboard,
     SendAnnotation(ClientAnnotationEvent),
     CancelReconnect,
+    ReconnectNow,
     Disconnect,
 }
 
@@ -2012,6 +2013,10 @@ pub fn draw_in_stream_osd(
                                                     }
                                                 });
 
+                                                let is_controller_now = !stream_ctx.view_only
+                                                    && !stream_ctx.host_session_permissions.view_only
+                                                    && stream_ctx.control_state.your_role
+                                                        == ClientControlRole::Controller;
                                                 if !stream_ctx.host_displays.is_empty() {
                                                     ui.horizontal_wrapped(|ui| {
                                                         ui.label(
@@ -2033,7 +2038,12 @@ pub fn draw_in_stream_osd(
                                                                 disp.height
                                                             );
                                                             if ui
-                                                                .selectable_label(active, short_name)
+                                                                .add_enabled(
+                                                                    is_controller_now,
+                                                                    egui::Button::selectable(
+                                                                        active, short_name,
+                                                                    ),
+                                                                )
                                                                 .on_hover_text(&disp.name)
                                                                 .clicked()
                                                                 && !active
@@ -2182,7 +2192,13 @@ pub fn draw_in_stream_osd(
                                                         .size(12.5)
                                                         .color(c32(pal.text_secondary, 255)),
                                                     );
-                                                    if ui.small_button("1080p120").clicked() {
+                                                    if ui
+                                                        .add_enabled(
+                                                            is_controller_now,
+                                                            egui::Button::new("1080p120").small(),
+                                                        )
+                                                        .clicked()
+                                                    {
                                                         actions.push(UiAction::CreateVirtualDisplay {
                                                             width: 1920,
                                                             height: 1080,
@@ -2190,7 +2206,13 @@ pub fn draw_in_stream_osd(
                                                             hdr: false,
                                                         });
                                                     }
-                                                    if ui.small_button("1440p120").clicked() {
+                                                    if ui
+                                                        .add_enabled(
+                                                            is_controller_now,
+                                                            egui::Button::new("1440p120").small(),
+                                                        )
+                                                        .clicked()
+                                                    {
                                                         actions.push(UiAction::CreateVirtualDisplay {
                                                             width: 2560,
                                                             height: 1440,
@@ -2198,7 +2220,13 @@ pub fn draw_in_stream_osd(
                                                             hdr: false,
                                                         });
                                                     }
-                                                    if ui.small_button("4K60").clicked() {
+                                                    if ui
+                                                        .add_enabled(
+                                                            is_controller_now,
+                                                            egui::Button::new("4K60").small(),
+                                                        )
+                                                        .clicked()
+                                                    {
                                                         actions.push(UiAction::CreateVirtualDisplay {
                                                             width: 3840,
                                                             height: 2160,
@@ -2208,11 +2236,15 @@ pub fn draw_in_stream_osd(
                                                     }
                                                     if stream_ctx.active_virtual_display_id.is_some()
                                                         && ui
-                                                            .small_button(if zh {
-                                                                "恢复实体屏"
-                                                            } else {
-                                                                "Restore"
-                                                            })
+                                                            .add_enabled(
+                                                                is_controller_now,
+                                                                egui::Button::new(if zh {
+                                                                    "恢复实体屏"
+                                                                } else {
+                                                                    "Restore"
+                                                                })
+                                                                .small(),
+                                                            )
                                                             .clicked()
                                                     {
                                                         actions.push(UiAction::DestroyVirtualDisplay);
@@ -4639,21 +4671,43 @@ pub fn draw_whiteboard_overlay(
     actions
 }
 
-/// Non-intrusive top-right translucent toast pill inside the streaming viewport
-/// (used for incoming chat messages when chat drawer is closed and file transfer completion).
+/// Non-intrusive floating corner toast pill inside the streaming viewport
+/// (configurable `top_right` / `bottom_right`, auto-offsets around HUD/handoff cards,
+/// and reports hover state so auto-dismiss pauses while the user reads or interacts).
+#[allow(clippy::too_many_arguments)]
 pub fn draw_notification_toast(
     ctx: &egui::Context,
     title: &str,
     body: &str,
     open_chat_on_click: bool,
+    toast_position: &str,
+    hud_position: &str,
+    has_handoff_banner: bool,
     theme: HudTheme,
     locale: HudLocale,
-) -> (Vec<UiAction>, bool) {
+) -> (Vec<UiAction>, bool, bool) {
     let pal = HudPalette::for_theme(theme);
     let mut actions = Vec::new();
     let mut dismissed = false;
-    egui::Area::new(egui::Id::new("prismlink_stream_toast"))
-        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-18.0, 56.0))
+    let (anchor, offset) = if toast_position == "bottom_right" {
+        let y = if hud_position == "bottom_right" {
+            -70.0
+        } else {
+            -20.0
+        };
+        (egui::Align2::RIGHT_BOTTOM, egui::vec2(-18.0, y))
+    } else {
+        let y = if has_handoff_banner {
+            156.0
+        } else if hud_position == "top_right" {
+            62.0
+        } else {
+            20.0
+        };
+        (egui::Align2::RIGHT_TOP, egui::vec2(-18.0, y))
+    };
+    let area_resp = egui::Area::new(egui::Id::new("prismlink_stream_toast"))
+        .anchor(anchor, offset)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::window(ui.style())
@@ -4662,7 +4716,7 @@ pub fn draw_notification_toast(
                 .corner_radius(egui::CornerRadius::same(12))
                 .inner_margin(egui::Margin::symmetric(14, 10))
                 .show(ui, |ui| {
-                    ui.set_max_width(320.0);
+                    ui.set_max_width(340.0);
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(title)
@@ -4710,7 +4764,11 @@ pub fn draw_notification_toast(
                     }
                 });
         });
-    (actions, dismissed)
+    let hovered = area_resp.response.hovered()
+        || ctx
+            .pointer_hover_pos()
+            .is_some_and(|p| area_resp.response.rect.contains(p));
+    (actions, dismissed, hovered)
 }
 
 /// Non-blocking top-right Control Handoff Approval card rendered for the active controller even
@@ -4838,6 +4896,174 @@ pub fn draw_handoff_approval_card(
                                 request_id: pending.request_id,
                                 approve: false,
                             });
+                        }
+                    });
+                });
+        });
+
+    actions
+}
+
+/// Centered diagnostic overlay rendered when a streaming session has been connected for >= 4s
+/// without receiving a decoded first video frame, preventing silent black screens.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_no_video_diagnostic_overlay(
+    ctx: &egui::Context,
+    host_name: &str,
+    host_udp_port: u16,
+    link_kind: LinkProfileKind,
+    udp_rx_packets: u64,
+    elapsed_secs: u64,
+    relay_configured: bool,
+    auto_relay_attempted: bool,
+    theme: HudTheme,
+    locale: HudLocale,
+) -> Vec<UiAction> {
+    let pal = HudPalette::for_theme(theme);
+    let zh = locale.is_zh();
+    let mut actions = Vec::new();
+    let udp_blocked = udp_rx_packets == 0;
+
+    egui::Area::new(egui::Id::new("prismlink_no_video_diag"))
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::window(ui.style())
+                .fill(c32(pal.surface_bg, 246))
+                .stroke(egui::Stroke::new(
+                    1.2_f32,
+                    if udp_blocked {
+                        c32(pal.status_derp, 235)
+                    } else {
+                        c32(pal.accent, 225)
+                    },
+                ))
+                .corner_radius(egui::CornerRadius::same(14))
+                .inner_margin(egui::Margin::symmetric(20, 16))
+                .show(ui, |ui| {
+                    ui.set_max_width(440.0);
+                    ui.horizontal(|ui| {
+                        paint_status_glyph(
+                            ui,
+                            false,
+                            c32(pal.status_lan, 255),
+                            if udp_blocked {
+                                c32(pal.status_derp, 255)
+                            } else {
+                                c32(pal.accent, 255)
+                            },
+                        );
+                        ui.label(
+                            egui::RichText::new(if udp_blocked {
+                                if zh {
+                                    "未收到远程视频流（UDP 可能被拦截）"
+                                } else {
+                                    "No Video Stream Received (UDP Blocked)"
+                                }
+                            } else if zh {
+                                "正在等待被控端关键帧画面"
+                            } else {
+                                "Waiting for First Video Keyframe"
+                            })
+                            .strong()
+                            .size(14.5)
+                            .color(c32(pal.text_primary, 255)),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(if zh {
+                            format!(
+                                "主机：{host_name} · 链路：{link_kind:?} · 已等待 {elapsed_secs}s · UDP 收包：{udp_rx_packets}"
+                            )
+                        } else {
+                            format!(
+                                "Host: {host_name} · Link: {link_kind:?} · Elapsed: {elapsed_secs}s · UDP RX: {udp_rx_packets}"
+                            )
+                        })
+                        .monospace()
+                        .size(11.5)
+                        .color(c32(pal.text_muted, 255)),
+                    );
+                    ui.add_space(8.0);
+                    let explanation = if udp_blocked {
+                        if zh {
+                            let port_hint = if host_udp_port > 0 {
+                                format!("UDP {host_udp_port}")
+                            } else {
+                                "UDP 媒体端口".to_owned()
+                            };
+                            if auto_relay_attempted {
+                                format!(
+                                    "控制通道已连上，但未收到任何视频 UDP 数据包（已尝试自动切换中继）。请检查防火墙是否放行 {port_hint}，或确认 Clash/Mihomo/Surge TUN 代理未劫持局域网/中继 UDP。"
+                                )
+                            } else if !relay_configured {
+                                format!(
+                                    "控制通道已连上，但未收到任何视频 UDP 数据包。常见原因：被控端防火墙未放行 {port_hint}、跨网 NAT 拦截，或本机代理 TUN（Clash/Mihomo/Surge）拦截了 UDP。可在设置中配置中继服务器（Relay）自动穿透。"
+                                )
+                            } else {
+                                format!(
+                                    "控制通道已连上，但未收到视频 UDP 数据包。请检查 {port_hint} 或中继节点连通性。"
+                                )
+                            }
+                        } else {
+                            let port_hint = if host_udp_port > 0 {
+                                format!("UDP {host_udp_port}")
+                            } else {
+                                "the UDP media port".to_owned()
+                            };
+                            format!(
+                                "Control TCP connected, but 0 video UDP packets arrived. Verify firewall allows {port_hint}, check local VPN/TUN proxy rules (Clash/Mihomo/Surge), or configure a PrismLink Relay server."
+                            )
+                        }
+                    } else if zh {
+                        "已收到 UDP 数据包，但尚未完成首帧解码。可能是被控端处于锁屏/受保护界面、无屏幕刷新或硬件编码器正在重启，可尝试点击“强制刷新关键帧”。"
+                            .to_owned()
+                    } else {
+                        "UDP packets are arriving, but the first keyframe has not decoded yet. The host may be on a protected/static screen or reinitializing its encoder. Try Force Keyframe."
+                            .to_owned()
+                    };
+                    ui.label(
+                        egui::RichText::new(explanation)
+                            .size(12.2)
+                            .color(c32(pal.text_secondary, 255)),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(
+                                egui::RichText::new(if zh {
+                                    "强制刷新关键帧 (IDR)"
+                                } else {
+                                    "Force Keyframe (IDR)"
+                                })
+                                .strong()
+                                .size(12.0)
+                                .color(c32(pal.accent, 255)),
+                            )
+                            .clicked()
+                        {
+                            actions.push(UiAction::RequestIdr);
+                        }
+                        if ui
+                            .button(
+                                egui::RichText::new(if zh { "重新连接" } else { "Reconnect" })
+                                    .size(12.0)
+                                    .color(c32(pal.text_primary, 255)),
+                            )
+                            .clicked()
+                        {
+                            actions.push(UiAction::ReconnectNow);
+                        }
+                        if ui
+                            .button(
+                                egui::RichText::new(if zh { "断开连接" } else { "Disconnect" })
+                                    .size(12.0)
+                                    .color(c32(pal.status_danger, 255)),
+                            )
+                            .clicked()
+                        {
+                            actions.push(UiAction::Disconnect);
                         }
                     });
                 });

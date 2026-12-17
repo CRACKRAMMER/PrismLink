@@ -264,7 +264,7 @@ impl TailscaleLocalApi {
         use tokio::net::UnixStream;
 
         const LOCALAPI_TIMEOUT: Duration = Duration::from_secs(3);
-        const LOCALAPI_MAX_BYTES: u64 = 256 * 1024;
+        const LOCALAPI_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
         let deadline = tokio::time::Instant::now() + LOCALAPI_TIMEOUT;
         let mut stream = tokio::time::timeout_at(deadline, UnixStream::connect(&self.socket_path))

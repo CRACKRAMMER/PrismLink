@@ -9,6 +9,8 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 
 const MAX_RESUMABLE_PARTS_PER_DIR: usize = 64;
+const MAX_RESUMABLE_PARTS_GLOBAL: usize = 128;
+const MAX_RESUMABLE_PART_SCAN_DIRS: usize = 256;
 const RESUMABLE_PART_TTL: Duration = Duration::from_secs(24 * 3600);
 
 fn active_part_paths() -> &'static Mutex<HashSet<PathBuf>> {
@@ -39,26 +41,51 @@ impl Drop for ActivePartLock {
     }
 }
 
-fn prune_and_check_part_quota(target_dir: &Path, candidate_part: &Path) -> Result<(), String> {
-    let Ok(rd) = std::fs::read_dir(target_dir) else {
-        return Ok(());
-    };
+fn prune_and_check_part_quota(
+    save_root: &Path,
+    target_dir: &Path,
+    candidate_part: &Path,
+) -> Result<(), String> {
     let active = active_part_paths().lock().unwrap();
     let now = SystemTime::now();
-    let mut existing_inactive = 0usize;
-    for ent in rd.flatten() {
-        let name = ent.file_name();
-        let Some(name_str) = name.to_str() else {
+    let mut dir_inactive = 0usize;
+    let mut global_inactive = 0usize;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(save_root.to_path_buf(), 0)];
+    let mut visited_dirs = 0usize;
+
+    while let Some((dir, depth)) = stack.pop() {
+        if visited_dirs >= MAX_RESUMABLE_PART_SCAN_DIRS {
+            break;
+        }
+        visited_dirs += 1;
+        let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
-        if !(name_str.starts_with(".prismlink-resume-") && name_str.ends_with(".part")) {
-            continue;
-        }
-        let p = ent.path();
-        if active.contains(&p) || p == candidate_part {
-            continue;
-        }
-        if let Ok(meta) = ent.metadata() {
+        let is_target_dir = dir == target_dir;
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if depth < 8 {
+                    stack.push((p, depth + 1));
+                }
+                continue;
+            }
+            let name = ent.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !(name_str.starts_with(".prismlink-resume-") && name_str.ends_with(".part")) {
+                continue;
+            }
+            if active.contains(&p) || p == candidate_part {
+                continue;
+            }
             let stale = meta
                 .modified()
                 .ok()
@@ -67,13 +94,21 @@ fn prune_and_check_part_quota(target_dir: &Path, candidate_part: &Path) -> Resul
             if stale {
                 let _ = std::fs::remove_file(&p);
             } else {
-                existing_inactive += 1;
+                global_inactive += 1;
+                if is_target_dir {
+                    dir_inactive += 1;
+                }
             }
         }
     }
-    if !candidate_part.exists() && existing_inactive >= MAX_RESUMABLE_PARTS_PER_DIR {
+    if !candidate_part.exists() && dir_inactive >= MAX_RESUMABLE_PARTS_PER_DIR {
         return Err(format!(
             "too many pending partial transfers in directory (limit {MAX_RESUMABLE_PARTS_PER_DIR})"
+        ));
+    }
+    if !candidate_part.exists() && global_inactive >= MAX_RESUMABLE_PARTS_GLOBAL {
+        return Err(format!(
+            "too many pending partial transfers across save root (limit {MAX_RESUMABLE_PARTS_GLOBAL})"
         ));
     }
     Ok(())
@@ -378,7 +413,7 @@ impl IncomingFileReceiver {
         let key_digest = key_hasher.finalize();
         let key_hex: String = key_digest[..8].iter().map(|b| format!("{b:02x}")).collect();
         let part_path = target_dir.join(format!(".prismlink-resume-{key_hex}.part"));
-        prune_and_check_part_quota(&target_dir, &part_path)?;
+        prune_and_check_part_quota(&canon_base, &target_dir, &part_path)?;
         let active_lock = ActivePartLock::acquire(&part_path)?;
 
         let mut hasher = Sha256::new();
@@ -726,5 +761,41 @@ mod tests {
         let w1 = pacer.reserve(FILE_TRANSFER_CHUNK_BYTES, t0);
         assert_eq!(w0, Duration::ZERO);
         assert!(w1 >= Duration::from_micros(2000) && w1 <= Duration::from_micros(3000));
+    }
+
+    #[test]
+    fn resumable_part_global_quota_blocks_nested_subdir_flood() {
+        let dir =
+            std::env::temp_dir().join(format!("prismlink-part-global-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Populate 3 subdirectories with 43 `.part` files each (= 129 > MAX_RESUMABLE_PARTS_GLOBAL = 128).
+        for sub_idx in 0..3usize {
+            let sub = dir.join(format!("sub_{sub_idx}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for file_idx in 0..43usize {
+                let p = sub.join(format!(
+                    ".prismlink-resume-{sub_idx:02x}{file_idx:02x}.part"
+                ));
+                std::fs::write(&p, b"partial").unwrap();
+            }
+        }
+        let res = IncomingFileReceiver::create_resumable(
+            999,
+            &dir,
+            Some("fresh_sub"),
+            "payload.bin",
+            1024,
+            [0x33u8; 32],
+            10 * 1024 * 1024,
+            0,
+        );
+        assert!(
+            res.is_err(),
+            "nested subdirectory `.part` flood exceeding MAX_RESUMABLE_PARTS_GLOBAL must be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -8,12 +8,14 @@
 #endif
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <pipewire/pipewire.h>
+#include <pipewire/thread-loop.h>
 #include <spa/param/audio/format-utils.h>
 #include <spa/pod/builder.h>
 
@@ -242,24 +244,69 @@ int pl_pw_audio_iterate(PlPwAudioCap *cap, int timeout_ms) {
  * PipeWire native user-space Virtual Microphone (`Audio/Source/Virtual`)
  * Zero third-party drivers, zero sudo: exposes "PrismLink Virtual Microphone"
  * as a standard selectable input source to Discord, Zoom, games, and browsers.
+ *
+ * CRITICAL ROUTING & QUALITY GUARANTEES:
+ * 1. Waits for `pw_proxy_events.bound` + `pw_core_sync` so `prismlink_virtual_mic`
+ *    exists with a confirmed PipeWire global ID before connecting the feeder stream.
+ * 2. Sets `node.dont-fallback=true` + `node.dont-reconnect=true` + explicit `target_id`
+ *    (never `PW_ID_ANY`, never `media.role=Communication`) so WirePlumber can NEVER
+ *    fall back and play remote voice audio through physical host speakers!
+ * 3. Runs on a dedicated `pw_thread_loop` with `PW_STREAM_FLAG_RT_PROCESS`, lock-free
+ *    power-of-two atomic SPSC ring, adaptive pre-buffering (>= 35ms), 2ms fade-in,
+ *    5ms crossfaded overrun trim, and 3ms smooth fade-out on underrun (zero pops/clicks).
  * ============================================================================ */
 
 #define PL_VMIC_RING_CAP 16384U
+#define PL_VMIC_RING_MASK (PL_VMIC_RING_CAP - 1U)
 
 typedef struct PlPwVirtualMic {
-    struct pw_loop *loop;
+    struct pw_thread_loop *thread_loop;
     struct pw_context *context;
     struct pw_core *core;
+    struct spa_hook core_listener;
     struct pw_proxy *virtual_node;
+    struct spa_hook node_listener;
     struct pw_stream *stream;
     struct spa_hook stream_listener;
     uint32_t sample_rate;
     uint32_t channels;
+    uint32_t bound_node_id;
+    int sync_seq;
+    int sync_done;
+    int primed;
+    float last_sample[2];
     float ring[PL_VMIC_RING_CAP];
-    uint32_t read_pos;
-    uint32_t write_pos;
+    _Atomic uint32_t read_pos;
+    _Atomic uint32_t write_pos;
 } PlPwVirtualMic;
 
+static void on_vmic_core_done(void *userdata, uint32_t id, int seq) {
+    PlPwVirtualMic *vm = (PlPwVirtualMic *)userdata;
+    if (vm && id == PW_ID_CORE && seq == vm->sync_seq) {
+        vm->sync_done = 1;
+        pw_thread_loop_signal(vm->thread_loop, false);
+    }
+}
+
+static const struct pw_core_events PL_PW_VMIC_CORE_EVENTS = {
+    .version = PW_VERSION_CORE_EVENTS,
+    .done = on_vmic_core_done,
+};
+
+static void on_vmic_node_bound(void *userdata, uint32_t global_id) {
+    PlPwVirtualMic *vm = (PlPwVirtualMic *)userdata;
+    if (vm) {
+        vm->bound_node_id = global_id;
+        pw_thread_loop_signal(vm->thread_loop, false);
+    }
+}
+
+static const struct pw_proxy_events PL_PW_VMIC_PROXY_EVENTS = {
+    .version = PW_VERSION_PROXY_EVENTS,
+    .bound = on_vmic_node_bound,
+};
+
+/* Real-time PipeWire audio callback (lock-free SPSC consumer). */
 static void on_vmic_process(void *userdata) {
     PlPwVirtualMic *vm = (PlPwVirtualMic *)userdata;
     struct pw_buffer *b = pw_stream_dequeue_buffer(vm->stream);
@@ -269,23 +316,125 @@ static void on_vmic_process(void *userdata) {
     struct spa_buffer *buf = b->buffer;
     if (buf && buf->n_datas > 0 && buf->datas[0].data) {
         float *dst = (float *)buf->datas[0].data;
-        uint32_t max_frames = buf->datas[0].maxsize / (uint32_t)(sizeof(float) * vm->channels);
+        uint32_t ch = vm->channels > 0U ? vm->channels : 1U;
+        uint32_t rate = vm->sample_rate > 0U ? vm->sample_rate : 48000U;
+        uint32_t max_frames = buf->datas[0].maxsize / (uint32_t)(sizeof(float) * ch);
         uint32_t req_frames = b->requested > 0 ? (uint32_t)b->requested : 480U;
         if (req_frames > max_frames) {
             req_frames = max_frames;
         }
-        uint32_t n_samples = req_frames * vm->channels;
-        for (uint32_t i = 0; i < n_samples; i++) {
-            if (vm->read_pos != vm->write_pos) {
-                dst[i] = vm->ring[vm->read_pos];
-                vm->read_pos = (vm->read_pos + 1U) % PL_VMIC_RING_CAP;
-            } else {
-                dst[i] = 0.0f;
-            }
+        uint32_t n_samples = req_frames * ch;
+
+        uint32_t w = atomic_load_explicit(&vm->write_pos, memory_order_acquire);
+        uint32_t r = atomic_load_explicit(&vm->read_pos, memory_order_relaxed);
+        uint32_t avail = w - r;
+
+        /* Adaptive pre-buffer & high-water thresholds: ALWAYS larger than both PipeWire's
+         * 1024-sample quantum (21.3ms) and 20ms WebRTC packets (960 samples). */
+        uint32_t target_water = (rate * 35U / 1000U) * ch;
+        if (target_water < n_samples * 2U) {
+            target_water = n_samples * 2U;
         }
+        uint32_t high_water = (rate * 85U / 1000U) * ch;
+        if (high_water < n_samples * 4U) {
+            high_water = n_samples * 4U;
+        }
+        if (high_water > PL_VMIC_RING_CAP - 1024U) {
+            high_water = PL_VMIC_RING_CAP - 1024U;
+        }
+        if (target_water >= high_water) {
+            target_water = high_water / 2U;
+        }
+        target_water -= (target_water % ch);
+        high_water -= (high_water % ch);
+
+        if (!vm->primed) {
+            if (avail > high_water) {
+                r = w - target_water;
+                avail = target_water;
+            }
+            if (avail < target_water) {
+                memset(dst, 0, (size_t)n_samples * sizeof(float));
+                atomic_store_explicit(&vm->read_pos, r, memory_order_release);
+            } else {
+                vm->primed = 1;
+                /* 2ms linear fade-in on talkspurt onset to prevent step pop */
+                uint32_t fade_frames = (req_frames < 96U) ? req_frames : 96U;
+                for (uint32_t f = 0; f < req_frames; f++) {
+                    float gain = (f < fade_frames)
+                        ? ((float)(f + 1U) / (float)fade_frames)
+                        : 1.0f;
+                    for (uint32_t c = 0; c < ch; c++) {
+                        float s = vm->ring[r & PL_VMIC_RING_MASK] * gain;
+                        r++;
+                        dst[f * ch + c] = s;
+                        if (c < 2U) vm->last_sample[c] = s;
+                    }
+                }
+                atomic_store_explicit(&vm->read_pos, r, memory_order_release);
+            }
+        } else if (avail > high_water) {
+            /* Smooth 5ms crossfaded latency trim when producer drifts ahead of high_water */
+            uint32_t new_r = w - target_water;
+            uint32_t xfade_frames = (req_frames < 240U) ? req_frames : 240U;
+            for (uint32_t f = 0; f < req_frames; f++) {
+                float t = (f < xfade_frames)
+                    ? ((float)(f + 1U) / (float)xfade_frames)
+                    : 1.0f;
+                for (uint32_t c = 0; c < ch; c++) {
+                    float s_new = vm->ring[(new_r + f * ch + c) & PL_VMIC_RING_MASK];
+                    float s_out = s_new;
+                    if (f < xfade_frames) {
+                        float s_old = vm->ring[(r + f * ch + c) & PL_VMIC_RING_MASK];
+                        s_out = s_old * (1.0f - t) + s_new * t;
+                    }
+                    dst[f * ch + c] = s_out;
+                    if (c < 2U) vm->last_sample[c] = s_out;
+                }
+            }
+            r = new_r + n_samples;
+            atomic_store_explicit(&vm->read_pos, r, memory_order_release);
+        } else {
+            uint32_t underrun_frames = 0;
+            int hit_underrun = 0;
+            for (uint32_t f = 0; f < req_frames; f++) {
+                if ((uint32_t)(w - r) >= ch) {
+                    for (uint32_t c = 0; c < ch; c++) {
+                        float s = vm->ring[r & PL_VMIC_RING_MASK];
+                        r++;
+                        dst[f * ch + c] = s;
+                        if (c < 2U) vm->last_sample[c] = s;
+                    }
+                } else {
+                    if (!hit_underrun) {
+                        hit_underrun = 1;
+                        underrun_frames = 0;
+                    }
+                    /* Smooth 3ms fade-out to 0.0f on underrun (zero sharp clicks) */
+                    if (underrun_frames < 144U) {
+                        float gain = 1.0f - ((float)(underrun_frames + 1U) / 144.0f);
+                        for (uint32_t c = 0; c < ch; c++) {
+                            float prev = (c < 2U) ? vm->last_sample[c] : 0.0f;
+                            dst[f * ch + c] = prev * gain;
+                        }
+                        underrun_frames++;
+                    } else {
+                        for (uint32_t c = 0; c < ch; c++) {
+                            dst[f * ch + c] = 0.0f;
+                            if (c < 2U) vm->last_sample[c] = 0.0f;
+                        }
+                    }
+                }
+            }
+            if (hit_underrun) {
+                vm->primed = 0;
+            }
+            atomic_store_explicit(&vm->read_pos, r, memory_order_release);
+        }
+
         if (buf->datas[0].chunk) {
             buf->datas[0].chunk->offset = 0;
-            buf->datas[0].chunk->stride = (int32_t)(sizeof(float) * vm->channels);
+            buf->datas[0].chunk->stride = (int32_t)(sizeof(float) * ch);
             buf->datas[0].chunk->size = n_samples * (uint32_t)sizeof(float);
         }
     }
@@ -301,6 +450,9 @@ void pl_pw_vmic_destroy(PlPwVirtualMic *vm) {
     if (!vm) {
         return;
     }
+    if (vm->thread_loop) {
+        pw_thread_loop_stop(vm->thread_loop);
+    }
     if (vm->stream) {
         pw_stream_destroy(vm->stream);
     }
@@ -313,8 +465,8 @@ void pl_pw_vmic_destroy(PlPwVirtualMic *vm) {
     if (vm->context) {
         pw_context_destroy(vm->context);
     }
-    if (vm->loop) {
-        pw_loop_destroy(vm->loop);
+    if (vm->thread_loop) {
+        pw_thread_loop_destroy(vm->thread_loop);
     }
     free(vm);
 }
@@ -338,31 +490,45 @@ PlPwVirtualMic *pl_pw_vmic_create(
     }
     vm->sample_rate = sample_rate > 0 ? sample_rate : 48000U;
     vm->channels = channels > 0 ? channels : 1U;
+    vm->bound_node_id = SPA_ID_INVALID;
+    atomic_init(&vm->read_pos, 0U);
+    atomic_init(&vm->write_pos, 0U);
 
-    vm->loop = pw_loop_new(NULL);
-    if (!vm->loop) {
-        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "pw_loop_new(vmic) failed");
+    vm->thread_loop = pw_thread_loop_new("prismlink-pw-vmic-rt", NULL);
+    if (!vm->thread_loop) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "pw_thread_loop_new(vmic) failed");
         pl_pw_vmic_destroy(vm);
         return NULL;
     }
-    vm->context = pw_context_new(vm->loop, NULL, 0);
+    if (pw_thread_loop_start(vm->thread_loop) < 0) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "pw_thread_loop_start(vmic) failed");
+        pl_pw_vmic_destroy(vm);
+        return NULL;
+    }
+
+    pw_thread_loop_lock(vm->thread_loop);
+
+    vm->context = pw_context_new(pw_thread_loop_get_loop(vm->thread_loop), NULL, 0);
     if (!vm->context) {
+        pw_thread_loop_unlock(vm->thread_loop);
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "pw_context_new(vmic) failed");
         pl_pw_vmic_destroy(vm);
         return NULL;
     }
     vm->core = pw_context_connect(vm->context, NULL, 0);
     if (!vm->core) {
+        pw_thread_loop_unlock(vm->thread_loop);
         if (err_buf && err_cap > 0) {
             snprintf(err_buf, err_cap, "pw_context_connect(vmic) failed: %s", strerror(errno));
         }
         pl_pw_vmic_destroy(vm);
         return NULL;
     }
+    pw_core_add_listener(vm->core, &vm->core_listener, &PL_PW_VMIC_CORE_EVENTS, vm);
 
     char latency_str[32];
     uint32_t quantum = (vm->sample_rate * (frame_duration_ms > 0 ? frame_duration_ms : 10U)) / 1000U;
-    if (quantum < 128U) quantum = 128U;
+    if (quantum < 256U) quantum = 256U;
     snprintf(latency_str, sizeof(latency_str), "%u/%u", quantum, vm->sample_rate);
 
     const char *desc = (device_name && device_name[0] != '\0')
@@ -387,6 +553,7 @@ PlPwVirtualMic *pl_pw_vmic_create(
         NULL
     );
     if (!node_props) {
+        pw_thread_loop_unlock(vm->thread_loop);
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "pw_properties_new(vmic) failed");
         pl_pw_vmic_destroy(vm);
         return NULL;
@@ -401,31 +568,53 @@ PlPwVirtualMic *pl_pw_vmic_create(
     );
     pw_properties_free(node_props);
     if (!vm->virtual_node) {
+        pw_thread_loop_unlock(vm->thread_loop);
         if (err_buf && err_cap > 0) {
             snprintf(err_buf, err_cap, "pw_core_create_object(Audio/Source/Virtual) failed");
         }
         pl_pw_vmic_destroy(vm);
         return NULL;
     }
-    /* Let PipeWire register the virtual source node before autoconnecting feeder stream */
-    for (int i = 0; i < 4; i++) {
-        pw_loop_iterate(vm->loop, 5);
+    pw_proxy_add_listener(vm->virtual_node, &vm->node_listener, &PL_PW_VMIC_PROXY_EVENTS, vm);
+
+    /* Wait via `pw_core_sync` until `prismlink_virtual_mic` is bound and has a real global ID.
+     * Without this sync, WirePlumber would fall back and link the feeder to physical speakers! */
+    vm->sync_done = 0;
+    vm->sync_seq = pw_core_sync(vm->core, PW_ID_CORE, 0);
+    for (int tries = 0; tries < 5 && (!vm->sync_done || vm->bound_node_id == SPA_ID_INVALID); tries++) {
+        (void)pw_thread_loop_timed_wait(vm->thread_loop, 1);
+    }
+    if (vm->bound_node_id == SPA_ID_INVALID) {
+        pw_thread_loop_unlock(vm->thread_loop);
+        if (err_buf && err_cap > 0) {
+            snprintf(err_buf, err_cap, "prismlink_virtual_mic failed to bind in PipeWire (refusing speaker fallback)");
+        }
+        pl_pw_vmic_destroy(vm);
+        return NULL;
     }
 
-    /* 2. Connect a clean playback stream directly into `prismlink_virtual_mic`. */
+    char target_id_str[32];
+    snprintf(target_id_str, sizeof(target_id_str), "%u", vm->bound_node_id);
+
+    /* 2. Connect feeder stream strictly locked to `prismlink_virtual_mic` (`node.dont-fallback=true`
+     * + `node.dont-reconnect=true` + explicit `bound_node_id`): NEVER routes to physical speakers! */
     vm->stream = pw_stream_new(
         vm->core,
         "prismlink-vmic-feeder",
         pw_properties_new(
             PW_KEY_MEDIA_TYPE, "Audio",
             PW_KEY_MEDIA_CATEGORY, "Playback",
-            PW_KEY_MEDIA_ROLE, "Communication",
-            PW_KEY_TARGET_OBJECT, "prismlink_virtual_mic",
+            PW_KEY_TARGET_OBJECT, target_id_str,
+            "node.dont-fallback", "true",
+            "node.dont-reconnect", "true",
+            "node.passive", "true",
+            "stream.dont-remix", "true",
             PW_KEY_NODE_LATENCY, latency_str,
             NULL
         )
     );
     if (!vm->stream) {
+        pw_thread_loop_unlock(vm->thread_loop);
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "pw_stream_new(vmic) failed");
         pl_pw_vmic_destroy(vm);
         return NULL;
@@ -450,19 +639,23 @@ PlPwVirtualMic *pl_pw_vmic_create(
     const struct spa_pod *params[1];
     params[0] = spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &info);
 
-    /* Omit PW_STREAM_FLAG_RT_PROCESS so on_vmic_process runs synchronously on our pw_loop_iterate
-     * thread, eliminating any cross-thread data race on `vm->ring` with `pl_pw_vmic_push_f32`. */
     int ret = pw_stream_connect(
         vm->stream,
         PW_DIRECTION_OUTPUT,
-        PW_ID_ANY,
-        (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS),
+        vm->bound_node_id,
+        (enum pw_stream_flags)(
+            PW_STREAM_FLAG_AUTOCONNECT
+            | PW_STREAM_FLAG_MAP_BUFFERS
+            | PW_STREAM_FLAG_RT_PROCESS
+            | PW_STREAM_FLAG_DONT_RECONNECT
+        ),
         params,
         1
     );
+    pw_thread_loop_unlock(vm->thread_loop);
     if (ret < 0) {
         if (err_buf && err_cap > 0) {
-            snprintf(err_buf, err_cap, "pw_stream_connect(vmic) failed: %d", ret);
+            snprintf(err_buf, err_cap, "pw_stream_connect(vmic, target=%u) failed: %d", vm->bound_node_id, ret);
         }
         pl_pw_vmic_destroy(vm);
         return NULL;
@@ -470,43 +663,25 @@ PlPwVirtualMic *pl_pw_vmic_create(
     return vm;
 }
 
+/* Lock-free SPSC producer: called from Rust mixer/vmic thread immediately upon frame arrival. */
 void pl_pw_vmic_push_f32(PlPwVirtualMic *vm, const float *samples, uint32_t sample_count) {
-    if (!vm || !samples || sample_count == 0) {
+    if (!vm || !samples || sample_count == 0U) {
         return;
     }
-    for (uint32_t i = 0; i < sample_count; i++) {
-        uint32_t next_w = (vm->write_pos + 1U) % PL_VMIC_RING_CAP;
-        if (next_w == vm->read_pos) {
-            /* Drop oldest sample on ring full to keep real-time voice latency tight */
-            vm->read_pos = (vm->read_pos + 1U) % PL_VMIC_RING_CAP;
-        }
-        vm->ring[vm->write_pos] = samples[i];
-        vm->write_pos = next_w;
-    }
-    /* High-water latency trim (~30 ms cap, trim back to ~15 ms) to prevent clock-drift buildup */
+    uint32_t w = atomic_load_explicit(&vm->write_pos, memory_order_relaxed);
+    uint32_t r = atomic_load_explicit(&vm->read_pos, memory_order_acquire);
+    uint32_t used = w - r;
+    uint32_t free_space = (used < PL_VMIC_RING_CAP) ? (PL_VMIC_RING_CAP - used - 1U) : 0U;
+    uint32_t to_write = (sample_count < free_space) ? sample_count : free_space;
     uint32_t ch = vm->channels > 0U ? vm->channels : 1U;
-    uint32_t rate = vm->sample_rate > 0U ? vm->sample_rate : 48000U;
-    uint32_t high_water = (rate * 30U / 1000U) * ch;
-    uint32_t target_water = (rate * 15U / 1000U) * ch;
-    if (high_water < 960U * ch) high_water = 960U * ch;
-    if (high_water >= PL_VMIC_RING_CAP - 1U) high_water = PL_VMIC_RING_CAP / 2U;
-    if (target_water >= high_water) target_water = high_water / 2U;
-    uint32_t avail = (vm->write_pos + PL_VMIC_RING_CAP - vm->read_pos) % PL_VMIC_RING_CAP;
-    if (avail > high_water) {
-        uint32_t drop = avail - target_water;
-        /* Keep channel frame alignment when trimming */
-        drop -= (drop % ch);
-        vm->read_pos = (vm->read_pos + drop) % PL_VMIC_RING_CAP;
+    to_write -= (to_write % ch);
+    for (uint32_t i = 0; i < to_write; i++) {
+        vm->ring[(w + i) & PL_VMIC_RING_MASK] = samples[i];
     }
+    atomic_store_explicit(&vm->write_pos, w + to_write, memory_order_release);
 }
 
 int pl_pw_vmic_iterate(PlPwVirtualMic *vm, int timeout_ms) {
-    if (!vm || !vm->loop) {
-        return -1;
-    }
-    int ret = pw_loop_iterate(vm->loop, timeout_ms);
-    if (ret < 0 && ret != -EINTR) {
-        return ret;
-    }
-    return 0;
+    (void)timeout_ms;
+    return (vm && vm->thread_loop) ? 0 : -1;
 }

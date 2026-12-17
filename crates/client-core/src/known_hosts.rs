@@ -7,9 +7,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use prismlink_media_common::ScenePreset;
 use prismlink_net::{
     CandidateEndpoint, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, DiscoveredHost, DiscoveredRecord,
-    DiscoveryAggregator, EndpointSource, MdnsDiscoveryProvider, TailscaleDiscoveryProvider,
-    TailscaleLocalApi, TailscalePeer, ZeroTierDiscoveryProvider, format_mac, parse_mac,
-    probe_udp_host_info, send_wol_magic_packet,
+    DiscoveryAggregator, EndpointSource, MdnsDiscoveryProvider, RelayDiscoveryProvider,
+    TailscaleDiscoveryProvider, TailscaleLocalApi, TailscalePeer, ZeroTierDiscoveryProvider,
+    format_mac, parse_mac, probe_tcp_tls_host_id, probe_udp_host_info, send_wol_magic_packet,
 };
 use prismlink_protocol::{NodeId, ProbeHostInfo};
 use serde::{Deserialize, Serialize};
@@ -576,6 +576,9 @@ pub struct UnifiedHostCard {
     pub apps: Vec<(String, String)>,
     pub platform_os: String,
     pub online: bool,
+    /// True when direct UDP probes failed (e.g. firewall blocking UDP 48990) yet TLS 1.3 TCP
+    /// authenticated the exact HostID, so UI can display "UDP Restricted / TCP Only" instead of "Offline".
+    pub udp_restricted: bool,
     pub rtt_ms: Option<f32>,
     pub wol_mac: Option<[u8; 6]>,
     pub endpoints: Vec<CandidateEndpoint>,
@@ -787,11 +790,34 @@ pub async fn discover_unified_hosts_with_options(
     mdns_timeout: Duration,
     enable_mdns: bool,
 ) -> Vec<UnifiedHostCard> {
+    discover_unified_hosts_with_relay(known, mdns_timeout, enable_mdns, None, None).await
+}
+
+/// Full discovery variant additionally querying a configured `prismlink-relay` for known `HostID`s
+/// and running an authenticated TLS 1.3 TCP fallback probe when UDP probes fail (distinguishing
+/// firewall-blocked UDP hosts from genuinely offline machines while remaining immune to TUN SYN-ACKs).
+pub async fn discover_unified_hosts_with_relay(
+    known: &KnownHostStore,
+    mdns_timeout: Duration,
+    enable_mdns: bool,
+    relay_server: Option<&str>,
+    relay_key: Option<&str>,
+) -> Vec<UnifiedHostCard> {
     let mut agg = DiscoveryAggregator::new();
     if enable_mdns {
         agg.add_provider(Arc::new(MdnsDiscoveryProvider::new(mdns_timeout)));
     }
     agg.add_provider(Arc::new(ZeroTierDiscoveryProvider::new(mdns_timeout)));
+    if let Some(relay_addr) = relay_server.map(str::trim).filter(|s| !s.is_empty()) {
+        let known_ids: Vec<NodeId> = known.entries.keys().copied().collect();
+        if !known_ids.is_empty() {
+            agg.add_provider(Arc::new(RelayDiscoveryProvider::new(
+                relay_addr,
+                relay_key.map(str::to_owned),
+                known_ids,
+            )));
+        }
+    }
 
     // Map known paired hosts into TailscaleDiscoveryProvider so Tailscale peers merge by HostID
     let mut ts_provider = TailscaleDiscoveryProvider::new(TailscaleLocalApi::default());
@@ -809,9 +835,9 @@ pub async fn discover_unified_hosts_with_options(
     }
     agg.add_provider(Arc::new(ts_provider));
 
-    // Run mDNS/Tailscale/ZeroTier discovery and concurrent per-IP probes for saved hosts in parallel
+    // Run mDNS/Tailscale/ZeroTier/Relay discovery and concurrent retried UDP probes for saved hosts
     let tcp_probe_timeout =
-        mdns_timeout.clamp(Duration::from_millis(250), Duration::from_millis(500));
+        mdns_timeout.clamp(Duration::from_millis(400), Duration::from_millis(1100));
     let (discovered_hosts, known_endpoint_probes) = tokio::join!(
         agg.discover_all(),
         probe_known_hosts_concurrently(known, tcp_probe_timeout)
@@ -1001,7 +1027,7 @@ pub async fn discover_unified_hosts_with_options(
         }
     }
     if !missing_endpoints.is_empty() {
-        let extra_budget = tcp_probe_timeout.min(Duration::from_millis(320));
+        let extra_budget = tcp_probe_timeout.min(Duration::from_millis(500));
         let mut extra_set = tokio::task::JoinSet::new();
         for (id, tcp_addr, udp_addr) in missing_endpoints {
             extra_set.spawn(async move {
@@ -1020,12 +1046,47 @@ pub async fn discover_unified_hosts_with_options(
         }
     }
 
-    // STRICT LIVENESS GATE: Remove any stale mDNS / Tailscale cache entry whose endpoints did NOT
-    // answer a live UDP ProbePong in this refresh cycle! Known paired hosts fall through cleanly
-    // into the offline card loop below (preserving Wake-on-LAN), while dead unpaired ghosts vanish.
+    // STRICT LIVENESS GATE: Keep entries that either answered a live UDP ProbePong OR were
+    // confirmed live on a configured `prismlink-relay` (`RelayTunnel`). Dead ghosts vanish while
+    // saved known hosts fall through to the authenticated TLS-TCP / offline loop below.
     live_by_id.retain(|id, h| {
-        !h.endpoints.is_empty() && per_host_rtts.get(id).is_some_and(|rtts| !rtts.is_empty())
+        let has_live_relay = h
+            .endpoints
+            .iter()
+            .any(|e| e.source == EndpointSource::RelayTunnel);
+        !h.endpoints.is_empty()
+            && (has_live_relay || per_host_rtts.get(id).is_some_and(|rtts| !rtts.is_empty()))
     });
+
+    // For saved known hosts that did NOT answer UDP probes (and have no live Relay entry), run an
+    // authenticated TLS 1.3 HostID probe over TCP so firewall-blocked UDP hosts show as
+    // "UDP Restricted (TCP Only)" instead of misleadingly "Offline" (still rejecting fake TUN SYN-ACKs).
+    let mut tcp_restricted_rtts: BTreeMap<NodeId, BTreeMap<IpAddr, f32>> = BTreeMap::new();
+    {
+        let mut tcp_set = tokio::task::JoinSet::new();
+        for (&id, entry) in &known.entries {
+            if live_by_id.contains_key(&id)
+                || per_host_rtts.get(&id).is_some_and(|rtts| !rtts.is_empty())
+            {
+                continue;
+            }
+            for ep in entry.all_candidate_endpoints() {
+                if matches!(ep.source, EndpointSource::RelayTunnel) {
+                    continue;
+                }
+                let tcp_addr = ep.tcp_addr;
+                tcp_set.spawn(async move {
+                    let rtt = probe_tcp_tls_host_id(tcp_addr, id, Duration::from_millis(450)).await;
+                    (id, tcp_addr.ip(), rtt)
+                });
+            }
+        }
+        while let Some(res) = tcp_set.join_next().await {
+            if let Ok((id, ip, Some(rtt))) = res {
+                tcp_restricted_rtts.entry(id).or_default().insert(ip, rtt);
+            }
+        }
+    }
 
     let mut cards: BTreeMap<NodeId, UnifiedHostCard> = BTreeMap::new();
     for (id, mut h) in live_by_id {
@@ -1084,6 +1145,7 @@ pub async fn discover_unified_hosts_with_options(
                     .unwrap_or_default(),
                 platform_os: h.platform_os,
                 online: true,
+                udp_restricted: false,
                 rtt_ms: probed_rtt,
                 wol_mac,
                 endpoints: h.endpoints,
@@ -1107,7 +1169,14 @@ pub async fn discover_unified_hosts_with_options(
             continue;
         }
         let mut endpoints = entry.all_candidate_endpoints();
-        let endpoint_rtts = per_host_rtts.remove(id).unwrap_or_default();
+        let udp_rtts = per_host_rtts.remove(id).unwrap_or_default();
+        let tcp_only_rtts = tcp_restricted_rtts.remove(id).unwrap_or_default();
+        let udp_restricted = udp_rtts.is_empty() && !tcp_only_rtts.is_empty();
+        let endpoint_rtts = if !udp_rtts.is_empty() {
+            udp_rtts
+        } else {
+            tcp_only_rtts
+        };
         let online = !endpoint_rtts.is_empty();
         sort_host_endpoints(&mut endpoints, &endpoint_rtts, entry.preferred_ip);
 
@@ -1148,6 +1217,7 @@ pub async fn discover_unified_hosts_with_options(
                 apps: entry.cached_apps.clone(),
                 platform_os: entry.platform_os.clone(),
                 online,
+                udp_restricted,
                 rtt_ms,
                 wol_mac: entry.parsed_wol_mac(),
                 endpoints,
@@ -1515,5 +1585,99 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn authenticated_tls_tcp_probe_marks_udp_restricted_while_rejecting_fake_tcp() {
+        let host_id_kp = IdentityKeypair::generate();
+        let host_id = host_id_kp.node_id();
+        let tls_cfg = prismlink_net::build_tls13_server_config(
+            &host_id_kp,
+            prismlink_net::PeerTrustPolicy::TofuOrAppAuth,
+        )
+        .expect("tls server cfg");
+        let acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
+
+        // Bind a real TLS 1.3 Host TCP listener, and pick a closed UDP port so UDP probe fails.
+        let tls_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = tls_listener.local_addr().unwrap();
+        let closed_udp_port = {
+            let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.local_addr().unwrap().port()
+        };
+
+        let accept_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((stream, _)) = tls_listener.accept().await {
+                    let acc = acceptor.clone();
+                    tokio::spawn(async move {
+                        let _ = acc.accept(stream).await;
+                    });
+                }
+            }
+        });
+
+        let mut store = KnownHostStore::default();
+        store.upsert_connected(
+            host_id,
+            "UdpBlocked-Host",
+            "linux",
+            tls_addr,
+            closed_udp_port,
+            ScenePreset::FpsEsports,
+        );
+
+        // Also register a fake TUN SYN-ACK bare TCP host (never completes TLS 1.3!).
+        let fake_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fake_addr = fake_listener.local_addr().unwrap();
+        let fake_id = IdentityKeypair::generate().node_id();
+        let fake_task = tokio::spawn(async move {
+            if let Ok((_stream, _)) = fake_listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+        store.upsert_connected(
+            fake_id,
+            "FakeTun-Host",
+            "linux",
+            fake_addr,
+            closed_udp_port,
+            ScenePreset::FpsEsports,
+        );
+
+        let cards = discover_unified_hosts_with_relay(
+            &store,
+            Duration::from_millis(600),
+            false,
+            None,
+            None,
+        )
+        .await;
+
+        let real_card = cards
+            .iter()
+            .find(|c| c.host_id == host_id)
+            .expect("real host card");
+        assert!(
+            real_card.online,
+            "authenticated TLS 1.3 HostID fallback must mark UDP-blocked host online"
+        );
+        assert!(
+            real_card.udp_restricted,
+            "UDP-blocked host verified via TLS TCP fallback must set udp_restricted = true"
+        );
+
+        let fake_card = cards
+            .iter()
+            .find(|c| c.host_id == fake_id)
+            .expect("fake host card");
+        assert!(
+            !fake_card.online,
+            "bare non-TLS TCP listener (fake TUN SYN-ACK) must stay offline"
+        );
+        assert!(!fake_card.udp_restricted);
+
+        accept_task.abort();
+        fake_task.abort();
     }
 }

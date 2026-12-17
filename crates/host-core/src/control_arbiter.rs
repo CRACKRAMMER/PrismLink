@@ -1,8 +1,9 @@
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use prismlink_media_common::MouseButton;
 use prismlink_protocol::proto;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info};
@@ -63,6 +64,8 @@ struct ParticipantRecord {
     perms_tx: watch::Sender<SessionPermissions>,
     event_tx: mpsc::UnboundedSender<ControlArbiterEvent>,
     last_handoff_req_at: Option<Instant>,
+    held_keys: HashSet<u16>,
+    held_mouse_buttons: HashSet<MouseButton>,
 }
 
 struct PendingHandoff {
@@ -80,14 +83,18 @@ struct ArbiterInner {
     next_request_id: u64,
 }
 
-/// Authoritative single-controller arbiter shared across Native UDP sessions, WebRTC peers,
+/// Authoritative control arbiter shared across Native UDP sessions, WebRTC peers,
 /// and `/admin` HTTP controls.
 ///
-/// The 1kHz input hot path checks `is_controller(session_id)` via a single lock-free `AtomicU64`
-/// load (`0` = vacant). Every controller revocation or handoff atomically updates the atomic owner
-/// and releases all held host keyboard keys, modifiers, and mouse buttons.
+/// Supports both:
+/// - **Exclusive mode** (default): single active controller checked via a lock-free `AtomicU64`
+///   load on the 1kHz input hot path, with optional auto-promotion on disconnect and 25s handoff.
+/// - **Shared mode**: all non-`view_only` sessions control concurrently with per-session held
+///   key/button tracking so one client disconnecting never releases keys held by another controller.
 pub struct ControlArbiter {
     controller_session_id: AtomicU64,
+    shared_control_mode: AtomicBool,
+    shared_controllers: RwLock<HashSet<u64>>,
     input: Arc<dyn InputInjector>,
     inner: Mutex<ArbiterInner>,
 }
@@ -96,6 +103,8 @@ impl ControlArbiter {
     pub fn new(input: Arc<dyn InputInjector>) -> Self {
         Self {
             controller_session_id: AtomicU64::new(0),
+            shared_control_mode: AtomicBool::new(false),
+            shared_controllers: RwLock::new(HashSet::new()),
             input,
             inner: Mutex::new(ArbiterInner {
                 participants: HashMap::new(),
@@ -106,10 +115,147 @@ impl ControlArbiter {
         }
     }
 
-    /// Lock-free hot-path check for the 1kHz input loop.
+    /// Returns `true` when multi-controller simultaneous control (`control_mode = "shared"`) is active.
+    #[inline]
+    pub fn is_shared_mode(&self) -> bool {
+        self.shared_control_mode.load(Ordering::Acquire)
+    }
+
+    /// Fast hot-path check for the 1kHz input loop.
     #[inline]
     pub fn is_controller(&self, session_id: u64) -> bool {
-        session_id != 0 && self.controller_session_id.load(Ordering::Acquire) == session_id
+        if session_id == 0 {
+            return false;
+        }
+        if self.shared_control_mode.load(Ordering::Acquire) {
+            return self
+                .shared_controllers
+                .read()
+                .unwrap()
+                .contains(&session_id);
+        }
+        self.controller_session_id.load(Ordering::Acquire) == session_id
+    }
+
+    /// Record a discrete keyboard key press/release for `session_id` so disconnecting in shared
+    /// control mode releases ONLY keys exclusively held by that disconnecting client.
+    pub fn record_key_state(&self, session_id: u64, hid_usage: u16, pressed: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(rec) = inner.participants.get_mut(&session_id) {
+            if pressed {
+                rec.held_keys.insert(hid_usage);
+            } else {
+                rec.held_keys.remove(&hid_usage);
+            }
+        }
+    }
+
+    /// Record a mouse button press/release for `session_id` (for safe shared-mode disconnect cleanup).
+    pub fn record_mouse_button_state(&self, session_id: u64, button: MouseButton, pressed: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(rec) = inner.participants.get_mut(&session_id) {
+            if pressed {
+                rec.held_mouse_buttons.insert(button);
+            } else {
+                rec.held_mouse_buttons.remove(&button);
+            }
+        }
+    }
+
+    /// Hot-switch live between single-controller Exclusive mode (`shared = false`) and
+    /// multi-controller Shared mode (`shared = true`), updating every session's effective permissions
+    /// and broadcasting `BecameController`/`BecameObserver` + `ControlStateSnapshot` atomically.
+    pub fn set_shared_control_mode(&self, shared: bool, allow_handoff: bool) {
+        let need_input_release = {
+            let mut inner = self.inner.lock().unwrap();
+            let prev = self.shared_control_mode.swap(shared, Ordering::AcqRel);
+            if prev == shared {
+                return;
+            }
+            let mut controller_sid = self.controller_session_id.load(Ordering::Acquire);
+            if shared {
+                // Cancel any pending exclusive handoff since every eligible session now controls.
+                if let Some(pending) = inner.pending_handoff.take() {
+                    let notice = HandoffResultNotice {
+                        request_id: pending.request_id,
+                        approved: true,
+                        new_controller_session_id: pending.requester_session_id,
+                        new_controller_name: pending.requester_name,
+                        reason: "host switched to multi-controller shared mode".to_owned(),
+                    };
+                    for p in inner.participants.values() {
+                        let _ = p
+                            .event_tx
+                            .send(ControlArbiterEvent::HandoffResolved(notice.clone()));
+                    }
+                }
+                let mut shared_set = self.shared_controllers.write().unwrap();
+                shared_set.clear();
+                for (&sid, rec) in &inner.participants {
+                    let eligible = !rec.base_permissions.view_only;
+                    if eligible {
+                        shared_set.insert(sid);
+                        if controller_sid == 0 {
+                            controller_sid = sid;
+                        }
+                    }
+                    let was_ctrl = sid == self.controller_session_id.load(Ordering::Acquire);
+                    let eff = Self::compute_effective(rec.base_permissions, eligible);
+                    let _ = rec.perms_tx.send(eff);
+                    if eligible && !was_ctrl {
+                        let _ = rec.event_tx.send(ControlArbiterEvent::BecameController);
+                    }
+                }
+                drop(shared_set);
+                self.controller_session_id
+                    .store(controller_sid, Ordering::Release);
+                Self::broadcast_state_locked(&inner, controller_sid, allow_handoff, true);
+                info!("Switched Host ControlArbiter to multi-controller SHARED mode");
+                false
+            } else {
+                // Returning to exclusive mode: preserve current primary controller if still eligible,
+                // otherwise pick earliest joined eligible participant; demote all others.
+                let prev_shared: HashSet<u64> = {
+                    let mut shared_set = self.shared_controllers.write().unwrap();
+                    std::mem::take(&mut *shared_set)
+                };
+                if controller_sid == 0
+                    || inner
+                        .participants
+                        .get(&controller_sid)
+                        .is_none_or(|p| p.base_permissions.view_only)
+                {
+                    controller_sid = inner
+                        .participants
+                        .values()
+                        .filter(|p| !p.base_permissions.view_only)
+                        .min_by_key(|p| p.joined_seq)
+                        .map(|p| p.session_id)
+                        .unwrap_or(0);
+                }
+                self.controller_session_id
+                    .store(controller_sid, Ordering::Release);
+                let mut any_demoted = false;
+                for (&sid, rec) in &inner.participants {
+                    let is_ctrl = controller_sid != 0 && sid == controller_sid;
+                    let eff = Self::compute_effective(rec.base_permissions, is_ctrl);
+                    let _ = rec.perms_tx.send(eff);
+                    if !is_ctrl && prev_shared.contains(&sid) {
+                        any_demoted = true;
+                        let _ = rec.event_tx.send(ControlArbiterEvent::BecameObserver);
+                    }
+                }
+                Self::broadcast_state_locked(&inner, controller_sid, allow_handoff, false);
+                info!(
+                    controller = format_args!("0x{controller_sid:016x}"),
+                    "Switched Host ControlArbiter to single-controller EXCLUSIVE mode"
+                );
+                any_demoted
+            }
+        };
+        if need_input_release {
+            let _ = self.input.release_all_inputs();
+        }
     }
 
     /// Current controller session ID (`0` when vacant).
@@ -121,6 +267,17 @@ impl ControlArbiter {
     /// Total number of registered sessions (native + WebRTC).
     pub fn participant_count(&self) -> usize {
         self.inner.lock().unwrap().participants.len()
+    }
+
+    /// Retrieve the live administrator-configured base permissions for `session_id` (excluding
+    /// transient single-controller observer `view_only` overlay; H-1).
+    pub fn base_permissions_of(&self, session_id: u64) -> Option<SessionPermissions> {
+        self.inner
+            .lock()
+            .unwrap()
+            .participants
+            .get(&session_id)
+            .map(|p| p.base_permissions)
     }
 
     fn compute_effective(base: SessionPermissions, is_controller: bool) -> SessionPermissions {
@@ -136,7 +293,52 @@ impl ControlArbiter {
         controller_sid: u64,
         recipient_sid: u64,
         allow_handoff: bool,
+        shared_mode: bool,
     ) -> ControlStateSnapshot {
+        let connected_clients = inner.participants.len() as u32;
+        let recipient_base_view_only = inner
+            .participants
+            .get(&recipient_sid)
+            .map(|p| p.base_permissions.view_only)
+            .unwrap_or(true);
+        if shared_mode {
+            let observer_count = inner
+                .participants
+                .values()
+                .filter(|p| p.base_permissions.view_only)
+                .count() as u32;
+            let active_controllers = connected_clients.saturating_sub(observer_count);
+            let your_role = if !recipient_base_view_only {
+                proto::ControlRole::Controller
+            } else {
+                proto::ControlRole::Observer
+            };
+            let controller_name = if active_controllers > 1 {
+                format!("Shared ({active_controllers})")
+            } else if controller_sid != 0 {
+                inner
+                    .participants
+                    .get(&controller_sid)
+                    .map(|p| p.client_name.clone())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            return ControlStateSnapshot {
+                controller_session_id: if !recipient_base_view_only {
+                    recipient_sid
+                } else {
+                    controller_sid
+                },
+                controller_name,
+                your_role,
+                connected_clients,
+                observer_count,
+                handoff_available: false,
+                pending_handoff_request_id: 0,
+                pending_requester_name: String::new(),
+            };
+        }
         let controller_name = if controller_sid != 0 {
             inner
                 .participants
@@ -146,7 +348,6 @@ impl ControlArbiter {
         } else {
             String::new()
         };
-        let connected_clients = inner.participants.len() as u32;
         let has_controller =
             controller_sid != 0 && inner.participants.contains_key(&controller_sid);
         let observer_count = if has_controller {
@@ -154,11 +355,6 @@ impl ControlArbiter {
         } else {
             connected_clients
         };
-        let recipient_base_view_only = inner
-            .participants
-            .get(&recipient_sid)
-            .map(|p| p.base_permissions.view_only)
-            .unwrap_or(true);
         let your_role = if has_controller && recipient_sid == controller_sid {
             proto::ControlRole::Controller
         } else {
@@ -184,9 +380,14 @@ impl ControlArbiter {
         }
     }
 
-    fn broadcast_state_locked(inner: &ArbiterInner, controller_sid: u64, allow_handoff: bool) {
+    fn broadcast_state_locked(
+        inner: &ArbiterInner,
+        controller_sid: u64,
+        allow_handoff: bool,
+        shared_mode: bool,
+    ) {
         for (&sid, p) in &inner.participants {
-            let snap = Self::snapshot_for(inner, controller_sid, sid, allow_handoff);
+            let snap = Self::snapshot_for(inner, controller_sid, sid, allow_handoff, shared_mode);
             let _ = p.event_tx.send(ControlArbiterEvent::StateChanged(snap));
         }
     }
@@ -206,25 +407,80 @@ impl ControlArbiter {
         ControlStateSnapshot,
         mpsc::UnboundedReceiver<ControlArbiterEvent>,
     ) {
+        self.try_register(
+            session_id,
+            client_name,
+            base_permissions,
+            is_webrtc,
+            perms_tx,
+            allow_handoff,
+            usize::MAX,
+        )
+        .expect("unbounded register cannot fail")
+    }
+
+    /// Atomically enforce `max_sessions` and register a newly authenticated session under the
+    /// arbiter lock (eliminating `participant_count()` TOCTOU races; M-2).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn try_register(
+        &self,
+        session_id: u64,
+        client_name: String,
+        base_permissions: SessionPermissions,
+        is_webrtc: bool,
+        perms_tx: watch::Sender<SessionPermissions>,
+        allow_handoff: bool,
+        max_sessions: usize,
+    ) -> Result<
+        (
+            SessionPermissions,
+            ControlStateSnapshot,
+            mpsc::UnboundedReceiver<ControlArbiterEvent>,
+        ),
+        String,
+    > {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let mut inner = self.inner.lock().unwrap();
+        if !inner.participants.contains_key(&session_id)
+            && inner.participants.len() >= max_sessions.max(1)
+        {
+            return Err(format!(
+                "maximum concurrent sessions reached ({})",
+                max_sessions.max(1)
+            ));
+        }
         let seq = inner.next_join_seq;
         inner.next_join_seq = inner.next_join_seq.wrapping_add(1).max(1);
 
+        let shared_mode = self.shared_control_mode.load(Ordering::Acquire);
         let mut controller_sid = self.controller_session_id.load(Ordering::Acquire);
-        if controller_sid == 0 && !base_permissions.view_only && session_id != 0 {
-            self.controller_session_id
-                .store(session_id, Ordering::Release);
-            controller_sid = session_id;
-            info!(
-                session_id = format_args!("0x{session_id:016x}"),
-                client = %client_name,
-                is_webrtc,
-                "Session acquired initial host control seat"
-            );
-        }
+        let is_ctrl = if shared_mode {
+            let eligible = !base_permissions.view_only && session_id != 0;
+            if eligible {
+                self.shared_controllers.write().unwrap().insert(session_id);
+                if controller_sid == 0 {
+                    self.controller_session_id
+                        .store(session_id, Ordering::Release);
+                    controller_sid = session_id;
+                }
+            }
+            eligible
+        } else {
+            if controller_sid == 0 && !base_permissions.view_only && session_id != 0 {
+                self.controller_session_id
+                    .store(session_id, Ordering::Release);
+                controller_sid = session_id;
+                info!(
+                    session_id = format_args!("0x{session_id:016x}"),
+                    client = %client_name,
+                    is_webrtc,
+                    "Session acquired initial host control seat"
+                );
+            }
+            controller_sid == session_id
+        };
 
-        let effective = Self::compute_effective(base_permissions, controller_sid == session_id);
+        let effective = Self::compute_effective(base_permissions, is_ctrl);
         let _ = perms_tx.send(effective);
 
         inner.participants.insert(
@@ -238,19 +494,36 @@ impl ControlArbiter {
                 perms_tx,
                 event_tx,
                 last_handoff_req_at: None,
+                held_keys: HashSet::new(),
+                held_mouse_buttons: HashSet::new(),
             },
         );
 
-        let my_snapshot = Self::snapshot_for(&inner, controller_sid, session_id, allow_handoff);
-        Self::broadcast_state_locked(&inner, controller_sid, allow_handoff);
-        (effective, my_snapshot, event_rx)
+        let my_snapshot = Self::snapshot_for(
+            &inner,
+            controller_sid,
+            session_id,
+            allow_handoff,
+            shared_mode,
+        );
+        Self::broadcast_state_locked(&inner, controller_sid, allow_handoff, shared_mode);
+        Ok((effective, my_snapshot, event_rx))
     }
 
-    /// Unregister a disconnecting session. Returns `true` if this session held the controller seat.
+    /// Unregister a disconnecting session. Returns `true` if this session held control.
     pub fn unregister(&self, session_id: u64, auto_promote: bool, allow_handoff: bool) -> bool {
-        let (was_controller, release_inputs) = {
+        enum DisconnectRelease {
+            None,
+            ReleaseAll,
+            ReleaseSpecific {
+                keys: Vec<u16>,
+                buttons: Vec<MouseButton>,
+            },
+        }
+        let (was_controller, release_plan) = {
             let mut inner = self.inner.lock().unwrap();
-            inner.participants.remove(&session_id);
+            let removed = inner.participants.remove(&session_id);
+            let shared_mode = self.shared_control_mode.load(Ordering::Acquire);
 
             // Cancel any pending handoff involving the disconnecting session.
             let cancelled = inner
@@ -263,65 +536,132 @@ impl ControlArbiter {
                 .flatten();
 
             let mut controller_sid = self.controller_session_id.load(Ordering::Acquire);
-            let was_ctrl = controller_sid == session_id && session_id != 0;
-            if was_ctrl {
-                controller_sid = 0;
-                if auto_promote {
-                    let next_ctrl = inner
+            if shared_mode {
+                let was_shared_ctrl = self.shared_controllers.write().unwrap().remove(&session_id);
+                let remaining_shared = !self.shared_controllers.read().unwrap().is_empty();
+                if controller_sid == session_id {
+                    controller_sid = inner
                         .participants
                         .values()
                         .filter(|p| !p.base_permissions.view_only)
                         .min_by_key(|p| p.joined_seq)
-                        .map(|p| p.session_id);
-                    if let Some(new_sid) = next_ctrl {
-                        controller_sid = new_sid;
-                        if let Some(p) = inner.participants.get(&new_sid) {
-                            let eff = Self::compute_effective(p.base_permissions, true);
-                            let _ = p.perms_tx.send(eff);
-                            let _ = p.event_tx.send(ControlArbiterEvent::BecameController);
-                            info!(
-                                new_controller = format_args!("0x{new_sid:016x}"),
-                                client = %p.client_name,
-                                "Auto-promoted earliest eligible observer to controller on disconnect"
-                            );
+                        .map(|p| p.session_id)
+                        .unwrap_or(0);
+                    self.controller_session_id
+                        .store(controller_sid, Ordering::Release);
+                }
+                let plan = if !was_shared_ctrl {
+                    DisconnectRelease::None
+                } else if !remaining_shared {
+                    DisconnectRelease::ReleaseAll
+                } else if let Some(rem) = removed {
+                    // Release ONLY keys/buttons held by the departing session that no other active
+                    // controller is currently holding — never interrupting live peer input!
+                    let keys: Vec<u16> =
+                        rem.held_keys
+                            .into_iter()
+                            .filter(|k| {
+                                !inner.participants.values().any(|p| {
+                                    !p.base_permissions.view_only && p.held_keys.contains(k)
+                                })
+                            })
+                            .collect();
+                    let buttons: Vec<MouseButton> = rem
+                        .held_mouse_buttons
+                        .into_iter()
+                        .filter(|b| {
+                            !inner.participants.values().any(|p| {
+                                !p.base_permissions.view_only && p.held_mouse_buttons.contains(b)
+                            })
+                        })
+                        .collect();
+                    DisconnectRelease::ReleaseSpecific { keys, buttons }
+                } else {
+                    DisconnectRelease::None
+                };
+                Self::broadcast_state_locked(&inner, controller_sid, allow_handoff, true);
+                (was_shared_ctrl, plan)
+            } else {
+                let was_ctrl = controller_sid == session_id && session_id != 0;
+                if was_ctrl {
+                    controller_sid = 0;
+                    if auto_promote {
+                        let next_ctrl = inner
+                            .participants
+                            .values()
+                            .filter(|p| !p.base_permissions.view_only)
+                            .min_by_key(|p| p.joined_seq)
+                            .map(|p| p.session_id);
+                        if let Some(new_sid) = next_ctrl {
+                            controller_sid = new_sid;
+                            if let Some(p) = inner.participants.get(&new_sid) {
+                                let eff = Self::compute_effective(p.base_permissions, true);
+                                let _ = p.perms_tx.send(eff);
+                                let _ = p.event_tx.send(ControlArbiterEvent::BecameController);
+                                info!(
+                                    new_controller = format_args!("0x{new_sid:016x}"),
+                                    client = %p.client_name,
+                                    "Auto-promoted earliest eligible observer to controller on disconnect"
+                                );
+                            }
                         }
                     }
+                    self.controller_session_id
+                        .store(controller_sid, Ordering::Release);
                 }
-                self.controller_session_id
-                    .store(controller_sid, Ordering::Release);
-            }
 
-            if let Some(p) = cancelled {
-                let ctrl_name = inner
-                    .participants
-                    .get(&controller_sid)
-                    .map(|r| r.client_name.clone())
-                    .unwrap_or_default();
-                let notice = HandoffResultNotice {
-                    request_id: p.request_id,
-                    approved: false,
-                    new_controller_session_id: controller_sid,
-                    new_controller_name: ctrl_name,
-                    reason: "peer disconnected".to_owned(),
-                };
-                if let Some(req) = inner.participants.get(&p.requester_session_id) {
-                    let _ = req
-                        .event_tx
-                        .send(ControlArbiterEvent::HandoffResolved(notice.clone()));
+                if let Some(p) = cancelled {
+                    let ctrl_name = inner
+                        .participants
+                        .get(&controller_sid)
+                        .map(|r| r.client_name.clone())
+                        .unwrap_or_default();
+                    let notice = HandoffResultNotice {
+                        request_id: p.request_id,
+                        approved: false,
+                        new_controller_session_id: controller_sid,
+                        new_controller_name: ctrl_name,
+                        reason: "peer disconnected".to_owned(),
+                    };
+                    if let Some(req) = inner.participants.get(&p.requester_session_id) {
+                        let _ = req
+                            .event_tx
+                            .send(ControlArbiterEvent::HandoffResolved(notice.clone()));
+                    }
+                    if let Some(tgt) = inner.participants.get(&p.target_controller_id) {
+                        let _ = tgt
+                            .event_tx
+                            .send(ControlArbiterEvent::HandoffResolved(notice));
+                    }
                 }
-                if let Some(tgt) = inner.participants.get(&p.target_controller_id) {
-                    let _ = tgt
-                        .event_tx
-                        .send(ControlArbiterEvent::HandoffResolved(notice));
-                }
-            }
 
-            Self::broadcast_state_locked(&inner, controller_sid, allow_handoff);
-            (was_ctrl, was_ctrl)
+                Self::broadcast_state_locked(&inner, controller_sid, allow_handoff, false);
+                (
+                    was_ctrl,
+                    if was_ctrl {
+                        DisconnectRelease::ReleaseAll
+                    } else {
+                        DisconnectRelease::None
+                    },
+                )
+            }
         };
 
-        if release_inputs && let Err(e) = self.input.release_all_inputs() {
-            debug!(error = %e, "release_all_inputs on controller disconnect failed");
+        match release_plan {
+            DisconnectRelease::None => {}
+            DisconnectRelease::ReleaseAll => {
+                if let Err(e) = self.input.release_all_inputs() {
+                    debug!(error = %e, "release_all_inputs on controller disconnect failed");
+                }
+            }
+            DisconnectRelease::ReleaseSpecific { keys, buttons } => {
+                for hid in keys {
+                    let _ = self.input.key_event(hid, false);
+                }
+                for btn in buttons {
+                    let _ = self.input.mouse_button(btn, false);
+                }
+            }
         }
         was_controller
     }
@@ -336,49 +676,77 @@ impl ControlArbiter {
     ) {
         let need_input_release = {
             let mut inner = self.inner.lock().unwrap();
+            let shared_mode = self.shared_control_mode.load(Ordering::Acquire);
             let mut controller_sid = self.controller_session_id.load(Ordering::Acquire);
             let mut demoted_ctrl = false;
 
-            if let Some(rec) = inner.participants.get_mut(&session_id) {
-                rec.base_permissions = new_base;
-                if new_base.view_only && controller_sid == session_id {
-                    demoted_ctrl = true;
-                    controller_sid = 0;
-                    let _ = rec.event_tx.send(ControlArbiterEvent::BecameObserver);
-                } else if !new_base.view_only && controller_sid == 0 && session_id != 0 {
-                    controller_sid = session_id;
-                    let _ = rec.event_tx.send(ControlArbiterEvent::BecameController);
+            if shared_mode {
+                if let Some(rec) = inner.participants.get_mut(&session_id) {
+                    let was_eligible = !rec.base_permissions.view_only;
+                    rec.base_permissions = new_base;
+                    let now_eligible = !new_base.view_only;
+                    let mut shared_set = self.shared_controllers.write().unwrap();
+                    if now_eligible {
+                        shared_set.insert(session_id);
+                    } else {
+                        shared_set.remove(&session_id);
+                    }
+                    let eff = Self::compute_effective(new_base, now_eligible);
+                    let _ = rec.perms_tx.send(eff);
+                    if was_eligible && !now_eligible {
+                        let _ = rec.event_tx.send(ControlArbiterEvent::BecameObserver);
+                        demoted_ctrl = shared_set.is_empty();
+                    } else if !was_eligible && now_eligible {
+                        let _ = rec.event_tx.send(ControlArbiterEvent::BecameController);
+                    }
+                    drop(shared_set);
+                } else {
+                    return;
                 }
+                Self::broadcast_state_locked(&inner, controller_sid, allow_handoff, true);
+                demoted_ctrl
             } else {
-                return;
-            }
+                if let Some(rec) = inner.participants.get_mut(&session_id) {
+                    rec.base_permissions = new_base;
+                    if new_base.view_only && controller_sid == session_id {
+                        demoted_ctrl = true;
+                        controller_sid = 0;
+                        let _ = rec.event_tx.send(ControlArbiterEvent::BecameObserver);
+                    } else if !new_base.view_only && controller_sid == 0 && session_id != 0 {
+                        controller_sid = session_id;
+                        let _ = rec.event_tx.send(ControlArbiterEvent::BecameController);
+                    }
+                } else {
+                    return;
+                }
 
-            if demoted_ctrl && auto_promote {
-                let next_ctrl = inner
-                    .participants
-                    .values()
-                    .filter(|p| !p.base_permissions.view_only)
-                    .min_by_key(|p| p.joined_seq)
-                    .map(|p| p.session_id);
-                if let Some(new_sid) = next_ctrl {
-                    controller_sid = new_sid;
-                    if let Some(p) = inner.participants.get(&new_sid) {
-                        let eff = Self::compute_effective(p.base_permissions, true);
-                        let _ = p.perms_tx.send(eff);
-                        let _ = p.event_tx.send(ControlArbiterEvent::BecameController);
+                if demoted_ctrl && auto_promote {
+                    let next_ctrl = inner
+                        .participants
+                        .values()
+                        .filter(|p| !p.base_permissions.view_only)
+                        .min_by_key(|p| p.joined_seq)
+                        .map(|p| p.session_id);
+                    if let Some(new_sid) = next_ctrl {
+                        controller_sid = new_sid;
+                        if let Some(p) = inner.participants.get(&new_sid) {
+                            let eff = Self::compute_effective(p.base_permissions, true);
+                            let _ = p.perms_tx.send(eff);
+                            let _ = p.event_tx.send(ControlArbiterEvent::BecameController);
+                        }
                     }
                 }
-            }
 
-            self.controller_session_id
-                .store(controller_sid, Ordering::Release);
-            if let Some(rec) = inner.participants.get(&session_id) {
-                let eff =
-                    Self::compute_effective(rec.base_permissions, controller_sid == session_id);
-                let _ = rec.perms_tx.send(eff);
+                self.controller_session_id
+                    .store(controller_sid, Ordering::Release);
+                if let Some(rec) = inner.participants.get(&session_id) {
+                    let eff =
+                        Self::compute_effective(rec.base_permissions, controller_sid == session_id);
+                    let _ = rec.perms_tx.send(eff);
+                }
+                Self::broadcast_state_locked(&inner, controller_sid, allow_handoff, false);
+                demoted_ctrl
             }
-            Self::broadcast_state_locked(&inner, controller_sid, allow_handoff);
-            demoted_ctrl
         };
 
         if need_input_release {
@@ -428,6 +796,20 @@ impl ControlArbiter {
                 return Err("view-only session".to_owned());
             }
 
+            if self.shared_control_mode.load(Ordering::Acquire) {
+                let notice = HandoffResultNotice {
+                    request_id: 0,
+                    approved: true,
+                    new_controller_session_id: requester_sid,
+                    new_controller_name: req_name,
+                    reason: "host is in multi-controller shared mode".to_owned(),
+                };
+                let _ = req_rec
+                    .event_tx
+                    .send(ControlArbiterEvent::HandoffResolved(notice));
+                return Ok(0);
+            }
+
             let controller_sid = self.controller_session_id.load(Ordering::Acquire);
             if controller_sid == requester_sid {
                 let notice = HandoffResultNotice {
@@ -464,7 +846,7 @@ impl ControlArbiter {
                         .event_tx
                         .send(ControlArbiterEvent::HandoffResolved(notice.clone()));
                 }
-                Self::broadcast_state_locked(&inner, requester_sid, allow_handoff);
+                Self::broadcast_state_locked(&inner, requester_sid, allow_handoff, false);
                 info!(
                     session_id = format_args!("0x{requester_sid:016x}"),
                     client = %req_name,
@@ -555,7 +937,7 @@ impl ControlArbiter {
                     .event_tx
                     .send(ControlArbiterEvent::HandoffRequested(notice));
             }
-            Self::broadcast_state_locked(&inner, controller_sid, allow_handoff);
+            Self::broadcast_state_locked(&inner, controller_sid, allow_handoff, false);
             spawn_timer_for = Some(req_id);
             Ok(req_id)
         };
@@ -607,7 +989,8 @@ impl ControlArbiter {
                 .event_tx
                 .send(ControlArbiterEvent::HandoffResolved(notice));
         }
-        Self::broadcast_state_locked(&inner, controller_sid, allow_handoff);
+        let shared = self.shared_control_mode.load(Ordering::Acquire);
+        Self::broadcast_state_locked(&inner, controller_sid, allow_handoff, shared);
     }
 
     /// Active controller approves or denies a pending handoff request.
@@ -638,11 +1021,11 @@ impl ControlArbiter {
                     .get(&pending.requester_session_id)
                     .map(|p| p.base_permissions)
                 else {
-                    Self::broadcast_state_locked(&inner, active_ctrl, allow_handoff);
+                    Self::broadcast_state_locked(&inner, active_ctrl, allow_handoff, false);
                     return Err("requester already disconnected".to_owned());
                 };
                 if req_base.view_only {
-                    Self::broadcast_state_locked(&inner, active_ctrl, allow_handoff);
+                    Self::broadcast_state_locked(&inner, active_ctrl, allow_handoff, false);
                     return Err("requester is view-only".to_owned());
                 }
                 let new_ctrl = pending.requester_session_id;
@@ -677,7 +1060,7 @@ impl ControlArbiter {
                         .event_tx
                         .send(ControlArbiterEvent::HandoffResolved(notice.clone()));
                 }
-                Self::broadcast_state_locked(&inner, new_ctrl, allow_handoff);
+                Self::broadcast_state_locked(&inner, new_ctrl, allow_handoff, false);
                 info!(
                     old_controller = format_args!("0x{controller_sid:016x}"),
                     new_controller = format_args!("0x{new_ctrl:016x}"),
@@ -712,7 +1095,7 @@ impl ControlArbiter {
                         .event_tx
                         .send(ControlArbiterEvent::HandoffResolved(notice));
                 }
-                Self::broadcast_state_locked(&inner, active_ctrl, allow_handoff);
+                Self::broadcast_state_locked(&inner, active_ctrl, allow_handoff, false);
                 (Ok(()), false)
             }
         };
@@ -751,7 +1134,7 @@ impl ControlArbiter {
                 let _ = old_rec.perms_tx.send(eff);
                 let _ = old_rec.event_tx.send(ControlArbiterEvent::BecameObserver);
             }
-            Self::broadcast_state_locked(&inner, 0, allow_handoff);
+            Self::broadcast_state_locked(&inner, 0, allow_handoff, false);
             true
         };
         if released {
@@ -828,7 +1211,11 @@ impl ControlArbiter {
                     .event_tx
                     .send(ControlArbiterEvent::HandoffResolved(notice.clone()));
             }
-            Self::broadcast_state_locked(&inner, target_sid, allow_handoff);
+            let shared = self.shared_control_mode.load(Ordering::Acquire);
+            if shared {
+                self.shared_controllers.write().unwrap().insert(target_sid);
+            }
+            Self::broadcast_state_locked(&inner, target_sid, allow_handoff, shared);
             info!(
                 old_controller = format_args!("0x{old_ctrl:016x}"),
                 new_controller = format_args!("0x{target_sid:016x}"),
@@ -848,7 +1235,8 @@ impl ControlArbiter {
     pub fn broadcast_policy_refresh(&self, allow_handoff: bool) {
         let inner = self.inner.lock().unwrap();
         let ctrl = self.controller_session_id.load(Ordering::Acquire);
-        Self::broadcast_state_locked(&inner, ctrl, allow_handoff);
+        let shared = self.shared_control_mode.load(Ordering::Acquire);
+        Self::broadcast_state_locked(&inner, ctrl, allow_handoff, shared);
     }
 }
 
@@ -865,6 +1253,8 @@ mod tests {
     struct CountingInput {
         keys_released: AtomicUsize,
         buttons_released: AtomicUsize,
+        released_key_codes: Mutex<Vec<u16>>,
+        released_mouse_btns: Mutex<Vec<MouseButton>>,
     }
 
     impl InputInjector for CountingInput {
@@ -874,13 +1264,19 @@ mod tests {
         fn move_mouse_absolute(&self, _x: f32, _y: f32, _d: u32) -> Result<(), HostError> {
             Ok(())
         }
-        fn mouse_button(&self, _b: MouseButton, _p: bool) -> Result<(), HostError> {
+        fn mouse_button(&self, b: MouseButton, p: bool) -> Result<(), HostError> {
+            if !p {
+                self.released_mouse_btns.lock().unwrap().push(b);
+            }
             Ok(())
         }
         fn mouse_scroll(&self, _dx: f32, _dy: f32) -> Result<(), HostError> {
             Ok(())
         }
-        fn key_event(&self, _hid: u16, _p: bool) -> Result<(), HostError> {
+        fn key_event(&self, hid: u16, p: bool) -> Result<(), HostError> {
+            if !p {
+                self.released_key_codes.lock().unwrap().push(hid);
+            }
             Ok(())
         }
         fn release_all_keys(&self) -> Result<(), HostError> {
@@ -1047,5 +1443,110 @@ mod tests {
         assert!(arbiter.is_controller(20));
         assert!(!prx2.borrow().view_only);
         assert_eq!(input.keys_released.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn shared_control_mode_per_session_key_release_max_sessions_and_exclusive_auto_promote() {
+        let input = Arc::new(CountingInput::default());
+        let arbiter = Arc::new(ControlArbiter::new(input.clone()));
+
+        let (ptx1, prx1) = watch::channel(SessionPermissions::default());
+        let _ = arbiter
+            .try_register(
+                1,
+                "A".into(),
+                SessionPermissions::default(),
+                false,
+                ptx1,
+                true,
+                2,
+            )
+            .expect("session 1");
+        let (ptx2, prx2) = watch::channel(SessionPermissions::default());
+        let _ = arbiter
+            .try_register(
+                2,
+                "B".into(),
+                SessionPermissions::default(),
+                false,
+                ptx2,
+                true,
+                2,
+            )
+            .expect("session 2");
+        // 3rd session rejected cleanly by atomic max_sessions check (M-2).
+        let (ptx3, _) = watch::channel(SessionPermissions::default());
+        assert!(
+            arbiter
+                .try_register(
+                    3,
+                    "C".into(),
+                    SessionPermissions::default(),
+                    false,
+                    ptx3,
+                    true,
+                    2
+                )
+                .is_err()
+        );
+
+        assert!(arbiter.is_controller(1));
+        assert!(!arbiter.is_controller(2));
+        assert!(prx2.borrow().view_only);
+
+        // Hot-switch to multi-controller Shared mode: both A & B become active controllers!
+        arbiter.set_shared_control_mode(true, true);
+        assert!(arbiter.is_shared_mode());
+        assert!(arbiter.is_controller(1));
+        assert!(arbiter.is_controller(2));
+        assert!(!prx1.borrow().view_only);
+        assert!(!prx2.borrow().view_only);
+
+        // A holds keys 0x04 & 0x05 + Left mouse; B holds key 0x05 + Left mouse.
+        arbiter.record_key_state(1, 0x04, true);
+        arbiter.record_key_state(1, 0x05, true);
+        arbiter.record_mouse_button_state(1, MouseButton::Left, true);
+        arbiter.record_key_state(2, 0x05, true);
+        arbiter.record_mouse_button_state(2, MouseButton::Left, true);
+
+        // When A disconnects in Shared mode while B stays connected:
+        // ONLY key 0x04 is released — key 0x05, Left mouse, and release_all_keys are untouched!
+        arbiter.unregister(1, true, true);
+        assert_eq!(input.keys_released.load(Ordering::Acquire), 0);
+        assert_eq!(input.released_key_codes.lock().unwrap().as_slice(), &[0x04]);
+        assert!(input.released_mouse_btns.lock().unwrap().is_empty());
+
+        // Hot-switch back to Exclusive mode and verify auto_promote on disconnect.
+        arbiter.set_shared_control_mode(false, true);
+        assert!(!arbiter.is_shared_mode());
+        assert!(arbiter.is_controller(2));
+        let (ptx4, prx4) = watch::channel(SessionPermissions::default());
+        let (_eff4, _snap4, mut ev4) = arbiter
+            .try_register(
+                4,
+                "D".into(),
+                SessionPermissions::default(),
+                false,
+                ptx4,
+                true,
+                4,
+            )
+            .expect("session 4");
+        assert!(prx4.borrow().view_only);
+
+        // Controller 2 disconnects -> Session 4 auto-promoted immediately!
+        arbiter.unregister(2, true, true);
+        assert!(arbiter.is_controller(4));
+        assert!(!prx4.borrow().view_only);
+        let mut saw_promoted = false;
+        while let Ok(ev) = ev4.try_recv() {
+            if matches!(ev, ControlArbiterEvent::BecameController) {
+                saw_promoted = true;
+            }
+        }
+        assert!(
+            saw_promoted,
+            "promoted observer must receive BecameController"
+        );
     }
 }

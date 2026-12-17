@@ -19,6 +19,7 @@ const LEGACY_SYSTEMD_USER_UNIT: &str = "prismlink-host.service";
 pub struct LocalHostManager {
     spawned_child: Mutex<Option<Child>>,
     running_flag: Arc<AtomicBool>,
+    lifecycle_lock: tokio::sync::Mutex<()>,
 }
 
 impl LocalHostManager {
@@ -597,6 +598,7 @@ pub async fn query_local_host_status(
 pub async fn start_local_host_inner(
     mgr: &LocalHostManager,
 ) -> Result<LocalHostServiceStatus, String> {
+    let _lifecycle_guard = mgr.lifecycle_lock.lock().await;
     // Already running? Fast return without respawning.
     let current = query_local_host_status(mgr).await?;
     if current.running {
@@ -678,6 +680,7 @@ pub async fn start_local_host_inner(
 pub async fn stop_local_host_inner(
     mgr: &LocalHostManager,
 ) -> Result<LocalHostServiceStatus, String> {
+    let _lifecycle_guard = mgr.lifecycle_lock.lock().await;
     let active_unit = tokio::task::spawn_blocking(active_systemd_unit_name)
         .await
         .ok()

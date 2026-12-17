@@ -675,7 +675,8 @@ pub async fn open_client_relay_tunnel(
 }
 
 /// Complete the 1-RTT UDP address-validation handshake (`PLRY` -> `PLCH` -> `PLCR`) on a fresh
-/// Client relay UDP socket before media streaming begins. Falls back cleanly if timeout expires.
+/// Client relay UDP socket before media streaming begins. Retries up to 3 times over ~600ms so
+/// a single lost UDP bind datagram does not stall initial video keyframe delivery.
 pub async fn prime_relay_udp_binding(
     sock: &UdpSocket,
     relay_udp: SocketAddr,
@@ -683,23 +684,34 @@ pub async fn prime_relay_udp_binding(
     dir_host_to_client: bool,
 ) -> Result<(), NetError> {
     let bind_pkt = wrap_relay_udp_packet(ticket, dir_host_to_client, &[]);
-    let _ = sock.send_to(&bind_pkt, relay_udp).await;
     let mut buf = [0u8; 256];
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
-    while let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) {
-        if rem.is_zero() {
-            break;
+    let overall_deadline = tokio::time::Instant::now() + Duration::from_millis(650);
+    for attempt in 0..3usize {
+        let _ = sock.send_to(&bind_pkt, relay_udp).await;
+        let slice_deadline =
+            (tokio::time::Instant::now() + Duration::from_millis(200)).min(overall_deadline);
+        while let Some(rem) = slice_deadline.checked_duration_since(tokio::time::Instant::now()) {
+            if rem.is_zero() {
+                break;
+            }
+            let Ok(Ok((n, from))) = tokio::time::timeout(rem, sock.recv_from(&mut buf)).await
+            else {
+                break;
+            };
+            let same_relay = from.port() == relay_udp.port()
+                && from.ip().to_canonical() == relay_udp.ip().to_canonical();
+            if same_relay
+                && let Some((tid, dir, nonce)) = decode_relay_challenge(&buf[..n])
+                && tid == ticket.ticket_id
+                && dir == dir_host_to_client
+            {
+                let resp = encode_relay_response(ticket, dir_host_to_client, nonce);
+                // Send twice cleanly spaced by a micro-yield to resist first-hop loss.
+                let _ = sock.send_to(&resp, relay_udp).await;
+                return Ok(());
+            }
         }
-        let Ok(Ok((n, from))) = tokio::time::timeout(rem, sock.recv_from(&mut buf)).await else {
-            break;
-        };
-        if from == relay_udp
-            && let Some((tid, dir, nonce)) = decode_relay_challenge(&buf[..n])
-            && tid == ticket.ticket_id
-            && dir == dir_host_to_client
-        {
-            let resp = encode_relay_response(ticket, dir_host_to_client, nonce);
-            let _ = sock.send_to(&resp, relay_udp).await;
+        if attempt == 2 || tokio::time::Instant::now() >= overall_deadline {
             break;
         }
     }

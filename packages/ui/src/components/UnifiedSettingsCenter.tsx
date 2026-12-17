@@ -24,6 +24,7 @@ import {
   X,
 } from "lucide-react";
 import { usePrismUi } from "../i18n";
+import { useToast } from "./ToastViewport";
 import {
   FPS_PRESETS,
   MAX_CUSTOM_FPS,
@@ -68,6 +69,7 @@ import type {
   SwEncoderPreset,
   SwRateControl,
   ThemeMode,
+  ToastPosition,
   UnifiedSettingsCategory,
 } from "../types";
 import { AppUpdateCard } from "./AppUpdateCard";
@@ -310,7 +312,7 @@ const CARD_INDEX: SearchCardMeta[] = [
     id: "general-notifications",
     category: "general",
     keywords:
-      "通知 提醒 消息 弹窗 聊天 文件 连接 断开 notification alert toast chat file connect disconnect host client",
+      "通知 提醒 消息 弹窗 悬浮 右上角 右下角 自动消失 时长 聊天 文件 连接 断开 notification alert toast popup corner top right bottom duration auto dismiss chat file connect disconnect host client",
   },
   {
     id: "general-session",
@@ -399,7 +401,7 @@ const CARD_INDEX: SearchCardMeta[] = [
     id: "network-security",
     category: "network",
     keywords:
-      "安全 隐私 自动解锁 自动登录 sddm 锁屏 信任设备 无人值守密码 argon2id 连接审批 approval whois 断开锁屏 隐私黑屏 物理键鼠 eviocgrab 远程电源 power",
+      "安全 隐私 自动解锁 自动登录 sddm 锁屏 信任设备 无人值守密码 argon2id 连接审批 approval whois 断开锁屏 隐私黑屏 物理键鼠 eviocgrab 远程电源 power 多控 共享 独占 接管 控制权 多视频流 multi-stream shared exclusive handoff promote",
   },
   {
     id: "network-advanced",
@@ -445,12 +447,24 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
   onOpenExternalUrl,
 }) => {
   const { locale, localeMode, themeMode, setThemeMode, setLocaleMode } = usePrismUi();
+  const toast = useToast();
   const zh = locale === "zh-CN";
 
   const [category, setCategory] = useState<UnifiedSettingsCategory>(initialCategory);
   const [searchQuery, setSearchQuery] = useState("");
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!toast.hasProvider || !errorMsg) return;
+    toast.pushToast({
+      id: "unified-settings-error",
+      tone: "error",
+      title: zh ? "设置操作失败" : "Settings Error",
+      message: errorMsg,
+    });
+    setErrorMsg(null);
+  }, [errorMsg, toast, zh]);
 
   // Client drafts
   const [confirmClientReset, setConfirmClientReset] = useState(false);
@@ -516,10 +530,21 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
     settings.session.reconnect_interval_secs,
   ]);
 
-  const flash = useCallback((msg: string) => {
-    setStatusMsg(msg);
-    window.setTimeout(() => setStatusMsg(null), 2600);
-  }, []);
+  const flash = useCallback(
+    (msg: string) => {
+      if (toast.hasProvider) {
+        toast.pushToast({
+          id: "unified-settings-status",
+          tone: "success",
+          message: msg,
+        });
+        return;
+      }
+      setStatusMsg(msg);
+      window.setTimeout(() => setStatusMsg(null), 2600);
+    },
+    [toast],
+  );
 
   const hydrateHostDrafts = useCallback((ov: AdminOverviewResponse) => {
     setHostNameDraft(ov.settings.host_name);
@@ -637,6 +662,8 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
         notify_chat: true,
         notify_file_transfer: true,
         notify_disconnect: true,
+        toast_position: "top_right",
+        toast_duration_secs: 5,
         ...(settings.notifications ?? {}),
         ...p,
       },
@@ -708,6 +735,8 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
     notify_chat: true,
     notify_file_transfer: true,
     notify_disconnect: true,
+    toast_position: "top_right" as ToastPosition,
+    toast_duration_secs: 5,
     ...(settings.notifications ?? {}),
   };
   const hs = hostOverview?.settings;
@@ -746,7 +775,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
               : "Unified configuration for both controller preferences and this machine's host settings."}
           </p>
         </div>
-        {statusMsg && (
+        {!toast.hasProvider && statusMsg && (
           <span
             role="status"
             style={{
@@ -767,7 +796,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
         )}
       </header>
 
-      {errorMsg && (
+      {!toast.hasProvider && errorMsg && (
         <div
           role="alert"
           style={{
@@ -1132,6 +1161,80 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     />
                   </div>
                 )}
+                <div
+                  className="pl-grid-2 pl-row-divider"
+                  style={{ paddingTop: "8px", marginTop: "4px", alignItems: "end" }}
+                >
+                  <label style={{ display: "grid", gap: "5px" }}>
+                    <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                      {zh ? "悬浮弹出通知位置" : "Popup Notification Corner"}
+                    </span>
+                    <select
+                      className="pl-select"
+                      value={notif.toast_position === "bottom_right" ? "bottom_right" : "top_right"}
+                      onChange={(ev) => {
+                        const pos: ToastPosition =
+                          ev.target.value === "bottom_right" ? "bottom_right" : "top_right";
+                        patchNotifications({ toast_position: pos });
+                        toast.setPosition(pos);
+                      }}
+                    >
+                      <option value="top_right">{zh ? "右上角（默认）" : "Top Right (Default)"}</option>
+                      <option value="bottom_right">{zh ? "右下角" : "Bottom Right"}</option>
+                    </select>
+                  </label>
+                  <label style={{ display: "grid", gap: "5px" }}>
+                    <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                      {zh ? "通知自动消失时长" : "Auto-Dismiss Duration"}
+                    </span>
+                    <select
+                      className="pl-select"
+                      value={String(notif.toast_duration_secs ?? 5)}
+                      onChange={(ev) => {
+                        const secs = Math.max(0, Math.min(30, Math.round(Number(ev.target.value) || 0)));
+                        patchNotifications({ toast_duration_secs: secs });
+                        toast.setDurationSecs(secs);
+                      }}
+                    >
+                      <option value="2">{zh ? "2 秒" : "2 seconds"}</option>
+                      <option value="3">{zh ? "3 秒" : "3 seconds"}</option>
+                      <option value="5">{zh ? "5 秒（默认）" : "5 seconds (Default)"}</option>
+                      <option value="8">{zh ? "8 秒" : "8 seconds"}</option>
+                      <option value="10">{zh ? "10 秒" : "10 seconds"}</option>
+                      <option value="15">{zh ? "15 秒" : "15 seconds"}</option>
+                      <option value="30">{zh ? "30 秒" : "30 seconds"}</option>
+                      <option value="0">{zh ? "不自动消失（手动关闭）" : "Manual dismiss (sticky)"}</option>
+                    </select>
+                  </label>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", marginTop: "2px" }}>
+                  <span style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
+                    {zh
+                      ? "鼠标悬停或展开排查步骤时自动暂停倒计时，绝不挤压主画面区域。"
+                      : "Countdown pauses automatically on hover or when troubleshooting details are expanded."}
+                  </span>
+                  <button
+                    type="button"
+                    className="pl-btn"
+                    style={{ padding: "3px 10px", minBlockSize: "28px", fontSize: "12px", flexShrink: 0 }}
+                    onClick={() =>
+                      toast.pushToast({
+                        id: "toast-preview-sample",
+                        tone: "info",
+                        title: zh ? "悬浮通知预览" : "Floating Toast Preview",
+                        message: zh
+                          ? notif.toast_duration_secs === 0
+                            ? "当前为手动关闭模式，点击右上角 × 关闭。"
+                            : `此通知将在 ${notif.toast_duration_secs ?? 5} 秒后自动消失（悬停暂停）。`
+                          : notif.toast_duration_secs === 0
+                            ? "Sticky mode active — close manually with ×."
+                            : `Auto-dismisses in ${notif.toast_duration_secs ?? 5}s (hover to pause).`,
+                      })
+                    }
+                  >
+                    {zh ? "预览弹窗" : "Preview Toast"}
+                  </button>
+                </div>
               </div>
 
               {localHostRunning && hs ? (
@@ -1393,7 +1496,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
           {showCard("general-updates", "general") && (onCheckAppUpdate || adminAdapter.checkAppUpdate) && (
             <section className="pl-section" id="prismlink-updates-card">
               <AppUpdateCard
-                currentVersion={appVersion || "0.1.4"}
+                currentVersion={appVersion || "0.1.5"}
                 onCheckUpdate={
                   onCheckAppUpdate ??
                   ((includePre) => adminAdapter.checkAppUpdate!(includePre))
@@ -3070,16 +3173,16 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     disabled={hostBusy}
                     onChange={(val) => void patchHost({ allow_remote_power: val })}
                   />
-                  <div className="pl-row-divider" style={{ display: "grid", gap: "6px", paddingTop: "8px" }}>
+                  <div className="pl-row-divider" style={{ display: "grid", gap: "8px", paddingTop: "8px" }}>
                     <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
                       <div>
                         <div style={{ fontSize: "13px", fontWeight: 530 }}>
-                          {zh ? "最大并发连接客户端数（1 主控 + 多观看端）" : "Max Concurrent Connected Clients"}
+                          {zh ? "最大并发连接客户端数" : "Max Concurrent Connected Clients"}
                         </div>
                         <div style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
                           {zh
-                            ? "所有并发客户端共享同一路 GPU 零拷贝硬编流，仅 1 台主控端可操控输入"
-                            : "All viewers share one GPU zero-copy encode pipeline with a single authoritative controller"}
+                            ? "所有并发控制端与观看端的会话总数上限（1–16）"
+                            : "Total concurrent controller and observer sessions allowed (1–16)"}
                         </div>
                       </div>
                       <input
@@ -3096,26 +3199,77 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                         }}
                       />
                     </label>
+                    <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
+                      <div>
+                        <div style={{ fontSize: "13px", fontWeight: 530 }}>
+                          {zh ? "多控制端协作模式" : "Multi-Controller Control Mode"}
+                        </div>
+                        <div style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
+                          {zh
+                            ? "「单控独占」仅 1 台主控操控；「多控共享」支持多台控制端同时键鼠操作并自动混音虚拟麦克风（热切换即时生效）"
+                            : "Exclusive allows 1 active controller; Shared lets all non-view-only controllers operate and mix virtual mic voice simultaneously (live hot-switch)"}
+                        </div>
+                      </div>
+                      <select
+                        className="pl-select"
+                        style={{ inlineSize: "172px" }}
+                        value={hs.control_mode === "shared" ? "shared" : "exclusive"}
+                        disabled={hostBusy}
+                        onChange={(ev) =>
+                          void patchHost({
+                            control_mode: ev.target.value === "shared" ? "shared" : "exclusive",
+                          })
+                        }
+                      >
+                        <option value="exclusive">{zh ? "单控独占（默认）" : "Exclusive (Default)"}</option>
+                        <option value="shared">{zh ? "多控共享（同时控制）" : "Shared (Simultaneous)"}</option>
+                      </select>
+                    </label>
+                    <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
+                      <div>
+                        <div style={{ fontSize: "13px", fontWeight: 530 }}>
+                          {zh ? "独立多视频流上限（1–4 路 GPU 硬编）" : "Max Independent Video Streams (1–4 GPU Encoders)"}
+                        </div>
+                        <div style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
+                          {zh
+                            ? "相同分辨率/帧率/编码自动去重共享 1 路；不同配置自动独立硬编与 ABR；>1 时观看端也可自由调整各自画质"
+                            : "Identical profiles share 1 encoder; distinct resolution/FPS/codec spawn independent encoders & ABR; observers can tune their own stream when >1"}
+                        </div>
+                      </div>
+                      <input
+                        type="number"
+                        className="pl-input font-mono"
+                        style={{ inlineSize: "76px", textAlign: "center" }}
+                        min={1}
+                        max={4}
+                        value={hs.max_video_streams ?? 3}
+                        disabled={hostBusy}
+                        onChange={(ev) => {
+                          const n = Math.max(1, Math.min(4, Math.round(Number(ev.target.value) || 1)));
+                          void patchHost({ max_video_streams: n });
+                        }}
+                      />
+                    </label>
                     <SwitchRow
-                      label={zh ? "允许观看端向当前主控端请求接管控制权" : "Allow Observers to Request Control Handoff"}
+                      label={zh ? "允许观看端向当前主控端请求接管控制权（独占模式）" : "Allow Observers to Request Control Handoff (Exclusive)"}
                       hint={
                         zh
                           ? "请求将弹出 25 秒倒计时确认卡给当前主控端，超时默认拒绝"
                           : "Prompts the active controller with a 25s approval banner (defaults to deny on timeout)"
                       }
                       checked={hs.allow_control_handoff ?? true}
-                      disabled={hostBusy}
+                      disabled={hostBusy || hs.control_mode === "shared"}
                       onChange={(val) => void patchHost({ allow_control_handoff: val })}
                     />
                     <SwitchRow
-                      label={zh ? "主控端断开时自动递补给最早连入的观看端" : "Auto-Promote Earliest Observer on Controller Disconnect"}
+                      label={zh ? "主控端断开时自动递补给最早连入的观看端（独占模式）" : "Auto-Promote Earliest Observer on Controller Disconnect (Exclusive)"}
                       hint={
                         zh
-                          ? "关闭时主控断开后控权置空，需观看端主动点击「接管控制」才获得操控权（更安全）"
-                          : "When off, control stays vacant until an observer explicitly claims it"
+                          ? "默认开启：主控退出后观看端立即无缝接管键鼠并恢复自己的分辨率/刷新率偏好；关闭则控权置空需手动点击接管"
+                          : "Enabled by default: seamlessly promotes the next eligible observer and restores their preferred resolution/FPS on controller disconnect"
                       }
-                      checked={hs.auto_promote_observer_on_disconnect ?? false}
-                      disabled={hostBusy}
+                      checked={hs.auto_promote_observer_on_disconnect ?? true}
+                      disabled={hostBusy || hs.control_mode === "shared"}
                       onChange={(val) => void patchHost({ auto_promote_observer_on_disconnect: val })}
                     />
                   </div>

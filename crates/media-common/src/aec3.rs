@@ -47,15 +47,32 @@ impl Default for AudioDspConfig {
     }
 }
 
-/// Apply 0%–200% gain with smooth `tanh` soft-clipping above ±0.95 so boosted audio never hard-clips.
+/// C1-continuous soft-knee limiter mapping `|v| > 0.85` smoothly into `(-1.0, 1.0)`.
+/// Eliminates the discontinuous wavefolder cliff that naive `if |v| <= 0.95 { v } else { v.tanh() }` introduces.
+#[inline]
+pub fn soft_limit_sample(v: f32) -> f32 {
+    const KNEE: f32 = 0.85;
+    const HEADROOM: f32 = 1.0 - KNEE;
+    let a = v.abs();
+    if a <= KNEE {
+        v
+    } else {
+        v.signum() * (KNEE + HEADROOM * ((a - KNEE) / HEADROOM).tanh())
+    }
+}
+
+/// Apply 0%–250% gain with a C1-continuous soft-knee limiter above ±0.85 so boosted audio never
+/// hard-clips or suffers wavefolder discontinuity buzz.
 pub fn apply_soft_clip_gain(samples: &mut [f32], gain_linear: f32) {
     let g = gain_linear.clamp(0.0, 2.5);
     if (g - 1.0).abs() < 1e-4 {
+        for s in samples {
+            *s = soft_limit_sample(*s);
+        }
         return;
     }
     for s in samples {
-        let v = *s * g;
-        *s = if v.abs() <= 0.95 { v } else { v.tanh() };
+        *s = soft_limit_sample(*s * g);
     }
 }
 
@@ -94,6 +111,11 @@ impl VoiceActivityDetector {
 
     pub fn set_threshold_db(&mut self, threshold_db: f32) {
         self.threshold_db = threshold_db.clamp(-60.0, -5.0);
+    }
+
+    pub fn reset(&mut self) {
+        self.remaining_hold = 0;
+        self.last_level_db = -96.0;
     }
 
     pub fn last_level_db(&self) -> f32 {
@@ -249,14 +271,194 @@ mod native_webrtc {
     }
 }
 
-/// Lightweight 16 kHz internal-rate pure-Rust double-talk protected NLMS acoustic echo canceller.
+/// Second-order 80 Hz Butterworth high-pass filter @ 48 kHz (Direct Form II Transposed).
+/// Removes DC offset, desk rumble, AC mains hum (50/60 Hz), and plosive pops with zero dependencies.
+#[derive(Debug, Clone)]
+struct BiquadHpf80Hz {
+    z1: f32,
+    z2: f32,
+}
+
+impl BiquadHpf80Hz {
+    // 2nd-order Butterworth HPF at fc = 80 Hz, fs = 48000 Hz, Q = 0.70710678
+    const B0: f32 = 0.992_621_5;
+    const B1: f32 = -1.985_243;
+    const B2: f32 = 0.992_621_5;
+    const A1: f32 = -1.985_188_6;
+    const A2: f32 = 0.985_297_5;
+
+    fn new() -> Self {
+        Self { z1: 0.0, z2: 0.0 }
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    fn process_in_place(&mut self, samples: &mut [f32]) {
+        for s in samples {
+            let x = *s;
+            let y = Self::B0 * x + self.z1;
+            self.z1 = Self::B1 * x - Self::A1 * y + self.z2;
+            self.z2 = Self::B2 * x - Self::A2 * y;
+            *s = y;
+        }
+    }
+}
+
+/// Zero-dependency pure-Rust adaptive noise-floor suppressor (soft spectral/energy gate).
+/// Tracks stationary room/fan noise floor on 10ms frames and smoothly attenuates background hiss
+/// without musical ringing artifacts, scaled by `NoiseSuppressionLevel`.
+#[derive(Debug, Clone)]
+struct PureRustNoiseSuppressor {
+    level: NoiseSuppressionLevel,
+    noise_floor_rms: f32,
+    current_gain: f32,
+    prev_sample_gain: f32,
+}
+
+impl PureRustNoiseSuppressor {
+    fn new(level: NoiseSuppressionLevel) -> Self {
+        Self {
+            level,
+            noise_floor_rms: 0.002,
+            current_gain: 1.0,
+            prev_sample_gain: 1.0,
+        }
+    }
+
+    fn set_level(&mut self, level: NoiseSuppressionLevel) {
+        self.level = level;
+    }
+
+    fn reset(&mut self) {
+        self.noise_floor_rms = 0.002;
+        self.current_gain = 1.0;
+        self.prev_sample_gain = 1.0;
+    }
+
+    fn process_10ms_in_place(&mut self, frame: &mut [f32]) {
+        let (max_atten, snr_knee) = match self.level {
+            NoiseSuppressionLevel::Off => return,
+            NoiseSuppressionLevel::Low => (0.35f32, 2.2f32), // ~ -9 dB floor attenuation
+            NoiseSuppressionLevel::Medium => (0.16f32, 2.8f32), // ~ -16 dB floor attenuation
+            NoiseSuppressionLevel::High => (0.06f32, 3.5f32), // ~ -24 dB floor attenuation
+        };
+        if frame.is_empty() {
+            return;
+        }
+        let sum_sq: f32 = frame.iter().map(|s| s * s).sum();
+        let rms = (sum_sq / frame.len() as f32).sqrt();
+
+        // Asymmetric noise floor tracker: descends quickly when quiet, rises very slowly during speech.
+        if rms < self.noise_floor_rms {
+            self.noise_floor_rms = 0.90 * self.noise_floor_rms + 0.10 * rms;
+        } else if rms < self.noise_floor_rms * 2.5 {
+            self.noise_floor_rms = 0.992 * self.noise_floor_rms + 0.008 * rms;
+        }
+        self.noise_floor_rms = self.noise_floor_rms.clamp(0.0003, 0.04);
+
+        let snr = rms / (self.noise_floor_rms + 1e-6);
+        let target_gain = if snr >= snr_knee {
+            1.0
+        } else if snr <= 1.15 {
+            max_atten
+        } else {
+            let t = ((snr - 1.15) / (snr_knee - 1.15)).clamp(0.0, 1.0);
+            // Smoothstep curve avoids abrupt pumping transitions
+            let smooth = t * t * (3.0 - 2.0 * t);
+            max_atten + (1.0 - max_atten) * smooth
+        };
+
+        // Fast attack (open immediately on speech onset), gentle release (avoid syllable chopping)
+        let alpha = if target_gain > self.current_gain {
+            0.55
+        } else {
+            0.12
+        };
+        self.current_gain += alpha * (target_gain - self.current_gain);
+
+        // Ramp per-sample from `prev_sample_gain` -> `current_gain` for zero step clicks
+        let start_g = self.prev_sample_gain;
+        let end_g = self.current_gain;
+        let inv_n = 1.0 / (frame.len() as f32);
+        for (i, s) in frame.iter_mut().enumerate() {
+            let g = start_g + (end_g - start_g) * ((i + 1) as f32 * inv_n);
+            *s *= g;
+        }
+        self.prev_sample_gain = end_g;
+    }
+}
+
+/// Zero-dependency pure-Rust adaptive digital AGC with smooth speech-only envelope tracking
+/// and C1 soft-knee limiting (prevents pumping background noise during silence).
+#[derive(Debug, Clone)]
+struct PureRustAgc {
+    enabled: bool,
+    gain: f32,
+    prev_gain: f32,
+}
+
+impl PureRustAgc {
+    const TARGET_RMS: f32 = 0.11; // ~ -19 dBFS comfortable voice level
+    const MIN_SPEECH_RMS: f32 = 0.006; // Do not amplify pure room noise
+    const MIN_GAIN: f32 = 0.35;
+    const MAX_GAIN: f32 = 3.5;
+
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            gain: 1.0,
+            prev_gain: 1.0,
+        }
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.gain = 1.0;
+            self.prev_gain = 1.0;
+        }
+    }
+
+    fn reset(&mut self) {
+        self.gain = 1.0;
+        self.prev_gain = 1.0;
+    }
+
+    fn process_10ms_in_place(&mut self, frame: &mut [f32]) {
+        if !self.enabled || frame.is_empty() {
+            return;
+        }
+        let rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt();
+        if rms >= Self::MIN_SPEECH_RMS {
+            let desired = (Self::TARGET_RMS / rms).clamp(Self::MIN_GAIN, Self::MAX_GAIN);
+            // Fast compression on loud peaks, slow gain recovery on quiet speech
+            let alpha = if desired < self.gain { 0.25 } else { 0.04 };
+            self.gain += alpha * (desired - self.gain);
+        }
+        let start_g = self.prev_gain;
+        let end_g = self.gain;
+        let inv_n = 1.0 / (frame.len() as f32);
+        for (i, s) in frame.iter_mut().enumerate() {
+            let g = start_g + (end_g - start_g) * ((i + 1) as f32 * inv_n);
+            *s = soft_limit_sample(*s * g);
+        }
+        self.prev_gain = end_g;
+    }
+}
+
+/// Lightweight 16 kHz internal-rate pure-Rust double-talk protected NLMS acoustic echo canceller
+/// paired with zero-dependency 80 Hz Butterworth HPF, adaptive noise suppressor, and soft-knee AGC.
 ///
 /// Architectural discipline: NEVER runs long-tail time-domain NLMS at 48 kHz!
 /// Internally decimates 48 kHz -> 16 kHz (3:1, 160 samples / 10ms) with a 256-tap (16 ms)
-/// echo filter + far-end alignment ring buffer (supporting up to 200ms render-to-capture delay),
-/// cutting MAC count by 9x (< 0.4% single-core CPU on mobile & desktop).
+/// echo filter + tightly drift-bounded far-end alignment ring buffer, cutting MAC count by 9x
+/// (< 0.4% single-core CPU on mobile & desktop).
 pub struct FallbackNlmsAecProcessor {
     enabled: bool,
+    dsp_cfg: AudioDspConfig,
     delay_samples_16k: usize,
     far_ring_16k: VecDeque<f32>,
     far_window: [f32; Self::TAPS_16K],
@@ -264,17 +466,22 @@ pub struct FallbackNlmsAecProcessor {
     far_energy_ema: f32,
     near_energy_ema: f32,
     prev_out_16k: f32,
+    hpf: BiquadHpf80Hz,
+    ns: PureRustNoiseSuppressor,
+    agc: PureRustAgc,
 }
 
 impl FallbackNlmsAecProcessor {
     const TAPS_16K: usize = 256; // 16 ms @ 16 kHz (ultra-low CPU: 256 * 16k = 4.1M MACs/s)
-    const MAX_RING_16K: usize = 16_000 / 2; // 500ms reference buffer @ 16 kHz
+    const MAX_RING_16K: usize = 16_000 / 2; // 500ms hard ceiling @ 16 kHz
     const MU: f32 = 0.35;
     const EPS: f32 = 1e-4;
 
     pub fn new() -> Self {
+        let cfg = AudioDspConfig::default();
         Self {
             enabled: true,
+            dsp_cfg: cfg,
             delay_samples_16k: 0,
             far_ring_16k: VecDeque::with_capacity(Self::MAX_RING_16K),
             far_window: [0.0; Self::TAPS_16K],
@@ -282,11 +489,33 @@ impl FallbackNlmsAecProcessor {
             far_energy_ema: 0.0,
             near_energy_ema: 0.0,
             prev_out_16k: 0.0,
+            hpf: BiquadHpf80Hz::new(),
+            ns: PureRustNoiseSuppressor::new(cfg.noise_suppression),
+            agc: PureRustAgc::new(cfg.agc_enabled),
         }
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
+        self.dsp_cfg.aec3_enabled = enabled;
+    }
+
+    pub fn configure(&mut self, cfg: AudioDspConfig) {
+        self.dsp_cfg = cfg;
+        self.enabled = cfg.aec3_enabled;
+        self.ns.set_level(cfg.noise_suppression);
+        self.agc.set_enabled(cfg.agc_enabled);
+        if !cfg.hpf_enabled {
+            self.hpf.reset();
+        }
+    }
+
+    pub fn reset_stream_state(&mut self) {
+        self.far_ring_16k.clear();
+        self.hpf.reset();
+        self.ns.reset();
+        self.agc.reset();
+        self.prev_out_16k = 0.0;
     }
 
     pub fn set_stream_delay_ms(&mut self, delay_ms: i32) {
@@ -294,87 +523,98 @@ impl FallbackNlmsAecProcessor {
         self.delay_samples_16k = clamped * 16; // 16 samples per ms @ 16 kHz
     }
 
-    /// Feed 48 kHz mono far-end speaker reference (decimated 3:1 -> 16 kHz).
+    /// Feed 48 kHz mono far-end speaker reference (decimated 3:1 with 1-2-1 anti-alias kernel -> 16 kHz).
     pub fn feed_far_end_48k(&mut self, mono_48k: &[f32]) {
         if !self.enabled {
             return;
         }
+        // Keep far-end ring tightly bounded near `delay_samples_16k + 20ms` (320 samples @ 16 kHz)
+        // so render/capture clock jitter never lets the echo reference drift 500ms behind live audio.
+        let drift_cap = (self.delay_samples_16k + 320).min(Self::MAX_RING_16K);
         for chunk in mono_48k.as_chunks::<3>().0 {
-            let s16 = (chunk[0] + chunk[1] + chunk[2]) * (1.0 / 3.0);
-            if self.far_ring_16k.len() >= Self::MAX_RING_16K {
+            let s16 = 0.25 * chunk[0] + 0.50 * chunk[1] + 0.25 * chunk[2];
+            while self.far_ring_16k.len() >= drift_cap {
                 self.far_ring_16k.pop_front();
             }
             self.far_ring_16k.push_back(s16);
         }
     }
 
-    /// Process 48 kHz mono near-end mic frame (decimate 3:1 -> 16kHz NLMS -> subtract echo -> 48kHz).
+    /// Process 48 kHz mono near-end mic frame through HPF -> 16kHz NLMS AEC -> NS -> AGC.
     pub fn process_near_end_48k(&mut self, near_48k: &[f32], out_48k: &mut [f32]) {
-        if !self.enabled {
-            let n = near_48k.len().min(out_48k.len());
-            out_48k[..n].copy_from_slice(&near_48k[..n]);
+        let n = near_48k.len().min(out_48k.len());
+        if n == 0 {
             return;
         }
+        out_48k[..n].copy_from_slice(&near_48k[..n]);
 
-        let blocks = near_48k.len() / 3;
-        for b in 0..blocks {
-            let base = b * 3;
-            let near_16k = (near_48k[base] + near_48k[base + 1] + near_48k[base + 2]) * (1.0 / 3.0);
+        if self.dsp_cfg.hpf_enabled {
+            self.hpf.process_in_place(&mut out_48k[..n]);
+        }
 
-            // Pull aligned far-end sample from reference ring (respecting configured delay)
-            let far_16k = if self.far_ring_16k.len() > self.delay_samples_16k {
-                self.far_ring_16k.pop_front().unwrap_or(0.0)
-            } else {
-                0.0
-            };
+        if self.enabled {
+            let blocks = n / 3;
+            for b in 0..blocks {
+                let base = b * 3;
+                let near_16k =
+                    0.25 * out_48k[base] + 0.50 * out_48k[base + 1] + 0.25 * out_48k[base + 2];
 
-            // Shift tap delay line (fast fixed-array rotate_right(1) / copy_within)
-            self.far_window.copy_within(0..Self::TAPS_16K - 1, 1);
-            self.far_window[0] = far_16k;
+                // Pull aligned far-end sample from reference ring (respecting configured delay)
+                let far_16k = if self.far_ring_16k.len() > self.delay_samples_16k {
+                    self.far_ring_16k.pop_front().unwrap_or(0.0)
+                } else {
+                    0.0
+                };
 
-            // Predict acoustic echo y_hat = w^T * x
-            let mut y_hat = 0.0f32;
-            let mut norm_x = Self::EPS;
-            for i in 0..Self::TAPS_16K {
-                let x = self.far_window[i];
-                y_hat += self.weights[i] * x;
-                norm_x += x * x;
-            }
-            let err_16k = near_16k - y_hat;
+                // Shift tap delay line (fast fixed-array copy_within)
+                self.far_window.copy_within(0..Self::TAPS_16K - 1, 1);
+                self.far_window[0] = far_16k;
 
-            // Double-talk detector: freeze adaptation if near-end speech energy strongly dominates far-end
-            self.far_energy_ema = 0.98 * self.far_energy_ema + 0.02 * (far_16k * far_16k);
-            self.near_energy_ema = 0.98 * self.near_energy_ema + 0.02 * (near_16k * near_16k);
-            let far_active = self.far_energy_ema > 1e-6;
-            let double_talk = self.near_energy_ema > (self.far_energy_ema * 4.0 + 1e-4);
-
-            if far_active && !double_talk {
-                let step = (Self::MU * err_16k) / norm_x;
+                // Predict acoustic echo y_hat = w^T * x
+                let mut y_hat = 0.0f32;
+                let mut norm_x = Self::EPS;
                 for i in 0..Self::TAPS_16K {
-                    self.weights[i] =
-                        (self.weights[i] + step * self.far_window[i]).clamp(-2.0, 2.0);
+                    let x = self.far_window[i];
+                    y_hat += self.weights[i] * x;
+                    norm_x += x * x;
+                }
+                let err_16k = near_16k - y_hat;
+
+                // Double-talk detector: freeze adaptation if near-end speech energy strongly dominates far-end
+                self.far_energy_ema = 0.98 * self.far_energy_ema + 0.02 * (far_16k * far_16k);
+                self.near_energy_ema = 0.98 * self.near_energy_ema + 0.02 * (near_16k * near_16k);
+                let far_active = self.far_energy_ema > 1e-6;
+                let double_talk = self.near_energy_ema > (self.far_energy_ema * 4.0 + 1e-4);
+
+                if far_active && !double_talk {
+                    let step = (Self::MU * err_16k) / norm_x;
+                    for i in 0..Self::TAPS_16K {
+                        self.weights[i] =
+                            (self.weights[i] + step * self.far_window[i]).clamp(-2.0, 2.0);
+                    }
+                }
+
+                // Subtract estimated echo component smoothly back in 48 kHz domain (preserves full 24kHz voice crispness!)
+                let echo_est_prev = self.prev_out_16k;
+                let echo_est_cur = y_hat;
+                self.prev_out_16k = echo_est_cur;
+
+                if base + 2 < n {
+                    let e0 = echo_est_prev + (echo_est_cur - echo_est_prev) * (1.0 / 3.0);
+                    let e1 = echo_est_prev + (echo_est_cur - echo_est_prev) * (2.0 / 3.0);
+                    let e2 = echo_est_cur;
+                    out_48k[base] = soft_limit_sample(out_48k[base] - e0);
+                    out_48k[base + 1] = soft_limit_sample(out_48k[base + 1] - e1);
+                    out_48k[base + 2] = soft_limit_sample(out_48k[base + 2] - e2);
                 }
             }
-
-            // Subtract estimated echo component smoothly back in 48 kHz domain (preserves full 24kHz voice crispness!)
-            let echo_est_prev = self.prev_out_16k;
-            let echo_est_cur = y_hat;
-            self.prev_out_16k = echo_est_cur;
-
-            if base + 2 < out_48k.len() {
-                let e0 = echo_est_prev + (echo_est_cur - echo_est_prev) * (1.0 / 3.0);
-                let e1 = echo_est_prev + (echo_est_cur - echo_est_prev) * (2.0 / 3.0);
-                let e2 = echo_est_cur;
-                out_48k[base] = (near_48k[base] - e0).clamp(-1.0, 1.0);
-                out_48k[base + 1] = (near_48k[base + 1] - e1).clamp(-1.0, 1.0);
-                out_48k[base + 2] = (near_48k[base + 2] - e2).clamp(-1.0, 1.0);
-            }
         }
-        // Copy any trailing <3 remainder samples verbatim
-        let rem = blocks * 3;
-        let tail_end = near_48k.len().min(out_48k.len());
-        if rem < tail_end {
-            out_48k[rem..tail_end].copy_from_slice(&near_48k[rem..tail_end]);
+
+        if self.dsp_cfg.noise_suppression != NoiseSuppressionLevel::Off {
+            self.ns.process_10ms_in_place(&mut out_48k[..n]);
+        }
+        if self.dsp_cfg.agc_enabled {
+            self.agc.process_10ms_in_place(&mut out_48k[..n]);
         }
     }
 }
@@ -470,7 +710,19 @@ impl AdaptiveVoiceAec {
         match &mut self.backend {
             #[cfg(prismlink_has_webrtc_aec3)]
             AecBackendImpl::WebRtc(w) => w.configure(cfg),
-            AecBackendImpl::Fallback16kNlms(f) => f.set_enabled(cfg.aec3_enabled),
+            AecBackendImpl::Fallback16kNlms(f) => f.configure(cfg),
+        }
+    }
+
+    /// Discard partial `<480`-sample near-end and far-end FIFO leftovers when the microphone is
+    /// muted or paused so talkspurt restarts never splice stale pre-pause audio into the new frame.
+    pub fn flush_near_fifo(&mut self) {
+        self.near_fifo.clear();
+        self.far_fifo.clear();
+        match &mut self.backend {
+            #[cfg(prismlink_has_webrtc_aec3)]
+            AecBackendImpl::WebRtc(_) => {}
+            AecBackendImpl::Fallback16kNlms(f) => f.reset_stream_state(),
         }
     }
 
@@ -598,5 +850,75 @@ mod tests {
             assert_eq!(bypassed.len(), 1);
             assert!((bypassed[0][0] - 0.42).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn soft_limiter_is_c1_continuous_monotonic_and_bounded() {
+        // Linear region below knee (0.85) is exact identity.
+        for &x in &[-0.85f32, -0.5, 0.0, 0.5, 0.8499] {
+            assert!((soft_limit_sample(x) - x).abs() < 1e-6);
+        }
+        // Strictly monotonic & C1 smooth across the 0.85 knee (no step/discontinuity cliff!).
+        let below = soft_limit_sample(0.849);
+        let at_knee = soft_limit_sample(0.850);
+        let above = soft_limit_sample(0.851);
+        assert!(above > at_knee && at_knee > below);
+        let left_slope = (at_knee - below) / 0.001;
+        let right_slope = (above - at_knee) / 0.001;
+        assert!(
+            (left_slope - right_slope).abs() < 0.05,
+            "slope jump across 0.85 knee must be C1 continuous: left={left_slope}, right={right_slope}"
+        );
+        // Hard peak bounded within (-1.0, 1.0] even at extreme +6dB..+20dB overload.
+        for &x in &[1.2f32, 2.0, 5.0, 20.0] {
+            let y = soft_limit_sample(x);
+            assert!(y > 0.85 && y <= 1.0, "soft_limit_sample({x}) = {y}");
+            assert!((soft_limit_sample(-x) + y).abs() < 1e-6);
+        }
+        // In-place gain helper applies soft limiting cleanly without clipping.
+        let mut buf = vec![0.6f32; 64];
+        apply_soft_clip_gain(&mut buf, 2.0);
+        assert!(buf.iter().all(|&s| s > 0.85 && s < 1.0));
+    }
+
+    #[test]
+    fn pure_rust_fallback_dsp_chain_suppresses_dc_hum_and_flushes_near_fifo() {
+        let mut dsp = FallbackNlmsAecProcessor::new();
+        dsp.configure(AudioDspConfig {
+            aec3_enabled: true,
+            noise_suppression: NoiseSuppressionLevel::High,
+            agc_enabled: true,
+            hpf_enabled: true,
+        });
+        // Feed 40 frames of 30Hz/DC hum -> 80Hz HPF + stationary NS must attenuate heavily.
+        let mut hum_in = Vec::new();
+        let mut hum_out = Vec::new();
+        let mut out = vec![0.0f32; AEC_FRAME_SAMPLES_48K];
+        for blk in 0..40usize {
+            let mut frame = vec![0.0f32; AEC_FRAME_SAMPLES_48K];
+            for (i, s) in frame.iter_mut().enumerate() {
+                let n = blk * AEC_FRAME_SAMPLES_48K + i;
+                *s = 0.08 + 0.05 * (2.0 * std::f32::consts::PI * 30.0 * n as f32 / 48_000.0).sin();
+            }
+            dsp.process_near_end_48k(&frame, &mut out);
+            if blk >= 25 {
+                hum_in.extend_from_slice(&frame);
+                hum_out.extend_from_slice(&out);
+            }
+        }
+        let atten_db = rms_db(&hum_in) - rms_db(&hum_out);
+        assert!(
+            atten_db > 12.0,
+            "pure-Rust HPF+NS must attenuate DC/30Hz hum by >12 dB, got {atten_db:.2} dB"
+        );
+
+        // AdaptiveVoiceAec::flush_near_fifo drops partial residual samples cleanly on mute/PTT release.
+        let mut aec = AdaptiveVoiceAec::new(48_000);
+        let partial = vec![0.1f32; 123];
+        assert!(aec.process_near_end_48k(&partial).is_empty());
+        aec.flush_near_fifo();
+        let full = vec![0.2f32; AEC_FRAME_SAMPLES_48K];
+        let frames = aec.process_near_end_48k(&full);
+        assert_eq!(frames.len(), 1);
     }
 }

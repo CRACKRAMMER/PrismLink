@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use prismlink_client_core::{
     ClientSettings, KnownHostStore, default_client_settings_path,
-    discover_unified_hosts_with_options, wake_host_wol,
+    discover_unified_hosts_with_relay, wake_host_wol,
 };
 use prismlink_host_core::{
     AdminSessionStateFile, default_admin_session_path, default_host_data_dir,
@@ -179,18 +179,28 @@ pub async fn list_hosts(
     include_self: Option<bool>,
 ) -> Result<Vec<HostCardWire>, String> {
     let store = KnownHostStore::load(&KnownHostStore::default_path());
+    let loaded_settings = ClientSettings::load_from_path(&default_client_settings_path()).ok();
     let show_self = match include_self {
         Some(v) => v,
-        None => ClientSettings::load_from_path(&default_client_settings_path())
+        None => loaded_settings
+            .as_ref()
             .map(|s| s.ui.show_self_in_host_list)
             .unwrap_or(false),
     };
+    let relay_server = loaded_settings
+        .as_ref()
+        .and_then(|s| s.session.relay_server.as_deref());
+    let relay_key = loaded_settings
+        .as_ref()
+        .and_then(|s| s.session.relay_key.as_deref());
     let local_ids = collect_local_host_ids();
     let local_ips = collect_local_interface_ips().await;
-    let cards = discover_unified_hosts_with_options(
+    let cards = discover_unified_hosts_with_relay(
         &store,
-        Duration::from_millis(550),
+        Duration::from_millis(900),
         enable_lan_mdns.unwrap_or(true),
+        relay_server,
+        relay_key,
     )
     .await;
     let out = cards
@@ -213,6 +223,10 @@ pub async fn list_hosts(
                 });
             let link_kind = if !card.online {
                 "offline"
+            } else if card.udp_restricted {
+                "udp_restricted"
+            } else if primary_ep.is_some_and(|e| e.source == EndpointSource::RelayTunnel) {
+                "relay_tunnel"
             } else if primary_ep
                 .and_then(|e| e.tailscale_derp_region.as_ref())
                 .is_some()

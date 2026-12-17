@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -62,7 +62,7 @@ pub struct ClipboardSyncEngine {
     /// `(offer_id, mime_type)` pairs explicitly requested via outgoing `ClipboardFetchRequest`.
     /// Keying by both `offer_id` AND `mime_type` allows concurrent or sequential multi-format
     /// lazy pastes (e.g., KDE Klipper / Office requesting `text/html` + `text/plain`) without conflict.
-    initiated_fetches: HashSet<(u64, String)>,
+    initiated_fetches: HashMap<(u64, String), Instant>,
     pending_fetches: HashMap<(u64, String), PendingLazyFetch>,
 }
 
@@ -106,7 +106,7 @@ impl ClipboardSyncEngine {
             max_transfer_bytes_per_sec: max_transfer_bytes_per_sec.max(16 * 1024),
             max_chunk_bytes: max_chunk_bytes.max(1024),
             max_item_bytes: Self::DEFAULT_MAX_ITEM_BYTES,
-            initiated_fetches: HashSet::new(),
+            initiated_fetches: HashMap::new(),
             pending_fetches: HashMap::new(),
         }
     }
@@ -137,10 +137,43 @@ impl ClipboardSyncEngine {
 
     /// Record that the local side explicitly initiated a `ClipboardFetchRequest` for `(offer_id, mime_type)`.
     pub fn register_fetch_request(&mut self, offer_id: u64, mime_type: impl Into<String>) {
+        let now = Instant::now();
+        self.initiated_fetches
+            .retain(|_, started_at| now.duration_since(*started_at) <= Self::PENDING_FETCH_TTL);
         if self.initiated_fetches.len() >= 32 {
-            self.initiated_fetches.clear();
+            // Evict only the oldest non-pending entry rather than clearing active in-flight fetches (L-2).
+            let evict_key = self
+                .initiated_fetches
+                .iter()
+                .filter(|(k, _)| !self.pending_fetches.contains_key(*k))
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k.clone())
+                .or_else(|| {
+                    self.initiated_fetches
+                        .iter()
+                        .min_by_key(|(_, ts)| *ts)
+                        .map(|(k, _)| k.clone())
+                });
+            if let Some(k) = evict_key {
+                self.initiated_fetches.remove(&k);
+            }
         }
-        self.initiated_fetches.insert((offer_id, mime_type.into()));
+        self.initiated_fetches
+            .insert((offer_id, mime_type.into()), now);
+    }
+
+    /// Clear a timed-out or cancelled lazy fetch registration so expired keys never leak (L-2).
+    pub fn cancel_fetch_request(&mut self, offer_id: u64, mime_type: &str) {
+        let key = (offer_id, mime_type.to_owned());
+        self.initiated_fetches.remove(&key);
+        self.pending_fetches.remove(&key);
+    }
+
+    /// Clear all registered fetches for `offer_id` (e.g. on peer `ClipboardFetchCancel`).
+    pub fn cancel_offer_fetches(&mut self, offer_id: u64) {
+        self.initiated_fetches
+            .retain(|(oid, _), _| *oid != offer_id);
+        self.pending_fetches.retain(|(oid, _), _| *oid != offer_id);
     }
 
     /// Called when the OS clipboard observer fires locally.
@@ -241,12 +274,16 @@ impl ClipboardSyncEngine {
         let now = Instant::now();
         self.pending_fetches
             .retain(|_, v| now.duration_since(v.updated_at) <= Self::PENDING_FETCH_TTL);
+        self.initiated_fetches.retain(|k, started_at| {
+            self.pending_fetches.contains_key(k)
+                || now.duration_since(*started_at) <= Self::PENDING_FETCH_TTL
+        });
 
         let fetch_key = (offer_id, mime_type.to_owned());
 
         // Strictly require an explicit outgoing fetch request — never allow unsolicited
         // chunks even if `offer_id` matches `active_remote_offer` (R2-H6).
-        if !self.initiated_fetches.contains(&fetch_key) {
+        if !self.initiated_fetches.contains_key(&fetch_key) {
             return Err(format!(
                 "unsolicited clipboard fetch chunk rejected for unrequested offer_id={offer_id} mime={mime_type}"
             ));
@@ -333,5 +370,36 @@ impl ClipboardSyncEngine {
 impl Default for ClipboardSyncEngine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_initiated_fetches_cap_does_not_evict_active_inflight_fetch() {
+        let mut engine = ClipboardSyncEngine::new();
+        // Start an active multi-chunk fetch for offer_id=1 (chunk 0 received -> in pending_fetches).
+        engine.register_fetch_request(1, "text/plain");
+        let part1 = b"hello-";
+        let part2 = b"prismlink";
+        let total = (part1.len() + part2.len()) as u64;
+        assert_eq!(
+            engine
+                .ingest_lazy_chunk(1, "text/plain", 0, total, part1, false)
+                .unwrap(),
+            None
+        );
+
+        // Flood 64 additional idle fetch registrations (> cap 32): active in-flight offer_id=1
+        // MUST NOT be evicted!
+        for offer_id in 2..=65u64 {
+            engine.register_fetch_request(offer_id, "text/plain");
+        }
+        let res = engine
+            .ingest_lazy_chunk(1, "text/plain", part1.len() as u64, total, part2, true)
+            .expect("active in-flight offer_id=1 must remain registered across cap pressure");
+        assert_eq!(res.as_deref(), Some(b"hello-prismlink".as_slice()));
     }
 }

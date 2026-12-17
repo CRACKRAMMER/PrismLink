@@ -49,11 +49,13 @@ unsafe extern "C" {
     ) -> *mut c_void;
     pub(crate) fn pl_sck_vt_update_bitrate(opaque: *mut c_void, bitrate_kbps: u32);
     pub(crate) fn pl_sck_vt_force_idr(opaque: *mut c_void);
+    pub(crate) fn pl_sck_vt_take_stream_error(opaque: *mut c_void) -> i32;
     pub(crate) fn pl_sck_vt_destroy(opaque: *mut c_void);
 }
 
 struct VideoCbCtx {
     tx: Sender<EncodedPacket>,
+    pending_idr: Mutex<Option<EncodedPacket>>,
     codec: VideoCodec,
     frame_counter: AtomicU32,
 }
@@ -77,7 +79,7 @@ unsafe extern "C" fn on_mac_encoded_video(
         .max(1);
     let data = unsafe { slice::from_raw_parts(annexb_data, len) };
     let idr = is_idr != 0;
-    let _ = ctx.tx.try_send(EncodedPacket {
+    let pkt = EncodedPacket {
         stream_id: 0,
         frame_id,
         capture_ts_us: pts_us,
@@ -89,7 +91,13 @@ unsafe extern "C" fn on_mac_encoded_video(
         is_idr: idr,
         has_codec_config: idr,
         payload: Bytes::copy_from_slice(data),
-    });
+    };
+    if let Err(crossbeam_channel::TrySendError::Full(full_pkt)) = ctx.tx.try_send(pkt)
+        && full_pkt.is_idr
+        && let Ok(mut slot) = ctx.pending_idr.lock()
+    {
+        *slot = Some(full_pkt);
+    }
 }
 
 fn virtual_display_cg_map() -> &'static Mutex<HashMap<u32, u32>> {
@@ -300,9 +308,10 @@ struct MacOsSckVtPipeline {
 
 impl MacOsSckVtPipeline {
     fn start(config: StreamVideoConfig) -> Result<Self, HostError> {
-        let (tx, pkt_rx) = crossbeam_channel::bounded::<EncodedPacket>(4);
+        let (tx, pkt_rx) = crossbeam_channel::bounded::<EncodedPacket>(8);
         let mut cb_ctx = Box::new(VideoCbCtx {
             tx,
+            pending_idr: Mutex::new(None),
             codec: config.codec,
             frame_counter: AtomicU32::new(0),
         });
@@ -384,12 +393,35 @@ impl VideoPipeline for MacOsSckVtPipeline {
     }
 
     fn step(&mut self, timeout: Duration, force_idr: bool) -> Result<PipelineStep, HostError> {
+        if !self.raw_session.is_null()
+            && unsafe { pl_sck_vt_take_stream_error(self.raw_session) } != 0
+        {
+            tracing::warn!(
+                "macOS ScreenCaptureKit stream stopped with error; requesting RecoverableReset"
+            );
+            return Ok(PipelineStep::RecoverableReset);
+        }
+        if let Ok(mut slot) = self._cb_ctx.pending_idr.lock()
+            && let Some(idr_pkt) = slot.take()
+        {
+            return Ok(PipelineStep::Encoded(idr_pkt));
+        }
         if force_idr && !self.raw_session.is_null() {
             unsafe { pl_sck_vt_force_idr(self.raw_session) };
         }
         match self.pkt_rx.recv_timeout(timeout) {
             Ok(pkt) => Ok(PipelineStep::Encoded(pkt)),
-            Err(e) if e.is_timeout() => Ok(PipelineStep::Idle),
+            Err(e) if e.is_timeout() => {
+                if !self.raw_session.is_null()
+                    && unsafe { pl_sck_vt_take_stream_error(self.raw_session) } != 0
+                {
+                    tracing::warn!(
+                        "macOS ScreenCaptureKit stream stopped with error; requesting RecoverableReset"
+                    );
+                    return Ok(PipelineStep::RecoverableReset);
+                }
+                Ok(PipelineStep::Idle)
+            }
             Err(_) => Ok(PipelineStep::RecoverableReset),
         }
     }

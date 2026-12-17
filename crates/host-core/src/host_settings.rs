@@ -117,10 +117,19 @@ pub struct PersistedHostSettings {
     // --- Audio, Peripherals & Collaboration ---
     /// Maximum simultaneous connected clients (native + WebRTC), clamped `1..=16` (default: 8).
     pub max_concurrent_sessions: u32,
+    /// Multi-client control arbitration mode:
+    /// - `"exclusive"` (default): single active controller; other clients observe or request handoff.
+    /// - `"shared"`: all non-view-only clients control keyboard/mouse/voice simultaneously.
+    pub control_mode: String,
+    /// Maximum concurrent independent GPU video encoder profiles (`1..=4`, default: 3).
+    /// Clients sharing identical `(display_id, width, height, fps, codec, chroma, color_space)`
+    /// always deduplicate onto 1 encoder; distinct profiles allocate independent encoder slots up
+    /// to this ceiling and fall back to the closest existing slot if exceeded.
+    pub max_video_streams: u32,
     /// Allow observer clients to request control handoff from the active controller (default: true).
     pub allow_control_handoff: bool,
-    /// When the active controller disconnects, automatically promote the earliest eligible observer
-    /// instead of leaving control vacant until someone clicks Take Control (default: false).
+    /// When the active controller disconnects in exclusive mode, automatically promote the earliest
+    /// eligible observer instead of leaving control vacant (default: true).
     pub auto_promote_observer_on_disconnect: bool,
     pub preferred_audio_device: Option<String>,
     pub mute_host_on_connect: bool,
@@ -209,8 +218,10 @@ impl Default for PersistedHostSettings {
             privacy_black_screen: false,
             privacy_lock_physical_input: false,
             max_concurrent_sessions: 8,
+            control_mode: "exclusive".to_owned(),
+            max_video_streams: 3,
             allow_control_handoff: true,
-            auto_promote_observer_on_disconnect: false,
+            auto_promote_observer_on_disconnect: true,
             preferred_audio_device: None,
             mute_host_on_connect: false,
             virtual_mic_enabled: true,

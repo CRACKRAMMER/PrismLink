@@ -23,6 +23,7 @@
 #endif
 
 /* Controlled directory outside world-writable /tmp (H-4) */
+#define PL_VMIC_SHM_DIR "/Library/Application Support/PrismLink"
 #define PL_VMIC_SHM_PATH "/Library/Application Support/PrismLink/vmic.shm"
 #define PL_VMIC_RING_FRAMES 8192U
 #define PL_VMIC_MAGIC 0x504C564DU
@@ -37,12 +38,19 @@ typedef struct PlVmicShmLayout {
 
 static _Atomic(PlVmicShmLayout *) g_shm = NULL;
 static _Atomic uint32_t g_local_read_idx = 0;
+static _Atomic int g_primed = 0;
+static float g_last_sample = 0.0f;
 
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((unused))
 #endif
 static void pl_vmic_map_shm(void) {
     if (atomic_load_explicit(&g_shm, memory_order_acquire) != NULL) {
+        return;
+    }
+    struct stat dir_st;
+    if (lstat(PL_VMIC_SHM_DIR, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode) || (dir_st.st_mode & S_IWOTH) != 0) {
+        /* Refuse world-writable or missing SHM directory to prevent local audio injection. */
         return;
     }
     int flags = O_RDONLY;
@@ -54,7 +62,9 @@ static void pl_vmic_map_shm(void) {
         return;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(PlVmicShmLayout)) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink > 1U ||
+        st.st_size < (off_t)sizeof(PlVmicShmLayout) ||
+        (st.st_uid != dir_st.st_uid && st.st_uid != (uid_t)0)) {
         close(fd);
         return;
     }
@@ -69,28 +79,102 @@ static void pl_vmic_map_shm(void) {
     }
 }
 
-/* Lock-free real-time CoreAudio IO callback reader: zero syscalls, zero allocations, zero locks. */
+/* Lock-free real-time CoreAudio IO callback reader: zero syscalls, zero allocations, zero locks.
+ * Uses adaptive pre-buffering (>= 2 * IO quantum or 25ms) + smooth micro fade-out/in so 480-sample
+ * network packets vs 512-frame CoreAudio IO quanta never produce periodic zero-fill clicks. */
 void pl_vmic_read_io_frames(float *out_mono, uint32_t frame_count) {
     PlVmicShmLayout *shm = atomic_load_explicit(&g_shm, memory_order_acquire);
     if (!shm || shm->magic != PL_VMIC_MAGIC) {
         memset(out_mono, 0, (size_t)frame_count * sizeof(float));
+        g_last_sample = 0.0f;
+        atomic_store_explicit(&g_primed, 0, memory_order_relaxed);
         return;
     }
     uint32_t w = atomic_load_explicit(&shm->write_idx, memory_order_acquire);
     uint32_t r = atomic_load_explicit(&g_local_read_idx, memory_order_relaxed);
     uint32_t avail = w - r;
-    if (avail > PL_VMIC_RING_FRAMES - 256U) {
-        /* Writer ran ahead before IO started or overlapped the ring; snap near live writer head. */
-        uint32_t keep = (avail >= 480U) ? 480U : avail;
-        r = w - keep;
+
+    uint32_t target_buf = (frame_count * 2U > 1200U) ? (frame_count * 2U) : 1200U; /* >= 25ms @ 48k */
+    uint32_t high_water = (frame_count * 4U > 3840U) ? (frame_count * 4U) : 3840U; /* >= 80ms @ 48k */
+    if (high_water > PL_VMIC_RING_FRAMES - 512U) {
+        high_water = PL_VMIC_RING_FRAMES - 512U;
     }
+    if (target_buf >= high_water) {
+        target_buf = high_water / 2U;
+    }
+
+    int primed = atomic_load_explicit(&g_primed, memory_order_relaxed);
+    if (!primed) {
+        if (avail > high_water) {
+            r = w - target_buf;
+            avail = target_buf;
+        }
+        if (avail < target_buf) {
+            memset(out_mono, 0, (size_t)frame_count * sizeof(float));
+            atomic_store_explicit(&g_local_read_idx, r, memory_order_release);
+            return;
+        }
+        atomic_store_explicit(&g_primed, 1, memory_order_relaxed);
+        /* 2ms fade-in from silence to avoid click on talkspurt start */
+        uint32_t fade_in = (frame_count < 96U) ? frame_count : 96U;
+        for (uint32_t i = 0; i < frame_count; i++) {
+            float s = shm->samples[r % PL_VMIC_RING_FRAMES];
+            r++;
+            if (i < fade_in) {
+                s *= (float)(i + 1U) / (float)fade_in;
+            }
+            out_mono[i] = s;
+            g_last_sample = s;
+        }
+        atomic_store_explicit(&g_local_read_idx, r, memory_order_release);
+        return;
+    }
+
+    /* Smooth crossfaded trim when buffer drifts past high_water (always keeping >= target_buf > frame_count). */
+    if (avail > high_water) {
+        uint32_t new_r = w - target_buf;
+        uint32_t xfade = (frame_count < 128U) ? frame_count : 128U;
+        for (uint32_t i = 0; i < frame_count; i++) {
+            float s_new = shm->samples[(new_r + i) % PL_VMIC_RING_FRAMES];
+            if (i < xfade) {
+                float s_old = shm->samples[(r + i) % PL_VMIC_RING_FRAMES];
+                float t = (float)(i + 1U) / (float)xfade;
+                s_new = s_old * (1.0f - t) + s_new * t;
+            }
+            out_mono[i] = s_new;
+            g_last_sample = s_new;
+        }
+        r = new_r + frame_count;
+        atomic_store_explicit(&g_local_read_idx, r, memory_order_release);
+        return;
+    }
+
+    uint32_t underrun_idx = 0;
+    int hit_underrun = 0;
     for (uint32_t i = 0; i < frame_count; i++) {
         if (r != w) {
-            out_mono[i] = shm->samples[r % PL_VMIC_RING_FRAMES];
+            float s = shm->samples[r % PL_VMIC_RING_FRAMES];
             r++;
+            out_mono[i] = s;
+            g_last_sample = s;
         } else {
-            out_mono[i] = 0.0f;
+            if (!hit_underrun) {
+                hit_underrun = 1;
+                underrun_idx = 0;
+            }
+            /* Exponential/linear 2ms fade-out from last_sample to 0.0f on underrun (no sharp pop) */
+            if (underrun_idx < 96U) {
+                float gain = 1.0f - ((float)(underrun_idx + 1U) / 96.0f);
+                out_mono[i] = g_last_sample * gain;
+                underrun_idx++;
+            } else {
+                out_mono[i] = 0.0f;
+                g_last_sample = 0.0f;
+            }
         }
+    }
+    if (hit_underrun) {
+        atomic_store_explicit(&g_primed, 0, memory_order_relaxed);
     }
     atomic_store_explicit(&g_local_read_idx, r, memory_order_release);
 }

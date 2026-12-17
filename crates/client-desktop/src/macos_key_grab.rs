@@ -897,11 +897,14 @@ mod macos_impl {
                 return;
             }
 
-            self.stop_requested.store(false, Ordering::Release);
+            // Allocate per-attempt stop flag & runloop slot so a slow timed-out thread can never
+            // be revived by a subsequent retry or overwrite the active thread's runloop handle.
             let active = Arc::clone(&self.active);
             let swallowed_keys = Arc::clone(&self.swallowed_keys);
-            let stop_requested = Arc::clone(&self.stop_requested);
-            let runloop_slot = Arc::clone(&self.runloop);
+            let attempt_stop = Arc::new(AtomicBool::new(false));
+            let stop_requested = Arc::clone(&attempt_stop);
+            let attempt_runloop = Arc::new(std::sync::Mutex::new(None));
+            let runloop_slot = Arc::clone(&attempt_runloop);
             let tx = self.tx.clone();
             let hotkeys = self.hotkeys.clone();
             let (ready_tx, ready_rx) = crossbeam_channel::bounded::<bool>(1);
@@ -993,15 +996,18 @@ mod macos_impl {
                         .recv_timeout(Duration::from_millis(250))
                         .unwrap_or(false)
                     {
+                        self.stop_requested = attempt_stop;
+                        self.runloop = attempt_runloop;
                         self.thread = Some(handle);
                         self.status = MacosKeyGrabStatus::Active;
                         info!(
                             "macOS Quartz CGEventTap installed for global system shortcut capture"
                         );
                     } else {
-                        // Signal async teardown without blocking the SDL3 main thread on `handle.join()`.
-                        self.stop_requested.store(true, Ordering::Release);
-                        if let Ok(guard) = self.runloop.lock()
+                        // Signal async teardown ONLY on this attempt's isolated stop flag/runloop
+                        // so a future retry cannot reset `stop_requested` for the slow thread.
+                        attempt_stop.store(true, Ordering::Release);
+                        if let Ok(guard) = attempt_runloop.lock()
                             && let Some(rl) = guard.as_ref()
                         {
                             unsafe { CFRunLoopStop(rl.0) };

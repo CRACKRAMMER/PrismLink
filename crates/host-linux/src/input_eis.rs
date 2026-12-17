@@ -46,6 +46,7 @@ enum EisCmd {
     MouseBtn(u32, bool),
     MouseScroll(f32, f32),
     Key(u32, bool),
+    TypeAscii(String),
     ReleaseAllKeys,
     ReleaseAllButtons,
     PasteUtf8 {
@@ -583,6 +584,37 @@ impl EisState {
                         }
                     }
                 }
+                EisCmd::TypeAscii(text) => {
+                    if let Some(dev) = self.keyboard_dev.clone()
+                        && let Some(kbd) = dev.interface::<ei::Keyboard>()
+                        && self.ensure_emulating(&dev)
+                    {
+                        const KEY_LEFTSHIFT: u32 = 42;
+                        let mut shift_down = false;
+                        let serial = self.serial();
+                        for ch in text.chars() {
+                            if let Some((code, shift)) = ascii_to_evdev(ch) {
+                                if shift && !shift_down {
+                                    kbd.key(KEY_LEFTSHIFT, ei::keyboard::KeyState::Press);
+                                    dev.device().frame(serial, self.now_us());
+                                    shift_down = true;
+                                } else if !shift && shift_down {
+                                    kbd.key(KEY_LEFTSHIFT, ei::keyboard::KeyState::Released);
+                                    dev.device().frame(serial, self.now_us());
+                                    shift_down = false;
+                                }
+                                kbd.key(code, ei::keyboard::KeyState::Press);
+                                dev.device().frame(serial, self.now_us());
+                                kbd.key(code, ei::keyboard::KeyState::Released);
+                                dev.device().frame(serial, self.now_us());
+                            }
+                        }
+                        if shift_down {
+                            kbd.key(KEY_LEFTSHIFT, ei::keyboard::KeyState::Released);
+                            dev.device().frame(serial, self.now_us());
+                        }
+                    }
+                }
                 EisCmd::PasteUtf8 { clip, text } => {
                     // Flush any prior events, set clipboard on this dedicated OS thread, sleep 25ms
                     // (off Tokio workers!), then inject Ctrl+V.
@@ -829,31 +861,10 @@ impl InputInjector for EisInputInjector {
         } else {
             text
         };
-        // Short pure printable ASCII -> type directly via EIS keyboard without touching clipboard;
-        // longer strings or Unicode/CJK route through clipboard paste to avoid overflowing key queue.
+        // Short pure printable ASCII -> dispatch as a single atomic `TypeAscii` command onto
+        // the EIS thread so bounded channel overflow can NEVER leave KEY_LEFTSHIFT stuck down.
         if bounded.len() <= 200 && bounded.chars().all(|c| ascii_to_evdev(c).is_some()) {
-            const KEY_LEFTSHIFT: u32 = 42;
-            let mut shift_down = false;
-            for ch in bounded.chars() {
-                if let Some((code, shift)) = ascii_to_evdev(ch) {
-                    if shift && !shift_down {
-                        if self.tx.try_send(EisCmd::Key(KEY_LEFTSHIFT, true)).is_err() {
-                            break;
-                        }
-                        shift_down = true;
-                    } else if !shift && shift_down {
-                        let _ = self.tx.try_send(EisCmd::Key(KEY_LEFTSHIFT, false));
-                        shift_down = false;
-                    }
-                    if self.tx.try_send(EisCmd::Key(code, true)).is_err() {
-                        break;
-                    }
-                    let _ = self.tx.try_send(EisCmd::Key(code, false));
-                }
-            }
-            if shift_down {
-                let _ = self.tx.try_send(EisCmd::Key(KEY_LEFTSHIFT, false));
-            }
+            let _ = self.tx.try_send(EisCmd::TypeAscii(bounded.to_owned()));
             return Ok(());
         }
         // Multi-byte Unicode / CJK / Emoji / long strings -> anti-loop Wayland clipboard write + Ctrl+V paste

@@ -27,6 +27,7 @@ pub struct VoiceSegmenter {
     max_utterance_samples_16k: usize,
     in_speech: bool,
     silent_frames: usize,
+    rem_48k: Vec<f32>,
     buffer_16k: Vec<f32>,
 }
 
@@ -38,13 +39,32 @@ impl VoiceSegmenter {
             max_utterance_samples_16k: 16_000 * 15, // 15s cap per utterance
             in_speech: false,
             silent_frames: 0,
+            rem_48k: Vec::with_capacity(4),
             buffer_16k: Vec::with_capacity(16_000 * 4),
         }
     }
 
-    /// Push a 48 kHz mono chunk; returns `Some(utterance_16k)` when an utterance completes.
+    /// Push a 48 kHz mono chunk (preserving `<3`-sample decimation remainders across calls);
+    /// returns `Some(utterance_16k)` when an utterance completes.
     pub fn push_48k(&mut self, pcm_48k: &[f32]) -> Option<Vec<f32>> {
-        let chunk_16k = resample_48k_to_16k_mono(pcm_48k);
+        if pcm_48k.is_empty() {
+            return None;
+        }
+        let chunk_16k = if self.rem_48k.is_empty() {
+            let usable = (pcm_48k.len() / 3) * 3;
+            let out = resample_48k_to_16k_mono(&pcm_48k[..usable]);
+            self.rem_48k.extend_from_slice(&pcm_48k[usable..]);
+            out
+        } else {
+            let mut combined = Vec::with_capacity(self.rem_48k.len() + pcm_48k.len());
+            combined.extend_from_slice(&self.rem_48k);
+            combined.extend_from_slice(pcm_48k);
+            self.rem_48k.clear();
+            let usable = (combined.len() / 3) * 3;
+            let out = resample_48k_to_16k_mono(&combined[..usable]);
+            self.rem_48k.extend_from_slice(&combined[usable..]);
+            out
+        };
         if chunk_16k.is_empty() {
             return None;
         }
@@ -69,6 +89,7 @@ impl VoiceSegmenter {
     pub fn flush(&mut self) -> Option<Vec<f32>> {
         self.in_speech = false;
         self.silent_frames = 0;
+        self.rem_48k.clear();
         if self.buffer_16k.len() < 1600 {
             self.buffer_16k.clear();
             return None;
@@ -407,5 +428,29 @@ mod tests {
         }
         let utt = emitted.expect("expected VAD utterance emission after hangover silence");
         assert!(utt.len() >= 15 * 160);
+    }
+
+    #[test]
+    fn voice_segmenter_preserves_non_multiple_of_three_sample_remainders() {
+        let mut seg = VoiceSegmenter::new();
+        // Feed 150ms of speech in chunks of 100 samples (100 % 3 == 1!) -> total 7200 samples = 2400 @ 16kHz.
+        let chunk = vec![0.25f32; 100];
+        for _ in 0..72 {
+            let _ = seg.push_48k(&chunk);
+        }
+        let silence = vec![0.0f32; 480];
+        let mut emitted = None;
+        for _ in 0..45 {
+            if let Some(u) = seg.push_48k(&silence) {
+                emitted = Some(u);
+                break;
+            }
+        }
+        let utt = emitted.expect("expected utterance with misaligned 100-sample chunks");
+        assert!(
+            utt.len() >= 2400,
+            "3:1 decimation must preserve remainder samples without dropping (got {})",
+            utt.len()
+        );
     }
 }

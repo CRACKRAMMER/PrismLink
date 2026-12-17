@@ -47,7 +47,9 @@ PlWebRtcAec3 *pl_aec3_create(int sample_rate_hz) {
     cfg.high_pass_filter.apply_in_full_band = true;
     cfg.noise_suppression.enabled = true;
     cfg.noise_suppression.level = webrtc::AudioProcessing::Config::NoiseSuppression::kModerate;
+    cfg.noise_suppression.analyze_linear_aec_output_when_available = true;
     cfg.gain_controller2.enabled = false;
+    cfg.gain_controller2.adaptive_digital.enabled = false;
     ctx->apm->ApplyConfig(cfg);
     return ctx;
 }
@@ -85,7 +87,9 @@ void pl_aec3_configure(
             cfg.noise_suppression.level = webrtc::AudioProcessing::Config::NoiseSuppression::kHigh;
             break;
     }
+    cfg.noise_suppression.analyze_linear_aec_output_when_available = true;
     cfg.gain_controller2.enabled = (agc_enabled != 0);
+    cfg.gain_controller2.adaptive_digital.enabled = (agc_enabled != 0);
     ctx->apm->ApplyConfig(cfg);
     /* Keep outer enable active whenever any DSP block is requested */
     ctx->enabled = (aec_enabled || ns_level > 0 || agc_enabled || hpf_enabled) ? 1 : 0;

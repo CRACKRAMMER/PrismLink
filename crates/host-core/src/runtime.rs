@@ -30,6 +30,10 @@ impl MediaThreadHandle {
         self.force_idr_flag.store(true, Ordering::Release);
     }
 
+    pub fn idr_flag(&self) -> Arc<AtomicBool> {
+        self.force_idr_flag.clone()
+    }
+
     pub fn set_target_bitrate_kbps(&self, bitrate_kbps: u32) {
         self.pending_bitrate_kbps
             .store(bitrate_kbps, Ordering::Release);

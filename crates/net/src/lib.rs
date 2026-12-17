@@ -19,7 +19,8 @@ pub use discovery::{
 pub use error::NetError;
 pub use prober::{
     LinkWarning, PathProbeResult, PathProber, SelectedPath, handle_probe_datagram,
-    handle_probe_datagram_with_info, probe_udp_host_info, resolve_link_profile, select_best_path,
+    handle_probe_datagram_with_info, probe_tcp_tls_host_id, probe_udp_host_info,
+    resolve_link_profile, select_best_path,
 };
 pub use relay_client::{
     RelayDiscoveryProvider, RelayHostLookup, RelayUdpTicket, compute_relay_hmac_hex,

@@ -799,11 +799,10 @@ impl D3d11MfEncoder {
             let Some(sample_ref) = out_guard.0[0].pSample.as_ref() else {
                 return Ok(None);
             };
-            let is_idr = sample_ref
+            let clean_point = sample_ref
                 .GetUINT32(&MFSAMPLE_EXTENSION_CLEAN_POINT)
                 .unwrap_or(0)
-                != 0
-                || force_idr;
+                != 0;
             let merged_buf = sample_ref
                 .ConvertToContiguousBuffer()
                 .map_err(|e| HostError::Encoder(format!("ConvertToContiguousBuffer: {e}")))?;
@@ -822,6 +821,9 @@ impl D3d11MfEncoder {
             if payload.is_empty() {
                 return Ok(None);
             }
+            // Do NOT blindly OR `force_idr` when MFT emits an earlier buffered P-frame:
+            // inspect MFSAMPLE_EXTENSION_CLEAN_POINT or actual Annex-B IDR NAL headers.
+            let is_idr = clean_point || annexb_payload_is_idr(&payload, self.codec, force_idr);
             Ok(Some(EncodedPacket {
                 stream_id: 0,
                 frame_id,
@@ -843,6 +845,44 @@ impl Drop for D3d11MfEncoder {
     fn drop(&mut self) {
         unsafe {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        }
+    }
+}
+
+/// Inspect Annex-B start-code delimited NAL units to detect true H.264/HEVC IDR keyframes
+/// when a Windows Media Foundation MFT omits `MFSAMPLE_EXTENSION_CLEAN_POINT`.
+fn annexb_payload_is_idr(payload: &[u8], codec: VideoCodec, fallback_for_av1: bool) -> bool {
+    match codec {
+        VideoCodec::Av1 => fallback_for_av1,
+        VideoCodec::H264 | VideoCodec::Hevc => {
+            let mut i = 0usize;
+            while i + 4 <= payload.len() {
+                let sc_len = if payload[i..].starts_with(&[0, 0, 0, 1]) {
+                    4
+                } else if payload[i..].starts_with(&[0, 0, 1]) {
+                    3
+                } else {
+                    i += 1;
+                    continue;
+                };
+                let nal_idx = i + sc_len;
+                if nal_idx < payload.len() {
+                    let hdr = payload[nal_idx];
+                    let is_idr = match codec {
+                        VideoCodec::H264 => (hdr & 0x1F) == 5,
+                        VideoCodec::Hevc => {
+                            let nal_type = (hdr >> 1) & 0x3F;
+                            (19..=21).contains(&nal_type)
+                        }
+                        VideoCodec::Av1 => false,
+                    };
+                    if is_idr {
+                        return true;
+                    }
+                }
+                i = nal_idx + 1;
+            }
+            false
         }
     }
 }
@@ -973,14 +1013,15 @@ impl VideoPipeline for WindowsZeroCopyPipeline {
                 }
                 self.has_pending_real_frame = false;
                 self.last_encoded_at = Some(frame_arrived_at);
-                self.frame_id = self.frame_id.wrapping_add(1).max(1);
+                let next_frame_id = self.frame_id.wrapping_add(1).max(1);
                 let ts_us = self.epoch.elapsed().as_micros() as u64;
-                let idr = force_idr || self.frame_id == 1;
+                let idr = force_idr || self.frame_id == 0;
                 match self
                     .encoder
-                    .encode_texture(&gpu_tex, self.frame_id, ts_us, idr)?
+                    .encode_texture(&gpu_tex, next_frame_id, ts_us, idr)?
                 {
                     Some(mut pkt) => {
+                        self.frame_id = next_frame_id;
                         pkt.capture_duration_us = cap_us;
                         Ok(PipelineStep::Encoded(pkt))
                     }
@@ -1017,7 +1058,7 @@ impl VideoPipeline for WindowsZeroCopyPipeline {
                         && cfr_due_deadline.is_none_or(|deadline| now >= deadline);
                     if idr_due || cfr_due {
                         let tex = self.last_gpu_tex.clone().unwrap();
-                        self.frame_id = self.frame_id.wrapping_add(1).max(1);
+                        let next_frame_id = self.frame_id.wrapping_add(1).max(1);
                         let ts_us = self.epoch.elapsed().as_micros() as u64;
                         self.last_encoded_at = Some(now);
                         self.has_pending_real_frame = false;
@@ -1027,10 +1068,12 @@ impl VideoPipeline for WindowsZeroCopyPipeline {
                                 _ => now + frame_interval,
                             });
                         }
+                        let want_idr = force_idr || self.frame_id == 0;
                         if let Some(pkt) =
                             self.encoder
-                                .encode_texture(&tex, self.frame_id, ts_us, force_idr)?
+                                .encode_texture(&tex, next_frame_id, ts_us, want_idr)?
                         {
+                            self.frame_id = next_frame_id;
                             return Ok(PipelineStep::Encoded(pkt));
                         }
                     }

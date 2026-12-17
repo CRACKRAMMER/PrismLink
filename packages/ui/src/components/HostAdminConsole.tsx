@@ -48,6 +48,7 @@ import type {
 } from "../types";
 import { AppUpdateCard } from "./AppUpdateCard";
 import { QrPairingPanel } from "./QrPairingPanel";
+import { useToast } from "./ToastViewport";
 
 export type AdminTab = "pair" | "network" | "capture" | "peripherals" | "ops" | "health";
 
@@ -70,6 +71,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
   onAdminPortRebound,
 }) => {
   const { locale, t } = usePrismUi();
+  const toast = useToast();
   const zh = locale === "zh-CN";
   const opsOnly = mode === "ops";
 
@@ -136,13 +138,35 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
   const lastOverviewJsonRef = useRef("");
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
-  const announce = useCallback((msg: string) => {
-    let text = msg;
-    if (text === lastAnnounceRef.current) text += "\u00A0";
-    lastAnnounceRef.current = text;
-    setLiveStatus(text);
-    window.setTimeout(() => setLiveStatus(""), 3200);
-  }, []);
+  const announce = useCallback(
+    (msg: string) => {
+      if (toast.hasProvider) {
+        toast.pushToast({
+          id: "host-admin-status",
+          tone: "info",
+          message: msg,
+        });
+        return;
+      }
+      let text = msg;
+      if (text === lastAnnounceRef.current) text += "\u00A0";
+      lastAnnounceRef.current = text;
+      setLiveStatus(text);
+      window.setTimeout(() => setLiveStatus(""), 3200);
+    },
+    [toast],
+  );
+
+  useEffect(() => {
+    if (!toast.hasProvider || !errorMsg) return;
+    toast.pushToast({
+      id: "host-admin-error",
+      tone: "error",
+      title: zh ? "被控端操作提示" : "Host Console Alert",
+      message: errorMsg,
+    });
+    setErrorMsg(null);
+  }, [errorMsg, toast, zh]);
 
   const hydrateDrafts = useCallback((ov: AdminOverviewResponse) => {
     setHostNameDraft(ov.settings.host_name);
@@ -575,7 +599,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
         </div>
       )}
 
-      {errorMsg && (
+      {!toast.hasProvider && errorMsg && (
         <div
           role="alert"
           style={{
@@ -2335,8 +2359,8 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   </div>
                   <div style={{ fontSize: "11.5px", color: "var(--text-muted)", marginTop: "2px" }}>
                     {zh
-                      ? "同时仅允许 1 个客户端控制输入，其余为只读观看端"
-                      : "Single authoritative controller; additional sessions join as observers"}
+                      ? "控制端与观看端的总并发会话上限（1–16）"
+                      : "Total concurrent controller & observer sessions (1–16)"}
                   </div>
                 </div>
                 <input
@@ -2354,10 +2378,63 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 />
               </label>
 
+              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
+                <div>
+                  <div style={{ fontSize: "13px", fontWeight: 560 }}>
+                    {zh ? "多控制端协作模式" : "Multi-Controller Control Mode"}
+                  </div>
+                  <div style={{ fontSize: "11.5px", color: "var(--text-muted)", marginTop: "2px" }}>
+                    {zh
+                      ? "单控独占仅 1 台主控操作（其余观看）；多控共享允许所有非只读控制端同时键鼠控制并混音语音输入"
+                      : "Exclusive allows 1 active controller; Shared lets all non-view-only clients control and mix voice input simultaneously"}
+                  </div>
+                </div>
+                <select
+                  className="pl-select"
+                  style={{ inlineSize: "160px" }}
+                  value={s.control_mode === "shared" ? "shared" : "exclusive"}
+                  disabled={busy}
+                  onChange={(ev) =>
+                    void handlePatch({
+                      control_mode: ev.target.value === "shared" ? "shared" : "exclusive",
+                    })
+                  }
+                >
+                  <option value="exclusive">{zh ? "单控独占（默认）" : "Exclusive (Default)"}</option>
+                  <option value="shared">{zh ? "多控共享（同时操作）" : "Shared (Simultaneous)"}</option>
+                </select>
+              </label>
+
+              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
+                <div>
+                  <div style={{ fontSize: "13px", fontWeight: 560 }}>
+                    {zh ? "独立多视频流上限（1–4）" : "Max Independent Video Streams (1–4)"}
+                  </div>
+                  <div style={{ fontSize: "11.5px", color: "var(--text-muted)", marginTop: "2px" }}>
+                    {zh
+                      ? "同配置自动去重共享 1 路 GPU 编码，不同分辨率/帧率各自独立编码；>1 时观看端也可自由调整画质"
+                      : "Identical profiles share 1 GPU encoder; distinct resolution/FPS spawn independent streams (observers can adjust their own quality when >1)"}
+                  </div>
+                </div>
+                <input
+                  type="number"
+                  className="pl-input font-mono"
+                  style={{ inlineSize: "76px", textAlign: "center" }}
+                  min={1}
+                  max={4}
+                  value={s.max_video_streams ?? 3}
+                  disabled={busy}
+                  onChange={(ev) => {
+                    const n = Math.max(1, Math.min(4, Math.round(Number(ev.target.value) || 1)));
+                    void handlePatch({ max_video_streams: n });
+                  }}
+                />
+              </label>
+
               <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", cursor: "pointer" }}>
                 <div>
                   <div style={{ fontSize: "13px", fontWeight: 560 }}>
-                    {zh ? "允许观看端请求接管控制权" : "Allow Observer Control Handoff Requests"}
+                    {zh ? "允许观看端请求接管控制权（独占模式）" : "Allow Observer Control Handoff Requests (Exclusive)"}
                   </div>
                 </div>
                 <input
@@ -2365,7 +2442,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   role="switch"
                   className="pl-switch"
                   checked={s.allow_control_handoff ?? true}
-                  disabled={busy}
+                  disabled={busy || s.control_mode === "shared"}
                   onChange={(ev) => void handlePatch({ allow_control_handoff: ev.target.checked })}
                 />
               </label>
@@ -2373,15 +2450,15 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
               <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", cursor: "pointer" }}>
                 <div>
                   <div style={{ fontSize: "13px", fontWeight: 560 }}>
-                    {zh ? "主控断开后自动递补给最早连入的观看端" : "Auto-Promote Observer on Controller Disconnect"}
+                    {zh ? "主控断开后自动递补并接管分辨率/键鼠（独占模式）" : "Auto-Promote Observer on Controller Disconnect (Exclusive)"}
                   </div>
                 </div>
                 <input
                   type="checkbox"
                   role="switch"
                   className="pl-switch"
-                  checked={s.auto_promote_observer_on_disconnect ?? false}
-                  disabled={busy}
+                  checked={s.auto_promote_observer_on_disconnect ?? true}
+                  disabled={busy || s.control_mode === "shared"}
                   onChange={(ev) =>
                     void handlePatch({ auto_promote_observer_on_disconnect: ev.target.checked })
                   }
@@ -3069,7 +3146,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
           {mode === "full" && adapter.checkAppUpdate && (
             <section className="pl-section" style={{ marginTop: "12px" }}>
               <AppUpdateCard
-                currentVersion="0.1.4"
+                currentVersion="0.1.5"
                 onCheckUpdate={(includePre) => adapter.checkAppUpdate!(includePre)}
                 onNotify={(msg) => announce(msg)}
               />
@@ -3078,26 +3155,28 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
         </div>
       )}
 
-      <span
-        role="status"
-        className="pl-live-toast"
-        data-visible={liveStatus ? "true" : "false"}
-        style={{
-          position: "fixed",
-          insetBlockEnd: "16px",
-          insetInlineEnd: "20px",
-          padding: "6px 12px",
-          borderRadius: "8px",
-          border: "1px solid var(--border-subtle)",
-          background: "var(--bg-hud-glass)",
-          backdropFilter: "blur(10px)",
-          fontSize: "12px",
-          color: "var(--accent-primary)",
-          zIndex: 40,
-        }}
-      >
-        {liveStatus}
-      </span>
+      {!toast.hasProvider && (
+        <span
+          role="status"
+          className="pl-live-toast"
+          data-visible={liveStatus ? "true" : "false"}
+          style={{
+            position: "fixed",
+            insetBlockEnd: "16px",
+            insetInlineEnd: "20px",
+            padding: "6px 12px",
+            borderRadius: "8px",
+            border: "1px solid var(--border-subtle)",
+            background: "var(--bg-hud-glass)",
+            backdropFilter: "blur(10px)",
+            fontSize: "12px",
+            color: "var(--accent-primary)",
+            zIndex: 40,
+          }}
+        >
+          {liveStatus}
+        </span>
+      )}
     </div>
   );
 };

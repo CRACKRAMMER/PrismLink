@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use prismlink_media_common::{
     AudioCaptureConfig, AudioChannelLayout, AudioPcmFrame, CameraFrameI420, ChromaSubsampling,
     ClipboardFormatMeta, ClipboardOfferMeta, ColorSpace, EncodedPacket, GamepadKind, GamepadState,
     IncomingFileReceiver, MouseButton, OpusAudioDecoder, OpusAudioEncoder, StreamVideoConfig,
-    VideoCodec, VirtualMicConfig, remix_interleaved_f32, sha256_bytes, sha256_file,
+    VideoCodec, remix_interleaved_f32, sha256_bytes, sha256_file,
 };
 use prismlink_net::{RECOMMENDED_UDP_BUF_BYTES, bind_tuned_udp_socket};
 use prismlink_protocol::{NodeId, proto};
@@ -164,9 +164,32 @@ pub struct Str0mWebRtcGateway {
     active_peer_handles: Mutex<HashMap<u64, ActiveWebPeerHandle>>,
     peer_shutdown_tx: watch::Sender<u64>,
     native_stream_count: AtomicUsize,
+    /// Codec currently emitted by the active native stream (`0 = None, 1 = H264, 2 = Hevc, 3 = Av1`).
+    native_video_codec: AtomicU8,
+    /// Codec negotiated by WebRTC browser peers (`1 = H264, 3 = Av1`; browsers in str0m never decode HEVC).
+    preferred_web_codec: AtomicU8,
+    standalone_media_running: AtomicBool,
+    standalone_transitioning: AtomicBool,
     idr_requested: AtomicBool,
+    last_standalone_pli_at: Mutex<Option<Instant>>,
     standalone_media: Mutex<Option<StandaloneMediaGuard>>,
+    fallback_vmic_mixer: Arc<crate::SharedVirtualMicMixer>,
     argon2_sem: Arc<tokio::sync::Semaphore>,
+}
+
+fn video_codec_to_u8(codec: VideoCodec) -> u8 {
+    match codec {
+        VideoCodec::H264 => 1,
+        VideoCodec::Hevc => 2,
+        VideoCodec::Av1 => 3,
+    }
+}
+
+fn u8_to_web_codec(code: u8) -> VideoCodec {
+    match code {
+        3 => VideoCodec::Av1,
+        _ => VideoCodec::H264,
+    }
 }
 
 struct PeerSlotGuard {
@@ -261,10 +284,26 @@ impl Str0mWebRtcGateway {
             active_peer_handles: Mutex::new(HashMap::new()),
             peer_shutdown_tx,
             native_stream_count: AtomicUsize::new(0),
+            native_video_codec: AtomicU8::new(0),
+            preferred_web_codec: AtomicU8::new(1),
+            standalone_media_running: AtomicBool::new(false),
+            standalone_transitioning: AtomicBool::new(false),
             idr_requested: AtomicBool::new(false),
+            last_standalone_pli_at: Mutex::new(None),
             standalone_media: Mutex::new(None),
+            fallback_vmic_mixer: Arc::new(crate::SharedVirtualMicMixer::new()),
             argon2_sem: Arc::new(tokio::sync::Semaphore::new(4)),
         })
+    }
+
+    fn active_vmic_mixer(&self) -> Arc<crate::SharedVirtualMicMixer> {
+        self.admin_state
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map(|a| a.vmic_mixer.clone())
+            .unwrap_or_else(|| self.fallback_vmic_mixer.clone())
     }
 
     pub fn with_admin_state(self: Arc<Self>, admin: Weak<HostAdminState>) -> Arc<Self> {
@@ -471,17 +510,24 @@ impl Str0mWebRtcGateway {
         active.video_cfg = new_cfg;
     }
 
-    /// Ensure an on-demand standalone capture/encode pipeline is running when no native client is active.
+    /// Ensure an on-demand standalone capture/encode pipeline is running when either no native
+    /// client is active OR the active native client is streaming a codec incompatible with
+    /// WebRTC browser peers (e.g. native HEVC while the browser negotiated H.264 or AV1).
     fn ensure_standalone_media_if_needed(
         &self,
         preferred_codec: VideoCodec,
         max_bitrate_kbps: u32,
     ) {
-        if self.native_stream_count.load(Ordering::Acquire) > 0 {
+        let pref_u8 = video_codec_to_u8(preferred_codec);
+        self.preferred_web_codec.store(pref_u8, Ordering::Release);
+        let native_active = self.native_stream_count.load(Ordering::Acquire) > 0;
+        let native_codec = self.native_video_codec.load(Ordering::Acquire);
+        if native_active && native_codec == pref_u8 {
             return;
         }
         let mut guard = self.standalone_media.lock().unwrap();
         if guard.is_some() {
+            self.standalone_media_running.store(true, Ordering::Release);
             return;
         }
 
@@ -632,16 +678,56 @@ impl Str0mWebRtcGateway {
             audio_handle,
             audio_pump_stop,
         });
+        self.standalone_media_running.store(true, Ordering::Release);
     }
 
     fn stop_standalone_media(&self) {
-        if let Some(active) = self.standalone_media.lock().unwrap().take() {
+        let mut guard = self.standalone_media.lock().unwrap();
+        // Guard against deferred `PeerSlotGuard::drop` stopping a newly connected peer's stream (M-3).
+        if self.active_peers.load(Ordering::Acquire) > 0 {
+            return;
+        }
+        if let Some(active) = guard.take() {
+            self.standalone_media_running
+                .store(false, Ordering::Release);
             info!("Stopping standalone WebRTC media pipeline");
+            drop(guard);
             active.stop();
         }
     }
 
-    fn request_keyframe_from_peer(&self) {
+    fn stop_standalone_media_for_native_reuse(&self) {
+        let mut guard = self.standalone_media.lock().unwrap();
+        if self.native_stream_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let pref = self.preferred_web_codec.load(Ordering::Acquire);
+        if self.native_video_codec.load(Ordering::Acquire) != pref {
+            return;
+        }
+        if let Some(active) = guard.take() {
+            self.standalone_media_running
+                .store(false, Ordering::Release);
+            info!("Stopping standalone WebRTC media pipeline (reusing compatible native stream)");
+            drop(guard);
+            active.stop();
+        }
+    }
+
+    fn request_keyframe_from_peer(&self, is_controller: bool) {
+        let cooldown = if is_controller {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(1500)
+        };
+        {
+            let mut last = self.last_standalone_pli_at.lock().unwrap();
+            let now = Instant::now();
+            if last.is_some_and(|t| now.duration_since(t) < cooldown) {
+                return;
+            }
+            *last = Some(now);
+        }
         self.idr_requested.store(true, Ordering::Release);
         if let Some(guard) = self.standalone_media.lock().unwrap().as_ref()
             && let Some(vh) = &guard.video_handle
@@ -995,26 +1081,29 @@ impl Str0mWebRtcGateway {
                     s.allow_control_handoff,
                 )
             };
-            if admin.control_arbiter.participant_count() >= max_sessions {
-                self.active_peer_handles.lock().unwrap().remove(&peer_id);
-                self.active_peers.fetch_sub(1, Ordering::AcqRel);
-                return Err((
-                    503,
-                    serde_json::json!({
-                        "error": "max_concurrent_sessions_reached",
-                        "limit": max_sessions
-                    })
-                    .to_string(),
-                ));
-            }
-            let (eff, snap, ev_rx) = admin.control_arbiter.register(
+            let (eff, snap, ev_rx) = match admin.control_arbiter.try_register(
                 admin_session_id,
                 client_display_name.clone(),
                 approved_perms,
                 true,
                 permissions_tx.clone(),
                 allow_handoff,
-            );
+                max_sessions,
+            ) {
+                Ok(reg) => reg,
+                Err(_) => {
+                    self.active_peer_handles.lock().unwrap().remove(&peer_id);
+                    self.active_peers.fetch_sub(1, Ordering::AcqRel);
+                    return Err((
+                        503,
+                        serde_json::json!({
+                            "error": "max_concurrent_sessions_reached",
+                            "limit": max_sessions
+                        })
+                        .to_string(),
+                    ));
+                }
+            };
             effective_perms = eff;
             initial_control_snap = Some(snap);
             arbiter_ev_rx = Some(ev_rx);
@@ -1173,13 +1262,49 @@ impl WebRtcGatewayHook for Str0mWebRtcGateway {
     }
 
     fn publish_encoded_video(&self, packet: &EncodedPacket) {
-        if self.active_peers.load(Ordering::Acquire) > 0 {
+        let pkt_codec = video_codec_to_u8(packet.codec);
+        self.native_video_codec.store(pkt_codec, Ordering::Release);
+        if self.active_peers.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let web_codec = self.preferred_web_codec.load(Ordering::Acquire);
+        let compatible = packet.codec != VideoCodec::Hevc && pkt_codec == web_codec;
+        if compatible {
+            if self.standalone_media_running.load(Ordering::Acquire)
+                && self
+                    .standalone_transitioning
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                self.stop_standalone_media_for_native_reuse();
+                self.standalone_transitioning
+                    .store(false, Ordering::Release);
+            }
             let _ = self.video_tx.send(packet.clone());
+        } else if !self.standalone_media_running.load(Ordering::Acquire)
+            && self
+                .standalone_transitioning
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            // Native client is streaming a codec WebRTC browsers cannot decode (e.g. HEVC):
+            // keep the browser live via an isolated standalone H.264/AV1 pipeline instead of black screen.
+            let target_codec = u8_to_web_codec(web_codec);
+            info!(
+                native_codec = ?packet.codec,
+                web_codec = ?target_codec,
+                "Native stream codec incompatible with WebRTC peer; activating standalone WebRTC pipeline"
+            );
+            self.ensure_standalone_media_if_needed(target_codec, 20_000);
+            self.standalone_transitioning
+                .store(false, Ordering::Release);
         }
     }
 
     fn publish_encoded_audio(&self, opus_payload: &[u8], timestamp_48k: u32) {
-        if self.active_peers.load(Ordering::Acquire) > 0 {
+        if self.active_peers.load(Ordering::Acquire) > 0
+            && !self.standalone_media_running.load(Ordering::Acquire)
+        {
             let _ = self.audio_tx.send(BroadcastAudioChunk {
                 opus: Bytes::copy_from_slice(opus_payload),
                 timestamp_48k,
@@ -1190,9 +1315,9 @@ impl WebRtcGatewayHook for Str0mWebRtcGateway {
     fn set_native_stream_active(&self, active: bool) {
         if active {
             self.native_stream_count.fetch_add(1, Ordering::AcqRel);
-            // Native client owns the hardware GPU capture/encode loop; tear down standalone Web loop
-            // so Web peers reuse the native EncodedPacket stream with zero duplication!
-            self.stop_standalone_media();
+            // Do NOT unconditionally tear down standalone WebRTC media here: wait until the first
+            // `publish_encoded_video` confirms the native codec matches WebRTC peers (H.264/AV1),
+            // otherwise a native HEVC session would black-screen connected browser clients.
         } else {
             let mut cur = self.native_stream_count.load(Ordering::Acquire);
             let remaining = loop {
@@ -1207,9 +1332,13 @@ impl WebRtcGatewayHook for Str0mWebRtcGateway {
                     Err(actual) => cur = actual,
                 }
             };
-            if remaining == 0 && self.active_peers.load(Ordering::Acquire) > 0 {
-                // Last native client disconnected while browser peers remain -> spin up standalone loop
-                self.ensure_standalone_media_if_needed(VideoCodec::H264, 20_000);
+            if remaining == 0 {
+                self.native_video_codec.store(0, Ordering::Release);
+                if self.active_peers.load(Ordering::Acquire) > 0 {
+                    // Last native client disconnected while browser peers remain -> spin up standalone loop
+                    let pref = u8_to_web_codec(self.preferred_web_codec.load(Ordering::Acquire));
+                    self.ensure_standalone_media_if_needed(pref, 20_000);
+                }
             }
         }
     }
@@ -1367,21 +1496,30 @@ async fn run_str0m_peer_loop(
     let mut audio_mid: Option<Mid> = None;
     let mut control_cid: Option<str0m::channel::ChannelId> = None;
 
-    // Optional browser uplink microphone -> Host virtual microphone (RAII Drop prevents thread leaks, H15)
-    struct VmicStopGuard(Option<Box<dyn AudioStreamHandle>>);
-    impl Drop for VmicStopGuard {
+    // Optional browser uplink microphone -> Host-wide `SharedVirtualMicMixer` (supports
+    // multi-controller simultaneous voice mixing across Native + WebRTC peers!).
+    let vmic_source_id: u64 = admin_session_id.unwrap_or_else(|| {
+        0x8000_0000_0000_0000u64 | gw.next_peer_id.fetch_add(1, Ordering::Relaxed)
+    });
+    struct VmicSessionGuard {
+        mixer: Arc<crate::SharedVirtualMicMixer>,
+        source_id: u64,
+    }
+    impl Drop for VmicSessionGuard {
         fn drop(&mut self) {
-            if let Some(h) = self.0.take() {
-                if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                    rt.spawn_blocking(move || h.stop());
-                } else {
-                    h.stop();
-                }
+            let mixer = self.mixer.clone();
+            let sid = self.source_id;
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(move || mixer.remove_session(sid));
+            } else {
+                mixer.remove_session(sid);
             }
         }
     }
-    let mut vmic_tx: Option<crossbeam_channel::Sender<AudioPcmFrame>> = None;
-    let mut _vmic_handle = VmicStopGuard(None);
+    let _vmic_guard = VmicSessionGuard {
+        mixer: gw.active_vmic_mixer(),
+        source_id: vmic_source_id,
+    };
     let mut mic_decoder = OpusAudioDecoder::new(48_000, 1).ok();
     let mut peer_state = WebPeerState::default();
     peer_state.host_perms = approved_perms;
@@ -1409,14 +1547,14 @@ async fn run_str0m_peer_loop(
                             negotiated_web_codec,
                             max_bitrate_kbps,
                         );
-                        gw.request_keyframe_from_peer();
+                        gw.request_keyframe_from_peer(true);
                     }
                     Event::MediaAdded(m) => match m.kind {
                         MediaKind::Video => {
                             if video_mid.is_none() {
                                 video_mid = Some(m.mid);
                             }
-                            gw.request_keyframe_from_peer();
+                            gw.request_keyframe_from_peer(true);
                         }
                         MediaKind::Audio => {
                             if audio_mid.is_none() {
@@ -1425,7 +1563,8 @@ async fn run_str0m_peer_loop(
                         }
                     },
                     Event::KeyframeRequest(_) => {
-                        gw.request_keyframe_from_peer();
+                        let is_ctrl = !peer_state.effective_view_only();
+                        gw.request_keyframe_from_peer(is_ctrl);
                     }
                     Event::ChannelOpen(cid, label) => {
                         info!(%label, "WebRTC control DataChannel open");
@@ -1479,37 +1618,30 @@ async fn run_str0m_peer_loop(
                         }
                     }
                     Event::MediaData(md) => {
-                        // Browser uplink Opus microphone audio -> Host virtual mic (enforces Host policy & view_only H-4/H15)
+                        // Browser uplink Opus microphone audio -> Host-wide `SharedVirtualMicMixer`
+                        // (with Opus In-Band FEC/PLC concealment on non-contiguous RTP packets!)
                         if md.params.spec().codec == Codec::Opus
                             && !peer_state.effective_view_only()
                             && gw.current_settings().virtual_mic_enabled
+                            && let Some(audio_backend) = &gw.audio
                             && let Some(dec) = &mut mic_decoder
-                            && let Ok(pcm) = dec.decode_f32(&md.data, 2880)
                         {
-                            if vmic_tx.is_none()
-                                && let Some(audio_backend) = &gw.audio
-                            {
-                                let (tx, rx) = crossbeam_channel::bounded(16);
-                                if let Ok(h) = audio_backend.start_virtual_mic(
-                                    VirtualMicConfig {
-                                        sample_rate_hz: 48_000,
-                                        channels: 1,
-                                        frame_duration_ms: 20,
-                                        device_name: "PrismLink Virtual Microphone".to_owned(),
-                                    },
-                                    rx,
-                                ) {
-                                    vmic_tx = Some(tx);
-                                    _vmic_handle.0 = Some(h);
+                            let mixer = gw.active_vmic_mixer();
+                            if !md.contiguous {
+                                if let Ok(fec_pcm) = dec.decode_fec_f32(&md.data, 960)
+                                    && !fec_pcm.is_empty()
+                                {
+                                    mixer.push_session_pcm(vmic_source_id, &fec_pcm, audio_backend);
+                                } else if let Ok(plc_pcm) = dec.decode_plc_f32(960)
+                                    && !plc_pcm.is_empty()
+                                {
+                                    mixer.push_session_pcm(vmic_source_id, &plc_pcm, audio_backend);
                                 }
                             }
-                            if let Some(tx) = &vmic_tx {
-                                let _ = tx.try_send(AudioPcmFrame {
-                                    timestamp_48k: md.time.numer() as u32,
-                                    sample_rate_hz: 48_000,
-                                    channels: 1,
-                                    samples: pcm,
-                                });
+                            if let Ok(pcm) = dec.decode_f32(&md.data, 2880)
+                                && !pcm.is_empty()
+                            {
+                                mixer.push_session_pcm(vmic_source_id, &pcm, audio_backend);
                             }
                         } else if md.params.spec().codec == Codec::H264
                             && !peer_state.effective_view_only()
@@ -1545,61 +1677,79 @@ async fn run_str0m_peer_loop(
             && !peer_state.pending_downloads.is_empty()
             && let Some(mut ch) = rtc.channel(cid)
         {
-            for _ in 0..2 {
-                let Some(dl) = peer_state.pending_downloads.front_mut() else {
-                    break;
-                };
-                if !dl.started {
-                    let start_msg = serde_json::json!({
-                        "type": "file_download_start",
+            let hset_dl = gw.current_settings();
+            if !hset_dl.file_transfer_enabled
+                || !hset_dl.file_browser_enabled
+                || !peer_state.host_perms.can_file_transfer()
+            {
+                while let Some(dl) = peer_state.pending_downloads.pop_front() {
+                    let err_msg = serde_json::json!({
+                        "type": "file_browser_response",
+                        "op": "download",
                         "request_id": dl.request_id,
-                        "filename": dl.filename,
-                        "total_bytes": dl.total_bytes,
-                        "sha256_hex": dl.sha256_hex,
+                        "ok": false,
+                        "error": "file transfer permission revoked by host during download",
                     })
                     .to_string();
-                    if ch.write(false, start_msg.as_bytes()).is_err() {
-                        break;
-                    }
-                    dl.started = true;
-                    pumped_download = true;
+                    let _ = ch.write(false, err_msg.as_bytes());
                 }
-                let n = match dl.file.read(&mut chunk_scratch) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        let err_msg = serde_json::json!({
-                            "type": "file_browser_response",
-                            "op": "download",
+            } else {
+                for _ in 0..2 {
+                    let Some(dl) = peer_state.pending_downloads.front_mut() else {
+                        break;
+                    };
+                    if !dl.started {
+                        let start_msg = serde_json::json!({
+                            "type": "file_download_start",
                             "request_id": dl.request_id,
-                            "ok": false,
-                            "error": format!("read file failed: {e}"),
+                            "filename": dl.filename,
+                            "total_bytes": dl.total_bytes,
+                            "sha256_hex": dl.sha256_hex,
                         })
                         .to_string();
-                        let _ = ch.write(false, err_msg.as_bytes());
-                        peer_state.pending_downloads.pop_front();
+                        if ch.write(false, start_msg.as_bytes()).is_err() {
+                            break;
+                        }
+                        dl.started = true;
+                        pumped_download = true;
+                    }
+                    let n = match dl.file.read(&mut chunk_scratch) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            let err_msg = serde_json::json!({
+                                "type": "file_browser_response",
+                                "op": "download",
+                                "request_id": dl.request_id,
+                                "ok": false,
+                                "error": format!("read file failed: {e}"),
+                            })
+                            .to_string();
+                            let _ = ch.write(false, err_msg.as_bytes());
+                            peer_state.pending_downloads.pop_front();
+                            break;
+                        }
+                    };
+                    let off = dl.offset;
+                    let next_off = off.saturating_add(n as u64);
+                    let is_last = n == 0 || next_off >= dl.total_bytes;
+                    let chunk_msg = serde_json::json!({
+                        "type": "file_download_chunk",
+                        "request_id": dl.request_id,
+                        "offset": off,
+                        "is_last": is_last,
+                        "data_b64": encode_base64(&chunk_scratch[..n]),
+                    })
+                    .to_string();
+                    if ch.write(false, chunk_msg.as_bytes()).is_err() {
+                        // Rewind offset on transient SCTP backpressure and retry next tick.
+                        let _ = std::io::Seek::seek(&mut dl.file, std::io::SeekFrom::Start(off));
                         break;
                     }
-                };
-                let off = dl.offset;
-                let next_off = off.saturating_add(n as u64);
-                let is_last = n == 0 || next_off >= dl.total_bytes;
-                let chunk_msg = serde_json::json!({
-                    "type": "file_download_chunk",
-                    "request_id": dl.request_id,
-                    "offset": off,
-                    "is_last": is_last,
-                    "data_b64": encode_base64(&chunk_scratch[..n]),
-                })
-                .to_string();
-                if ch.write(false, chunk_msg.as_bytes()).is_err() {
-                    // Rewind offset on transient SCTP backpressure and retry next tick.
-                    let _ = std::io::Seek::seek(&mut dl.file, std::io::SeekFrom::Start(off));
-                    break;
-                }
-                dl.offset = next_off;
-                pumped_download = true;
-                if is_last {
-                    peer_state.pending_downloads.pop_front();
+                    dl.offset = next_off;
+                    pumped_download = true;
+                    if is_last {
+                        peer_state.pending_downloads.pop_front();
+                    }
                 }
             }
         }
@@ -1645,6 +1795,47 @@ async fn run_str0m_peer_loop(
                     std::future::pending::<Option<crate::ControlArbiterEvent>>().await
                 }
             } => {
+                // Always handle `BecameObserver` resource teardown even if `control_cid` is not open!
+                if matches!(arb_ev, crate::ControlArbiterEvent::BecameObserver) {
+                    if peer_state.privacy_engaged {
+                        let priv_be = gw.privacy.read().unwrap().clone();
+                        let _ = tokio::task::spawn_blocking(move || priv_be.restore()).await;
+                        peer_state.privacy_engaged = false;
+                    }
+                    if peer_state.camera_active {
+                        peer_state.camera_active = false;
+                        let should_stop_vcam = peer_state.admin_session_id.is_some_and(|sid| {
+                            let admin_opt = gw
+                                .admin_state
+                                .read()
+                                .unwrap()
+                                .as_ref()
+                                .and_then(Weak::upgrade);
+                            admin_opt.is_some_and(|admin| {
+                                admin
+                                    .vcam_owner_session_id
+                                    .compare_exchange(sid, 0, Ordering::AcqRel, Ordering::Acquire)
+                                    .is_ok()
+                            })
+                        });
+                        if should_stop_vcam {
+                            let vcam = gw.virtual_camera.read().unwrap().clone();
+                            let _ = tokio::task::spawn_blocking(move || vcam.stop()).await;
+                        }
+                    }
+                    if !peer_state.attached_gamepad_slots.is_empty()
+                        && let Some(gp) = gw.gamepad.read().unwrap().clone()
+                    {
+                        for slot in peer_state.attached_gamepad_slots.drain(..) {
+                            let _ = gp.detach(slot);
+                        }
+                    }
+                    let mixer = gw.active_vmic_mixer();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        mixer.remove_session(vmic_source_id);
+                    })
+                    .await;
+                }
                 if let Some(cid) = control_cid
                     && let Some(mut ch) = rtc.channel(cid)
                 {
@@ -1750,8 +1941,9 @@ async fn run_str0m_peer_loop(
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // Broadcast channel lagged: request an immediate IDR so browser recovers cleanly.
-                        gw.request_keyframe_from_peer();
+                        // Broadcast channel lagged: request an IDR throttled by peer role.
+                        let is_ctrl = !peer_state.effective_view_only();
+                        gw.request_keyframe_from_peer(is_ctrl);
                     }
                     Err(broadcast::error::RecvError::Closed) => {}
                 }
@@ -1922,7 +2114,23 @@ impl Drop for WebPeerState {
     fn drop(&mut self) {
         if let Some(gw) = &self.on_drop_gw {
             if self.camera_active {
-                gw.virtual_camera.read().unwrap().stop();
+                let owns_vcam = match (
+                    self.admin_session_id,
+                    gw.admin_state
+                        .read()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(Weak::upgrade),
+                ) {
+                    (Some(sid), Some(admin)) => admin
+                        .vcam_owner_session_id
+                        .compare_exchange(sid, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok(),
+                    _ => true,
+                };
+                if owns_vcam {
+                    gw.virtual_camera.read().unwrap().stop();
+                }
             }
             if self.privacy_engaged {
                 gw.privacy.read().unwrap().restore();
@@ -2349,7 +2557,8 @@ async fn handle_web_control_json_async(
         "file_chunk" => {
             let tid = val.get("transfer_id").and_then(|v| v.as_u64()).unwrap_or(0);
             if !hset.file_transfer_enabled || !state.host_perms.can_file_transfer() {
-                if state.incoming_files.remove(&tid).is_some() {
+                if let Some(recv_arc) = state.incoming_files.remove(&tid) {
+                    recv_arc.lock().unwrap().discard_part();
                     replies.push(
                         serde_json::json!({
                             "type": "file_complete",
@@ -2378,7 +2587,9 @@ async fn handle_web_control_json_async(
                 .await
                 .unwrap_or_else(|e| Err(format!("file chunk task failed: {e}")));
                 if let Err(e) = write_res {
-                    state.incoming_files.remove(&tid);
+                    if let Some(failed_arc) = state.incoming_files.remove(&tid) {
+                        failed_arc.lock().unwrap().discard_part();
+                    }
                     replies.push(
                         serde_json::json!({
                             "type": "file_complete",
@@ -2533,6 +2744,18 @@ fn handle_web_control_json(
                 .get("pressed")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            if let Some(sid) = state.admin_session_id
+                && let Some(admin) = gw
+                    .admin_state
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|w| w.upgrade())
+            {
+                admin
+                    .control_arbiter
+                    .record_mouse_button_state(sid, btn, pressed);
+            }
             let _ = gw.input.mouse_button(btn, pressed);
         }
         "mouse_scroll" if input_allowed => {
@@ -2548,6 +2771,16 @@ fn handle_web_control_json(
                     .get("pressed")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                if let Some(sid) = state.admin_session_id
+                    && let Some(admin) = gw
+                        .admin_state
+                        .read()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|w| w.upgrade())
+                {
+                    admin.control_arbiter.record_key_state(sid, hid, pressed);
+                }
                 let _ = gw.input.key_event(hid, pressed);
             }
         }
@@ -2591,7 +2824,7 @@ fn handle_web_control_json(
             let gw_c = Arc::clone(gw);
             tokio::task::spawn_blocking(move || {
                 gw_c.switch_standalone_display(display_id);
-                gw_c.request_keyframe_from_peer();
+                gw_c.request_keyframe_from_peer(true);
             });
             replies.push(
                 serde_json::json!({
@@ -2893,6 +3126,16 @@ fn handle_web_control_json(
                 match vcam.start(width, height, fps) {
                     Ok(()) => {
                         state.camera_active = true;
+                        if let Some(sid) = state.admin_session_id
+                            && let Some(admin) = gw
+                                .admin_state
+                                .read()
+                                .unwrap()
+                                .as_ref()
+                                .and_then(Weak::upgrade)
+                        {
+                            admin.vcam_owner_session_id.store(sid, Ordering::Release);
+                        }
                         replies.push(
                             serde_json::json!({
                                 "type": "camera_status",
@@ -2917,8 +3160,28 @@ fn handle_web_control_json(
                     }
                 }
             } else {
-                vcam.stop();
-                state.camera_active = false;
+                // Only stop the shared virtual camera if this session actually owns it and is not
+                // a view-only observer (H-3).
+                if !state.effective_view_only() && state.camera_active {
+                    let owns_vcam = match (
+                        state.admin_session_id,
+                        gw.admin_state
+                            .read()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(Weak::upgrade),
+                    ) {
+                        (Some(sid), Some(admin)) => admin
+                            .vcam_owner_session_id
+                            .compare_exchange(sid, 0, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok(),
+                        _ => true,
+                    };
+                    if owns_vcam {
+                        vcam.stop();
+                    }
+                    state.camera_active = false;
+                }
                 replies.push(
                     serde_json::json!({
                         "type": "camera_status",
@@ -2975,185 +3238,6 @@ fn handle_web_control_json(
                         v_plane: raw_bytes[y_len + uv_len..].to_vec(),
                     };
                     let _ = vcam.push_frame_i420(&frame);
-                }
-            }
-        }
-        "file_offer" => {
-            let tid = val.get("transfer_id").and_then(|v| v.as_u64()).unwrap_or(0);
-            if !hset.file_transfer_enabled
-                || !state.host_perms.allow_file_transfer
-                || state.effective_view_only()
-            {
-                replies.push(
-                    serde_json::json!({
-                        "type": "file_accept",
-                        "transfer_id": tid,
-                        "accepted": false,
-                        "reason": if state.effective_view_only() {
-                            "file upload blocked in view-only mode"
-                        } else {
-                            "file transfer disabled by host policy"
-                        },
-                    })
-                    .to_string(),
-                );
-                return replies;
-            }
-            if state.incoming_files.contains_key(&tid) {
-                replies.push(
-                    serde_json::json!({
-                        "type": "file_accept",
-                        "transfer_id": tid,
-                        "accepted": false,
-                        "reason": "duplicate active transfer_id",
-                    })
-                    .to_string(),
-                );
-                return replies;
-            }
-            if state.incoming_files.len() >= MAX_CONCURRENT_INCOMING_FILES {
-                replies.push(
-                    serde_json::json!({
-                        "type": "file_accept",
-                        "transfer_id": tid,
-                        "accepted": false,
-                        "reason": "too many concurrent incoming files",
-                    })
-                    .to_string(),
-                );
-                return replies;
-            }
-            let filename = val
-                .get("filename")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unnamed.bin");
-            let total_bytes = val.get("total_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
-            let Some(expected_sha) = val
-                .get("sha256_hex")
-                .and_then(|v| v.as_str())
-                .and_then(parse_hex_32)
-            else {
-                replies.push(
-                    serde_json::json!({
-                        "type": "file_accept",
-                        "transfer_id": tid,
-                        "accepted": false,
-                        "reason": "invalid or missing sha256_hex",
-                    })
-                    .to_string(),
-                );
-                return replies;
-            };
-            let save_dir = if gw.has_settings_provider() {
-                PathBuf::from(&hset.file_save_dir)
-            } else {
-                gw.file_save_dir.read().unwrap().clone()
-            };
-            let max_bytes: u64 = u64::from(hset.file_max_mb.clamp(1, 16_384)) * 1024 * 1024;
-            match IncomingFileReceiver::create(
-                tid,
-                &save_dir,
-                filename,
-                total_bytes,
-                expected_sha,
-                max_bytes,
-            ) {
-                Ok(recv) => {
-                    state.incoming_files.insert(tid, Arc::new(Mutex::new(recv)));
-                    replies.push(
-                        serde_json::json!({
-                            "type": "file_accept",
-                            "transfer_id": tid,
-                            "accepted": true,
-                            "max_rate_mbps": hset.file_rate_limit_mbps.clamp(5, 100),
-                        })
-                        .to_string(),
-                    );
-                }
-                Err(e) => {
-                    replies.push(
-                        serde_json::json!({
-                            "type": "file_accept",
-                            "transfer_id": tid,
-                            "accepted": false,
-                            "reason": e,
-                        })
-                        .to_string(),
-                    );
-                }
-            }
-        }
-        "file_chunk" => {
-            let tid = val.get("transfer_id").and_then(|v| v.as_u64()).unwrap_or(0);
-            if !hset.file_transfer_enabled || !state.host_perms.can_file_transfer() {
-                if state.incoming_files.remove(&tid).is_some() {
-                    replies.push(
-                        serde_json::json!({
-                            "type": "file_complete",
-                            "transfer_id": tid,
-                            "ok": false,
-                            "detail": "file transfer permission revoked by host during upload",
-                        })
-                        .to_string(),
-                    );
-                }
-                return replies;
-            }
-            let offset = val.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
-            let is_last = val
-                .get("is_last")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if let Some(b64) = val.get("data_b64").and_then(|v| v.as_str())
-                && b64.len() <= 350_000
-                && let Some(bytes) = decode_base64(b64)
-                && let Some(recv_arc) = state.incoming_files.get(&tid).cloned()
-            {
-                let write_res = recv_arc.lock().unwrap().write_chunk(offset, &bytes);
-                drop(recv_arc);
-                if let Err(e) = write_res {
-                    state.incoming_files.remove(&tid);
-                    replies.push(
-                        serde_json::json!({
-                            "type": "file_complete",
-                            "transfer_id": tid,
-                            "ok": false,
-                            "detail": e,
-                        })
-                        .to_string(),
-                    );
-                } else if is_last && let Some(fin_arc) = state.incoming_files.remove(&tid) {
-                    let fin_res = Arc::try_unwrap(fin_arc)
-                        .map_err(|_| "file receiver still in use".to_owned())
-                        .and_then(|m| {
-                            m.into_inner()
-                                .map_err(|_| "file receiver lock poisoned".to_owned())
-                        })
-                        .and_then(|r| r.finish());
-                    match fin_res {
-                        Ok(final_path) => {
-                            replies.push(
-                                serde_json::json!({
-                                    "type": "file_complete",
-                                    "transfer_id": tid,
-                                    "ok": true,
-                                    "saved_path": final_path.to_string_lossy(),
-                                })
-                                .to_string(),
-                            );
-                        }
-                        Err(e) => {
-                            replies.push(
-                                serde_json::json!({
-                                    "type": "file_complete",
-                                    "transfer_id": tid,
-                                    "ok": false,
-                                    "detail": e,
-                                })
-                                .to_string(),
-                            );
-                        }
-                    }
                 }
             }
         }
@@ -3570,9 +3654,9 @@ async fn handle_http_connection<S>(
                 .await;
                 return;
             }
-            if sec_fetch_site
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case("cross-site"))
+            if let Some(sfs) = sec_fetch_site.as_deref()
+                && !sfs.eq_ignore_ascii_case("same-origin")
+                && !sfs.eq_ignore_ascii_case("none")
             {
                 let _ = write_http_response(
                     &mut stream,
@@ -3585,9 +3669,9 @@ async fn handle_http_connection<S>(
                 return;
             }
             if let Some(origin) = origin_hdr.as_deref() {
+                let expected_prefix = if is_https { "https://" } else { "http://" };
                 let origin_authority = origin
-                    .strip_prefix("https://")
-                    .or_else(|| origin.strip_prefix("http://"))
+                    .strip_prefix(expected_prefix)
                     .map(|s| s.split('/').next().unwrap_or(""));
                 let same_origin = origin_authority.is_some_and(|oa| {
                     host_hdr
@@ -4058,8 +4142,8 @@ mod tests {
         running.stop();
     }
 
-    #[test]
-    fn web_control_json_enforces_view_only_traversal_defense_and_sha256_file_upload() {
+    #[tokio::test]
+    async fn web_control_json_enforces_view_only_traversal_defense_and_sha256_file_upload() {
         let dir =
             std::env::temp_dir().join(format!("prismlink-web-ctrl-test-{}", rand::random::<u32>()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -4083,16 +4167,18 @@ mod tests {
 
         let mut peer_state = WebPeerState::default();
         // View-only blocks mouse input AND file uploads (Phase 10A security closure)
-        handle_web_control_json(
+        handle_web_control_json_async(
             &gw,
             &mut peer_state,
             r#"{"type":"view_only","enabled":true}"#,
-        );
-        handle_web_control_json(
+        )
+        .await;
+        handle_web_control_json_async(
             &gw,
             &mut peer_state,
             r#"{"type":"mouse_rel","dx":99,"dy":88}"#,
-        );
+        )
+        .await;
         assert!(input.rel_moves.lock().unwrap().is_empty());
 
         let payload = b"hello prismlink phase7!";
@@ -4106,27 +4192,28 @@ mod tests {
             "sha256_hex": sha_hex,
         })
         .to_string();
-        let blocked_in_vo = handle_web_control_json(&gw, &mut peer_state, &offer);
+        let blocked_in_vo = handle_web_control_json_async(&gw, &mut peer_state, &offer).await;
         assert!(
             blocked_in_vo[0].contains(r#""accepted":false"#),
             "file_offer must be blocked while view_only is active"
         );
 
         // Disable view-only before testing traversal & valid upload
-        handle_web_control_json(
+        handle_web_control_json_async(
             &gw,
             &mut peer_state,
             r#"{"type":"view_only","enabled":false}"#,
-        );
+        )
+        .await;
 
         // Path traversal rejected
         let bad_offer = r#"{"type":"file_offer","transfer_id":1,"filename":"../../etc/passwd","total_bytes":5,"sha256_hex":"0000000000000000000000000000000000000000000000000000000000000000"}"#;
-        let replies = handle_web_control_json(&gw, &mut peer_state, bad_offer);
+        let replies = handle_web_control_json_async(&gw, &mut peer_state, bad_offer).await;
         assert_eq!(replies.len(), 1);
         assert!(replies[0].contains(r#""accepted":false"#));
 
         // Valid upload with exact SHA-256 succeeds and atomically renames
-        let r1 = handle_web_control_json(&gw, &mut peer_state, &offer);
+        let r1 = handle_web_control_json_async(&gw, &mut peer_state, &offer).await;
         assert!(r1[0].contains(r#""accepted":true"#));
 
         // Base64 of "hello prismlink phase7!" = "aGVsbG8gcHJpc21saW5rIHBoYXNlNyE="
@@ -4138,7 +4225,7 @@ mod tests {
             "is_last": true,
         })
         .to_string();
-        let r2 = handle_web_control_json(&gw, &mut peer_state, &chunk);
+        let r2 = handle_web_control_json_async(&gw, &mut peer_state, &chunk).await;
         assert!(
             r2[0].contains(r#""ok":true"#),
             "expected ok:true, got {:?}",

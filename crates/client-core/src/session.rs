@@ -189,7 +189,12 @@ impl VideoReceiveEngine {
 
         self.total_fec_recovered_shards += frame.fec_recovered_shards as u64;
         let mut request_idr = evicted_incomplete && !frame.is_idr;
-        if let Some(prev) = self.last_delivered_frame_id
+        if self.last_delivered_frame_id.is_none() && !frame.is_idr {
+            // Frame 1 (initial IDR) never arrived before this orphaned P-frame: immediately ask
+            // Host for a keyframe instead of locking last_delivered_frame_id onto an undecodable P-frame.
+            self.unrecovered_frame_gaps = self.unrecovered_frame_gaps.saturating_add(1);
+            request_idr = true;
+        } else if let Some(prev) = self.last_delivered_frame_id
             && frame.frame_id > prev + 1
             && !frame.is_idr
         {
@@ -282,5 +287,29 @@ mod tests {
             "evicting an incomplete FEC frame must trigger immediate PLI/RequestIdr"
         );
         assert!(rx.unrecovered_frame_gaps() >= 1);
+    }
+
+    #[test]
+    fn video_receive_engine_requests_immediate_idr_when_orphan_p_frame_arrives_first() {
+        let profile = LinkProfile::lan_direct();
+        let mut rx = VideoReceiveEngine::new();
+        let payload = vec![0x55u8; 512];
+        // Simulate missing Frame 1 (IDR) and receiving Frame 2 (P-frame) first.
+        let shards = VideoFrameFecEncoder::encode_frame(
+            2, 16_666, 0, false, // NOT an IDR!
+            false, &payload, &profile, 50,
+        )
+        .unwrap();
+        let mut saw_pli = false;
+        for sh in shards {
+            let outcome = rx.ingest_verified_shard(sh).unwrap();
+            if outcome.request_idr {
+                saw_pli = true;
+            }
+        }
+        assert!(
+            saw_pli,
+            "receiving a non-IDR frame before any IDR must immediately request PLI/IDR"
+        );
     }
 }

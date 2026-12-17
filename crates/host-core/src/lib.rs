@@ -41,7 +41,10 @@ pub use host_settings::{
     default_host_settings_path, default_system_host_name,
 };
 pub use identity_store::{atomic_write_secret, load_or_create_identity};
-pub use media_hub::{LatestFrameQueue, SharedMediaHub, SharedStreamConfigEvent};
+pub use media_hub::{
+    LatestFrameQueue, SharedMediaHub, SharedStreamConfigEvent, SharedVirtualMicMixer,
+    VideoStreamProfileKey,
+};
 pub use pairing::{
     ActivePinChallenge, ApprovalDecision, AuthClaim, AuthDecision, AuthorizedClient,
     DEFAULT_PIN_TTL, MAX_GLOBAL_PIN_FAILURES, PairingManager, PendingApprovalInfo, PinRateLimiter,

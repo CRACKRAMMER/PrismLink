@@ -48,7 +48,6 @@ import {
   X,
 } from "lucide-react";
 import {
-  ErrorGuideCard,
   FileTransferPanel,
   PinSixBox,
   PresetSelector,
@@ -59,6 +58,7 @@ import {
   type ThemeMode,
   translateErrorToGuide,
   usePrismUi,
+  useToast,
 } from "@prismlink/ui";
 import {
   PrismLinkWebRtcSession,
@@ -360,7 +360,9 @@ const WebRemoteView: React.FC = () => {
   const [dockHovered, setDockHovered] = useState(false);
   const [toolTab, setToolTab] = useState<WebToolTab>("controls");
   const [previewTools, setPreviewTools] = useState(false);
-  const [insecureDismissed, setInsecureDismissed] = useState(false);
+  const [pinHasError, setPinHasError] = useState(false);
+  const toast = useToast();
+  const insecureWarnShownRef = useRef(false);
   const activeToolTabRef = useRef<WebToolTab>(toolTab);
   activeToolTabRef.current = toolTab;
   const cycleTheme = () => {
@@ -495,20 +497,48 @@ const WebRemoteView: React.FC = () => {
   }, []);
 
   const effectiveViewOnly = viewOnly || hostPerms.view_only || !hostPerms.allow_keyboard_mouse;
-  const [liveStatus, setLiveStatus] = useState("");
-  const lastAnnounceRef = useRef("");
-  const statusTimerRef = useRef<number | null>(null);
-
   const insecure = typeof window !== "undefined" && !window.isSecureContext;
 
-  const announce = useCallback((msg: string) => {
-    if (statusTimerRef.current) window.clearTimeout(statusTimerRef.current);
-    let text = msg;
-    if (text === lastAnnounceRef.current) text += "\u00A0";
-    lastAnnounceRef.current = text;
-    setLiveStatus(text);
-    statusTimerRef.current = window.setTimeout(() => setLiveStatus(""), 2800);
-  }, []);
+  const announce = useCallback(
+    (msg: string) => {
+      toast.pushToast({
+        id: "web-remote-status",
+        tone: "info",
+        message: msg,
+      });
+    },
+    [toast],
+  );
+
+  // Route WebRTC connection/auth errors into floating corner toasts without shifting layout.
+  useEffect(() => {
+    if (!errorGuide) return;
+    setPinHasError(true);
+    toast.pushToast({
+      id: "web-remote-error-guide",
+      guide: errorGuide,
+      onGuidePrimaryAction: (kind) => {
+        if (kind === "switch_saver") setPreset("mobile_saver");
+      },
+    });
+    setErrorGuide(null);
+  }, [errorGuide, toast]);
+
+  // Show non-HTTPS advisory once on entering stream as a floating warn toast (never occupying canvas).
+  useEffect(() => {
+    if ((connState === "connected" || previewTools) && insecure && !insecureWarnShownRef.current) {
+      insecureWarnShownRef.current = true;
+      toast.pushToast({
+        id: "web-insecure-context",
+        tone: "warn",
+        title: zh ? "非 HTTPS 安全上下文" : "Non-HTTPS Context",
+        message: t("web.insecure_warn"),
+      });
+    }
+    if (connState === "idle" && !previewTools) {
+      insecureWarnShownRef.current = false;
+    }
+  }, [connState, insecure, previewTools, t, toast, zh]);
 
   // Read `#pin=XXXXXX` fragment on load (strip immediately from URL) & support preview hashes
   useEffect(() => {
@@ -1372,7 +1402,7 @@ const WebRemoteView: React.FC = () => {
         <div
           style={{
             position: "fixed",
-            insetBlockStart: insecure && !insecureDismissed ? "108px" : "56px",
+            insetBlockStart: "56px",
             insetInlineStart: "50%",
             transform: "translateX(-50%)",
             display: "flex",
@@ -1708,10 +1738,13 @@ const WebRemoteView: React.FC = () => {
                 <div style={{ display: "flex", justifyContent: "center", paddingBlock: "4px" }}>
                   <PinSixBox
                     value={pin}
-                    onChange={setPin}
+                    onChange={(nextPin) => {
+                      setPin(nextPin);
+                      if (pinHasError) setPinHasError(false);
+                    }}
                     onComplete={(six) => void handleConnect(six)}
                     disabled={connecting}
-                    error={Boolean(errorGuide)}
+                    error={pinHasError}
                   />
                 </div>
               ) : (
@@ -1748,17 +1781,6 @@ const WebRemoteView: React.FC = () => {
               )}
             </div>
 
-            {errorGuide && (
-              <ErrorGuideCard
-                guide={errorGuide}
-                onDismiss={() => setErrorGuide(null)}
-                onPrimaryAction={(kind) => {
-                  if (kind === "switch_saver") setPreset("mobile_saver");
-                  setErrorGuide(null);
-                }}
-              />
-            )}
-
             {/* Stream Profile & Primary Connect CTA */}
             <div style={{ display: "grid", gap: "12px" }}>
               <div style={{ display: "flex", justifyContent: "center" }}>
@@ -1780,43 +1802,6 @@ const WebRemoteView: React.FC = () => {
             </div>
           </div>
         </section>
-      )}
-
-      {(connState === "connected" || previewTools) && insecure && !insecureDismissed && (
-        <aside
-          style={{
-            position: "fixed",
-            insetBlockStart: "54px",
-            insetInlineStart: "50%",
-            transform: "translateX(-50%)",
-            display: "flex",
-            alignItems: "center",
-            gap: "10px",
-            inlineSize: "max-content",
-            maxInlineSize: "min(38rem, calc(100vw - 24px))",
-            padding: "7px 12px",
-            borderRadius: "10px",
-            border: "1px solid var(--status-derp)",
-            background: "var(--bg-hud-glass)",
-            backdropFilter: "blur(16px)",
-            boxShadow: "var(--shadow-card)",
-            color: "var(--status-derp)",
-            fontSize: "12px",
-            zIndex: 22,
-          }}
-        >
-          <ShieldAlert size={14} aria-hidden="true" style={{ flexShrink: 0 }} />
-          <span style={{ flex: 1 }}>{t("web.insecure_warn")}</span>
-          <button
-            type="button"
-            className="pl-btn pl-btn-ghost"
-            aria-label={t("common.close")}
-            onClick={() => setInsecureDismissed(true)}
-            style={{ padding: "3px", minInlineSize: "24px", minBlockSize: "24px", flexShrink: 0 }}
-          >
-            <X size={13} aria-hidden="true" />
-          </button>
-        </aside>
       )}
 
       {/* Top-center minimalist magnetic micro-pill (memo-isolated from 500ms stats ticks) */}
@@ -2222,29 +2207,6 @@ const WebRemoteView: React.FC = () => {
           )}
         </div>
       )}
-
-      {/* Outside-toolbar live region */}
-      <p
-        role="status"
-        className="pl-live-toast font-mono"
-        data-visible={liveStatus ? "true" : "false"}
-        style={{
-          position: "fixed",
-          insetBlockEnd: "74px",
-          insetInlineStart: "50%",
-          transform: "translateX(-50%)",
-          margin: 0,
-          padding: "5px 12px",
-          borderRadius: "8px",
-          border: "1px solid var(--border-subtle)",
-          background: "var(--bg-hud-glass)",
-          color: "var(--accent-primary)",
-          fontSize: "12px",
-          zIndex: 26,
-        }}
-      >
-        {liveStatus}
-      </p>
 
       {/* Unified Side-Docked Auto-Dismiss Tools Popover (never stacks across Files / Controls / Clipboard / Chat) */}
       <dialog

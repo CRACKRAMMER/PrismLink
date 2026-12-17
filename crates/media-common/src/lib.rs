@@ -12,7 +12,7 @@ pub use abr::{AbrController, AbrDecision, NetworkTelemetry};
 pub use aec3::{
     AEC_FRAME_SAMPLES_48K, AdaptiveVoiceAec, AudioDspConfig, FallbackNlmsAecProcessor,
     NoiseSuppressionLevel, VoiceActivityDetector, apply_soft_clip_gain, compute_rms_dbfs,
-    downmix_interleaved_to_mono,
+    downmix_interleaved_to_mono, soft_limit_sample,
 };
 pub use asr::{
     LocalAsrEngine, SubprocessLocalAsrEngine, VoiceSegmenter, parse_safe_argv_template,
