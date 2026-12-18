@@ -1496,7 +1496,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
           {showCard("general-updates", "general") && (onCheckAppUpdate || adminAdapter.checkAppUpdate) && (
             <section className="pl-section" id="prismlink-updates-card">
               <AppUpdateCard
-                currentVersion={appVersion || "0.1.5"}
+                currentVersion={appVersion || "0.1.6"}
                 onCheckUpdate={
                   onCheckAppUpdate ??
                   ((includePre) => adminAdapter.checkAppUpdate!(includePre))

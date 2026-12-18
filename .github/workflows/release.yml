@@ -446,7 +446,12 @@ jobs:
           ./scripts/build-android.sh --abis arm64-v8a
           export ANDROID_KEYSTORE_PATH="$KS_PATH"
           for attempt in 1 2 3; do
-            if (cd apps/android && ./gradlew testDebugUnitTest assembleRelease -PprismlinkVersionName="$VERSION" -PprismlinkAbis=arm64-v8a --no-daemon); then
+            GRADLE_EXTRA=""
+            if [ "$attempt" -gt 1 ]; then
+              GRADLE_EXTRA="--refresh-dependencies"
+            fi
+            # shellcheck disable=SC2086
+            if (cd apps/android && ./gradlew testDebugUnitTest assembleRelease -PprismlinkVersionName="$VERSION" -PprismlinkAbis=arm64-v8a --no-daemon $GRADLE_EXTRA); then
               break
             fi
             if [ "$attempt" -eq 3 ]; then

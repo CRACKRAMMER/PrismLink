@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <pipewire/pipewire.h>
 #include <pipewire/thread-loop.h>
@@ -243,14 +244,22 @@ int pl_pw_audio_iterate(PlPwAudioCap *cap, int timeout_ms) {
 /* ============================================================================
  * PipeWire native user-space Virtual Microphone (`Audio/Source/Virtual`)
  * Zero third-party drivers, zero sudo: exposes "PrismLink Virtual Microphone"
- * as a standard selectable input source to Discord, Zoom, games, and browsers.
+ * as a standard selectable input source to Discord, Zoom, OBS, games, and browsers.
  *
  * CRITICAL ROUTING & QUALITY GUARANTEES:
- * 1. Waits for `pw_proxy_events.bound` + `pw_core_sync` so `prismlink_virtual_mic`
- *    exists with a confirmed PipeWire global ID before connecting the feeder stream.
- * 2. Sets `node.dont-fallback=true` + `node.dont-reconnect=true` + explicit `target_id`
- *    (never `PW_ID_ANY`, never `media.role=Communication`) so WirePlumber can NEVER
- *    fall back and play remote voice audio through physical host speakers!
+ * 1. Creates `prismlink_virtual_mic` (`support.null-audio-sink`, `Audio/Source/Virtual`)
+ *    and an internal non-autoconnecting feeder stream (`Audio/Source/Internal`,
+ *    `node.autoconnect=false`, `node.dont-fallback=true`, `node.dont-move=true`).
+ * 2. Why explicit `link-factory` port linking instead of WirePlumber `target.object`:
+ *    WirePlumber's `canLink()` rejects linking a `Stream/Output/Audio` playback stream to
+ *    an `Audio/Source/Virtual` node (both have `item.node.direction == "output"`), causing
+ *    WirePlumber to either fall back to physical speakers (speaker leak!) or destroy the
+ *    feeder node when `node.dont-fallback=true` (total silence!).
+ *    Explicitly linking `feeder:capture_MONO -> prismlink_virtual_mic:input_MONO` via
+ *    PipeWire's `link-factory` with exact port IDs guarantees:
+ *      - Audio ALWAYS reaches `prismlink_virtual_mic:capture_MONO` (OBS/Chrome/Discord/etc.)
+ *      - Zero speaker leakage (mathematically impossible: no playback stream, no autoconnect)
+ *      - Zero spurious app entry in PulseAudio/KDE volume mixers (`Audio/Source/Internal`).
  * 3. Runs on a dedicated `pw_thread_loop` with `PW_STREAM_FLAG_RT_PROCESS`, lock-free
  *    power-of-two atomic SPSC ring, adaptive pre-buffering (>= 35ms), 2ms fade-in,
  *    5ms crossfaded overrun trim, and 3ms smooth fade-out on underrun (zero pops/clicks).
@@ -258,27 +267,175 @@ int pl_pw_audio_iterate(PlPwAudioCap *cap, int timeout_ms) {
 
 #define PL_VMIC_RING_CAP 16384U
 #define PL_VMIC_RING_MASK (PL_VMIC_RING_CAP - 1U)
+#define PL_VMIC_MAX_CHANNELS 2U
 
 typedef struct PlPwVirtualMic {
     struct pw_thread_loop *thread_loop;
     struct pw_context *context;
     struct pw_core *core;
     struct spa_hook core_listener;
+    struct pw_registry *registry;
+    struct spa_hook registry_listener;
     struct pw_proxy *virtual_node;
     struct spa_hook node_listener;
     struct pw_stream *stream;
     struct spa_hook stream_listener;
+    struct pw_proxy *link_proxy[PL_VMIC_MAX_CHANNELS];
     uint32_t sample_rate;
     uint32_t channels;
     uint32_t bound_node_id;
+    uint32_t stream_node_id;
+    uint32_t in_port_id[PL_VMIC_MAX_CHANNELS];
+    uint32_t out_port_id[PL_VMIC_MAX_CHANNELS];
     int sync_seq;
     int sync_done;
     int primed;
-    float last_sample[2];
+    _Atomic int streaming;
+    float last_sample[PL_VMIC_MAX_CHANNELS];
     float ring[PL_VMIC_RING_CAP];
     _Atomic uint32_t read_pos;
     _Atomic uint32_t write_pos;
 } PlPwVirtualMic;
+
+static uint64_t pl_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0U;
+    }
+    return (uint64_t)ts.tv_sec * 1000U + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static uint32_t pl_vmic_link_channels(const PlPwVirtualMic *vm) {
+    uint32_t ch = (vm && vm->channels > 0U) ? vm->channels : 1U;
+    return (ch <= PL_VMIC_MAX_CHANNELS) ? ch : PL_VMIC_MAX_CHANNELS;
+}
+
+static int pl_vmic_all_linked(const PlPwVirtualMic *vm) {
+    uint32_t ch_count = pl_vmic_link_channels(vm);
+    for (uint32_t ch = 0; ch < ch_count; ch++) {
+        if (!vm->link_proxy[ch]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void pl_vmic_maybe_link(PlPwVirtualMic *vm) {
+    if (!vm || !vm->core) {
+        return;
+    }
+    if (vm->bound_node_id == SPA_ID_INVALID || vm->stream_node_id == SPA_ID_INVALID) {
+        return;
+    }
+    uint32_t ch_count = pl_vmic_link_channels(vm);
+    int created_any = 0;
+    for (uint32_t ch = 0; ch < ch_count; ch++) {
+        if (vm->link_proxy[ch]) {
+            continue;
+        }
+        if (vm->out_port_id[ch] == SPA_ID_INVALID || vm->in_port_id[ch] == SPA_ID_INVALID) {
+            continue;
+        }
+        char out_node_str[32];
+        char out_port_str[32];
+        char in_node_str[32];
+        char in_port_str[32];
+        snprintf(out_node_str, sizeof(out_node_str), "%u", vm->stream_node_id);
+        snprintf(out_port_str, sizeof(out_port_str), "%u", vm->out_port_id[ch]);
+        snprintf(in_node_str, sizeof(in_node_str), "%u", vm->bound_node_id);
+        snprintf(in_port_str, sizeof(in_port_str), "%u", vm->in_port_id[ch]);
+
+        struct pw_properties *link_props = pw_properties_new(
+            PW_KEY_LINK_OUTPUT_NODE, out_node_str,
+            PW_KEY_LINK_OUTPUT_PORT, out_port_str,
+            PW_KEY_LINK_INPUT_NODE, in_node_str,
+            PW_KEY_LINK_INPUT_PORT, in_port_str,
+            PW_KEY_LINK_PASSIVE, "true",
+            PW_KEY_OBJECT_LINGER, "false",
+            NULL
+        );
+        if (!link_props) {
+            continue;
+        }
+        vm->link_proxy[ch] = pw_core_create_object(
+            vm->core,
+            "link-factory",
+            PW_TYPE_INTERFACE_Link,
+            PW_VERSION_LINK,
+            &link_props->dict,
+            0
+        );
+        pw_properties_free(link_props);
+        if (vm->link_proxy[ch]) {
+            created_any = 1;
+        }
+    }
+    if (created_any && vm->thread_loop) {
+        pw_thread_loop_signal(vm->thread_loop, false);
+    }
+}
+
+static void on_vmic_registry_global(
+    void *userdata,
+    uint32_t id,
+    uint32_t permissions,
+    const char *type,
+    uint32_t version,
+    const struct spa_dict *props
+) {
+    (void)permissions;
+    (void)version;
+    PlPwVirtualMic *vm = (PlPwVirtualMic *)userdata;
+    if (!vm || !type || !props || strcmp(type, PW_TYPE_INTERFACE_Port) != 0) {
+        return;
+    }
+    const char *node_str = spa_dict_lookup(props, PW_KEY_NODE_ID);
+    const char *dir = spa_dict_lookup(props, PW_KEY_PORT_DIRECTION);
+    const char *pid_str = spa_dict_lookup(props, PW_KEY_PORT_ID);
+    if (!node_str || !dir) {
+        return;
+    }
+    uint32_t nid = (uint32_t)strtoul(node_str, NULL, 10);
+    uint32_t pid = pid_str ? (uint32_t)strtoul(pid_str, NULL, 10) : 0U;
+    if (pid >= PL_VMIC_MAX_CHANNELS) {
+        return;
+    }
+    if (nid == vm->bound_node_id && strcmp(dir, "in") == 0) {
+        vm->in_port_id[pid] = id;
+        pl_vmic_maybe_link(vm);
+    } else if (nid == vm->stream_node_id && strcmp(dir, "out") == 0) {
+        vm->out_port_id[pid] = id;
+        pl_vmic_maybe_link(vm);
+    }
+}
+
+static void on_vmic_registry_global_remove(void *userdata, uint32_t id) {
+    PlPwVirtualMic *vm = (PlPwVirtualMic *)userdata;
+    if (!vm) {
+        return;
+    }
+    for (uint32_t ch = 0; ch < PL_VMIC_MAX_CHANNELS; ch++) {
+        int removed = 0;
+        if (vm->in_port_id[ch] == id) {
+            vm->in_port_id[ch] = SPA_ID_INVALID;
+            removed = 1;
+        }
+        if (vm->out_port_id[ch] == id) {
+            vm->out_port_id[ch] = SPA_ID_INVALID;
+            removed = 1;
+        }
+        if (removed && vm->link_proxy[ch]) {
+            pw_proxy_destroy(vm->link_proxy[ch]);
+            vm->link_proxy[ch] = NULL;
+        }
+    }
+}
+
+static const struct pw_registry_events PL_PW_VMIC_REGISTRY_EVENTS = {
+    .version = PW_VERSION_REGISTRY_EVENTS,
+    .global = on_vmic_registry_global,
+    .global_remove = on_vmic_registry_global_remove,
+};
 
 static void on_vmic_core_done(void *userdata, uint32_t id, int seq) {
     PlPwVirtualMic *vm = (PlPwVirtualMic *)userdata;
@@ -297,6 +454,7 @@ static void on_vmic_node_bound(void *userdata, uint32_t global_id) {
     PlPwVirtualMic *vm = (PlPwVirtualMic *)userdata;
     if (vm) {
         vm->bound_node_id = global_id;
+        pl_vmic_maybe_link(vm);
         pw_thread_loop_signal(vm->thread_loop, false);
     }
 }
@@ -306,9 +464,46 @@ static const struct pw_proxy_events PL_PW_VMIC_PROXY_EVENTS = {
     .bound = on_vmic_node_bound,
 };
 
+static void on_vmic_state_changed(
+    void *userdata,
+    enum pw_stream_state old,
+    enum pw_stream_state state,
+    const char *error
+) {
+    (void)old;
+    (void)error;
+    PlPwVirtualMic *vm = (PlPwVirtualMic *)userdata;
+    if (!vm || !vm->stream) {
+        return;
+    }
+    uint32_t nid = pw_stream_get_node_id(vm->stream);
+    if (nid != SPA_ID_INVALID && vm->stream_node_id != nid) {
+        vm->stream_node_id = nid;
+        pl_vmic_maybe_link(vm);
+        if (vm->thread_loop) {
+            pw_thread_loop_signal(vm->thread_loop, false);
+        }
+    }
+    if (state == PW_STREAM_STATE_STREAMING) {
+        /* Flush any stale samples left from an earlier recording session before accepting new PCM. */
+        uint32_t w = atomic_load_explicit(&vm->write_pos, memory_order_acquire);
+        atomic_store_explicit(&vm->read_pos, w, memory_order_release);
+        vm->primed = 0;
+        vm->last_sample[0] = 0.0f;
+        vm->last_sample[1] = 0.0f;
+        atomic_store_explicit(&vm->streaming, 1, memory_order_release);
+    } else {
+        atomic_store_explicit(&vm->streaming, 0, memory_order_release);
+        vm->primed = 0;
+        vm->last_sample[0] = 0.0f;
+        vm->last_sample[1] = 0.0f;
+    }
+}
+
 /* Real-time PipeWire audio callback (lock-free SPSC consumer). */
 static void on_vmic_process(void *userdata) {
     PlPwVirtualMic *vm = (PlPwVirtualMic *)userdata;
+    atomic_store_explicit(&vm->streaming, 1, memory_order_release);
     struct pw_buffer *b = pw_stream_dequeue_buffer(vm->stream);
     if (!b) {
         return;
@@ -443,6 +638,7 @@ static void on_vmic_process(void *userdata) {
 
 static const struct pw_stream_events PL_PW_VMIC_EVENTS = {
     .version = PW_VERSION_STREAM_EVENTS,
+    .state_changed = on_vmic_state_changed,
     .process = on_vmic_process,
 };
 
@@ -453,11 +649,20 @@ void pl_pw_vmic_destroy(PlPwVirtualMic *vm) {
     if (vm->thread_loop) {
         pw_thread_loop_stop(vm->thread_loop);
     }
+    for (uint32_t ch = 0; ch < PL_VMIC_MAX_CHANNELS; ch++) {
+        if (vm->link_proxy[ch]) {
+            pw_proxy_destroy(vm->link_proxy[ch]);
+            vm->link_proxy[ch] = NULL;
+        }
+    }
     if (vm->stream) {
         pw_stream_destroy(vm->stream);
     }
     if (vm->virtual_node) {
         pw_proxy_destroy(vm->virtual_node);
+    }
+    if (vm->registry) {
+        pw_proxy_destroy((struct pw_proxy *)vm->registry);
     }
     if (vm->core) {
         pw_core_disconnect(vm->core);
@@ -491,6 +696,12 @@ PlPwVirtualMic *pl_pw_vmic_create(
     vm->sample_rate = sample_rate > 0 ? sample_rate : 48000U;
     vm->channels = channels > 0 ? channels : 1U;
     vm->bound_node_id = SPA_ID_INVALID;
+    vm->stream_node_id = SPA_ID_INVALID;
+    for (uint32_t ch = 0; ch < PL_VMIC_MAX_CHANNELS; ch++) {
+        vm->in_port_id[ch] = SPA_ID_INVALID;
+        vm->out_port_id[ch] = SPA_ID_INVALID;
+    }
+    atomic_init(&vm->streaming, 0);
     atomic_init(&vm->read_pos, 0U);
     atomic_init(&vm->write_pos, 0U);
 
@@ -577,36 +788,22 @@ PlPwVirtualMic *pl_pw_vmic_create(
     }
     pw_proxy_add_listener(vm->virtual_node, &vm->node_listener, &PL_PW_VMIC_PROXY_EVENTS, vm);
 
-    /* Wait via `pw_core_sync` until `prismlink_virtual_mic` is bound and has a real global ID.
-     * Without this sync, WirePlumber would fall back and link the feeder to physical speakers! */
-    vm->sync_done = 0;
-    vm->sync_seq = pw_core_sync(vm->core, PW_ID_CORE, 0);
-    for (int tries = 0; tries < 5 && (!vm->sync_done || vm->bound_node_id == SPA_ID_INVALID); tries++) {
-        (void)pw_thread_loop_timed_wait(vm->thread_loop, 1);
-    }
-    if (vm->bound_node_id == SPA_ID_INVALID) {
-        pw_thread_loop_unlock(vm->thread_loop);
-        if (err_buf && err_cap > 0) {
-            snprintf(err_buf, err_cap, "prismlink_virtual_mic failed to bind in PipeWire (refusing speaker fallback)");
-        }
-        pl_pw_vmic_destroy(vm);
-        return NULL;
-    }
-
-    char target_id_str[32];
-    snprintf(target_id_str, sizeof(target_id_str), "%u", vm->bound_node_id);
-
-    /* 2. Connect feeder stream strictly locked to `prismlink_virtual_mic` (`node.dont-fallback=true`
-     * + `node.dont-reconnect=true` + explicit `bound_node_id`): NEVER routes to physical speakers! */
+    /* 2. Create internal non-autoconnecting feeder stream (`Audio/Source/Internal` +
+     * `node.autoconnect=false` + `node.dont-fallback=true` + `node.dont-move=true`).
+     * WirePlumber will never route it to physical speakers, never destroy it, and
+     * pipewire-pulse will not show a spurious Playback entry in volume mixers. */
     vm->stream = pw_stream_new(
         vm->core,
         "prismlink-vmic-feeder",
         pw_properties_new(
             PW_KEY_MEDIA_TYPE, "Audio",
-            PW_KEY_MEDIA_CATEGORY, "Playback",
-            PW_KEY_TARGET_OBJECT, target_id_str,
+            PW_KEY_MEDIA_CLASS, "Audio/Source/Internal",
+            PW_KEY_NODE_NAME, "prismlink_vmic_feeder",
+            "node.virtual", "true",
+            "node.autoconnect", "false",
             "node.dont-fallback", "true",
             "node.dont-reconnect", "true",
+            "node.dont-move", "true",
             "node.passive", "true",
             "stream.dont-remix", "true",
             PW_KEY_NODE_LATENCY, latency_str,
@@ -642,20 +839,88 @@ PlPwVirtualMic *pl_pw_vmic_create(
     int ret = pw_stream_connect(
         vm->stream,
         PW_DIRECTION_OUTPUT,
-        vm->bound_node_id,
+        PW_ID_ANY,
         (enum pw_stream_flags)(
-            PW_STREAM_FLAG_AUTOCONNECT
-            | PW_STREAM_FLAG_MAP_BUFFERS
+            PW_STREAM_FLAG_MAP_BUFFERS
             | PW_STREAM_FLAG_RT_PROCESS
             | PW_STREAM_FLAG_DONT_RECONNECT
         ),
         params,
         1
     );
-    pw_thread_loop_unlock(vm->thread_loop);
     if (ret < 0) {
+        pw_thread_loop_unlock(vm->thread_loop);
         if (err_buf && err_cap > 0) {
-            snprintf(err_buf, err_cap, "pw_stream_connect(vmic, target=%u) failed: %d", vm->bound_node_id, ret);
+            snprintf(err_buf, err_cap, "pw_stream_connect(vmic feeder) failed: %d", ret);
+        }
+        pl_pw_vmic_destroy(vm);
+        return NULL;
+    }
+
+    /* 3. Wait up to 3s until both `prismlink_virtual_mic` and `prismlink_vmic_feeder` have bound IDs. */
+    vm->sync_done = 0;
+    vm->sync_seq = pw_core_sync(vm->core, PW_ID_CORE, 0);
+    uint64_t bind_deadline = pl_monotonic_ms() + 3000U;
+    for (int tries = 0;
+         tries < 32
+         && (!vm->sync_done || vm->bound_node_id == SPA_ID_INVALID || vm->stream_node_id == SPA_ID_INVALID);
+         tries++) {
+        if (pl_monotonic_ms() >= bind_deadline) {
+            break;
+        }
+        (void)pw_thread_loop_timed_wait(vm->thread_loop, 1);
+        if (vm->stream_node_id == SPA_ID_INVALID && vm->stream) {
+            uint32_t nid = pw_stream_get_node_id(vm->stream);
+            if (nid != SPA_ID_INVALID) {
+                vm->stream_node_id = nid;
+            }
+        }
+    }
+    if (vm->bound_node_id == SPA_ID_INVALID || vm->stream_node_id == SPA_ID_INVALID) {
+        pw_thread_loop_unlock(vm->thread_loop);
+        if (err_buf && err_cap > 0) {
+            snprintf(
+                err_buf,
+                err_cap,
+                "PipeWire virtual mic failed to bind node IDs (vnode=%u feeder=%u)",
+                vm->bound_node_id,
+                vm->stream_node_id
+            );
+        }
+        pl_pw_vmic_destroy(vm);
+        return NULL;
+    }
+
+    /* 4. Subscribe to PipeWire registry AFTER both node IDs are known so the initial global
+     * dump + any delayed WirePlumber si-audio-adapter port creation triggers exact port links
+     * (`prismlink_vmic_feeder:out -> prismlink_virtual_mic:in`) via `link-factory`. */
+    vm->registry = pw_core_get_registry(vm->core, PW_VERSION_REGISTRY, 0);
+    if (!vm->registry) {
+        pw_thread_loop_unlock(vm->thread_loop);
+        if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "pw_core_get_registry(vmic) failed");
+        pl_pw_vmic_destroy(vm);
+        return NULL;
+    }
+    pw_registry_add_listener(vm->registry, &vm->registry_listener, &PL_PW_VMIC_REGISTRY_EVENTS, vm);
+
+    uint64_t link_deadline = pl_monotonic_ms() + 3000U;
+    for (int tries = 0; tries < 32 && !pl_vmic_all_linked(vm); tries++) {
+        if (pl_monotonic_ms() >= link_deadline) {
+            break;
+        }
+        (void)pw_thread_loop_timed_wait(vm->thread_loop, 1);
+    }
+    int linked_ok = pl_vmic_all_linked(vm);
+    pw_thread_loop_unlock(vm->thread_loop);
+    if (!linked_ok) {
+        if (err_buf && err_cap > 0) {
+            snprintf(
+                err_buf,
+                err_cap,
+                "PipeWire virtual mic failed to link feeder (%u) -> virtual_mic (%u)",
+                vm->stream_node_id,
+                vm->bound_node_id
+            );
         }
         pl_pw_vmic_destroy(vm);
         return NULL;
@@ -666,6 +931,11 @@ PlPwVirtualMic *pl_pw_vmic_create(
 /* Lock-free SPSC producer: called from Rust mixer/vmic thread immediately upon frame arrival. */
 void pl_pw_vmic_push_f32(PlPwVirtualMic *vm, const float *samples, uint32_t sample_count) {
     if (!vm || !samples || sample_count == 0U) {
+        return;
+    }
+    /* When no Linux app is capturing from `prismlink_virtual_mic`, skip buffering so stale speech
+     * never bursts out minutes later when Discord/OBS/Chrome opens the virtual microphone. */
+    if (!atomic_load_explicit(&vm->streaming, memory_order_acquire)) {
         return;
     }
     uint32_t w = atomic_load_explicit(&vm->write_pos, memory_order_relaxed);

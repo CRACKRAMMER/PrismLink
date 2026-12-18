@@ -13,6 +13,7 @@ fi
 echo "Installing CoreAudio user-space HAL virtual microphone driver to $DEST..."
 sudo rm -rf "$DEST"
 sudo cp -R "$SRC" "$DEST"
+sudo xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
 sudo chown -R root:wheel "$DEST"
 echo "Preparing shared memory directory /Library/Application Support/PrismLink..."
 OWNER_USER="${SUDO_USER:-root}"

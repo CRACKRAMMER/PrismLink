@@ -221,7 +221,7 @@ export const App: React.FC = () => {
   const [cameras, setCameras] = useState<LocalCameraDto[]>([]);
   const [localMonitors, setLocalMonitors] = useState<LocalMonitorDto[]>([]);
   const [appVersion, setAppVersion] = useState<string>(
-    typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.5",
+    typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.6",
   );
   const [macosAccessibility, setMacosAccessibility] = useState<MacosAccessibilityDto | null>(null);
   const [editingHost, setEditingHost] = useState<UnifiedHostCardDto | null>(null);

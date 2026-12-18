@@ -19,6 +19,7 @@
 #if defined(__APPLE__)
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
 #endif
 
@@ -494,6 +495,48 @@ static OSStatus pl_set_property_data(AudioServerPlugInDriverRef d, AudioObjectID
     return kAudioHardwareUnsupportedOperationError;
 }
 
+static _Atomic int g_shm_poller_active = 0;
+
+static void pl_shm_poll_tick(void *ctx) {
+    dispatch_source_t timer = (dispatch_source_t)ctx;
+    pl_vmic_map_shm();
+    if (atomic_load_explicit(&g_shm, memory_order_acquire) != NULL ||
+        atomic_load_explicit(&g_io_clients, memory_order_acquire) == 0U) {
+        dispatch_source_cancel(timer);
+    }
+}
+
+static void pl_shm_poll_cancel(void *ctx) {
+    dispatch_source_t timer = (dispatch_source_t)ctx;
+    atomic_store_explicit(&g_shm_poller_active, 0, memory_order_release);
+    dispatch_release(timer);
+}
+
+static void pl_ensure_shm_poller(void) {
+    if (atomic_load_explicit(&g_shm, memory_order_acquire) != NULL) {
+        return;
+    }
+    if (atomic_exchange_explicit(&g_shm_poller_active, 1, memory_order_acq_rel) != 0) {
+        return;
+    }
+    dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0);
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    if (!timer) {
+        atomic_store_explicit(&g_shm_poller_active, 0, memory_order_release);
+        return;
+    }
+    dispatch_set_context(timer, timer);
+    dispatch_source_set_timer(
+        timer,
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250ULL * NSEC_PER_MSEC)),
+        (uint64_t)(250ULL * NSEC_PER_MSEC),
+        (uint64_t)(50ULL * NSEC_PER_MSEC)
+    );
+    dispatch_source_set_event_handler_f(timer, pl_shm_poll_tick);
+    dispatch_source_set_cancel_handler_f(timer, pl_shm_poll_cancel);
+    dispatch_resume(timer);
+}
+
 static OSStatus pl_start_io(AudioServerPlugInDriverRef d, AudioObjectID id, UInt32 client_id) {
     (void)d; (void)id; (void)client_id;
     pl_vmic_map_shm();
@@ -501,6 +544,9 @@ static OSStatus pl_start_io(AudioServerPlugInDriverRef d, AudioObjectID id, UInt
         atomic_store_explicit(&g_anchor_host_time, mach_absolute_time(), memory_order_release);
         atomic_store_explicit(&g_io_running, 1, memory_order_release);
     }
+    /* If PrismLink Host hasn't created vmic.shm yet (lazy activation on first remote speech),
+     * poll off the RT IO thread every 250ms until vmic.shm appears or all IO clients stop. */
+    pl_ensure_shm_poller();
     return 0;
 }
 

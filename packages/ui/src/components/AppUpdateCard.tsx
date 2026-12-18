@@ -109,7 +109,7 @@ export const AppUpdateCard: React.FC<AppUpdateCardProps> = ({
 }) => {
   const { locale } = usePrismUi();
   const zh = locale === "zh-CN";
-  const liveVersion = normalizeVersion(currentVersion) || "0.1.5";
+  const liveVersion = normalizeVersion(currentVersion) || "0.1.6";
 
   const [checking, setChecking] = useState(false);
   const [includePrerelease, setIncludePrerelease] = useState(false);

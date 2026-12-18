@@ -3146,7 +3146,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
           {mode === "full" && adapter.checkAppUpdate && (
             <section className="pl-section" style={{ marginTop: "12px" }}>
               <AppUpdateCard
-                currentVersion="0.1.5"
+                currentVersion="0.1.6"
                 onCheckUpdate={(includePre) => adapter.checkAppUpdate!(includePre)}
                 onNotify={(msg) => announce(msg)}
               />
