@@ -1,3 +1,4 @@
+import { Button } from "../controls";
 import React, { useRef, useState } from "react";
 import { AlertTriangle, Check, Copy, X } from "lucide-react";
 import { usePrismUi } from "../i18n";
@@ -85,7 +86,7 @@ export const ErrorGuideCard: React.FC<ErrorGuideCardProps> = ({
           </div>
         </div>
         {onDismiss && (
-          <button
+          <Button
             type="button"
             className="pl-btn pl-btn-ghost"
             aria-label={t("common.close")}
@@ -93,7 +94,7 @@ export const ErrorGuideCard: React.FC<ErrorGuideCardProps> = ({
             style={{ padding: "4px", minInlineSize: "28px", minBlockSize: "28px" }}
           >
             <X size={15} aria-hidden="true" />
-          </button>
+          </Button>
         )}
       </div>
 
@@ -139,7 +140,7 @@ export const ErrorGuideCard: React.FC<ErrorGuideCardProps> = ({
             {guide.fixCommand}
           </code>
           <span style={{ display: "inline-flex", alignItems: "center", gap: "6px", flexShrink: 0 }}>
-            <button
+            <Button
               type="button"
               className="pl-btn"
               aria-label={t("admin.health.copy_cmd")}
@@ -148,7 +149,7 @@ export const ErrorGuideCard: React.FC<ErrorGuideCardProps> = ({
             >
               {copyState === "copied" ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
               <span>{copyState === "copied" ? t("admin.pin.copied") : t("admin.health.copy_cmd")}</span>
-            </button>
+            </Button>
             <span
               role="status"
               className="pl-live-toast"
@@ -163,13 +164,13 @@ export const ErrorGuideCard: React.FC<ErrorGuideCardProps> = ({
 
       {guide.primaryActionLabel && guide.primaryActionKind && onPrimaryAction && (
         <div style={{ display: "flex", justifyContent: "flex-end" }}>
-          <button
+          <Button
             type="button"
             className="pl-btn pl-btn-primary"
             onClick={() => onPrimaryAction(guide.primaryActionKind!)}
           >
             {guide.primaryActionLabel}
-          </button>
+          </Button>
         </div>
       )}
     </section>

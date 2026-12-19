@@ -48,6 +48,12 @@ import {
   X,
 } from "lucide-react";
 import {
+  Button,
+  Card,
+  Input,
+  Select,
+  Slider,
+  Textarea,
   FileTransferPanel,
   PinSixBox,
   PresetSelector,
@@ -316,7 +322,7 @@ const WebTelemetryPill: React.FC<WebTelemetryPillProps> = React.memo(
           </span>
         )}
         {zoomScale > 1.05 && (
-          <button
+          <Button
             type="button"
             onClick={onResetZoom}
             style={{
@@ -335,7 +341,7 @@ const WebTelemetryPill: React.FC<WebTelemetryPillProps> = React.memo(
           >
             <span>{zoomScale.toFixed(1)}x</span>
             <RotateCcw size={10} aria-hidden="true" />
-          </button>
+          </Button>
         )}
       </div>
     );
@@ -1426,7 +1432,7 @@ const WebRemoteView: React.FC = () => {
               ["laser", zh ? "激光笔" : "Laser"],
             ] as const
           ).map(([toolId, label]) => (
-            <button
+            <Button
               key={toolId}
               type="button"
               className={wbTool === toolId ? "pl-btn pl-btn-primary" : "pl-btn"}
@@ -1435,11 +1441,11 @@ const WebRemoteView: React.FC = () => {
             >
               {toolId === "laser" && <Sparkles size={12} aria-hidden="true" />}
               <span>{label}</span>
-            </button>
+            </Button>
           ))}
           <div style={{ display: "inline-flex", gap: "4px", alignItems: "center", marginInline: "4px" }}>
             {WHITEBOARD_COLORS.map((c, idx) => (
-              <button
+              <Button
                 key={c.label}
                 type="button"
                 aria-label={c.label}
@@ -1456,7 +1462,7 @@ const WebRemoteView: React.FC = () => {
               />
             ))}
           </div>
-          <button
+          <Button
             type="button"
             className="pl-btn"
             style={{ padding: "3px 8px", fontSize: "11.5px" }}
@@ -1476,8 +1482,8 @@ const WebRemoteView: React.FC = () => {
           >
             <Undo2 size={12} aria-hidden="true" />
             <span>{zh ? "撤销" : "Undo"}</span>
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
             className="pl-btn pl-btn-danger"
             style={{ padding: "3px 8px", fontSize: "11.5px" }}
@@ -1497,15 +1503,15 @@ const WebRemoteView: React.FC = () => {
           >
             <Trash2 size={12} aria-hidden="true" />
             <span>{zh ? "清屏" : "Clear"}</span>
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
             className="pl-btn pl-btn-ghost"
             style={{ padding: "3px 7px", fontSize: "11.5px" }}
             onClick={() => setWhiteboardActive(false)}
           >
             <X size={13} aria-hidden="true" />
-          </button>
+          </Button>
         </div>
       )}
 
@@ -1556,7 +1562,7 @@ const WebRemoteView: React.FC = () => {
             zIndex: 19,
           }}
         >
-          <div
+          <Card
             className="pl-section"
             style={{
               maxInlineSize: "540px",
@@ -1596,7 +1602,7 @@ const WebRemoteView: React.FC = () => {
                 </div>
               </div>
               <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                <button
+                <Button
                   type="button"
                   className="pl-btn pl-btn-ghost"
                   onClick={cycleTheme}
@@ -1617,8 +1623,8 @@ const WebRemoteView: React.FC = () => {
                         ? t("theme.dark")
                         : t("theme.light")}
                   </span>
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
                   className="pl-btn pl-btn-ghost"
                   onClick={() => setLocale(zh ? "en" : "zh-CN")}
@@ -1627,7 +1633,7 @@ const WebRemoteView: React.FC = () => {
                 >
                   <Globe size={14} aria-hidden="true" />
                   <span>{zh ? "EN" : "中文"}</span>
-                </button>
+                </Button>
               </div>
             </div>
 
@@ -1702,7 +1708,7 @@ const WebRemoteView: React.FC = () => {
             >
               {hostInfo?.unattended_password_accepted && (
                 <div className="pl-segmented" role="tablist" aria-label={zh ? "认证方式" : "Authentication mode"} style={{ display: "grid", gridTemplateColumns: "1fr 1fr" }}>
-                  <button
+                  <Button
                     type="button"
                     role="tab"
                     className="pl-segmented-btn"
@@ -1710,8 +1716,8 @@ const WebRemoteView: React.FC = () => {
                     onClick={() => setAuthMode("pin")}
                   >
                     {zh ? "6 位一次性配对码" : "6-Digit PIN"}
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="button"
                     role="tab"
                     className="pl-segmented-btn"
@@ -1719,7 +1725,7 @@ const WebRemoteView: React.FC = () => {
                     onClick={() => setAuthMode("password")}
                   >
                     {zh ? "无人值守密码" : "Unattended Password"}
-                  </button>
+                  </Button>
                 </div>
               )}
 
@@ -1748,8 +1754,10 @@ const WebRemoteView: React.FC = () => {
                   />
                 </div>
               ) : (
-                <input
+                <Input
                   type="password"
+                  visibilityToggle={false}
+                  nativeAppearance
                   className="pl-input"
                   value={unattendedPassword}
                   disabled={connecting}
@@ -1786,7 +1794,7 @@ const WebRemoteView: React.FC = () => {
               <div style={{ display: "flex", justifyContent: "center" }}>
                 <PresetSelector value={preset} onChange={setPreset} compact />
               </div>
-              <button
+              <Button
                 type="button"
                 className="pl-btn pl-btn-primary"
                 disabled={
@@ -1798,9 +1806,9 @@ const WebRemoteView: React.FC = () => {
               >
                 <Plug size={15} aria-hidden="true" />
                 <span>{connecting ? t("pin.verifying") : t("hosts.connect")}</span>
-              </button>
+              </Button>
             </div>
-          </div>
+          </Card>
         </section>
       )}
 
@@ -1858,7 +1866,7 @@ const WebRemoteView: React.FC = () => {
                       : `Observing · Controlled by ${controlState.controller_name || "another client"}`}
                 </span>
                 {controlState.handoff_available && (
-                  <button
+                  <Button
                     type="button"
                     className="pl-btn pl-btn-primary"
                     style={{ padding: "2px 10px", minBlockSize: "24px", fontSize: "11.5px" }}
@@ -1874,7 +1882,7 @@ const WebRemoteView: React.FC = () => {
                       : zh
                         ? "请求控制"
                         : "Request Control"}
-                  </button>
+                  </Button>
                 )}
               </>
             ) : (
@@ -1884,14 +1892,14 @@ const WebRemoteView: React.FC = () => {
                     ? `当前为主控端 · ${controlState.observer_count} 位观看者`
                     : `Active Controller · ${controlState.observer_count} viewer(s)`}
                 </span>
-                <button
+                <Button
                   type="button"
                   className="pl-btn"
                   style={{ padding: "2px 9px", minBlockSize: "24px", fontSize: "11.5px" }}
                   onClick={() => sessionRef.current?.releaseControl()}
                 >
                   {zh ? "释放控制权" : "Release"}
-                </button>
+                </Button>
               </>
             )}
           </div>
@@ -1927,7 +1935,7 @@ const WebRemoteView: React.FC = () => {
               : `${pendingHandoff.requester_name || "Another client"} is requesting control`}
           </div>
           <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end" }}>
-            <button
+            <Button
               type="button"
               className="pl-btn pl-btn-danger"
               style={{ padding: "4px 10px", minBlockSize: "28px", fontSize: "12px" }}
@@ -1937,8 +1945,8 @@ const WebRemoteView: React.FC = () => {
               }}
             >
               {zh ? "拒绝" : "Deny"}
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
               className="pl-btn pl-btn-primary"
               style={{ padding: "4px 10px", minBlockSize: "28px", fontSize: "12px" }}
@@ -1948,7 +1956,7 @@ const WebRemoteView: React.FC = () => {
               }}
             >
               {zh ? "同意移交" : "Approve"}
-            </button>
+            </Button>
           </div>
         </div>
       )}
@@ -1991,7 +1999,7 @@ const WebRemoteView: React.FC = () => {
         >
           {dockCollapsed ? (
             <>
-              <button
+              <Button
                 type="button"
                 className="pl-btn"
                 onClick={() => setDockCollapsed(false)}
@@ -1999,8 +2007,8 @@ const WebRemoteView: React.FC = () => {
               >
                 <ChevronUp size={14} aria-hidden="true" />
                 <span>{zh ? "控制栏" : "Controls"}</span>
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
                 className="pl-btn pl-btn-danger"
                 aria-label={t("web.disconnect")}
@@ -2016,11 +2024,11 @@ const WebRemoteView: React.FC = () => {
                 }}
               >
                 <PowerOff size={14} aria-hidden="true" />
-              </button>
+              </Button>
             </>
           ) : (
             <>
-              <button
+              <Button
                 type="button"
                 className="pl-btn"
                 aria-pressed={pointerLocked}
@@ -2044,11 +2052,11 @@ const WebRemoteView: React.FC = () => {
                   <MousePointerClick size={14} aria-hidden="true" />
                 )}
                 <span>{pointerLocked ? t("web.lock_mouse") : zh ? "办公直点" : "Office"}</span>
-              </button>
+              </Button>
 
               <span aria-hidden="true" style={{ inlineSize: "1px", blockSize: "20px", background: "var(--border-subtle)", marginInline: "2px" }} />
 
-              <button
+              <Button
                 type="button"
                 className="pl-btn"
                 aria-pressed={audioEnabled}
@@ -2069,9 +2077,9 @@ const WebRemoteView: React.FC = () => {
               >
                 {audioEnabled ? <Volume2 size={14} aria-hidden="true" /> : <VolumeX size={14} aria-hidden="true" />}
                 <span>{t("web.audio")}</span>
-              </button>
+              </Button>
 
-              <button
+              <Button
                 type="button"
                 className="pl-btn"
                 aria-pressed={micEnabled}
@@ -2098,11 +2106,11 @@ const WebRemoteView: React.FC = () => {
               >
                 {micEnabled ? <Mic size={14} aria-hidden="true" /> : <MicOff size={14} aria-hidden="true" />}
                 <span>{t("web.mic")}</span>
-              </button>
+              </Button>
 
               <span aria-hidden="true" style={{ inlineSize: "1px", blockSize: "20px", background: "var(--border-subtle)", marginInline: "2px" }} />
 
-              <button
+              <Button
                 type="button"
                 className="pl-btn"
                 disabled={!hostPerms.allow_clipboard}
@@ -2142,9 +2150,9 @@ const WebRemoteView: React.FC = () => {
               >
                 <Clipboard size={14} aria-hidden="true" />
                 <span>{t("web.push_clip")}</span>
-              </button>
+              </Button>
 
-              <button
+              <Button
                 type="button"
                 className="pl-btn"
                 onClick={() => {
@@ -2154,9 +2162,9 @@ const WebRemoteView: React.FC = () => {
               >
                 <FileUp size={14} aria-hidden="true" />
                 <span>{zh ? "文件" : "Files"}</span>
-              </button>
+              </Button>
 
-              <button
+              <Button
                 type="button"
                 className="pl-btn"
                 {...({ popovertarget: "web-tools-popover" } as Record<string, string>)}
@@ -2172,11 +2180,11 @@ const WebRemoteView: React.FC = () => {
                       ? "更多"
                       : "More"}
                 </span>
-              </button>
+              </Button>
 
               <span aria-hidden="true" style={{ inlineSize: "1px", blockSize: "20px", background: "var(--border-subtle)", marginInline: "2px" }} />
 
-              <button
+              <Button
                 type="button"
                 className="pl-btn pl-btn-danger"
                 onClick={() => {
@@ -2192,9 +2200,9 @@ const WebRemoteView: React.FC = () => {
               >
                 <PowerOff size={14} aria-hidden="true" />
                 <span>{t("web.disconnect")}</span>
-              </button>
+              </Button>
 
-              <button
+              <Button
                 type="button"
                 className="pl-btn pl-btn-ghost"
                 aria-label={zh ? "折叠工具栏" : "Collapse toolbar"}
@@ -2202,7 +2210,7 @@ const WebRemoteView: React.FC = () => {
                 style={{ padding: "4px", minInlineSize: "26px" }}
               >
                 <ChevronDown size={14} aria-hidden="true" />
-              </button>
+              </Button>
             </>
           )}
         </div>
@@ -2231,7 +2239,7 @@ const WebRemoteView: React.FC = () => {
             <span>{zh ? "远控工具箱" : "Stream Toolbox"}</span>
           </h3>
           <div style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
-            <button
+            <Button
               type="button"
               className="pl-btn pl-btn-ghost"
               onClick={cycleTheme}
@@ -2246,8 +2254,8 @@ const WebRemoteView: React.FC = () => {
                 <Sun size={13} aria-hidden="true" />
               )}
               <span>{themeMode === "system" ? t("theme.system") : themeMode === "dark" ? t("theme.dark") : t("theme.light")}</span>
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
               className="pl-btn pl-btn-ghost"
               onClick={() => setLocale(zh ? "en" : "zh-CN")}
@@ -2255,8 +2263,8 @@ const WebRemoteView: React.FC = () => {
             >
               <Globe size={13} aria-hidden="true" />
               <span>{zh ? "EN" : "中文"}</span>
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
               className="pl-btn pl-btn-ghost"
               {...({ popovertarget: "web-tools-popover", popovertargetaction: "hide" } as Record<string, string>)}
@@ -2264,12 +2272,12 @@ const WebRemoteView: React.FC = () => {
               style={{ padding: "4px", minInlineSize: "28px", minBlockSize: "28px" }}
             >
               <X size={15} aria-hidden="true" />
-            </button>
+            </Button>
           </div>
         </div>
 
         <div className="pl-tablist" role="tablist" aria-label={zh ? "远控工具标签" : "Stream tool tabs"}>
-          <button
+          <Button
             type="button"
             role="tab"
             className="pl-tab"
@@ -2278,8 +2286,8 @@ const WebRemoteView: React.FC = () => {
           >
             <SlidersHorizontal size={12} aria-hidden="true" />
             <span>{zh ? "控制与画质" : "Controls"}</span>
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
             role="tab"
             className="pl-tab"
@@ -2288,8 +2296,8 @@ const WebRemoteView: React.FC = () => {
           >
             <FileUp size={12} aria-hidden="true" />
             <span>{zh ? "文件" : "Files"}</span>
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
             role="tab"
             className="pl-tab"
@@ -2298,8 +2306,8 @@ const WebRemoteView: React.FC = () => {
           >
             <Type size={12} aria-hidden="true" />
             <span>{zh ? "剪贴板" : "Clipboard"}</span>
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
             role="tab"
             className="pl-tab"
@@ -2311,13 +2319,13 @@ const WebRemoteView: React.FC = () => {
           >
             <MessageSquare size={12} aria-hidden="true" />
             <span>{chatUnread > 0 ? `${zh ? "聊天" : "Chat"} (${chatUnread})` : zh ? "聊天" : "Chat"}</span>
-          </button>
+          </Button>
         </div>
 
         {toolTab === "controls" && (
           <div style={{ display: "grid", gap: "12px" }}>
             <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-              <button
+              <Button
                 type="button"
                 className="pl-btn"
                 aria-pressed={effectiveViewOnly}
@@ -2339,8 +2347,8 @@ const WebRemoteView: React.FC = () => {
               >
                 <Eye size={13} aria-hidden="true" />
                 <span>{zh ? "仅观看" : "View-Only"}</span>
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
                 className="pl-btn"
                 aria-pressed={cameraEnabled}
@@ -2360,8 +2368,8 @@ const WebRemoteView: React.FC = () => {
               >
                 {cameraEnabled ? <Camera size={13} aria-hidden="true" /> : <CameraOff size={13} aria-hidden="true" />}
                 <span>{zh ? "摄像头" : "Camera"}</span>
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
                 className="pl-btn"
                 aria-pressed={whiteboardActive}
@@ -2376,9 +2384,9 @@ const WebRemoteView: React.FC = () => {
               >
                 <PenTool size={13} aria-hidden="true" />
                 <span>{zh ? "白板标注" : "Whiteboard"}</span>
-              </button>
+              </Button>
               {hostInfo?.privacy_supported && (
-                <button
+                <Button
                   type="button"
                   className="pl-btn"
                   aria-pressed={privacyEnabled}
@@ -2387,9 +2395,9 @@ const WebRemoteView: React.FC = () => {
                 >
                   <Shield size={13} aria-hidden="true" />
                   <span>{zh ? "隐私黑屏" : "Privacy"}</span>
-                </button>
+                </Button>
               )}
-              <button
+              <Button
                 type="button"
                 className="pl-btn"
                 aria-pressed={fullscreen}
@@ -2400,7 +2408,7 @@ const WebRemoteView: React.FC = () => {
               >
                 <Maximize2 size={13} aria-hidden="true" />
                 <span>{t("web.fullscreen")}</span>
-              </button>
+              </Button>
             </div>
 
             <div style={{ display: "grid", gap: "8px" }}>
@@ -2417,7 +2425,7 @@ const WebRemoteView: React.FC = () => {
                     ["esc", "Esc"],
                   ] as const
                 ).map(([action, label]) => (
-                  <button
+                  <Button
                     key={action}
                     type="button"
                     className="pl-btn"
@@ -2428,7 +2436,7 @@ const WebRemoteView: React.FC = () => {
                     }}
                   >
                     {label}
-                  </button>
+                  </Button>
                 ))}
               </div>
             </div>
@@ -2441,7 +2449,7 @@ const WebRemoteView: React.FC = () => {
                 </div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
                   {hostInfo.displays.map((d) => (
-                    <button
+                    <Button
                       key={d.display_id}
                       type="button"
                       className={activeDisplayId === d.display_id ? "pl-btn pl-btn-primary" : "pl-btn"}
@@ -2450,7 +2458,7 @@ const WebRemoteView: React.FC = () => {
                       onClick={() => sessionRef.current?.switchDisplay(d.display_id)}
                     >
                       {d.name || `${zh ? "显示器" : "Display"} ${d.display_id}`} · {d.width}×{d.height}
-                    </button>
+                    </Button>
                   ))}
                 </div>
               </div>
@@ -2472,7 +2480,7 @@ const WebRemoteView: React.FC = () => {
                 ).map(([action, label]) => {
                   const armed = confirmPowerAction === action;
                   return (
-                    <button
+                    <Button
                       key={action}
                       type="button"
                       className={armed ? "pl-btn pl-btn-danger" : "pl-btn"}
@@ -2488,7 +2496,7 @@ const WebRemoteView: React.FC = () => {
                       }}
                     >
                       {armed ? (zh ? `确认${label}?` : `Confirm ${label}?`) : label}
-                    </button>
+                    </Button>
                   );
                 })}
               </div>
@@ -2498,7 +2506,7 @@ const WebRemoteView: React.FC = () => {
               <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
                 {zh ? "动态分辨率与帧率" : "Live Resolution & FPS"}
               </span>
-              <select
+              <Select
                 className="pl-select"
                 value={liveRes}
                 onChange={(ev) => {
@@ -2514,7 +2522,7 @@ const WebRemoteView: React.FC = () => {
                 <option value="1920x1200@60">1920×1200 (16:10) @ 60 FPS</option>
                 <option value="2560x1080@60">2560×1080 (21:9) @ 60 FPS</option>
                 <option value="2560x1440@60">1440p (16:9) @ 60 FPS</option>
-              </select>
+              </Select>
             </label>
 
             <label style={{ display: "grid", gap: "6px" }}>
@@ -2522,8 +2530,7 @@ const WebRemoteView: React.FC = () => {
                 <span style={{ color: "var(--text-secondary)" }}>{zh ? "实时目标码率" : "Live Target Bitrate"}</span>
                 <span className="font-mono" style={{ color: "var(--accent-primary)" }}>{liveBitrateMbps} Mbps</span>
               </div>
-              <input
-                type="range"
+              <Slider
                 className="pl-range"
                 min={2}
                 max={60}
@@ -2563,7 +2570,7 @@ const WebRemoteView: React.FC = () => {
                 </div>
                 <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
                   {remotePath && (
-                    <button
+                    <Button
                       type="button"
                       className="pl-btn"
                       style={{ padding: "3px 8px", fontSize: "11.5px" }}
@@ -2584,9 +2591,9 @@ const WebRemoteView: React.FC = () => {
                     >
                       <ArrowUp size={12} aria-hidden="true" />
                       <span>..</span>
-                    </button>
+                    </Button>
                   )}
-                  <button
+                  <Button
                     type="button"
                     className="pl-btn"
                     style={{ padding: "3px 8px", fontSize: "11.5px" }}
@@ -2608,12 +2615,12 @@ const WebRemoteView: React.FC = () => {
                   >
                     <RefreshCw size={12} aria-hidden="true" />
                     <span>{remoteBrowserLoading ? (zh ? "加载中…" : "Loading…") : zh ? "刷新" : "Refresh"}</span>
-                  </button>
+                  </Button>
                 </div>
               </div>
 
               <div style={{ display: "flex", gap: "6px" }}>
-                <input
+                <Input
                   type="text"
                   className="pl-input"
                   value={newRemoteFolder}
@@ -2621,7 +2628,7 @@ const WebRemoteView: React.FC = () => {
                   placeholder={zh ? "在当前远端目录新建文件夹…" : "New remote folder name…"}
                   style={{ flex: 1, padding: "4px 8px", fontSize: "12px" }}
                 />
-                <button
+                <Button
                   type="button"
                   className="pl-btn"
                   style={{ padding: "4px 10px", fontSize: "12px" }}
@@ -2643,7 +2650,7 @@ const WebRemoteView: React.FC = () => {
                 >
                   <FolderPlus size={12} aria-hidden="true" />
                   <span>{zh ? "新建" : "Mkdir"}</span>
-                </button>
+                </Button>
               </div>
 
               {remoteBrowserError && (
@@ -2667,7 +2674,7 @@ const WebRemoteView: React.FC = () => {
                       }}
                     >
                       {ent.is_dir ? (
-                        <button
+                        <Button
                           type="button"
                           className="pl-btn pl-btn-ghost"
                           style={{ padding: "2px 4px", fontSize: "12px", fontWeight: 600 }}
@@ -2687,7 +2694,7 @@ const WebRemoteView: React.FC = () => {
                         >
                           <Folder size={13} style={{ color: "var(--accent-primary)" }} aria-hidden="true" />
                           <span>{ent.name}</span>
-                        </button>
+                        </Button>
                       ) : (
                         <span
                           className="font-mono"
@@ -2709,7 +2716,7 @@ const WebRemoteView: React.FC = () => {
                       )}
                       <div style={{ display: "flex", gap: "4px", flexShrink: 0 }}>
                         {!ent.is_dir && (
-                          <button
+                          <Button
                             type="button"
                             className="pl-btn"
                             disabled={!hostPerms.allow_file_transfer}
@@ -2721,9 +2728,9 @@ const WebRemoteView: React.FC = () => {
                           >
                             <Download size={11} aria-hidden="true" />
                             <span>{zh ? "下载" : "Pull"}</span>
-                          </button>
+                          </Button>
                         )}
-                        <button
+                        <Button
                           type="button"
                           className={confirmDeletePath === ent.rel_path ? "pl-btn pl-btn-danger" : "pl-btn pl-btn-ghost"}
                           style={{
@@ -2757,7 +2764,7 @@ const WebRemoteView: React.FC = () => {
                                 ? "删"
                                 : "Del"}
                           </span>
-                        </button>
+                        </Button>
                       </div>
                     </div>
                   ))}
@@ -2781,7 +2788,7 @@ const WebRemoteView: React.FC = () => {
 
         {toolTab === "text" && (
           <div style={{ display: "grid", gap: "10px" }}>
-            <textarea
+            <Textarea
               rows={4}
               value={manualText}
               onChange={(ev) => setManualText(ev.target.value)}
@@ -2801,7 +2808,7 @@ const WebRemoteView: React.FC = () => {
               <label className="pl-btn" style={{ cursor: hostPerms.allow_clipboard ? "pointer" : "not-allowed", opacity: hostPerms.allow_clipboard ? 1 : 0.5 }}>
                 <ImageIcon size={13} aria-hidden="true" />
                 <span>{zh ? "推送 PNG 图片" : "Push PNG"}</span>
-                <input
+                <Input
                   type="file"
                   accept="image/png"
                   disabled={!hostPerms.allow_clipboard}
@@ -2821,7 +2828,7 @@ const WebRemoteView: React.FC = () => {
                 />
               </label>
               <div style={{ display: "flex", gap: "8px" }}>
-                <button
+                <Button
                   type="button"
                   className="pl-btn"
                   disabled={!hostPerms.allow_clipboard}
@@ -2832,8 +2839,8 @@ const WebRemoteView: React.FC = () => {
                   }}
                 >
                   {t("web.sync_clip_btn")}
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
                   className="pl-btn pl-btn-primary"
                   disabled={effectiveViewOnly}
@@ -2845,7 +2852,7 @@ const WebRemoteView: React.FC = () => {
                   }}
                 >
                   {t("web.inject_btn")}
-                </button>
+                </Button>
               </div>
             </div>
             {remoteClipImgUrl && (
@@ -2934,7 +2941,7 @@ const WebRemoteView: React.FC = () => {
               )}
             </div>
             <div style={{ display: "flex", gap: "6px" }}>
-              <input
+              <Input
                 type="text"
                 className="pl-input"
                 value={chatDraft}
@@ -2948,7 +2955,7 @@ const WebRemoteView: React.FC = () => {
                   }
                 }}
               />
-              <button
+              <Button
                 type="button"
                 className="pl-btn pl-btn-primary"
                 disabled={!chatDraft.trim() || connState !== "connected"}
@@ -2960,7 +2967,7 @@ const WebRemoteView: React.FC = () => {
               >
                 <Send size={13} aria-hidden="true" />
                 <span>{zh ? "发送" : "Send"}</span>
-              </button>
+              </Button>
             </div>
           </div>
         )}

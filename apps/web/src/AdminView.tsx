@@ -1,6 +1,7 @@
 import React, { useMemo } from "react";
 import { Globe, Moon, ShieldCheck, Sun, SunMoon } from "lucide-react";
 import {
+  Button,
   HostAdminConsole,
   PrismLinkLogo,
   type AdminHealthItem,
@@ -235,15 +236,15 @@ const AdminView: React.FC = () => {
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-          <button
+          <Button
             type="button"
             className="pl-btn pl-btn-ghost"
             onClick={() => setLocale(locale === "zh-CN" ? "en" : "zh-CN")}
           >
             <Globe size={14} aria-hidden="true" />
             <span>{locale === "zh-CN" ? "EN" : "中文"}</span>
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
             className="pl-btn pl-btn-ghost"
             onClick={cycleTheme}
@@ -263,7 +264,7 @@ const AdminView: React.FC = () => {
                   ? t("theme.light")
                   : t("theme.system")}
             </span>
-          </button>
+          </Button>
         </div>
       </nav>
 

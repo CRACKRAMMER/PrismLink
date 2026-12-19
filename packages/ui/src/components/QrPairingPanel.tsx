@@ -1,3 +1,4 @@
+import { Button } from "../controls";
 import React, { useEffect, useRef, useState } from "react";
 import { Check, Copy, Globe, QrCode, RefreshCw, Smartphone } from "lucide-react";
 import QRCode from "qrcode";
@@ -99,7 +100,7 @@ export const QrPairingPanel: React.FC<QrPairingPanelProps> = ({
             {t("admin.pin.heading")}
           </h3>
         </div>
-        <button
+        <Button
           type="button"
           className="pl-btn pl-btn-primary"
           disabled={busy}
@@ -107,7 +108,7 @@ export const QrPairingPanel: React.FC<QrPairingPanelProps> = ({
         >
           <RefreshCw size={14} aria-hidden="true" />
           <span>{status?.active ? t("admin.pin.refresh") : t("admin.pin.generate")}</span>
-        </button>
+        </Button>
       </div>
 
       {/* Large 6-digit PIN + 60s countdown ring */}
@@ -202,7 +203,7 @@ export const QrPairingPanel: React.FC<QrPairingPanelProps> = ({
                 background: "var(--bg-sidebar)",
               }}
             >
-              <button
+              <Button
                 type="button"
                 className="pl-btn pl-btn-ghost"
                 aria-pressed={activeMode === "native"}
@@ -211,8 +212,8 @@ export const QrPairingPanel: React.FC<QrPairingPanelProps> = ({
               >
                 <Smartphone size={13} aria-hidden="true" />
                 <span>{t("admin.pin.qr_native")}</span>
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
                 className="pl-btn pl-btn-ghost"
                 aria-pressed={activeMode === "web"}
@@ -221,7 +222,7 @@ export const QrPairingPanel: React.FC<QrPairingPanelProps> = ({
               >
                 <Globe size={13} aria-hidden="true" />
                 <span>{t("admin.pin.qr_web")}</span>
-              </button>
+              </Button>
             </div>
           )}
 
@@ -246,10 +247,10 @@ export const QrPairingPanel: React.FC<QrPairingPanelProps> = ({
               justifyContent: "center",
             }}
           >
-            <button type="button" className="pl-btn" onClick={handleCopy}>
+            <Button type="button" className="pl-btn" onClick={handleCopy}>
               {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
               <span>{copied ? t("admin.pin.copied") : t("admin.pin.copy_uri")}</span>
-            </button>
+            </Button>
             <span
               role="status"
               className="pl-live-toast"

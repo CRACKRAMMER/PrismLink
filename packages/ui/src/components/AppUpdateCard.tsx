@@ -1,3 +1,4 @@
+import { Button, Checkbox } from "../controls";
 import React, { useCallback, useEffect, useState } from "react";
 import {
   AlertCircle,
@@ -298,7 +299,7 @@ export const AppUpdateCard: React.FC<AppUpdateCardProps> = ({
 
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
           {hasUpdate && recAsset && isSafeHttpsUrl(recAsset.download_url) && (
-            <button
+            <Button
               type="button"
               className="pl-btn pl-btn-primary"
               onClick={() => void openExternal(recAsset.download_url)}
@@ -308,22 +309,22 @@ export const AppUpdateCard: React.FC<AppUpdateCardProps> = ({
                 {zh ? "下载适配安装包" : "Download Installer"}
                 {recAsset.size > 0 ? ` (${formatBytesShort(recAsset.size)})` : ""}
               </span>
-            </button>
+            </Button>
           )}
           {result?.release_url && isSafeHttpsUrl(result.release_url) && (
-            <button
+            <Button
               type="button"
               className={hasUpdate && !recAsset ? "pl-btn pl-btn-primary" : "pl-btn"}
               onClick={() => void openExternal(result.release_url)}
             >
               <ExternalLink size={13} aria-hidden="true" />
               <span>{zh ? "查看发布页" : "Release Page"}</span>
-            </button>
+            </Button>
           )}
-          <button type="button" className="pl-btn" disabled={checking} onClick={() => void runCheck(false)}>
+          <Button type="button" className="pl-btn" disabled={checking} onClick={() => void runCheck(false)}>
             <RefreshCw size={13} className={checking ? "pl-spin" : undefined} aria-hidden="true" />
             <span>{checking ? (zh ? "检查中…" : "Checking…") : zh ? "检查更新" : "Check for Updates"}</span>
-          </button>
+          </Button>
         </div>
       </div>
 
@@ -341,16 +342,14 @@ export const AppUpdateCard: React.FC<AppUpdateCardProps> = ({
       >
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "16px" }}>
           <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", cursor: "pointer" }}>
-            <input
-              type="checkbox"
+            <Checkbox
               checked={autoCheck}
               onChange={(ev) => toggleAutoCheck(ev.target.checked)}
             />
             <span>{zh ? "每 24 小时自动静默检查更新" : "Auto-check every 24 hours"}</span>
           </label>
           <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", cursor: "pointer" }}>
-            <input
-              type="checkbox"
+            <Checkbox
               checked={includePrerelease}
               onChange={(ev) => setIncludePrerelease(ev.target.checked)}
             />
@@ -383,7 +382,7 @@ export const AppUpdateCard: React.FC<AppUpdateCardProps> = ({
               <code className="font-mono" style={{ color: "var(--text-primary)", wordBreak: "break-all" }}>
                 {result.install_hint}
               </code>
-              <button
+              <Button
                 type="button"
                 className="pl-btn"
                 style={{ padding: "2px 8px", fontSize: "11px", minBlockSize: "24px" }}
@@ -395,7 +394,7 @@ export const AppUpdateCard: React.FC<AppUpdateCardProps> = ({
               >
                 {copiedCmd ? <Check size={11} aria-hidden="true" /> : <Copy size={11} aria-hidden="true" />}
                 <span>{copiedCmd ? (zh ? "已复制" : "Copied") : zh ? "复制命令" : "Copy"}</span>
-              </button>
+              </Button>
             </div>
           )}
           {recAsset?.sha256 && (

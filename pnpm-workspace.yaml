@@ -5,3 +5,8 @@ packages:
 
 allowBuilds:
   esbuild: true
+
+minimumReleaseAgeExclude:
+  - '@crackrammer/prism-design-headless@1.0.0'
+  - '@crackrammer/prism-design-react@1.0.0'
+  - '@crackrammer/prism-design-tokens@1.0.0'

@@ -1,3 +1,4 @@
+import { Button } from "../controls";
 import React, { useEffect, useMemo, useState } from "react";
 import { Keyboard, RotateCcw, ShieldCheck, TriangleAlert } from "lucide-react";
 import { usePrismUi } from "../i18n";
@@ -136,6 +137,7 @@ export const HotkeyRecorder: React.FC<HotkeyRecorderProps> = ({ value, onChange 
   useEffect(() => {
     if (!recordingAction) return;
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
       ev.preventDefault();
       ev.stopPropagation();
       if (ev.code === "Escape") {
@@ -182,7 +184,7 @@ export const HotkeyRecorder: React.FC<HotkeyRecorderProps> = ({ value, onChange 
           </div>
 
           <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
-            <button
+            <Button
               type="button"
               className="pl-btn"
               aria-pressed={value.profile === "kde_safe"}
@@ -195,8 +197,8 @@ export const HotkeyRecorder: React.FC<HotkeyRecorderProps> = ({ value, onChange 
               <span>
                 {zh ? "KDE 防冲突方案" : "KDE-Safe F-Key Layout"}
               </span>
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
               className="pl-btn"
               aria-pressed={value.profile === "default"}
@@ -207,7 +209,7 @@ export const HotkeyRecorder: React.FC<HotkeyRecorderProps> = ({ value, onChange 
             >
               <RotateCcw size={14} aria-hidden="true" />
               <span>{zh ? "恢复默认" : "Restore Default"}</span>
-            </button>
+            </Button>
           </div>
         </div>
 
@@ -291,7 +293,7 @@ export const HotkeyRecorder: React.FC<HotkeyRecorderProps> = ({ value, onChange 
                 </div>
               </div>
 
-              <button
+              <Button
                 type="button"
                 className={isRecording ? "pl-btn pl-btn-primary" : "pl-btn"}
                 onClick={() => setRecordingAction(isRecording ? null : action)}
@@ -304,7 +306,7 @@ export const HotkeyRecorder: React.FC<HotkeyRecorderProps> = ({ value, onChange 
                     {formatKeyChord(chord)}
                   </kbd>
                 )}
-              </button>
+              </Button>
             </div>
           );
         })}

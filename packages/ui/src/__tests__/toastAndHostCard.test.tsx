@@ -65,22 +65,22 @@ describe("ToastViewport preferences and queue logic", () => {
   });
 });
 
-describe("HostCard udpRestricted indicator", () => {
-  it("renders amber UDP-restricted badge when host is verified online over TLS TCP only", () => {
-    const host: UnifiedHostCardDto = {
-      hostId: "pl-11223344-55667788",
-      shortFingerprint: "1122-3344",
-      displayName: "Office-Workstation",
-      platformOs: "linux",
-      linkKind: "udp_restricted",
-      rttMs: 2.1,
-      primaryTcpAddr: "192.168.1.25:48989",
-      udpPort: 48990,
-      candidateAddrs: ["192.168.1.25"],
-      online: true,
-      paired: true,
-    };
+describe("HostCard", () => {
+  const host: UnifiedHostCardDto = {
+    hostId: "pl-11223344-55667788",
+    shortFingerprint: "1122-3344",
+    displayName: "Office-Workstation",
+    platformOs: "linux",
+    linkKind: "udp_restricted",
+    rttMs: 2.1,
+    primaryTcpAddr: "192.168.1.25:48989",
+    udpPort: 48990,
+    candidateAddrs: ["192.168.1.25"],
+    online: true,
+    paired: true,
+  };
 
+  it("renders amber UDP-restricted badge when host is verified online over TLS TCP only", () => {
     const htmlZh = renderToStaticMarkup(
       <PrismUiProvider initialLocale="zh-CN">
         <HostCard host={host} onConnect={() => {}} />
@@ -94,5 +94,33 @@ describe("HostCard udpRestricted indicator", () => {
       </PrismUiProvider>,
     );
     expect(htmlEn).toContain("UDP Blocked");
+  });
+
+  it.each(["grid", "list"] as const)("keeps a single native connect button while handshaking in %s", (layout) => {
+    for (const connecting of [false, true]) {
+      const html = renderToStaticMarkup(
+        <PrismUiProvider initialLocale="en">
+          <HostCard host={host} layout={layout} connecting={connecting} onConnect={() => {}} />
+        </PrismUiProvider>,
+      );
+      const buttons = html.match(/<button\b[^>]*pl-btn-primary[^>]*>.*?<\/button>/g);
+      expect(buttons).toHaveLength(1);
+      const [button] = buttons ?? [];
+      expect(button).toContain('type="button"');
+      expect(button).toContain('data-slot="button"');
+      expect(button).toContain(connecting ? "Handshaking…" : "Connect");
+      expect(button?.includes('disabled=""')).toBe(connecting);
+    }
+  });
+
+  it("keeps the offline wake action instead of the online connect action", () => {
+    const offline = { ...host, online: false, linkKind: "offline" as const, wolMac: "02:00:00:00:00:01" };
+    const html = renderToStaticMarkup(
+      <PrismUiProvider initialLocale="zh-CN">
+        <HostCard host={offline} onConnect={() => {}} onWake={() => {}} />
+      </PrismUiProvider>,
+    );
+    expect(html).toContain("一键唤醒");
+    expect(html).not.toContain("pl-btn-primary");
   });
 });

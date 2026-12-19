@@ -1,3 +1,56 @@
+@import "@crackrammer/prism-design-react/styles.css";
+
+/* PrismDesign provides the controls. Keep the existing product palette, sizing and
+ * focus styles in the unlayered rules below, including system high contrast. */
+@layer pd.override {
+  .pl-ui[data-pd-root] {
+    display: contents;
+    font: inherit;
+    color: inherit;
+    color-scheme: inherit;
+    --pd-border: var(--border-strong);
+    --pd-on-accent: var(--accent-fg);
+  }
+
+  .pl-ui [data-slot="button"] {
+    appearance: auto;
+    filter: none;
+    line-height: normal;
+    max-width: none;
+  }
+
+  .pl-ui dialog.pl-dialog,
+  .pl-ui dialog.pl-dialog::backdrop,
+  .pl-ui dialog.pl-dialog > :is(header, section, footer),
+  .pl-ui dialog.pl-dialog h2,
+  .pl-ui [data-slot="input"]::placeholder {
+    all: revert;
+  }
+
+  /* Preserve the browser’s native search clear button and its reserved width. */
+  .pl-ui [data-slot="input"]::-webkit-search-cancel-button {
+    all: revert;
+  }
+
+  /* The product owns the file picker trigger, including its drop target. */
+  .pl-ui input[type="file"][hidden] {
+    display: none;
+  }
+
+  /* Custom toolbar buttons have their own dimensions, hover and disabled states. */
+  .pl-ui button[data-slot="button"]:not(.pl-btn),
+  .pl-ui input[data-slot="slider"],
+  .pl-ui input:is([data-slot="switch"], [data-slot="checkbox"]),
+  .pl-ui input:is([data-slot="switch"], [data-slot="checkbox"])::before {
+    all: revert;
+  }
+
+  .pl-ui :is([data-slot="input"], [data-slot="select"], [data-slot="textarea"]) {
+    line-height: normal;
+    font-weight: inherit;
+  }
+}
+
 /* Prism Family Design System v2 (PrismLink Unified Precision Tokens)
  * Obsidian Indigo Dark + Crisp Slate Light
  * Uses strictly system UI + system CJK font stacks (zero bundled font binaries).
@@ -1477,7 +1530,9 @@ details.pl-disclosure:not([open])::details-content {
    Floating Popup Toast Notifications (top_right / bottom_right overlay)
    Zero layout shift in main content area; pauses countdown on hover/expand
    ========================================================================= */
-.pl-toast-viewport {
+.pl-ui [data-slot="toast-viewport"] {
+  overflow: visible;
+  max-height: none;
   position: fixed;
   inset-inline-end: 18px;
   z-index: 60;
@@ -1488,11 +1543,11 @@ details.pl-disclosure:not([open])::details-content {
   pointer-events: none;
 }
 
-.pl-toast-viewport-top_right {
+.pl-ui [data-slot="toast-viewport"][data-position="top-end"] {
   inset-block-start: 16px;
 }
 
-.pl-toast-viewport-bottom_right {
+.pl-ui [data-slot="toast-viewport"][data-position="bottom-end"] {
   inset-block-end: 18px;
 }
 

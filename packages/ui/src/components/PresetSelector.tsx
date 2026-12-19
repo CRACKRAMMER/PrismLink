@@ -1,3 +1,4 @@
+import { Button } from "../controls";
 import React from "react";
 import { Gauge, Sliders, Sparkles, Wifi } from "lucide-react";
 import { usePrismUi } from "../i18n";
@@ -44,7 +45,7 @@ export const PresetSelector: React.FC<PresetSelectorProps> = ({
       {PRESETS.map(({ id, labelKey, descKey, Icon }) => {
         const active = value === id;
         return (
-          <button
+          <Button
             key={id}
             type="button"
             aria-pressed={active}
@@ -66,7 +67,7 @@ export const PresetSelector: React.FC<PresetSelectorProps> = ({
           >
             <Icon size={14} />
             <span>{t(labelKey)}</span>
-          </button>
+          </Button>
         );
       })}
       {value === "custom" && (

@@ -28,6 +28,10 @@ import {
   X,
 } from "lucide-react";
 import {
+  Button,
+  Modal,
+  Input,
+  Select,
   HostAdminConsole,
   HostCard,
   HostOverrideDrawer,
@@ -244,9 +248,8 @@ export const App: React.FC = () => {
   const [hostAutostartBusy, setHostAutostartBusy] = useState(false);
   const [copiedBannerField, setCopiedBannerField] = useState<"id" | "pin" | null>(null);
 
-  const pinDialogRef = useRef<HTMLDialogElement | null>(null);
-  const quickPairDialogRef = useRef<HTMLDialogElement | null>(null);
-  const hostQrDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [quickPairOpen, setQuickPairOpen] = useState(false);
+  const [hostQrOpen, setHostQrOpen] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const mainScrollRef = useRef<HTMLElement | null>(null);
   const pageRef = useRef<NavPage>(page);
@@ -577,11 +580,6 @@ export const App: React.FC = () => {
         fingerprint: "7A4B-9C12",
         error: null,
       });
-      window.setTimeout(() => {
-        if (pinDialogRef.current && !pinDialogRef.current.open) {
-          pinDialogRef.current.showModal();
-        }
-      }, 40);
     } else if (h === "#modal=error") {
       setErrorGuide(translateErrorToGuide("tailscale derp relay active", locale));
     } else if (h === "#drawer=override" && hosts.length > 0 && !editingHost) {
@@ -613,9 +611,6 @@ export const App: React.FC = () => {
           unattendedPasswordAccepted: Boolean(ev.unattended_password_accepted),
           error: null,
         });
-        if (pinDialogRef.current && !pinDialogRef.current.open) {
-          pinDialogRef.current.showModal();
-        }
       } else if (ev.ev === "pin_rejected") {
         setPinBusy(false);
         setPendingApproval(null);
@@ -628,9 +623,6 @@ export const App: React.FC = () => {
           unattendedPasswordAccepted: prev?.unattendedPasswordAccepted,
           error: ev.reason ?? "invalid_pin",
         }));
-        if (pinDialogRef.current && !pinDialogRef.current.open) {
-          pinDialogRef.current.showModal();
-        }
       } else if (ev.ev === "pending_approval") {
         const ownsPin =
           !ev.session_id ||
@@ -639,9 +631,8 @@ export const App: React.FC = () => {
         if (ownsPin) {
           setPinBusy(false);
           setPinChallenge(null);
-          pinDialogRef.current?.close();
         }
-        quickPairDialogRef.current?.close();
+        setQuickPairOpen(false);
         setPendingApproval({
           sessionId: ev.session_id,
           hostName: ev.host_name ?? "PrismLink Host",
@@ -654,7 +645,6 @@ export const App: React.FC = () => {
         if (ownsPin) {
           setPinBusy(false);
           setPinChallenge(null);
-          pinDialogRef.current?.close();
         }
         setPendingApproval((prev) =>
           prev && ev.session_id && prev.sessionId !== ev.session_id ? prev : null,
@@ -673,12 +663,11 @@ export const App: React.FC = () => {
         if (ownsPin) {
           setPinBusy(false);
           setPinChallenge(null);
-          pinDialogRef.current?.close();
         }
         setPendingApproval((prev) =>
           prev && ev.session_id && prev.sessionId !== ev.session_id ? prev : null,
         );
-        quickPairDialogRef.current?.close();
+        setQuickPairOpen(false);
         releaseConnectingBySession(ev.session_id);
         void refreshHosts();
         void listActiveSessions().then(setActiveSessions).catch(() => {});
@@ -704,7 +693,6 @@ export const App: React.FC = () => {
         if (ownsPin) {
           setPinBusy(false);
           setPinChallenge(null);
-          pinDialogRef.current?.close();
         }
         setPendingApproval((prev) =>
           prev && ev.session_id && prev.sessionId !== ev.session_id ? prev : null,
@@ -723,7 +711,6 @@ export const App: React.FC = () => {
         if (ownsPin) {
           setPinBusy(false);
           setPinChallenge(null);
-          pinDialogRef.current?.close();
         }
         setPendingApproval((prev) =>
           prev && ev.session_id && prev.sessionId !== ev.session_id ? prev : null,
@@ -865,7 +852,7 @@ export const App: React.FC = () => {
         (s) => s.hostKey === hostKey || s.target.toLowerCase() === targetAddr.toLowerCase(),
       );
       if (existing) {
-        quickPairDialogRef.current?.close();
+        setQuickPairOpen(false);
         setErrorGuide(
           translateErrorToGuide(
             existing.state === "connecting" ? "session_already_connecting" : "session_already_active",
@@ -876,7 +863,7 @@ export const App: React.FC = () => {
       }
       markConnectingKey(hostKey);
       setErrorGuide(null);
-      quickPairDialogRef.current?.close();
+      setQuickPairOpen(false);
       try {
         const sid = await launchNativeSession({
           target: targetAddr,
@@ -912,7 +899,7 @@ export const App: React.FC = () => {
       (s) => s.hostKey === hostKey || s.target.toLowerCase() === addr.toLowerCase(),
     );
     if (existing) {
-      quickPairDialogRef.current?.close();
+      setQuickPairOpen(false);
       setErrorGuide(
         translateErrorToGuide(
           existing.state === "connecting" ? "session_already_connecting" : "session_already_active",
@@ -924,7 +911,7 @@ export const App: React.FC = () => {
     markConnectingKey(hostKey);
     const parsedUdp = Number(quickUdpPort);
     const udpPort = Number.isInteger(parsedUdp) && parsedUdp >= 1 && parsedUdp <= 65535 ? parsedUdp : 48990;
-    quickPairDialogRef.current?.close();
+    setQuickPairOpen(false);
     try {
       const sid = await launchNativeSession({
         target: addr,
@@ -1027,6 +1014,20 @@ export const App: React.FC = () => {
   const onlineCount = hosts.filter((h) => h.online).length;
   const offlineCount = hosts.length - onlineCount;
   const zh = locale === "zh-CN";
+
+  const pinTitle = pinAuthMode === "password"
+    ? zh ? "输入无人值守访问密码" : "Enter Unattended Password"
+    : t("pin.title");
+  const qrTitle = zh ? "扫码或输入配对码连接本机" : "Scan QR or Enter PIN to Connect";
+
+  const cancelPinChallenge = () => {
+    const sid = pinChallenge?.sessionId;
+    setPinChallenge(null);
+    releaseConnectingBySession(sid);
+    void cancelNativeSession(sid).then(() =>
+      listActiveSessions().then(setActiveSessions).catch(() => {}),
+    );
+  };
 
   const configWarningMsg = useMemo(() => {
     if (!clientSettings.ui.show_config_warnings || dismissedConfigWarn) return null;
@@ -1162,9 +1163,7 @@ export const App: React.FC = () => {
           } else {
             await handleRefreshHostPin();
           }
-          if (hostQrDialogRef.current && !hostQrDialogRef.current.open) {
-            hostQrDialogRef.current.showModal();
-          }
+          setHostQrOpen(true);
         })();
       }
     }).then((unlisten) => {
@@ -1186,7 +1185,7 @@ export const App: React.FC = () => {
     setQuickPin("");
     setQuickPassword("");
     setQuickParsed(null);
-    quickPairDialogRef.current?.showModal();
+    setQuickPairOpen(true);
   }, []);
 
   // Sync user's persisted floating-toast preferences (`top_right` / `bottom_right` + duration)
@@ -1283,7 +1282,7 @@ export const App: React.FC = () => {
                   <div style={{ fontWeight: 700, fontSize: "14.5px", letterSpacing: "-0.025em", lineHeight: 1.15 }}>
                     PrismLink
                   </div>
-                  <button
+                  <Button
                     type="button"
                     className="font-mono"
                     title={
@@ -1327,11 +1326,11 @@ export const App: React.FC = () => {
                         }}
                       />
                     )}
-                  </button>
+                  </Button>
                 </div>
               )}
             </div>
-            <button
+            <Button
               type="button"
               className="pl-btn pl-btn-ghost pl-sidebar-collapse-btn"
               onClick={toggleSidebar}
@@ -1345,11 +1344,11 @@ export const App: React.FC = () => {
               }}
             >
               <PanelLeftClose size={15} aria-hidden="true" />
-            </button>
+            </Button>
           </div>
 
           {sidebarCollapsed && (
-            <button
+            <Button
               type="button"
               className="pl-btn pl-btn-ghost pl-sidebar-collapse-btn"
               onClick={toggleSidebar}
@@ -1358,12 +1357,12 @@ export const App: React.FC = () => {
               style={{ padding: "5px", inlineSize: "100%", minBlockSize: "30px" }}
             >
               <PanelLeftOpen size={15} aria-hidden="true" />
-            </button>
+            </Button>
           )}
 
           {/* Quick Search / Pair Shortcut */}
           {!sidebarCollapsed && (
-            <button
+            <Button
               type="button"
               className="pl-sidebar-quicksearch"
               onClick={() => {
@@ -1390,14 +1389,14 @@ export const App: React.FC = () => {
                 <span>{zh ? "搜索或配对…" : "Search or pair…"}</span>
               </span>
               <kbd className="pl-kbd">⌘K</kbd>
-            </button>
+            </Button>
           )}
 
           <nav aria-label={zh ? "主导航" : "Primary navigation"} className="pl-sidebar-nav">
             {navItems.map(({ id, label, Icon, badge }) => {
               const active = page === id;
               return (
-                <button
+                <Button
                   key={id}
                   type="button"
                   className="pl-nav-btn"
@@ -1436,7 +1435,7 @@ export const App: React.FC = () => {
                       aria-hidden="true"
                     />
                   )}
-                </button>
+                </Button>
               );
             })}
           </nav>
@@ -1453,7 +1452,7 @@ export const App: React.FC = () => {
               gap: "6px",
             }}
           >
-            <button
+            <Button
               type="button"
               className="pl-btn"
               onClick={cycleThemeQuick}
@@ -1477,8 +1476,8 @@ export const App: React.FC = () => {
                       : t("theme.light")}
                 </span>
               )}
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
               className="pl-btn"
               onClick={toggleLocaleQuick}
@@ -1490,7 +1489,7 @@ export const App: React.FC = () => {
               {!sidebarCollapsed && (
                 <span>{localeMode === "system" ? (zh ? "中/EN" : "EN/中") : zh ? "中文" : "EN"}</span>
               )}
-            </button>
+            </Button>
           </div>
 
           {/* Local Host Dock Card */}
@@ -1568,7 +1567,7 @@ export const App: React.FC = () => {
                         : "Click to manage"}
                   </div>
                 </div>
-                <button
+                <Button
                   type="button"
                   className={localHost.running ? "pl-btn pl-btn-danger" : "pl-btn pl-btn-ghost"}
                   disabled={hostActionBusy}
@@ -1582,7 +1581,7 @@ export const App: React.FC = () => {
                   ) : (
                     <Play size={12} fill="currentColor" aria-hidden="true" />
                   )}
-                </button>
+                </Button>
               </>
             )}
           </div>
@@ -1648,7 +1647,7 @@ export const App: React.FC = () => {
 
               <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
                 <ProfileDropdown settings={clientSettings} onChange={persistClientSettings} />
-                <button
+                <Button
                   type="button"
                   className="pl-btn"
                   aria-pressed={keepLauncherOpen}
@@ -1662,8 +1661,8 @@ export const App: React.FC = () => {
                 >
                   <Layers size={14} aria-hidden="true" />
                   <span>{zh ? "多会话常驻" : "Keep Open"}</span>
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
                   className="pl-btn"
                   disabled={refreshingHosts}
@@ -1673,11 +1672,11 @@ export const App: React.FC = () => {
                 >
                   <RefreshCw size={14} aria-hidden="true" />
                   <span>{t("hosts.refresh")}</span>
-                </button>
-                <button type="button" className="pl-btn pl-btn-primary" onClick={openQuickPair}>
+                </Button>
+                <Button type="button" className="pl-btn pl-btn-primary" onClick={openQuickPair}>
                   <Plus size={14} aria-hidden="true" />
                   <span>{t("hosts.add_pair")}</span>
-                </button>
+                </Button>
               </div>
             </header>
 
@@ -1780,7 +1779,7 @@ export const App: React.FC = () => {
                       }}
                     >
                       {hostOverview?.short_fingerprint && (
-                        <button
+                        <Button
                           type="button"
                           className="pl-btn pl-btn-ghost font-mono"
                           onClick={() => copyBannerText("id", hostOverview.short_fingerprint)}
@@ -1800,7 +1799,7 @@ export const App: React.FC = () => {
                           ) : (
                             <Copy size={11} aria-hidden="true" />
                           )}
-                        </button>
+                        </Button>
                       )}
                       <span className="font-mono" style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
                         {hostOverview?.local_addrs?.[0]
@@ -1844,7 +1843,7 @@ export const App: React.FC = () => {
                         <span className="font-mono tabular-nums" style={{ fontSize: "11px", color: "var(--text-muted)" }}>
                           {hostPin.remaining_secs}s
                         </span>
-                        <button
+                        <Button
                           type="button"
                           className="pl-btn pl-btn-ghost"
                           aria-label={zh ? "复制 6 位配对码" : "Copy 6-digit PIN"}
@@ -1857,8 +1856,8 @@ export const App: React.FC = () => {
                           ) : (
                             <Copy size={12} aria-hidden="true" />
                           )}
-                        </button>
-                        <button
+                        </Button>
+                        <Button
                           type="button"
                           className="pl-btn pl-btn-ghost"
                           disabled={hostPinBusy}
@@ -1868,10 +1867,10 @@ export const App: React.FC = () => {
                           style={{ padding: "2px", minInlineSize: "24px", minBlockSize: "24px" }}
                         >
                           <RefreshCw size={12} aria-hidden="true" />
-                        </button>
+                        </Button>
                       </div>
                     ) : (
-                      <button
+                      <Button
                         type="button"
                         className="pl-btn"
                         disabled={hostPinBusy}
@@ -1880,25 +1879,25 @@ export const App: React.FC = () => {
                       >
                         <KeyRound size={13} aria-hidden="true" />
                         <span>{zh ? "生成 6 位配对码" : "New 6-Digit PIN"}</span>
-                      </button>
+                      </Button>
                     )}
 
-                    <button
+                    <Button
                       type="button"
                       className="pl-btn"
                       onClick={() => {
                         if (!hostPin?.active) {
                           void handleRefreshHostPin();
                         }
-                        hostQrDialogRef.current?.showModal();
+                        setHostQrOpen(true);
                       }}
                       style={{ fontSize: "12px" }}
                     >
                       <QrCode size={13} aria-hidden="true" />
                       <span>{zh ? "二维码" : "QR"}</span>
-                    </button>
+                    </Button>
 
-                    <button
+                    <Button
                       type="button"
                       className="pl-btn pl-btn-ghost"
                       onClick={() => setPage("this_device")}
@@ -1907,11 +1906,11 @@ export const App: React.FC = () => {
                     >
                       <SlidersHorizontal size={13} aria-hidden="true" />
                       <span>{zh ? "安全与管理" : "Manage"}</span>
-                    </button>
+                    </Button>
                   </>
                 )}
 
-                <button
+                <Button
                   type="button"
                   role="switch"
                   aria-checked={localHost.running}
@@ -1961,7 +1960,7 @@ export const App: React.FC = () => {
                           ? "开启被控"
                           : "Enable Host"}
                   </span>
-                </button>
+                </Button>
               </div>
             </section>
 
@@ -1987,7 +1986,7 @@ export const App: React.FC = () => {
                     ? "正在等待被控端操作者审批本次接入请求（30 秒内）…"
                     : "Waiting for host operator to approve this connection (30s)…"}
                 </div>
-                <button
+                <Button
                   type="button"
                   className="pl-btn"
                   onClick={() => {
@@ -2000,7 +1999,7 @@ export const App: React.FC = () => {
                   }}
                 >
                   {t("pin.cancel")}
-                </button>
+                </Button>
               </div>
             )}
 
@@ -2040,7 +2039,7 @@ export const App: React.FC = () => {
                         fontSize: "12px",
                       }}
                     >
-                      <button
+                      <Button
                         type="button"
                         onClick={() => void focusNativeSession(s.sessionId)}
                         title={zh ? `点击切换回「${s.hostName}」远控窗口` : `Focus ${s.hostName} stream window`}
@@ -2055,13 +2054,13 @@ export const App: React.FC = () => {
                         }}
                       >
                         {s.hostName}
-                      </button>
+                      </Button>
                       {s.state === "connecting" && (
                         <span style={{ fontSize: "10.5px", color: "var(--status-derp)", fontWeight: 600 }}>
                           {zh ? "连接中…" : "Connecting…"}
                         </span>
                       )}
-                      <button
+                      <Button
                         type="button"
                         className="pl-btn pl-btn-ghost"
                         aria-label={zh ? `断开 ${s.hostName}` : `Disconnect ${s.hostName}`}
@@ -2074,7 +2073,7 @@ export const App: React.FC = () => {
                         }}
                       >
                         <X size={11} aria-hidden="true" />
-                      </button>
+                      </Button>
                     </span>
                   ))}
                 </div>
@@ -2110,7 +2109,7 @@ export const App: React.FC = () => {
                       pointerEvents: "none",
                     }}
                   />
-                  <input
+                  <Input
                     ref={searchInputRef}
                     type="search"
                     className="pl-input"
@@ -2124,7 +2123,7 @@ export const App: React.FC = () => {
                           setQuickParsed(parsed);
                           setQuickPin(parsed.pin ?? "");
                           setSearch("");
-                          quickPairDialogRef.current?.showModal();
+                          setQuickPairOpen(true);
                           return;
                         }
                       }
@@ -2140,15 +2139,15 @@ export const App: React.FC = () => {
                 </div>
 
                 <div className="pl-segmented" role="group" aria-label={zh ? "主机筛选" : "Filter hosts"}>
-                  <button
+                  <Button
                     type="button"
                     className="pl-segmented-btn"
                     aria-pressed={hostFilter === "all"}
                     onClick={() => setHostFilter("all")}
                   >
                     <span>{zh ? `全部 (${hosts.length})` : `All (${hosts.length})`}</span>
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="button"
                     className="pl-segmented-btn"
                     aria-pressed={hostFilter === "favorites"}
@@ -2161,15 +2160,15 @@ export const App: React.FC = () => {
                       aria-hidden="true"
                     />
                     <span>{zh ? "收藏" : "Favorites"}</span>
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="button"
                     className="pl-segmented-btn"
                     aria-pressed={hostFilter === "recent"}
                     onClick={() => setHostFilter("recent")}
                   >
                     <span>{zh ? "最近" : "Recent"}</span>
-                  </button>
+                  </Button>
                 </div>
 
                 {allTags.length > 0 && (
@@ -2178,7 +2177,7 @@ export const App: React.FC = () => {
                       const key = `tag:${tg}`;
                       const active = hostFilter === key;
                       return (
-                        <button
+                        <Button
                           key={key}
                           type="button"
                           className="pl-btn"
@@ -2187,7 +2186,7 @@ export const App: React.FC = () => {
                           onClick={() => setHostFilter(active ? "all" : key)}
                         >
                           #{tg}
-                        </button>
+                        </Button>
                       );
                     })}
                   </div>
@@ -2198,7 +2197,7 @@ export const App: React.FC = () => {
               <div style={{ display: "flex", alignItems: "center", gap: "8px", flexShrink: 0 }}>
                 <label style={{ display: "inline-flex", alignItems: "center", gap: "5px" }}>
                   <ArrowUpDown size={13} style={{ color: "var(--text-muted)" }} aria-hidden="true" />
-                  <select
+                  <Select
                     className="pl-select"
                     aria-label={zh ? "排序方式" : "Sort hosts"}
                     value={sortMode}
@@ -2209,11 +2208,11 @@ export const App: React.FC = () => {
                     <option value="rtt">{zh ? "最低延迟" : "Lowest RTT"}</option>
                     <option value="recent">{zh ? "最近连接" : "Most Recent"}</option>
                     <option value="name">{zh ? "名称 A–Z" : "Name A–Z"}</option>
-                  </select>
+                  </Select>
                 </label>
 
                 <div className="pl-segmented" role="group" aria-label={zh ? "布局切换" : "View layout"}>
-                  <button
+                  <Button
                     type="button"
                     className="pl-segmented-btn"
                     aria-pressed={viewMode === "grid"}
@@ -2223,8 +2222,8 @@ export const App: React.FC = () => {
                     style={{ padding: "3px 7px" }}
                   >
                     <LayoutGrid size={14} aria-hidden="true" />
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="button"
                     className="pl-segmented-btn"
                     aria-pressed={viewMode === "list"}
@@ -2234,7 +2233,7 @@ export const App: React.FC = () => {
                     style={{ padding: "3px 7px" }}
                   >
                     <List size={14} aria-hidden="true" />
-                  </button>
+                  </Button>
                 </div>
               </div>
             </div>
@@ -2274,7 +2273,7 @@ export const App: React.FC = () => {
                 </div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", justifyContent: "center", marginTop: "4px" }}>
                   {(search.trim() || hostFilter !== "all") && (
-                    <button
+                    <Button
                       type="button"
                       className="pl-btn"
                       onClick={() => {
@@ -2283,16 +2282,16 @@ export const App: React.FC = () => {
                       }}
                     >
                       {zh ? "清除筛选条件" : "Clear Filters"}
-                    </button>
+                    </Button>
                   )}
-                  <button type="button" className="pl-btn" onClick={() => void refreshHosts()}>
+                  <Button type="button" className="pl-btn" onClick={() => void refreshHosts()}>
                     <RefreshCw size={14} aria-hidden="true" />
                     <span>{zh ? "重新扫描发现" : "Rescan Network"}</span>
-                  </button>
-                  <button type="button" className="pl-btn pl-btn-primary" onClick={openQuickPair}>
+                  </Button>
+                  <Button type="button" className="pl-btn pl-btn-primary" onClick={openQuickPair}>
                     <Plus size={14} aria-hidden="true" />
                     <span>{t("hosts.add_pair")}</span>
-                  </button>
+                  </Button>
                 </div>
               </div>
             ) : (
@@ -2444,7 +2443,7 @@ export const App: React.FC = () => {
               </div>
 
               <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
-                <button
+                <Button
                   type="button"
                   className="pl-btn"
                   role="switch"
@@ -2468,9 +2467,9 @@ export const App: React.FC = () => {
                   >
                     {hostAutostart ? (zh ? "已开" : "ON") : zh ? "关闭" : "OFF"}
                   </span>
-                </button>
+                </Button>
                 {localHost.running ? (
-                  <button
+                  <Button
                     type="button"
                     className="pl-btn pl-btn-danger"
                     disabled={hostActionBusy}
@@ -2478,9 +2477,9 @@ export const App: React.FC = () => {
                   >
                     <Square size={12} fill="currentColor" aria-hidden="true" />
                     <span>{zh ? "停止本机服务" : "Stop Host"}</span>
-                  </button>
+                  </Button>
                 ) : (
-                  <button
+                  <Button
                     type="button"
                     className="pl-btn pl-btn-primary"
                     disabled={hostActionBusy}
@@ -2488,7 +2487,7 @@ export const App: React.FC = () => {
                   >
                     <Play size={13} fill="currentColor" aria-hidden="true" />
                     <span>{zh ? "开启本机被控" : "Enable Local Host"}</span>
-                  </button>
+                  </Button>
                 )}
               </div>
             </section>
@@ -2584,7 +2583,7 @@ export const App: React.FC = () => {
         {navItems.map(({ id, label, Icon }) => {
           const active = page === id;
           return (
-            <button
+            <Button
               key={id}
               type="button"
               className="pl-btn pl-btn-ghost"
@@ -2602,7 +2601,7 @@ export const App: React.FC = () => {
             >
               <Icon size={17} />
               <span>{label}</span>
-            </button>
+            </Button>
           );
         })}
       </nav>
@@ -2660,38 +2659,7 @@ export const App: React.FC = () => {
       />
 
       {/* Native Modal <dialog> 1: Dynamic 6-Box PIN / Unattended Password Challenge */}
-      <dialog
-        ref={pinDialogRef}
-        className="pl-dialog"
-        aria-labelledby="launcher-pin-title"
-        onCancel={(ev) => {
-          ev.preventDefault();
-          const sid = pinChallenge?.sessionId;
-          pinDialogRef.current?.close();
-          setPinChallenge(null);
-          releaseConnectingBySession(sid);
-          void cancelNativeSession(sid).then(() =>
-            listActiveSessions().then(setActiveSessions).catch(() => {}),
-          );
-        }}
-        onClick={(ev) => {
-          const rect = ev.currentTarget.getBoundingClientRect();
-          if (
-            ev.clientX < rect.left ||
-            ev.clientX > rect.right ||
-            ev.clientY < rect.top ||
-            ev.clientY > rect.bottom
-          ) {
-            const sid = pinChallenge?.sessionId;
-            pinDialogRef.current?.close();
-            setPinChallenge(null);
-            releaseConnectingBySession(sid);
-            void cancelNativeSession(sid).then(() =>
-              listActiveSessions().then(setActiveSessions).catch(() => {}),
-            );
-          }
-        }}
-      >
+      <Modal open={pinChallenge !== null} onClose={cancelPinChallenge} label={pinTitle}>
         <div style={{ display: "grid", gap: "16px", padding: "22px 24px" }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
             <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
@@ -2699,30 +2667,18 @@ export const App: React.FC = () => {
                 <KeyRound size={15} aria-hidden="true" />
               </span>
               <h2 id="launcher-pin-title" style={{ margin: 0, fontSize: "16.5px", fontWeight: 600 }}>
-                {pinAuthMode === "password"
-                  ? zh
-                    ? "输入无人值守访问密码"
-                    : "Enter Unattended Password"
-                  : t("pin.title")}
+                {pinTitle}
               </h2>
             </div>
-            <button
+            <Button
               type="button"
               className="pl-btn pl-btn-ghost"
               aria-label={t("common.close")}
-              onClick={() => {
-                const sid = pinChallenge?.sessionId;
-                pinDialogRef.current?.close();
-                setPinChallenge(null);
-                releaseConnectingBySession(sid);
-                void cancelNativeSession(sid).then(() =>
-                  listActiveSessions().then(setActiveSessions).catch(() => {}),
-                );
-              }}
+              onClick={cancelPinChallenge}
               style={{ padding: "4px", minInlineSize: "28px", minBlockSize: "28px" }}
             >
               <X size={15} aria-hidden="true" />
-            </button>
+            </Button>
           </div>
 
           <p style={{ margin: 0, fontSize: "12.5px", color: "var(--text-secondary)" }}>
@@ -2739,7 +2695,7 @@ export const App: React.FC = () => {
 
           {pinChallenge?.unattendedPasswordAccepted && (
             <div className="pl-segmented" style={{ inlineSize: "100%" }}>
-              <button
+              <Button
                 type="button"
                 className="pl-segmented-btn"
                 aria-pressed={pinAuthMode === "pin"}
@@ -2747,8 +2703,8 @@ export const App: React.FC = () => {
                 onClick={() => setPinAuthMode("pin")}
               >
                 {zh ? "6 位一次性配对码" : "6-Digit PIN"}
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
                 className="pl-segmented-btn"
                 aria-pressed={pinAuthMode === "password"}
@@ -2756,7 +2712,7 @@ export const App: React.FC = () => {
                 onClick={() => setPinAuthMode("password")}
               >
                 {zh ? "无人值守密码" : "Unattended Password"}
-              </button>
+              </Button>
             </div>
           )}
 
@@ -2769,8 +2725,10 @@ export const App: React.FC = () => {
               error={Boolean(pinChallenge?.error)}
             />
           ) : (
-            <input
+            <Input
               type="password"
+              visibilityToggle={false}
+              nativeAppearance
               className="pl-input"
               value={passwordValue}
               disabled={pinBusy}
@@ -2791,22 +2749,14 @@ export const App: React.FC = () => {
           )}
 
           <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}>
-            <button
+            <Button
               type="button"
               className="pl-btn"
-              onClick={() => {
-                const sid = pinChallenge?.sessionId;
-                pinDialogRef.current?.close();
-                setPinChallenge(null);
-                releaseConnectingBySession(sid);
-                void cancelNativeSession(sid).then(() =>
-                  listActiveSessions().then(setActiveSessions).catch(() => {}),
-                );
-              }}
+              onClick={cancelPinChallenge}
             >
               {t("pin.cancel")}
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
               className="pl-btn pl-btn-primary"
               disabled={
@@ -2818,32 +2768,13 @@ export const App: React.FC = () => {
               }
             >
               {pinBusy ? t("pin.verifying") : t("pin.submit")}
-            </button>
+            </Button>
           </div>
         </div>
-      </dialog>
+      </Modal>
 
       {/* Native Modal <dialog> 2: Quick Pair */}
-      <dialog
-        ref={quickPairDialogRef}
-        className="pl-dialog"
-        aria-labelledby="quick-pair-title"
-        onCancel={(ev) => {
-          ev.preventDefault();
-          quickPairDialogRef.current?.close();
-        }}
-        onClick={(ev) => {
-          const rect = ev.currentTarget.getBoundingClientRect();
-          if (
-            ev.clientX < rect.left ||
-            ev.clientX > rect.right ||
-            ev.clientY < rect.top ||
-            ev.clientY > rect.bottom
-          ) {
-            quickPairDialogRef.current?.close();
-          }
-        }}
-      >
+      <Modal open={quickPairOpen} onClose={() => setQuickPairOpen(false)} label={t("hosts.add_pair")}>
         <div style={{ display: "grid", gap: "16px", padding: "22px 24px" }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
             <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
@@ -2854,15 +2785,15 @@ export const App: React.FC = () => {
                 {t("hosts.add_pair")}
               </h2>
             </div>
-            <button
+            <Button
               type="button"
               className="pl-btn pl-btn-ghost"
               aria-label={t("common.close")}
-              onClick={() => quickPairDialogRef.current?.close()}
+              onClick={() => setQuickPairOpen(false)}
               style={{ padding: "4px", minInlineSize: "28px", minBlockSize: "28px" }}
             >
               <X size={15} aria-hidden="true" />
-            </button>
+            </Button>
           </div>
 
           <div style={{ display: "grid", gridTemplateColumns: "1fr 104px", gap: "10px" }}>
@@ -2870,7 +2801,7 @@ export const App: React.FC = () => {
               <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                 {t("pin.paste_uri")}
               </span>
-              <input
+              <Input
                 type="text"
                 className="pl-input font-mono"
                 value={quickInput}
@@ -2894,7 +2825,7 @@ export const App: React.FC = () => {
               <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                 {zh ? "UDP 端口" : "UDP Port"}
               </span>
-              <input
+              <Input
                 type="number"
                 className="pl-input font-mono"
                 min={1}
@@ -2941,8 +2872,10 @@ export const App: React.FC = () => {
             <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
               {zh ? "无人值守密码（可选，与 6 位 PIN 二选一）" : "Unattended Password (optional alternative to PIN)"}
             </span>
-            <input
+            <Input
               type="password"
+              visibilityToggle={false}
+              nativeAppearance
               className="pl-input"
               value={quickPassword}
               onChange={(ev) => setQuickPassword(ev.target.value)}
@@ -2951,47 +2884,49 @@ export const App: React.FC = () => {
           </label>
 
           <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}>
-            <button type="button" className="pl-btn" onClick={() => quickPairDialogRef.current?.close()}>
+            <Button type="button" className="pl-btn" onClick={() => setQuickPairOpen(false)}>
               {t("pin.cancel")}
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
               className="pl-btn pl-btn-primary"
               disabled={!quickInput.trim()}
               onClick={() => void handleQuickPairSubmit()}
             >
               {t("hosts.connect")}
-            </button>
+            </Button>
           </div>
         </div>
-      </dialog>
+      </Modal>
 
       {/* Native <dialog> for Workbench QR Pairing & 6-Digit PIN */}
-      <dialog
-        ref={hostQrDialogRef}
-        className="pl-dialog"
+      <Modal
+        open={hostQrOpen}
+        onClose={() => setHostQrOpen(false)}
+        label={qrTitle}
+        dismissOutside={false}
         style={{ inlineSize: "min(460px, calc(100vw - 2rem))" }}
       >
         <div style={{ padding: "20px", display: "grid", gap: "14px" }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
             <div>
               <h2 style={{ margin: 0, fontSize: "16px", fontWeight: 700 }}>
-                {zh ? "扫码或输入配对码连接本机" : "Scan QR or Enter PIN to Connect"}
+                {qrTitle}
               </h2>
               <div className="font-mono" style={{ fontSize: "11.5px", color: "var(--text-muted)", marginTop: "2px" }}>
                 {hostOverview?.host_name ?? "PrismLink"}
                 {hostOverview?.short_fingerprint ? ` · ID ${hostOverview.short_fingerprint}` : ""}
               </div>
             </div>
-            <button
+            <Button
               type="button"
               className="pl-btn pl-btn-ghost"
               aria-label={t("common.close")}
-              onClick={() => hostQrDialogRef.current?.close()}
+              onClick={() => setHostQrOpen(false)}
               style={{ padding: "4px", minInlineSize: "28px", minBlockSize: "28px" }}
             >
               <X size={15} aria-hidden="true" />
-            </button>
+            </Button>
           </div>
 
           <QrPairingPanel
@@ -3000,7 +2935,7 @@ export const App: React.FC = () => {
             onGenerate={() => void handleRefreshHostPin()}
           />
         </div>
-      </dialog>
+      </Modal>
     </div>
   );
 };

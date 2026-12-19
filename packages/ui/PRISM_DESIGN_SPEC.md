@@ -1,15 +1,17 @@
 # Prism Family Design Specification (PrismLink Cross-Platform UI)
 
-**Version**: `1.0.0` · **Canonical Token File**: [`packages/ui/tokens.json`](./tokens.json) · **CSS Entry**: [`packages/ui/src/tokens.css`](./src/tokens.css) · **Native HUD Mapping**: [`crates/client-desktop/src/theme.rs`](../../crates/client-desktop/src/theme.rs)
+**React theme tokens** [`packages/ui/tokens.json`](./tokens.json) · **CSS entry** [`packages/ui/src/tokens.css`](./src/tokens.css) · **Native HUD mapping** [`crates/client-desktop/src/theme.rs`](../../crates/client-desktop/src/theme.rs)
 
 ---
 
 ## 1. Visual Identity & Cross-App Cohesion
 
+The desktop launcher and Web client use the same [PrismDesign controls](./src/controls.tsx) and [provider](./src/i18n.tsx). The table gives the rendered React colors. [Android Compose](../../apps/android/app/src/main/java/com/crackrammer/prismlink/ui/Theme.kt) shares the five core colors. The native HUD retains its own contrast and transparency. The last column maps roles, not exact values. Translucent borders stay in CSS because the PrismDesign palette accepts opaque hex colors.
+
 PrismLink implements the **Prism Family** precision-minimalist design language across Desktop Launcher, Lite Web, Native `egui` HUD, and Android Compose:
 
-- **Obsidian Indigo Dark** (`#0d0e11` canvas, `#141519` surface, `#1c1e24` elevated, `#5e6ad2` Indigo primary)
-- **Crisp Slate Light** (`#f8f9fa` canvas, `#ffffff` surface, `#eef0f4` elevated, `#4f46e5` Indigo primary)
+- **Obsidian Indigo Dark** (`#0b0d13` canvas, `#151822` surface, `#1f2433` elevated, `#6366f1` Indigo primary)
+- **Crisp Slate Light** (`#f7f8fb` canvas, `#ffffff` surface, `#eceff5` elevated, `#4f46e5` Indigo primary)
 - **System-First Defaults**: Both `theme` and `locale` default to `"system"`, tracking `prefers-color-scheme` and `navigator.language` live without FOUC while allowing instant manual overrides (`Dark` / `Light`, `简体中文` / `English`).
 - **Original Product Emblem**: PrismLink uses its own **Interlocking Dual-Display Link** icon ([`PrismLinkLogo.tsx`](./src/components/PrismLinkLogo.tsx)) — two precision rounded viewport frames woven together (Remote Host in luminous cyan-sky `#38bdf8`, Local Client in crisp white-indigo `#ffffff → #5e6ad2`) around a shared optical relay node.
 
@@ -19,19 +21,19 @@ PrismLink implements the **Prism Family** precision-minimalist design language a
 
 | Token | CSS Variable | Light Value | Dark Value | Native `egui` (`HudPalette`) |
 |---|---|---|---|---|
-| Canvas | `--bg-canvas` | `#f8f9fa` | `#0d0e11` | `canvas_bg` |
-| Sidebar | `--bg-sidebar` | `#f1f3f5` | `#111217` | — |
-| Surface / Card | `--bg-surface` | `#ffffff` | `#141519` | `surface_bg` |
-| Surface Hover | `--bg-surface-hover` | `#f4f6f8` | `#181a20` | — |
-| Elevated / Popover | `--bg-elevated` | `#eef0f4` | `#1c1e24` | `elevated_bg` |
-| Input Surface | `--bg-input` | `#ffffff` | `#101217` | `canvas_bg` |
-| Border Subtle | `--border-subtle` | `rgb(0 0 0 / 0.08)` | `rgb(255 255 255 / 0.08)` | `hairline` |
-| Border Strong | `--border-strong` | `rgb(0 0 0 / 0.14)` | `rgb(255 255 255 / 0.14)` | `hairline` |
-| Text Primary | `--text-primary` | `#111827` | `#f3f4f6` | `text_primary` |
-| Text Secondary | `--text-secondary` | `#4b5563` | `#9ca3af` | `text_secondary` |
-| Text Muted | `--text-muted` | `#6b7280` | `#6b7280` | `text_muted` |
-| Accent Primary | `--accent-primary` | `#4f46e5` | `#5e6ad2` | `accent` |
-| Accent Hover | `--accent-hover` | `#4338ca` | `#6d78e0` | `accent` |
+| Canvas | `--bg-canvas` | `#f7f8fb` | `#0b0d13` | `canvas_bg` |
+| Sidebar | `--bg-sidebar` | `#f1f3f7` | `#0f1119` | — |
+| Surface / Card | `--bg-surface` | `#ffffff` | `#151822` | `surface_bg` |
+| Surface Hover | `--bg-surface-hover` | `#f9fafc` | `#1b1f2c` | — |
+| Elevated / Popover | `--bg-elevated` | `#eceff5` | `#1f2433` | `elevated_bg` |
+| Input Surface | `--bg-input` | `#ffffff` | `#0e1018` | `canvas_bg` |
+| Border Subtle | `--border-subtle` | `rgb(15 23 42 / 0.075)` | `rgb(255 255 255 / 0.075)` | `hairline` |
+| Border Strong | `--border-strong` | `rgb(15 23 42 / 0.145)` | `rgb(255 255 255 / 0.145)` | `hairline` |
+| Text Primary | `--text-primary` | `#0f172a` | `#f3f4f8` | `text_primary` |
+| Text Secondary | `--text-secondary` | `#475569` | `#a1a8ba` | `text_secondary` |
+| Text Muted | `--text-muted` | `#64748b` | `#727b91` | `text_muted` |
+| Accent Primary | `--accent-primary` | `#4f46e5` | `#6366f1` | `accent` |
+| Accent Hover | `--accent-hover` | `#4338ca` | `#7477f5` | `accent` |
 | Accent Foreground | `--accent-fg` | `#ffffff` | `#ffffff` | `accent_fg` |
 | LAN Direct | `--status-lan` | `#059669` | `#10b981` | `status_lan` |
 | Tailscale P2P | `--status-p2p` | `#0284c7` | `#38bdf8` | `status_p2p` |

@@ -1,5 +1,7 @@
+import { PrismProvider } from "@crackrammer/prism-design-react";
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import type { Locale, LocaleMode, ResolvedTheme, ThemeMode } from "./types";
+import { prismConfig } from "./prismDesign";
 
 const THEME_KEY = "color-scheme";
 const LOCALE_KEY = "prismlink-locale";
@@ -292,9 +294,10 @@ export const PrismUiProvider: React.FC<{
     resolveLocaleMode(initialLocale ?? readStoredLocaleMode()),
   );
   const [themeMode, setThemeModeState] = useState<ThemeMode>(() => initialTheme ?? readStoredTheme());
-  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
-    typeof document !== "undefined" ? applyThemeToDocument(initialTheme ?? readStoredTheme()) : "dark",
-  );
+  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() => {
+    if (typeof document !== "undefined") return applyThemeToDocument(themeMode);
+    return themeMode === "system" ? "dark" : themeMode;
+  });
 
   const setLocaleMode = useCallback((next: LocaleMode) => {
     setLocaleModeState(next);
@@ -407,7 +410,18 @@ export const PrismUiProvider: React.FC<{
     [locale, localeMode, setLocale, setLocaleMode, t, themeMode, resolvedTheme, setThemeMode],
   );
 
-  return <PrismUiContext.Provider value={value}>{children}</PrismUiContext.Provider>;
+  return (
+    <PrismUiContext.Provider value={value}>
+      <PrismProvider
+        className="pl-ui"
+        mode={resolvedTheme}
+        locale={locale === "en" ? "en-US" : "zh-CN"}
+        config={prismConfig}
+      >
+        {children}
+      </PrismProvider>
+    </PrismUiContext.Provider>
+  );
 };
 
 export function usePrismUi(): PrismUiContextValue {

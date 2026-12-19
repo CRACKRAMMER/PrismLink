@@ -1,3 +1,4 @@
+import { Button, Input, Progress } from "../controls";
 import React, { useRef, useState } from "react";
 import { ArrowDownToLine, ArrowUpFromLine, CheckCircle2, FileUp, ShieldCheck, X, XCircle } from "lucide-react";
 import { usePrismUi } from "../i18n";
@@ -59,7 +60,7 @@ export const FileTransferPanel: React.FC<FileTransferPanelProps> = ({
           cursor: disabled ? "not-allowed" : "pointer",
         }}
       >
-        <input
+        <Input
           ref={fileInputRef}
           type="file"
           multiple
@@ -159,7 +160,7 @@ export const FileTransferPanel: React.FC<FileTransferPanelProps> = ({
                       </span>
                     )}
                     {(item.status === "active" || item.status === "queued") && onCancelTransfer && (
-                      <button
+                      <Button
                         type="button"
                         className="pl-btn pl-btn-ghost"
                         aria-label={zh ? "取消传输" : "Cancel transfer"}
@@ -167,12 +168,12 @@ export const FileTransferPanel: React.FC<FileTransferPanelProps> = ({
                         style={{ padding: "2px", minInlineSize: "24px", minBlockSize: "24px" }}
                       >
                         <X size={13} aria-hidden="true" />
-                      </button>
+                      </Button>
                     )}
                   </div>
                 </div>
 
-                <progress className="pl-progress" value={pct} max={100} aria-label={`${item.filename} ${pct}%`} />
+                <Progress className="pl-progress" value={pct} max={100} aria-label={`${item.filename} ${pct}%`} />
 
                 <div
                   className="tabular-nums"

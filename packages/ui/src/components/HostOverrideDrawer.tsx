@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
+import { Button, Input, Modal, Select, Slider, Switch } from "../controls";
+import React, { useEffect, useState } from "react";
 import { Check, Network, RotateCcw, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { usePrismUi } from "../i18n";
 import {
@@ -84,8 +85,6 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
 }) => {
   const { locale } = usePrismUi();
   const zh = locale === "zh-CN";
-  const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const backdropDownRef = useRef(false);
 
   const [drawerTab, setDrawerTab] = useState<DrawerTab>("overrides");
   const [connName, setConnName] = useState("");
@@ -130,41 +129,6 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
     host?.preferredIp,
   ]);
 
-  useEffect(() => {
-    const dlg = dialogRef.current;
-    if (!dlg) return;
-    if (host && !dlg.open) {
-      dlg.showModal();
-    } else if (!host && dlg.open) {
-      dlg.close();
-    }
-  }, [host]);
-
-  // Progressive backdrop light-dismiss fallback when native `closedBy` is unsupported
-  useEffect(() => {
-    const dlg = dialogRef.current;
-    if (!dlg || "closedBy" in HTMLDialogElement.prototype) return;
-    const isOutside = (ev: PointerEvent) => {
-      const r = dlg.getBoundingClientRect();
-      return ev.clientX < r.left || ev.clientX > r.right || ev.clientY < r.top || ev.clientY > r.bottom;
-    };
-    const onDown = (ev: PointerEvent) => {
-      backdropDownRef.current = isOutside(ev);
-    };
-    const onUp = (ev: PointerEvent) => {
-      if (backdropDownRef.current && isOutside(ev)) {
-        onClose();
-      }
-      backdropDownRef.current = false;
-    };
-    dlg.addEventListener("pointerdown", onDown);
-    dlg.addEventListener("pointerup", onUp);
-    return () => {
-      dlg.removeEventListener("pointerdown", onDown);
-      dlg.removeEventListener("pointerup", onUp);
-    };
-  }, [onClose]);
-
   const currentResValue = value.width && value.height ? `${value.width}x${value.height}` : "0x0";
   const bitrateMbps = value.bitrate_kbps ? Math.round(value.bitrate_kbps / 1000) : 0;
 
@@ -176,15 +140,11 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
   };
 
   return (
-    <dialog
-      ref={dialogRef}
-      className="pl-dialog pl-drawer"
-      {...({ closedby: "any" } as Record<string, string>)}
-      aria-labelledby="host-override-title"
-      onCancel={(ev) => {
-        ev.preventDefault();
-        onClose();
-      }}
+    <Modal
+      open={Boolean(host)}
+      onClose={onClose}
+      label={host?.customAlias?.trim() || host?.displayName || "PrismLink"}
+      drawer
     >
       {host && (
         <>
@@ -220,7 +180,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                   </div>
                 </div>
               </div>
-              <button
+              <Button
                 type="button"
                 className="pl-btn pl-btn-ghost"
                 aria-label={zh ? "关闭" : "Close"}
@@ -228,12 +188,12 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                 style={{ padding: "4px", minInlineSize: "28px", minBlockSize: "28px" }}
               >
                 <X size={16} aria-hidden="true" />
-              </button>
+              </Button>
             </div>
 
             {onSaveConnection && (
               <div className="pl-segmented" role="tablist" aria-label={zh ? "主机配置分页" : "Host configuration tabs"} style={{ inlineSize: "100%" }}>
-                <button
+                <Button
                   type="button"
                   role="tab"
                   className="pl-segmented-btn"
@@ -243,8 +203,8 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                 >
                   <SlidersHorizontal size={13} aria-hidden="true" />
                   <span>{zh ? "串流参数覆写" : "Stream Overrides"}</span>
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
                   role="tab"
                   className="pl-segmented-btn"
@@ -254,7 +214,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                 >
                   <Network size={13} aria-hidden="true" />
                   <span>{zh ? "连接与备注" : "Connection & Info"}</span>
-                </button>
+                </Button>
               </div>
             )}
           </header>
@@ -276,7 +236,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                     <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                       {zh ? "显示名称" : "Display Name"}
                     </span>
-                    <input
+                    <Input
                       type="text"
                       className="pl-input"
                       value={connName}
@@ -288,7 +248,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                     <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                       {zh ? "自定义备注别名" : "Custom Alias"}
                     </span>
-                    <input
+                    <Input
                       type="text"
                       className="pl-input"
                       value={connAlias}
@@ -302,7 +262,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                   <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                     {zh ? "IP 地址或主机名" : "IP Address / Hostname"}
                   </span>
-                  <input
+                  <Input
                     type="text"
                     className="pl-input font-mono"
                     value={connAddress}
@@ -339,7 +299,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                       </span>
                     </div>
                     <div style={{ display: "grid", gap: "5px" }}>
-                      <button
+                      <Button
                         type="button"
                         className="pl-btn"
                         aria-pressed={connPreferredIp === ""}
@@ -354,7 +314,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                       >
                         <span>{zh ? "自动择优（LAN > P2P > ZeroTier > 中继）" : "Auto Best Path (LAN > P2P > ZeroTier)"}</span>
                         {connPreferredIp === "" && <Check size={13} aria-hidden="true" />}
-                      </button>
+                      </Button>
                       {host.endpoints.map((ep) => {
                         const selected = connPreferredIp === ep.ip;
                         const srcLabel =
@@ -374,7 +334,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                                       ? "手动"
                                       : "Manual";
                         return (
-                          <button
+                          <Button
                             key={`${ep.ip}:${ep.tcpPort}`}
                             type="button"
                             className="pl-btn"
@@ -426,7 +386,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                                   ? "不可达"
                                   : "Offline"}
                             </span>
-                          </button>
+                          </Button>
                         );
                       })}
                     </div>
@@ -438,7 +398,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                     <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                       {zh ? "TCP 端口" : "TCP Port"}
                     </span>
-                    <input
+                    <Input
                       type="number"
                       className="pl-input font-mono"
                       min={1}
@@ -451,7 +411,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                     <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                       {zh ? "UDP 端口" : "UDP Port"}
                     </span>
-                    <input
+                    <Input
                       type="number"
                       className="pl-input font-mono"
                       min={1}
@@ -467,7 +427,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                     <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                       {zh ? "分组标签（逗号分隔）" : "Tags (comma-separated)"}
                     </span>
-                    <input
+                    <Input
                       type="text"
                       className="pl-input"
                       value={connTags}
@@ -479,7 +439,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                     <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                       {zh ? "WoL MAC 地址（可选）" : "Wake-on-LAN MAC"}
                     </span>
-                    <input
+                    <Input
                       type="text"
                       className="pl-input font-mono"
                       value={connWolMac}
@@ -493,7 +453,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                   <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                     {zh ? "设备备注" : "Notes"}
                   </span>
-                  <input
+                  <Input
                     type="text"
                     className="pl-input"
                     value={connNotes}
@@ -504,9 +464,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
 
                 <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "6px 0" }}>
                   <span style={{ fontSize: "13px", fontWeight: 500 }}>{zh ? "置顶收藏主机" : "Pin as Favorite"}</span>
-                  <input
-                    type="checkbox"
-                    role="switch"
+                  <Switch
                     className="pl-switch"
                     checked={connFavorite}
                     onChange={(ev) => setConnFavorite(ev.target.checked)}
@@ -537,7 +495,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                     {connFeedback?.text ??
                       (zh ? "保存后立即落盘 known_hosts.toml 并刷新探测" : "Saves to known_hosts.toml and re-probes")}
                   </span>
-                  <button
+                  <Button
                     type="button"
                     className="pl-btn pl-btn-primary"
                     disabled={connBusy || !connAddress.trim()}
@@ -594,7 +552,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                   >
                     <Check size={13} aria-hidden="true" />
                     <span>{connBusy ? (zh ? "保存中…" : "Saving…") : zh ? "保存连接信息" : "Save Info"}</span>
-                  </button>
+                  </Button>
                 </div>
               </section>
             )}
@@ -612,7 +570,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                     <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                       {zh ? "绑定自定义配置方案" : "Bound Custom Profile"}
                     </span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={value.profile_id ?? ""}
                       onChange={(ev) => {
@@ -629,7 +587,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                           {prof.name}
                         </option>
                       ))}
-                    </select>
+                    </Select>
                   </label>
                 )}
 
@@ -638,7 +596,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                     <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                       {zh ? "分辨率覆写" : "Resolution"}
                     </span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={currentResValue}
                       onChange={(ev) => {
@@ -664,7 +622,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                           ))}
                         </optgroup>
                       ))}
-                    </select>
+                    </Select>
                   </label>
 
                   <label style={{ display: "grid", gap: "5px", minInlineSize: 0 }}>
@@ -672,7 +630,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                       {zh ? "目标帧率" : "Target FPS"}
                     </span>
                     <div style={{ display: "flex", gap: "6px", minInlineSize: 0 }}>
-                      <select
+                      <Select
                         className="pl-select"
                         value={
                           value.fps_mode === "match_display"
@@ -707,8 +665,8 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                         {value.fps && !FPS_PRESETS.includes(value.fps) && value.fps_mode !== "match_display" && (
                           <option value="custom">{value.fps} FPS</option>
                         )}
-                      </select>
-                      <input
+                      </Select>
+                      <Input
                         type="number"
                         className="pl-input font-mono"
                         aria-label={zh ? "主机自定义帧率" : "Host Custom FPS"}
@@ -742,7 +700,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                   <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                     {zh ? "帧率输出模式" : "Frame Rate Mode"}
                   </span>
-                  <select
+                  <Select
                     className="pl-select"
                     value={value.frame_rate_mode ?? ""}
                     onChange={(ev) =>
@@ -754,7 +712,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                     <option value="">{zh ? "跟随全局设置" : "Follow Global"}</option>
                     <option value="dynamic_vfr">{zh ? "动态节能 (VFR)" : "Dynamic (VFR)"}</option>
                     <option value="fixed_cfr">{zh ? "固定恒定帧率 (CFR)" : "Fixed Constant (CFR)"}</option>
-                  </select>
+                  </Select>
                 </label>
 
                 <label style={{ display: "grid", gap: "6px" }}>
@@ -781,8 +739,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                       {bitrateMbps > 0 ? `${bitrateMbps} Mbps` : zh ? "跟随全局" : "Global"}
                     </span>
                   </div>
-                  <input
-                    type="range"
+                  <Slider
                     className="pl-range"
                     min={0}
                     max={150}
@@ -808,7 +765,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                     <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                       {zh ? "视频编码器" : "Video Codec"}
                     </span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={value.codec ?? ""}
                       onChange={(ev) =>
@@ -820,14 +777,14 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                       <option value="h264">H.264</option>
                       <option value="hevc">HEVC</option>
                       <option value="av1">AV1</option>
-                    </select>
+                    </Select>
                   </label>
 
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                       {zh ? "视频解码器" : "Video Decoder"}
                     </span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={value.decoder_mode ?? ""}
                       onChange={(ev) =>
@@ -839,7 +796,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                       <option value="vaapi">VA-API</option>
                       <option value="vulkan">Vulkan Video</option>
                       <option value="software">{zh ? "软件解码" : "Software"}</option>
-                    </select>
+                    </Select>
                   </label>
                 </div>
 
@@ -848,7 +805,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                     <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                       {zh ? "渲染后端" : "Render Backend"}
                     </span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={value.render_backend ?? ""}
                       onChange={(ev) =>
@@ -862,14 +819,14 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                       <option value="auto">{zh ? "自动" : "Auto"}</option>
                       <option value="vulkan">Vulkan</option>
                       <option value="compatibility">{zh ? "兼容模式" : "Compatibility"}</option>
-                    </select>
+                    </Select>
                   </label>
 
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                       {zh ? "色度采样" : "Chroma"}
                     </span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={value.chroma ?? ""}
                       onChange={(ev) =>
@@ -879,7 +836,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                       <option value="">{zh ? "跟随全局" : "Follow Global"}</option>
                       <option value="yuv420">YUV 4:2:0</option>
                       <option value="yuv444">YUV 4:4:4</option>
-                    </select>
+                    </Select>
                   </label>
                 </div>
 
@@ -888,7 +845,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                     <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                       {zh ? "鼠标模式" : "Mouse Mode"}
                     </span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={value.mouse_mode ?? ""}
                       onChange={(ev) =>
@@ -899,14 +856,14 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                       <option value="smart_hybrid">{zh ? "智能混合" : "Smart Hybrid"}</option>
                       <option value="relative_game">{zh ? "相对位移" : "Relative"}</option>
                       <option value="absolute_desktop">{zh ? "绝对坐标" : "Absolute"}</option>
-                    </select>
+                    </Select>
                   </label>
 
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
                       {zh ? "快捷键方案" : "Hotkey Layout"}
                     </span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={value.hotkey_profile ?? ""}
                       onChange={(ev) =>
@@ -919,7 +876,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                       <option value="">{zh ? "跟随全局" : "Follow Global"}</option>
                       <option value="default">{zh ? "默认方案" : "Default"}</option>
                       <option value="kde_safe">{zh ? "KDE 防冲突方案" : "KDE-Safe F-Key"}</option>
-                    </select>
+                    </Select>
                   </label>
                 </div>
 
@@ -957,9 +914,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                           : "Per-device opt-in: the remote Host must also grant Auto-Unlock to this device under Trusted Devices."}
                       </div>
                     </div>
-                    <input
-                      type="checkbox"
-                      role="switch"
+                    <Switch
                       className="pl-switch"
                       checked={Boolean(value.auto_unlock_on_connect)}
                       onChange={(ev) =>
@@ -1014,7 +969,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                               ["off", zh ? "关闭" : "Off", false],
                             ] as const
                           ).map(([optKey, optLabel, boolVal]) => (
-                            <button
+                            <Button
                               key={optKey}
                               type="button"
                               className="pl-segmented-btn"
@@ -1023,7 +978,7 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                               style={{ padding: "2px 9px", fontSize: "11.5px", minBlockSize: "24px" }}
                             >
                               {optLabel}
-                            </button>
+                            </Button>
                           ))}
                         </div>
                       </div>
@@ -1047,12 +1002,12 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
             }}
           >
             <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-              <button type="button" className="pl-btn" onClick={onClear}>
+              <Button type="button" className="pl-btn" onClick={onClear}>
                 <RotateCcw size={13} aria-hidden="true" />
                 <span>{zh ? "清除覆写" : "Reset Overrides"}</span>
-              </button>
+              </Button>
               {onRemoveHost && host.paired && (
-                <button
+                <Button
                   type="button"
                   className={confirmRemove ? "pl-btn pl-btn-danger" : "pl-btn"}
                   style={{
@@ -1088,15 +1043,15 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                         ? "忘记主机"
                         : "Forget Host"}
                   </span>
-                </button>
+                </Button>
               )}
             </div>
-            <button type="button" className="pl-btn pl-btn-primary" onClick={onClose}>
+            <Button type="button" className="pl-btn pl-btn-primary" onClick={onClose}>
               {zh ? "完成" : "Done"}
-            </button>
+            </Button>
           </footer>
         </>
       )}
-    </dialog>
+    </Modal>
   );
 };

@@ -1,3 +1,5 @@
+import { Toast } from "@crackrammer/prism-design-react";
+import { Button } from "../controls";
 import React, {
   createContext,
   useCallback,
@@ -274,7 +276,9 @@ interface ToastCardProps {
 const ToastCard: React.FC<ToastCardProps> = ({ toast, defaultDurationSecs, onDismiss }) => {
   const { locale, t } = usePrismUi();
   const zh = locale === "zh-CN";
-  const [paused, setPaused] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const paused = hovered || focused;
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -347,10 +351,12 @@ const ToastCard: React.FC<ToastCardProps> = ({ toast, defaultDurationSecs, onDis
       role={toast.tone === "error" ? "alert" : "status"}
       data-toast-id={toast.id}
       data-paused={paused || detailsOpen ? "true" : "false"}
-      onMouseEnter={() => setPaused(true)}
-      onMouseLeave={() => setPaused(false)}
-      onFocus={() => setPaused(true)}
-      onBlur={() => setPaused(false)}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false);
+      }}
     >
       <div className="pl-toast-header">
         <span className={`pl-toast-icon pl-toast-icon-${toast.tone}`}>{toneIcon}</span>
@@ -358,14 +364,14 @@ const ToastCard: React.FC<ToastCardProps> = ({ toast, defaultDurationSecs, onDis
           {title && <div className="pl-toast-title">{title}</div>}
           {body && <div className="pl-toast-body">{body}</div>}
         </div>
-        <button
+        <Button
           type="button"
           className="pl-btn pl-btn-ghost pl-toast-close"
           aria-label={t("common.close")}
           onClick={() => onDismiss(toast.id)}
         >
           <X size={14} aria-hidden="true" />
-        </button>
+        </Button>
       </div>
 
       {(toast.action ||
@@ -373,7 +379,7 @@ const ToastCard: React.FC<ToastCardProps> = ({ toast, defaultDurationSecs, onDis
         hasGuideDetails) && (
         <div className="pl-toast-actions">
           {toast.action && (
-            <button
+            <Button
               type="button"
               className={toast.action.primary ? "pl-btn pl-btn-primary pl-toast-btn" : "pl-btn pl-toast-btn"}
               onClick={() => {
@@ -382,10 +388,10 @@ const ToastCard: React.FC<ToastCardProps> = ({ toast, defaultDurationSecs, onDis
               }}
             >
               {toast.action.label}
-            </button>
+            </Button>
           )}
           {guide?.primaryActionLabel && guide.primaryActionKind && toast.onGuidePrimaryAction && (
-            <button
+            <Button
               type="button"
               className="pl-btn pl-btn-primary pl-toast-btn"
               onClick={() => {
@@ -394,10 +400,10 @@ const ToastCard: React.FC<ToastCardProps> = ({ toast, defaultDurationSecs, onDis
               }}
             >
               {guide.primaryActionLabel}
-            </button>
+            </Button>
           )}
           {hasGuideDetails && (
-            <button
+            <Button
               type="button"
               className="pl-btn pl-btn-ghost pl-toast-btn"
               aria-expanded={detailsOpen}
@@ -405,7 +411,7 @@ const ToastCard: React.FC<ToastCardProps> = ({ toast, defaultDurationSecs, onDis
             >
               <span>{detailsOpen ? (zh ? "收起排查" : "Hide Steps") : zh ? "排查步骤" : "Troubleshoot"}</span>
               {detailsOpen ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
-            </button>
+            </Button>
           )}
         </div>
       )}
@@ -422,7 +428,7 @@ const ToastCard: React.FC<ToastCardProps> = ({ toast, defaultDurationSecs, onDis
           {guide.fixCommand && (
             <div className="pl-toast-cmd">
               <code className="font-mono">{guide.fixCommand}</code>
-              <button
+              <Button
                 type="button"
                 className="pl-btn pl-toast-btn"
                 aria-label={t("admin.health.copy_cmd")}
@@ -430,7 +436,7 @@ const ToastCard: React.FC<ToastCardProps> = ({ toast, defaultDurationSecs, onDis
               >
                 {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
                 <span>{copied ? t("admin.pin.copied") : t("admin.health.copy_cmd")}</span>
-              </button>
+              </Button>
             </div>
           )}
         </div>
@@ -460,20 +466,17 @@ export const ToastViewport: React.FC = () => {
   const ordered = position === "bottom_right" ? toasts : [...toasts].reverse();
 
   return (
-    <div
-      className={`pl-toast-viewport pl-toast-viewport-${position}`}
-      data-position={position}
-      aria-live="polite"
-      aria-relevant="additions text"
-    >
-      {ordered.map((item) => (
-        <ToastCard
-          key={item.id}
-          toast={item}
-          defaultDurationSecs={durationSecs}
-          onDismiss={dismissToast}
-        />
-      ))}
-    </div>
+    <Toast.Viewport position={position === "bottom_right" ? "bottom-end" : "top-end"}>
+      <div aria-live="polite" aria-relevant="additions text" style={{ display: "contents" }}>
+        {ordered.map((item) => (
+          <ToastCard
+            key={item.id}
+            toast={item}
+            defaultDurationSecs={durationSecs}
+            onDismiss={dismissToast}
+          />
+        ))}
+      </div>
+    </Toast.Viewport>
   );
 };

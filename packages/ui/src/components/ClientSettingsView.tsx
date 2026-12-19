@@ -1,3 +1,4 @@
+import { Button, Input, Select, Slider, Switch } from "../controls";
 import React, { useRef, useState } from "react";
 import {
   Camera,
@@ -110,9 +111,7 @@ function SwitchRow({
           </div>
         )}
       </div>
-      <input
-        type="checkbox"
-        role="switch"
+      <Switch
         className="pl-switch"
         checked={checked}
         disabled={disabled}
@@ -149,8 +148,7 @@ function RangeSlider({
           {valueLabel}
         </span>
       </div>
-      <input
-        type="range"
+      <Slider
         className="pl-range"
         min={min}
         max={max}
@@ -330,7 +328,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
       {/* Single-row scrollable WAI-ARIA sticky tablist */}
       <div className="pl-tablist pl-tablist-sticky" role="tablist" aria-label={zh ? "客户端设置分类" : "Client settings sections"}>
         {tabs.map(({ id, label, Icon }) => (
-          <button
+          <Button
             key={id}
             id={`client-tab-${id}`}
             type="button"
@@ -344,7 +342,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
           >
             <Icon size={14} />
             <span>{label}</span>
-          </button>
+          </Button>
         ))}
       </div>
 
@@ -356,7 +354,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
             <div className="pl-grid-2">
               <label style={{ display: "grid", gap: "6px", alignContent: "start" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "分辨率模式" : "Resolution Mode"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={v.resolution_mode}
                   onChange={(ev) => patchVideo({ resolution_mode: ev.target.value as ResolutionMode })}
@@ -364,13 +362,13 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   <option value="preset">{zh ? "标准分辨率" : "Standard Resolution"}</option>
                   <option value="match_client">{zh ? "自动匹配本机显示器" : "Match Client Display"}</option>
                   <option value="custom">{zh ? "手动自定义宽高" : "Custom Width × Height"}</option>
-                </select>
+                </Select>
               </label>
 
               {v.resolution_mode === "preset" && (
                 <label style={{ display: "grid", gap: "6px", alignContent: "start" }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "目标分辨率" : "Target Resolution"}</span>
-                  <select
+                  <Select
                     className="pl-select"
                     value={`${v.width}x${v.height}`}
                     onChange={(ev) => {
@@ -392,7 +390,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                         ))}
                       </optgroup>
                     ))}
-                  </select>
+                  </Select>
                 </label>
               )}
             </div>
@@ -401,7 +399,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
               <div className="pl-grid-2">
                 <label style={{ display: "grid", gap: "6px" }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "宽度 (px)" : "Width (px)"}</span>
-                  <input
+                  <Input
                     type="number"
                     className="pl-input font-mono"
                     min={640}
@@ -425,7 +423,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                 </label>
                 <label style={{ display: "grid", gap: "6px" }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "高度 (px)" : "Height (px)"}</span>
-                  <input
+                  <Input
                     type="number"
                     className="pl-input font-mono"
                     min={480}
@@ -457,7 +455,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   {zh ? "目标帧率" : "Target Frame Rate"}
                 </span>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                  <input
+                  <Input
                     type="number"
                     className="pl-input font-mono"
                     aria-label={zh ? "自定义目标帧率" : "Custom Target FPS"}
@@ -486,7 +484,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                 </div>
               </div>
               <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-                <button
+                <Button
                   type="button"
                   className="pl-btn"
                   aria-pressed={v.fps_mode === "match_display"}
@@ -494,9 +492,9 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   style={{ padding: "4px 10px", minBlockSize: "28px", fontSize: "12px" }}
                 >
                   {zh ? "跟随屏幕刷新率" : "Match Display Hz"}
-                </button>
+                </Button>
                 {FPS_PRESETS.map((f) => (
-                  <button
+                  <Button
                     key={f}
                     type="button"
                     className="pl-btn font-mono"
@@ -505,7 +503,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                     style={{ padding: "4px 10px", minBlockSize: "28px", fontSize: "12px" }}
                   >
                     {f} FPS
-                  </button>
+                  </Button>
                 ))}
               </div>
               <div style={{ display: "grid", gap: "6px", marginTop: "6px" }}>
@@ -513,7 +511,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   {zh ? "帧率输出模式" : "Frame Rate Mode"}
                 </span>
                 <div className="pl-segmented" role="group" aria-label={zh ? "帧率输出模式" : "Frame Rate Mode"}>
-                  <button
+                  <Button
                     type="button"
                     className="pl-segmented-btn"
                     style={{ flex: 1 }}
@@ -521,8 +519,8 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                     onClick={() => patchVideo({ frame_rate_mode: "dynamic_vfr" as FrameRateMode })}
                   >
                     <span>{zh ? "动态节能 (VFR)" : "Dynamic (VFR)"}</span>
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="button"
                     className="pl-segmented-btn"
                     style={{ flex: 1 }}
@@ -530,7 +528,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                     onClick={() => patchVideo({ frame_rate_mode: "fixed_cfr" as FrameRateMode })}
                   >
                     <span>{zh ? "固定恒定 (CFR)" : "Fixed (CFR)"}</span>
-                  </button>
+                  </Button>
                 </div>
               </div>
             </div>
@@ -572,7 +570,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
             <div className="pl-grid-2" style={{ alignItems: "start" }}>
               <label style={{ display: "grid", gap: "6px", alignContent: "start" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "视频编码器偏好" : "Video Codec"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={v.codec}
                   onChange={(ev) => patchVideo({ codec: ev.target.value as CodecPreference })}
@@ -581,12 +579,12 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   <option value="h264">H.264 / AVC</option>
                   <option value="hevc">HEVC / H.265</option>
                   <option value="av1">AV1</option>
-                </select>
+                </Select>
               </label>
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "视频解码器" : "Video Decoder"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={v.decoder_mode}
                   onChange={(ev) => patchVideo({ decoder_mode: ev.target.value as DecoderPreference })}
@@ -595,7 +593,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   <option value="vaapi">VA-API</option>
                   <option value="vulkan">Vulkan Video</option>
                   <option value="software">{zh ? "软件解码" : "Software"}</option>
-                </select>
+                </Select>
                 <span style={{ fontSize: "11px", color: "var(--text-muted)" }}>
                   {zh
                     ? "自动优先 VA-API 零拷贝硬解；遇到 4:4:4 无感回退低延迟软解。"
@@ -605,7 +603,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "渲染后端" : "Render Backend"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={v.render_backend ?? "auto"}
                   onChange={(ev) => patchVideo({ render_backend: ev.target.value as RenderBackendPreference })}
@@ -613,7 +611,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   <option value="auto">{zh ? "自动" : "Auto"}</option>
                   <option value="vulkan">Vulkan</option>
                   <option value="compatibility">{zh ? "兼容模式" : "Compatibility"}</option>
-                </select>
+                </Select>
                 <span style={{ fontSize: "11px", color: "var(--text-muted)" }}>
                   {zh
                     ? "默认优先 Vulkan 零拷贝呈现；驱动异常时可切 OpenGL 兼容模式。"
@@ -623,19 +621,19 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
 
               <label style={{ display: "grid", gap: "6px", alignContent: "start" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "色度采样" : "Chroma Subsampling"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={v.chroma}
                   onChange={(ev) => patchVideo({ chroma: ev.target.value as ChromaPreference })}
                 >
                   <option value="yuv420">YUV 4:2:0</option>
                   <option value="yuv444">YUV 4:4:4</option>
-                </select>
+                </Select>
               </label>
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "显示窗口模式" : "Display Mode"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={v.display_mode}
                   onChange={(ev) => patchVideo({ display_mode: ev.target.value as DisplayWindowMode })}
@@ -643,12 +641,12 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   <option value="windowed">{zh ? "窗口模式" : "Windowed"}</option>
                   <option value="borderless">{zh ? "无边框全屏" : "Borderless Fullscreen"}</option>
                   <option value="fullscreen">{zh ? "独占全屏" : "Exclusive Fullscreen"}</option>
-                </select>
+                </Select>
               </label>
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "画面缩放模式" : "Scaling Mode"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={v.scale_mode}
                   onChange={(ev) => patchVideo({ scale_mode: ev.target.value as ScaleMode })}
@@ -656,19 +654,19 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   <option value="aspect_fit">{zh ? "保持比例适应" : "Aspect Fit"}</option>
                   <option value="native1_to1">{zh ? "1:1 像素点对点" : "Native 1:1"}</option>
                   <option value="stretch">{zh ? "铺满拉伸" : "Stretch"}</option>
-                </select>
+                </Select>
               </label>
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "光标渲染策略" : "Cursor Mode"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={v.cursor_mode === "dual_overlay" ? "dual_overlay" : "remote_game"}
                   onChange={(ev) => patchVideo({ cursor_mode: ev.target.value as CursorMode })}
                 >
                   <option value="remote_game">{zh ? "单光标 · 跟随远端（无重影）" : "Single Remote Cursor"}</option>
                   <option value="dual_overlay">{zh ? "双光标叠加（高延迟辅助）" : "Dual Cursor Overlay"}</option>
-                </select>
+                </Select>
               </label>
             </div>
 
@@ -707,7 +705,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
             <div className="pl-grid-2">
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "输出播放设备" : "Output Device"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={a.output_device ?? ""}
                   onChange={(ev) => patchAudio({ output_device: ev.target.value || null })}
@@ -718,12 +716,12 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                       {dev}
                     </option>
                   ))}
-                </select>
+                </Select>
               </label>
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "声道布局" : "Audio Configuration"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={a.channel_layout}
                   onChange={(ev) => patchAudio({ channel_layout: ev.target.value })}
@@ -731,7 +729,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   <option value="2.0">{zh ? "立体声 2.0" : "Stereo 2.0"}</option>
                   <option value="5.1">{zh ? "5.1 环绕声" : "5.1 Surround"}</option>
                   <option value="7.1">{zh ? "7.1 环绕声" : "7.1 Surround"}</option>
-                </select>
+                </Select>
               </label>
             </div>
 
@@ -762,7 +760,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
             <div className="pl-grid-2">
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "麦克风输入设备" : "Microphone Device"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={a.input_device ?? ""}
                   onChange={(ev) => patchAudio({ input_device: ev.target.value || null })}
@@ -773,12 +771,12 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                       {dev}
                     </option>
                   ))}
-                </select>
+                </Select>
               </label>
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "触发模式" : "Input Trigger Mode"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={a.input_mode}
                   onChange={(ev) => patchAudio({ input_mode: ev.target.value as MicInputMode })}
@@ -787,7 +785,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   <option value="push_to_talk">{zh ? "按住说话" : "Push-to-Talk"}</option>
                   <option value="vad">{zh ? "语音自动激活" : "Voice Activity"}</option>
                   <option value="open">{zh ? "自由麦常开" : "Open Mic"}</option>
-                </select>
+                </Select>
               </label>
             </div>
 
@@ -861,7 +859,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
 
             <label style={{ display: "grid", gap: "6px" }}>
               <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "WebRTC 降噪强度" : "Noise Suppression"}</span>
-              <select
+              <Select
                 className="pl-select"
                 value={a.noise_suppression}
                 onChange={(ev) => patchAudio({ noise_suppression: ev.target.value as NoiseSuppressionLevel })}
@@ -870,7 +868,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                 <option value="low">{zh ? "低" : "Low"}</option>
                 <option value="medium">{zh ? "中" : "Medium"}</option>
                 <option value="high">{zh ? "高" : "High"}</option>
-              </select>
+              </Select>
             </label>
 
             <SwitchRow
@@ -945,7 +943,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
             <div className="pl-grid-2">
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "视频输入源" : "Camera Device"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={c.device}
                   onChange={(ev) => patchCamera({ device: ev.target.value })}
@@ -961,12 +959,12 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                       {zh ? "内置彩条测试源 · 720p30" : "Built-in Color-Bar Source · 720p30"}
                     </option>
                   )}
-                </select>
+                </Select>
               </label>
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "上行分辨率与帧率" : "Uplink Resolution & FPS"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={`${c.width}x${c.height}@${c.fps}`}
                   onChange={(ev) => {
@@ -980,7 +978,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   <option value="1280x720@15">720p @ 15 FPS</option>
                   <option value="1280x720@30">720p @ 30 FPS</option>
                   <option value="1920x1080@30">1080p @ 30 FPS</option>
-                </select>
+                </Select>
               </label>
             </div>
           </section>
@@ -995,7 +993,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
             <div className="pl-grid-2">
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "鼠标坐标模式" : "Mouse Mode"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={inp.mouse_mode}
                   onChange={(ev) => patchInput({ mouse_mode: ev.target.value as MouseMode })}
@@ -1003,12 +1001,12 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   <option value="smart_hybrid">{zh ? "智能混合（办公 + 自动锁鼠）" : "Smart Hybrid (Auto)"}</option>
                   <option value="relative_game">{zh ? "原始相对位移" : "Relative Mouse"}</option>
                   <option value="absolute_desktop">{zh ? "绝对坐标对齐" : "Absolute Desktop"}</option>
-                </select>
+                </Select>
               </label>
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "捕获系统键盘快捷键" : "Capture System Keyboard Shortcuts"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={inp.capture_system_shortcuts}
                   onChange={(ev) =>
@@ -1018,7 +1016,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   <option value="never">{zh ? "从不捕获" : "Never"}</option>
                   <option value="fullscreen">{zh ? "仅在全屏时" : "In Fullscreen"}</option>
                   <option value="always">{zh ? "始终捕获" : "Always"}</option>
-                </select>
+                </Select>
               </label>
             </div>
 
@@ -1050,8 +1048,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   {inp.scroll_sensitivity_percent ?? 100}%
                 </span>
               </div>
-              <input
-                type="range"
+              <Slider
                 className="pl-range"
                 min={50}
                 max={300}
@@ -1149,7 +1146,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
             <div className="pl-grid-2">
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "同步方向策略" : "Sync Direction"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={clip.direction}
                   onChange={(ev) => patchClipboard({ direction: ev.target.value as ClipboardDirection })}
@@ -1157,12 +1154,12 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   <option value="bidirectional">{zh ? "双向同步" : "Bidirectional"}</option>
                   <option value="client_to_host">{zh ? "仅主控端 → 被控端" : "Client → Host Only"}</option>
                   <option value="host_to_client">{zh ? "仅被控端 → 主控端" : "Host → Client Only"}</option>
-                </select>
+                </Select>
               </label>
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "单项体积上限 (MB)" : "Max Item Size (MB)"}</span>
-                <input
+                <Input
                   type="number"
                   className="pl-input font-mono"
                   min={1}
@@ -1205,7 +1202,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
               <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
                 {zh ? "被控端推送文件接收策略" : "Incoming File Receive Policy"}
               </span>
-              <select
+              <Select
                 className="pl-select"
                 value={ft.receive_mode ?? "prompt"}
                 onChange={(ev) =>
@@ -1218,12 +1215,12 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                 <option value="auto_save">
                   {zh ? "自动保存到默认目录" : "Auto-Save to Default Directory"}
                 </option>
-              </select>
+              </Select>
             </label>
 
             <label style={{ display: "grid", gap: "6px" }}>
               <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "接收文件默认保存目录" : "Default Download Directory"}</span>
-              <input
+              <Input
                 type="text"
                 className="pl-input font-mono"
                 value={ft.default_save_dir}
@@ -1263,7 +1260,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                     ["light", t("theme.light"), Sun],
                   ] as Array<[ThemeMode, string, React.FC<{ size?: number }>]>
                 ).map(([mode, label, Icon]) => (
-                  <button
+                  <Button
                     key={mode}
                     type="button"
                     className="pl-btn"
@@ -1275,7 +1272,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   >
                     <Icon size={14} />
                     <span>{label}</span>
-                  </button>
+                  </Button>
                 ))}
               </div>
             </div>
@@ -1290,7 +1287,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                     ["en", "English"],
                   ] as Array<[LocaleMode, string]>
                 ).map(([mode, label]) => (
-                  <button
+                  <Button
                     key={mode}
                     type="button"
                     className="pl-btn"
@@ -1302,7 +1299,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   >
                     <Globe size={14} aria-hidden="true" />
                     <span>{label}</span>
-                  </button>
+                  </Button>
                 ))}
               </div>
             </div>
@@ -1313,7 +1310,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
             <div className="pl-grid-2">
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "HUD 展现形态" : "HUD Style"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={ui.hud_default_mode}
                   onChange={(ev) => patchUi({ hud_default_mode: ev.target.value as HudDisplayMode })}
@@ -1322,12 +1319,12 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   <option value="status_dot">{zh ? "极简状态点" : "Status Dot"}</option>
                   <option value="micro_pill">{zh ? "极简微胶囊" : "Micro-Pill"}</option>
                   <option value="detailed_bar">{zh ? "详细指标条" : "Detailed Bar"}</option>
-                </select>
+                </Select>
               </label>
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "HUD 停靠位置" : "HUD Position"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={ui.hud_position ?? "top_center"}
                   onChange={(ev) => patchUi({ hud_position: ev.target.value as HudPosition })}
@@ -1337,7 +1334,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   <option value="top_right">{zh ? "右上角" : "Top Right"}</option>
                   <option value="bottom_left">{zh ? "左下角" : "Bottom Left"}</option>
                   <option value="bottom_right">{zh ? "右下角" : "Bottom Right"}</option>
-                </select>
+                </Select>
               </label>
             </div>
 
@@ -1357,7 +1354,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
 
             <label style={{ display: "grid", gap: "6px" }}>
               <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "启动器窗口模式" : "Launcher Display Mode"}</span>
-              <select
+              <Select
                 className="pl-select"
                 value={ui.gui_display_mode}
                 onChange={(ev) => patchUi({ gui_display_mode: ev.target.value })}
@@ -1365,7 +1362,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                 <option value="windowed">{zh ? "窗口" : "Windowed"}</option>
                 <option value="maximized">{zh ? "最大化" : "Maximized"}</option>
                 <option value="fullscreen">{zh ? "全屏" : "Fullscreen"}</option>
-              </select>
+              </Select>
             </label>
           </section>
 
@@ -1403,7 +1400,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
                     {zh ? "最大自动重连次数" : "Max Reconnect Attempts"}
                   </span>
-                  <input
+                  <Input
                     type="number"
                     className="pl-input font-mono"
                     min={1}
@@ -1428,7 +1425,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
                     {zh ? "初始重试间隔（秒）" : "Initial Retry Interval (s)"}
                   </span>
-                  <input
+                  <Input
                     type="number"
                     className="pl-input font-mono"
                     min={1}
@@ -1528,7 +1525,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
                     {zh ? "悬浮弹出通知位置" : "Popup Notification Corner"}
                   </span>
-                  <select
+                  <Select
                     className="pl-select"
                     value={notif.toast_position === "bottom_right" ? "bottom_right" : "top_right"}
                     onChange={(ev) => {
@@ -1540,13 +1537,13 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                   >
                     <option value="top_right">{zh ? "右上角（默认）" : "Top Right (Default)"}</option>
                     <option value="bottom_right">{zh ? "右下角" : "Bottom Right"}</option>
-                  </select>
+                  </Select>
                 </label>
                 <label style={{ display: "grid", gap: "5px" }}>
                   <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
                     {zh ? "通知自动消失时长" : "Auto-Dismiss Duration"}
                   </span>
-                  <select
+                  <Select
                     className="pl-select"
                     value={String(notif.toast_duration_secs ?? 5)}
                     onChange={(ev) => {
@@ -1563,7 +1560,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                     <option value="15">{zh ? "15 秒" : "15 seconds"}</option>
                     <option value="30">{zh ? "30 秒" : "30 seconds"}</option>
                     <option value="0">{zh ? "不自动消失（手动关闭）" : "Manual dismiss (sticky)"}</option>
-                  </select>
+                  </Select>
                 </label>
               </div>
             </div>
@@ -1575,7 +1572,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
                   {zh ? "自建中继 / 打洞服务器 (可选)" : "Self-Hosted Relay Server (Optional)"}
                 </span>
-                <input
+                <Input
                   type="text"
                   className="pl-input font-mono"
                   placeholder="relay.example.com:48995"
@@ -1587,8 +1584,10 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
                   {zh ? "中继鉴权密钥 (可选)" : "Relay Auth Key (Optional)"}
                 </span>
-                <input
+                <Input
                   type="password"
+                  visibilityToggle={false}
+                  nativeAppearance
                   className="pl-input font-mono"
                   placeholder={zh ? "HMAC 共享密钥" : "HMAC shared key"}
                   value={sess.relay_key ?? ""}
@@ -1601,7 +1600,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
           <section className="pl-section">
             <h2 className="pl-section-title">{zh ? "配置导入导出与恢复默认" : "Configuration Backup & Reset"}</h2>
             <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
-              <button
+              <Button
                 type="button"
                 className="pl-btn"
                 onClick={async () => {
@@ -1618,17 +1617,17 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
               >
                 <Download size={14} aria-hidden="true" />
                 <span>{zh ? "导出配置 JSON" : "Export JSON"}</span>
-              </button>
+              </Button>
 
-              <button
+              <Button
                 type="button"
                 className="pl-btn"
                 onClick={() => importInputRef.current?.click()}
               >
                 <Upload size={14} aria-hidden="true" />
                 <span>{zh ? "导入配置 JSON" : "Import JSON"}</span>
-              </button>
-              <input
+              </Button>
+              <Input
                 ref={importInputRef}
                 type="file"
                 accept="application/json,.json"
@@ -1651,7 +1650,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                 }}
               />
 
-              <button
+              <Button
                 type="button"
                 className={confirmReset ? "pl-btn pl-btn-danger" : "pl-btn"}
                 onClick={async () => {
@@ -1676,7 +1675,7 @@ export const ClientSettingsView: React.FC<ClientSettingsViewProps> = ({
                       ? "恢复默认配置"
                       : "Reset to Defaults"}
                 </span>
-              </button>
+              </Button>
             </div>
           </section>
         </div>

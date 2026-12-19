@@ -79,6 +79,9 @@ importers:
 
   packages/ui:
     dependencies:
+      '@crackrammer/prism-design-react':
+        specifier: 1.0.0
+        version: 1.0.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       lucide-react:
         specifier: ^0.475.0
         version: 0.475.0(react@19.3.1)
@@ -189,6 +192,21 @@ packages:
   '@babel/types@7.29.15':
     resolution: {integrity: sha512-/XKpKDakL//LZ66bq1XsZOswuqeI5MZqPLDu18o3XdkU1fNJ7bdPtzgnc4ZNS+bBGHV0FJG8jjb8SwcC3nNVQQ==}
     engines: {node: '>=6.9.0'}
+
+  '@crackrammer/prism-design-headless@1.0.0':
+    resolution: {integrity: sha512-NvpYYq8M3hfvhV6Is7Kg/P/RhJVfhQirQDbe+KqGCJ1777CAeIr7gScWY3GqSctPnwle4KpYLOqP8M96ADPG0g==}
+    peerDependencies:
+      react: ^19.0.0
+      react-dom: ^19.0.0
+
+  '@crackrammer/prism-design-react@1.0.0':
+    resolution: {integrity: sha512-Q4RBU+g20wKFNT/QI6jsO3v2woMTfvfNBefK25bEa4VKX3YY9e9HFc5Kc+mAIpHpmuZy/xy8xj3uzOlvjdSrDQ==}
+    peerDependencies:
+      react: ^19.0.0
+      react-dom: ^19.0.0
+
+  '@crackrammer/prism-design-tokens@1.0.0':
+    resolution: {integrity: sha512-p7HWoijbWkriwm+EFrDucuAI7a0Si7thhlzzkt46CXJbkDWmkerNrJPuyupCW0mCp7h/k0xFgx4PcYhlTpGYMw==}
 
   '@esbuild/aix-ppc64@0.25.12':
     resolution: {integrity: sha512-Hhmwd6CInZ3dwpuGTF8fJG6yoWmsToE+vYgD4nytZVxcu1ulHpUQRAB1UJ8+N1Am3Mz4+xOByoQoSZf4D+CpkA==}
@@ -1062,6 +1080,21 @@ snapshots:
     dependencies:
       '@babel/helper-string-parser': 7.29.15
       '@babel/helper-validator-identifier': 7.29.7
+
+  '@crackrammer/prism-design-headless@1.0.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+    dependencies:
+      react: 19.3.1
+      react-dom: 19.3.1(react@19.3.1)
+
+  '@crackrammer/prism-design-react@1.0.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+    dependencies:
+      '@crackrammer/prism-design-headless': 1.0.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@crackrammer/prism-design-tokens': 1.0.0
+      qrcode: 1.5.4
+      react: 19.3.1
+      react-dom: 19.3.1(react@19.3.1)
+
+  '@crackrammer/prism-design-tokens@1.0.0': {}
 
   '@esbuild/aix-ppc64@0.25.12':
     optional: true

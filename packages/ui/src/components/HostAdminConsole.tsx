@@ -1,3 +1,4 @@
+import { Button, Card, Input, Select, Slider, Switch } from "../controls";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
@@ -475,10 +476,10 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   : `127.0.0.1:${overview.admin_port}`}
               </span>
             )}
-            <button type="button" className="pl-btn" onClick={() => void refreshAll()}>
+            <Button type="button" className="pl-btn" onClick={() => void refreshAll()}>
               <RefreshCw size={14} aria-hidden="true" />
               <span>{t("hosts.refresh")}</span>
-            </button>
+            </Button>
           </div>
         </header>
       )}
@@ -492,7 +493,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
             gap: "10px",
           }}
         >
-          <div className="pl-section" style={{ padding: "12px 14px", gap: "6px" }}>
+          <Card className="pl-section" style={{ padding: "12px 14px", gap: "6px" }}>
             <div style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
               {zh ? "设备身份指纹 (Ed25519)" : "Host Identity (Ed25519)"}
             </div>
@@ -500,7 +501,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
               <span className="font-mono" style={{ fontSize: "13.5px", fontWeight: 600, color: "var(--text-primary)" }}>
                 {overview.short_fingerprint}
               </span>
-              <button
+              <Button
                 type="button"
                 className="pl-btn pl-btn-ghost"
                 style={{ padding: "2px 6px", minBlockSize: "24px", fontSize: "11px" }}
@@ -508,11 +509,11 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
               >
                 {copiedCmdId === "host-fp" ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
                 <span>{copiedCmdId === "host-fp" ? (zh ? "已复制" : "Copied") : (zh ? "复制 ID" : "Copy ID")}</span>
-              </button>
+              </Button>
             </div>
-          </div>
+          </Card>
 
-          <div className="pl-section" style={{ padding: "12px 14px", gap: "6px" }}>
+          <Card className="pl-section" style={{ padding: "12px 14px", gap: "6px" }}>
             <div style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
               {zh ? "硬件编码与显示" : "Hardware Codecs & Displays"}
             </div>
@@ -537,9 +538,9 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 · {overview.displays.length} {zh ? "显示器" : overview.displays.length === 1 ? "Display" : "Displays"}
               </span>
             </div>
-          </div>
+          </Card>
 
-          <div className="pl-section" style={{ padding: "12px 14px", gap: "6px" }}>
+          <Card className="pl-section" style={{ padding: "12px 14px", gap: "6px" }}>
             <div style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
               {zh ? "接入地址与 Web 端" : "Reachable Endpoints"}
             </div>
@@ -558,7 +559,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 {overview.local_addrs[0] ?? overview.tailscale_ip ?? `127.0.0.1:${overview.tcp_port}`}
               </span>
               {overview.web_url && (
-                <button
+                <Button
                   type="button"
                   className="pl-btn pl-btn-ghost"
                   style={{ padding: "2px 6px", minBlockSize: "24px", fontSize: "11px", flexShrink: 0 }}
@@ -566,12 +567,12 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 >
                   {copiedCmdId === "web-url" ? <Check size={12} aria-hidden="true" /> : <Globe size={12} aria-hidden="true" />}
                   <span>Web</span>
-                </button>
+                </Button>
               )}
             </div>
-          </div>
+          </Card>
 
-          <div className="pl-section" style={{ padding: "12px 14px", gap: "6px" }}>
+          <Card className="pl-section" style={{ padding: "12px 14px", gap: "6px" }}>
             <div style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
               {zh ? "环境健康度" : "Host Health"}
             </div>
@@ -586,16 +587,16 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
               >
                 {okCount}/{health.length} {zh ? "通过" : "OK"}
               </span>
-              <button
+              <Button
                 type="button"
                 className="pl-btn pl-btn-ghost"
                 style={{ padding: "2px 7px", minBlockSize: "24px", fontSize: "11px" }}
                 onClick={() => setTab("health")}
               >
                 {zh ? "查看体检" : "Inspect"}
-              </button>
+              </Button>
             </div>
-          </div>
+          </Card>
         </div>
       )}
 
@@ -616,14 +617,14 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
           }}
         >
           <span>{errorMsg}</span>
-          <button
+          <Button
             type="button"
             className="pl-btn pl-btn-ghost"
             onClick={() => setErrorMsg(null)}
             style={{ color: "var(--status-danger)", padding: "2px 8px", minBlockSize: "24px" }}
           >
             {t("common.close")}
-          </button>
+          </Button>
         </div>
       )}
 
@@ -659,7 +660,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
-                  <button
+                  <Button
                     type="button"
                     className="pl-btn pl-btn-primary"
                     disabled={busy}
@@ -670,8 +671,8 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     }}
                   >
                     {zh ? "允许完全控制" : "Accept"}
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="button"
                     className="pl-btn"
                     disabled={busy}
@@ -682,8 +683,8 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     }}
                   >
                     {zh ? "仅观看" : "View-Only"}
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="button"
                     className="pl-btn pl-btn-danger"
                     disabled={busy}
@@ -694,7 +695,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     }}
                   >
                     {zh ? "拒绝" : "Reject"}
-                  </button>
+                  </Button>
                 </div>
               </div>
             ))}
@@ -705,7 +706,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
       {/* Single-row scrollable WAI-ARIA sticky Tablist */}
       <div className="pl-tablist pl-tablist-sticky" role="tablist" aria-label={zh ? "主机管理模块" : "Host admin sections"}>
         {adminTabs.map(({ id, label, Icon }) => (
-          <button
+          <Button
             key={id}
             id={`admin-tab-${id}`}
             type="button"
@@ -722,7 +723,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
           >
             <Icon size={14} />
             <span>{label}</span>
-          </button>
+          </Button>
         ))}
       </div>
 
@@ -828,7 +829,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                           </div>
                           <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
                             {!sess.is_controller && adapter.grantControl && (
-                              <button
+                              <Button
                                 type="button"
                                 className="pl-btn pl-btn-primary"
                                 disabled={busy}
@@ -851,9 +852,9 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                               >
                                 <Check size={13} aria-hidden="true" />
                                 <span>{zh ? "设为控端" : "Grant Control"}</span>
-                              </button>
+                              </Button>
                             )}
-                            <button
+                            <Button
                               type="button"
                               className="pl-btn pl-btn-danger"
                               disabled={busy}
@@ -861,7 +862,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                             >
                               <PowerOff size={13} aria-hidden="true" />
                               <span>{t("admin.sessions.disconnect")}</span>
-                            </button>
+                            </Button>
                           </div>
                         </div>
                         {adapter.updateSessionPermissions && (
@@ -869,7 +870,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                             {permChips.map(([key, label]) => {
                               const active = Boolean(perms[key]);
                               return (
-                                <button
+                                <Button
                                   key={key}
                                   type="button"
                                   className="pl-btn"
@@ -897,11 +898,11 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                                     <X size={11} aria-hidden="true" />
                                   )}
                                   <span>{label}</span>
-                                </button>
+                                </Button>
                               );
                             })}
                             {adapter.listSessionChat && adapter.sendSessionChat && (
-                              <button
+                              <Button
                                 type="button"
                                 className="pl-btn"
                                 style={{
@@ -924,7 +925,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                                 }}
                               >
                                 {zh ? "聊天" : "Chat"}
-                              </button>
+                              </Button>
                             )}
                           </div>
                         )}
@@ -964,7 +965,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                               )}
                             </div>
                             <div style={{ display: "flex", gap: "6px" }}>
-                              <input
+                              <Input
                                 className="pl-input"
                                 style={{ flex: 1, fontSize: "12px", padding: "4px 8px" }}
                                 value={chatReplyDraft}
@@ -981,7 +982,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                                   }
                                 }}
                               />
-                              <button
+                              <Button
                                 type="button"
                                 className="pl-btn"
                                 style={{ padding: "4px 10px", fontSize: "11.5px" }}
@@ -996,7 +997,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                                 }}
                               >
                                 {zh ? "发送" : "Send"}
-                              </button>
+                              </Button>
                             </div>
                           </div>
                         )}
@@ -1052,15 +1053,17 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   </span>
                 </div>
                 <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-                  <input
+                  <Input
                     type="password"
+                    visibilityToggle={false}
+                    nativeAppearance
                     className="pl-input font-mono"
                     style={{ flex: "1 1 180px" }}
                     placeholder={zh ? "输入新无人值守密码（至少 8 位）" : "New password (min 8 chars)"}
                     value={unattendedPwDraft}
                     onChange={(ev) => setUnattendedPwDraft(ev.target.value)}
                   />
-                  <button
+                  <Button
                     type="button"
                     className="pl-btn pl-btn-primary"
                     disabled={busy || unattendedPwDraft.length < 8}
@@ -1079,9 +1082,9 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     }}
                   >
                     {zh ? "保存密码" : "Set Password"}
-                  </button>
+                  </Button>
                   {unattendedPwConfigured && (
-                    <button
+                    <Button
                       type="button"
                       className="pl-btn pl-btn-danger"
                       disabled={busy}
@@ -1099,7 +1102,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                       }}
                     >
                       {zh ? "清除" : "Clear"}
-                    </button>
+                    </Button>
                   )}
                 </div>
 
@@ -1120,9 +1123,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                         {zh ? "弹出 30 秒倒计时通知，可选择完全控制、仅观看或拒绝" : "Prompts a 30s approval window (Accept / View-Only / Reject)"}
                       </div>
                     </div>
-                    <input
-                      type="checkbox"
-                      role="switch"
+                    <Switch
                       className="pl-switch"
                       checked={Boolean(overview.settings.require_session_approval)}
                       disabled={busy}
@@ -1147,9 +1148,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     <span style={{ fontSize: "12.5px", color: "var(--text-secondary)" }}>
                       {zh ? "已配对信任设备免审批直连" : "Skip Approval for Previously Paired Devices"}
                     </span>
-                    <input
-                      type="checkbox"
-                      role="switch"
+                    <Switch
                       className="pl-switch"
                       checked={overview.settings.skip_approval_for_paired ?? true}
                       disabled={busy || !overview.settings.require_session_approval}
@@ -1172,9 +1171,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                       {t("admin.whois.desc")}
                     </div>
                   </div>
-                  <input
-                    type="checkbox"
-                    role="switch"
+                  <Switch
                     className="pl-switch"
                     aria-label={t("admin.whois.title")}
                     checked={!overview.require_pin_always}
@@ -1210,9 +1207,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                         : "Off by default (recommended): re-evaluates Tailscale ownership on every session so ACL revocations apply immediately. Tagged nodes are always rejected."}
                     </div>
                   </div>
-                  <input
-                    type="checkbox"
-                    role="switch"
+                  <Switch
                     className="pl-switch"
                     aria-label={
                       zh
@@ -1245,7 +1240,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   </p>
                 </div>
                 {opsOnly && onOpenSettings && (
-                  <button
+                  <Button
                     type="button"
                     className="pl-btn"
                     style={{ fontSize: "12px" }}
@@ -1253,7 +1248,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   >
                     <Settings size={13} aria-hidden="true" />
                     <span>{zh ? "安全与被控设置" : "Host Settings"}</span>
-                  </button>
+                  </Button>
                 )}
               </div>
               {devices.length === 0 ? (
@@ -1297,7 +1292,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                               {d.client_id.slice(0, 22)}…
                             </div>
                           </div>
-                          <button
+                          <Button
                             type="button"
                             className={confirming ? "pl-btn pl-btn-danger" : "pl-btn"}
                             disabled={busy}
@@ -1308,7 +1303,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                             <span>
                               {confirming ? t("admin.devices.confirm_revoke") : t("admin.devices.revoke")}
                             </span>
-                          </button>
+                          </Button>
                         </div>
 
                         {adapter.updateDevicePolicy && (
@@ -1339,9 +1334,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                                     : "Off by default; triggers only when this client also requests auto-unlock"}
                                 </div>
                               </div>
-                              <input
-                                type="checkbox"
-                                role="switch"
+                              <Switch
                                 className="pl-switch"
                                 checked={allowUnlock}
                                 disabled={busy}
@@ -1380,9 +1373,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                                     : "Bypasses the 30s approval prompt when Host approval is enabled"}
                                 </div>
                               </div>
-                              <input
-                                type="checkbox"
-                                role="switch"
+                              <Switch
                                 className="pl-switch"
                                 checked={skipApproval}
                                 disabled={busy}
@@ -1427,7 +1418,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
             <div className="pl-grid-2">
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "主服务绑定 IP" : "Service Bind IP"}</span>
-                <input
+                <Input
                   type="text"
                   className="pl-input font-mono"
                   value={bindIpDraft}
@@ -1436,7 +1427,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
               </label>
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "信令 TCP 端口" : "Signaling TCP Port"}</span>
-                <input
+                <Input
                   type="number"
                   className="pl-input font-mono"
                   min={1024}
@@ -1447,7 +1438,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
               </label>
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "数据面 UDP 端口" : "Media UDP Port"}</span>
-                <input
+                <Input
                   type="number"
                   className="pl-input font-mono"
                   min={1024}
@@ -1458,7 +1449,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
               </label>
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "Web 精简远控端口" : "Web Portal Port"}</span>
-                <input
+                <Input
                   type="number"
                   className="pl-input font-mono"
                   min={1024}
@@ -1471,7 +1462,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
                   {zh ? "/admin 本机管理端口" : "/admin Loopback Port"}
                 </span>
-                <input
+                <Input
                   type="number"
                   className="pl-input font-mono"
                   min={1024}
@@ -1483,7 +1474,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
             </div>
 
             <div style={{ display: "flex", justifyContent: "flex-end" }}>
-              <button
+              <Button
                 type="button"
                 className="pl-btn pl-btn-primary"
                 disabled={busy}
@@ -1501,7 +1492,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 }
               >
                 {zh ? "应用端口并热切换监听" : "Apply & Live-Rebind Ports"}
-              </button>
+              </Button>
             </div>
           </section>
 
@@ -1514,9 +1505,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   {zh ? "自动广播最新主机名与自定义 TCP/UDP 端口" : "Broadcasts updated host name & custom TCP/UDP ports"}
                 </div>
               </div>
-              <input
-                type="checkbox"
-                role="switch"
+              <Switch
                 className="pl-switch"
                 checked={s.enable_mdns}
                 disabled={busy}
@@ -1533,9 +1522,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     : overview.tailscale_state}
                 </div>
               </div>
-              <input
-                type="checkbox"
-                role="switch"
+              <Switch
                 className="pl-switch"
                 checked={s.enable_tailscale_discovery}
                 disabled={busy}
@@ -1553,9 +1540,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   </div>
                 </div>
               </div>
-              <input
-                type="checkbox"
-                role="switch"
+              <Switch
                 className="pl-switch"
                 checked={overview.web_enabled}
                 disabled={busy}
@@ -1566,7 +1551,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
             <div className="pl-grid-2">
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "Web HTTPS 证书路径" : "Web TLS Cert Path"}</span>
-                <input
+                <Input
                   type="text"
                   className="pl-input font-mono"
                   placeholder="/path/to/tailscale.crt"
@@ -1576,7 +1561,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
               </label>
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "Web HTTPS 私钥路径" : "Web TLS Key Path"}</span>
-                <input
+                <Input
                   type="text"
                   className="pl-input font-mono"
                   placeholder="/path/to/tailscale.key"
@@ -1586,7 +1571,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
               </label>
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                <button
+                <Button
                 type="button"
                 className="pl-btn"
                 disabled={busy}
@@ -1601,7 +1586,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 }
               >
                 {zh ? "保存 TLS 路径" : "Save TLS Paths"}
-              </button>
+              </Button>
             </div>
 
             <div
@@ -1612,7 +1597,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
                   {zh ? "自建中继 / 打洞服务器 (prismlink-relay)" : "Self-Hosted Relay / Rendezvous Server"}
                 </span>
-                <input
+                <Input
                   type="text"
                   className="pl-input font-mono"
                   placeholder="relay.example.com:48995"
@@ -1625,8 +1610,10 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   {zh ? "中继鉴权密钥 (可选)" : "Relay Auth Key (Optional)"}{" "}
                   {overview.relay_key_configured ? (zh ? "· 已配置" : "· Configured") : ""}
                 </span>
-                <input
+                <Input
                   type="password"
+                  visibilityToggle={false}
+                  nativeAppearance
                   className="pl-input font-mono"
                   placeholder={
                     overview.relay_key_configured
@@ -1644,7 +1631,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}>
               {overview.relay_key_configured && (
-                <button
+                <Button
                   type="button"
                   className="pl-btn"
                   disabled={busy}
@@ -1656,9 +1643,9 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   }
                 >
                   {zh ? "清除密钥" : "Clear Key"}
-                </button>
+                </Button>
               )}
-              <button
+              <Button
                 type="button"
                 className="pl-btn"
                 disabled={busy}
@@ -1676,7 +1663,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 }}
               >
                 {zh ? "保存中继配置" : "Save Relay Config"}
-              </button>
+              </Button>
             </div>
           </section>
 
@@ -1687,8 +1674,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
                   {zh ? `全局最高码率上限 (${bitrateMbpsDraft} Mbps)` : `Max Bitrate Ceiling (${bitrateMbpsDraft} Mbps)`}
                 </span>
-                <input
-                  type="range"
+                <Slider
                   className="pl-range"
                   min={5}
                   max={200}
@@ -1713,7 +1699,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "链路档位覆盖" : "Link Profile Override"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={s.link_profile_override}
                   onChange={(ev) => void handlePatch({ link_profile_override: ev.target.value })}
@@ -1724,24 +1710,24 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   <option value="relay_p2p">{zh ? "Relay P2P 打洞 · 1180B" : "Relay P2P · 1180B"}</option>
                   <option value="tailscale_derp">{zh ? "DERP 应急 · 1150B" : "DERP Safe · 1150B"}</option>
                   <option value="relay_tunnel">{zh ? "自建中继隧道 · 1150B" : "Relay Tunnel · 1150B"}</option>
-                </select>
+                </Select>
               </label>
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "RS-FEC 冗余策略" : "RS-FEC Mode"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={s.fec_mode}
                   onChange={(ev) => void handlePatch({ fec_mode: ev.target.value })}
                 >
                   <option value="auto">{zh ? "动态自适应" : "Auto Adaptive"}</option>
                   <option value="manual">{zh ? "手动最低冗余比例" : "Manual Minimum Parity"}</option>
-                </select>
+                </Select>
               </label>
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "最低 RS-FEC 冗余 (%)" : "Min FEC Parity (%)"}</span>
-                <input
+                <Input
                   type="number"
                   className="pl-input font-mono"
                   min={0}
@@ -1771,28 +1757,28 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
             <div style={{ display: "flex", flexWrap: "wrap", alignItems: "end", gap: "10px" }}>
               <label style={{ display: "grid", gap: "6px", flex: "1 1 240px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{t("admin.media.host_name")}</span>
-                <input
+                <Input
                   type="text"
                   className="pl-input"
                   value={hostNameDraft}
                   onChange={(ev) => setHostNameDraft(ev.target.value)}
                 />
               </label>
-              <button
+              <Button
                 type="button"
                 className="pl-btn pl-btn-primary"
                 disabled={busy}
                 onClick={() => void handlePatch({ host_name: hostNameDraft }, zh ? "已保存主机名称" : "Host name saved")}
               >
                 {t("admin.media.save_name")}
-              </button>
+              </Button>
             </div>
 
             <div className="pl-grid-2">
               {overview.platform_os === "linux" && (
                 <label style={{ display: "grid", gap: "6px" }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "Wayland 采集后端" : "Wayland Capture Backend"}</span>
-                  <select
+                  <Select
                     className="pl-select"
                     value={s.wayland_backend}
                     onChange={(ev) => void handlePatch({ wayland_backend: ev.target.value })}
@@ -1801,13 +1787,13 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     <option value="kde">KDE Plasma 6</option>
                     <option value="gnome">GNOME Mutter</option>
                     <option value="portal">XDG Desktop Portal</option>
-                  </select>
+                  </Select>
                 </label>
               )}
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "默认采集物理显示器" : "Default Physical Display"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={s.selected_display_id}
                   onChange={(ev) => void handlePatch({ selected_display_id: Number(ev.target.value) })}
@@ -1821,7 +1807,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   ) : (
                     <option value={0}>{zh ? "#0 主显示器" : "#0 Primary Display"}</option>
                   )}
-                </select>
+                </Select>
               </label>
             </div>
 
@@ -1850,9 +1836,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     : ""}
                 </div>
               </div>
-              <input
-                type="checkbox"
-                role="switch"
+              <Switch
                 className="pl-switch"
                 aria-label={t("admin.media.vd_title")}
                 checked={overview.active_virtual_display_id !== null}
@@ -1877,7 +1861,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
             <div className="pl-grid-2">
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "编码后端选择" : "Encoder Backend"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={s.forced_encoder}
                   onChange={(ev) => void handlePatch({ forced_encoder: ev.target.value as ForcedEncoder })}
@@ -1890,12 +1874,12 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   <option value="amf">AMF</option>
                   <option value="qsv">Intel QSV</option>
                   <option value="video_toolbox">Apple VideoToolbox</option>
-                </select>
+                </Select>
               </label>
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "软件编码速度档位" : "SW Encoder Preset"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={s.sw_preset}
                   onChange={(ev) => void handlePatch({ sw_preset: ev.target.value as SwEncoderPreset })}
@@ -1903,12 +1887,12 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   <option value="ultrafast">ultrafast</option>
                   <option value="superfast">superfast</option>
                   <option value="veryfast">veryfast</option>
-                </select>
+                </Select>
               </label>
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "软编码率控制" : "SW Rate Control"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={s.sw_rate_control}
                   onChange={(ev) => void handlePatch({ sw_rate_control: ev.target.value as SwRateControl })}
@@ -1916,14 +1900,14 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   <option value="cbr">CBR</option>
                   <option value="vbr">VBR</option>
                   <option value="crf">CRF</option>
-                </select>
+                </Select>
               </label>
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
                   {zh ? "软编切片线程数" : "SW Slice Threads"}
                 </span>
-                <input
+                <Input
                   type="number"
                   className="pl-input font-mono"
                   min={0}
@@ -1942,7 +1926,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "VBV 缓冲区时长 (ms)" : "VBV Buffer (ms)"}</span>
-                <input
+                <Input
                   type="number"
                   className="pl-input font-mono"
                   min={16}
@@ -1962,7 +1946,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
               {s.sw_rate_control === "crf" && (
                 <label style={{ display: "grid", gap: "6px" }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 540 }}>CRF</span>
-                  <input
+                  <Input
                     type="number"
                     className="pl-input font-mono"
                     min={18}
@@ -1983,9 +1967,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
 
             <label className="pl-row-divider" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
               <span style={{ fontSize: "13px" }}>{zh ? "静帧降频节能" : "Static-Frame Downclocking"}</span>
-              <input
-                type="checkbox"
-                role="switch"
+              <Switch
                 className="pl-switch"
                 checked={s.static_frame_downclock}
                 disabled={busy}
@@ -1995,9 +1977,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
 
             <label className="pl-row-divider" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
               <span style={{ fontSize: "13px" }}>{zh ? "客户端断开连接后自动锁屏" : "Lock Host Screen on Disconnect"}</span>
-              <input
-                type="checkbox"
-                role="switch"
+              <Switch
                 className="pl-switch"
                 checked={s.lock_on_disconnect}
                 disabled={busy}
@@ -2045,7 +2025,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                       : "Granted independently per trusted device under Pairing & Devices; requires mutual opt-in on both devices and is recorded in the audit log."}
                   </div>
                 </div>
-                <button
+                <Button
                   type="button"
                   className="pl-btn"
                   style={{ fontSize: "12px" }}
@@ -2053,7 +2033,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 >
                   <KeyRound size={13} aria-hidden="true" />
                   <span>{zh ? "按设备管理" : "Manage Per Device"}</span>
-                </button>
+                </Button>
               </div>
               {overview.platform_os === "linux" && (
                 <div
@@ -2075,7 +2055,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     <code className="font-mono" style={{ fontSize: "11px", wordBreak: "break-all" }}>
                       sudo /usr/share/prismlink/setup-sddm-unattended.sh --mode autologin-lock --user "$USER" --session plasma
                     </code>
-                    <button
+                    <Button
                       type="button"
                       className="pl-btn pl-btn-ghost"
                       style={{ padding: "2px 8px", fontSize: "11px" }}
@@ -2086,13 +2066,13 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                       }
                     >
                       {zh ? "复制方案 B" : "Copy Scheme B"}
-                    </button>
+                    </Button>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
                     <code className="font-mono" style={{ fontSize: "11px", wordBreak: "break-all" }}>
                       sudo /usr/share/prismlink/setup-sddm-unattended.sh --mode greeter-kms --user "$USER"
                     </code>
-                    <button
+                    <Button
                       type="button"
                       className="pl-btn pl-btn-ghost"
                       style={{ padding: "2px 8px", fontSize: "11px" }}
@@ -2103,7 +2083,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                       }
                     >
                       {zh ? "复制方案 A" : "Copy Scheme A"}
-                    </button>
+                    </Button>
                   </div>
                 </div>
               )}
@@ -2111,9 +2091,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
 
             <label className="pl-row-divider" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
               <span style={{ fontSize: "13px" }}>{zh ? "隐私黑屏保护" : "Privacy Black Screen"}</span>
-              <input
-                type="checkbox"
-                role="switch"
+              <Switch
                 className="pl-switch"
                 checked={s.privacy_black_screen}
                 disabled={busy}
@@ -2130,9 +2108,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   {zh ? "默认关闭；断开连接或进程退出时由内核自动释放，不会永久锁死" : "Off by default; kernel automatically releases grab on disconnect or exit"}
                 </div>
               </div>
-              <input
-                type="checkbox"
-                role="switch"
+              <Switch
                 className="pl-switch"
                 checked={Boolean(s.privacy_lock_physical_input)}
                 disabled={busy}
@@ -2154,9 +2130,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     : "Sends native OS notifications on client connect/disconnect, chat messages, and incoming files."}
                 </div>
               </div>
-              <input
-                type="checkbox"
-                role="switch"
+              <Switch
                 className="pl-switch"
                 checked={s.notifications_enabled ?? true}
                 disabled={busy}
@@ -2179,9 +2153,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}
                   >
                     <span style={{ fontSize: "13px" }}>{label}</span>
-                    <input
-                      type="checkbox"
-                      role="switch"
+                    <Switch
                       className="pl-switch"
                       checked={s[field] ?? true}
                       disabled={busy}
@@ -2203,7 +2175,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
             <div className="pl-grid-2">
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "采集音频输出设备" : "Capture Audio Output Device"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={s.preferred_audio_device ?? ""}
                   onChange={(ev) => void handlePatch({ preferred_audio_device: ev.target.value || null })}
@@ -2214,19 +2186,19 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                       {dev}
                     </option>
                   ))}
-                </select>
+                </Select>
               </label>
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "虚拟手柄模拟类型" : "Virtual Gamepad Emulation"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={s.gamepad_emulation}
                   onChange={(ev) => void handlePatch({ gamepad_emulation: ev.target.value })}
                 >
                   <option value="dualsense">DualSense</option>
                   <option value="xbox360">Xbox 360</option>
-                </select>
+                </Select>
               </label>
             </div>
 
@@ -2263,9 +2235,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   </div>
                 </div>
               </div>
-              <input
-                type="checkbox"
-                role="switch"
+              <Switch
                 className="pl-switch"
                 checked={s.virtual_camera_enabled}
                 disabled={busy || !overview.virtual_camera_supported}
@@ -2275,9 +2245,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
 
             <label className="pl-row-divider" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
               <span style={{ fontSize: "13px" }}>{zh ? "客户端连接时默认静音本机扬声器" : "Mute Host Speakers on Client Connect"}</span>
-              <input
-                type="checkbox"
-                role="switch"
+              <Switch
                 className="pl-switch"
                 checked={s.mute_host_on_connect}
                 disabled={busy}
@@ -2286,9 +2254,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
             </label>
             <label className="pl-row-divider" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
               <span style={{ fontSize: "13px" }}>{zh ? "允许全双工虚拟麦克风注入" : "Enable Virtual Microphone Uplink"}</span>
-              <input
-                type="checkbox"
-                role="switch"
+              <Switch
                 className="pl-switch"
                 checked={s.virtual_mic_enabled}
                 disabled={busy}
@@ -2297,9 +2263,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
             </label>
             <label className="pl-row-divider" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
               <span style={{ fontSize: "13px" }}>{zh ? "允许远端键鼠输入控制" : "Allow Remote Keyboard & Mouse Input"}</span>
-              <input
-                type="checkbox"
-                role="switch"
+              <Switch
                 className="pl-switch"
                 checked={s.allow_keyboard_mouse}
                 disabled={busy}
@@ -2308,9 +2272,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
             </label>
             <label className="pl-row-divider" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
               <span style={{ fontSize: "13px" }}>{zh ? "允许远端手柄输入控制" : "Allow Remote Gamepad Input"}</span>
-              <input
-                type="checkbox"
-                role="switch"
+              <Switch
                 className="pl-switch"
                 checked={s.allow_gamepad}
                 disabled={busy}
@@ -2336,9 +2298,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     : "Disabled by default. When enabled, trusted clients can lock, sleep, restart, or shut down this host."}
                 </div>
               </div>
-              <input
-                type="checkbox"
-                role="switch"
+              <Switch
                 className="pl-switch"
                 checked={Boolean(s.allow_remote_power)}
                 disabled={busy}
@@ -2363,7 +2323,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                       : "Total concurrent controller & observer sessions (1–16)"}
                   </div>
                 </div>
-                <input
+                <Input
                   type="number"
                   className="pl-input font-mono"
                   style={{ inlineSize: "76px", textAlign: "center" }}
@@ -2389,7 +2349,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                       : "Exclusive allows 1 active controller; Shared lets all non-view-only clients control and mix voice input simultaneously"}
                   </div>
                 </div>
-                <select
+                <Select
                   className="pl-select"
                   style={{ inlineSize: "160px" }}
                   value={s.control_mode === "shared" ? "shared" : "exclusive"}
@@ -2402,7 +2362,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 >
                   <option value="exclusive">{zh ? "单控独占（默认）" : "Exclusive (Default)"}</option>
                   <option value="shared">{zh ? "多控共享（同时操作）" : "Shared (Simultaneous)"}</option>
-                </select>
+                </Select>
               </label>
 
               <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
@@ -2416,7 +2376,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                       : "Identical profiles share 1 GPU encoder; distinct resolution/FPS spawn independent streams (observers can adjust their own quality when >1)"}
                   </div>
                 </div>
-                <input
+                <Input
                   type="number"
                   className="pl-input font-mono"
                   style={{ inlineSize: "76px", textAlign: "center" }}
@@ -2437,9 +2397,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     {zh ? "允许观看端请求接管控制权（独占模式）" : "Allow Observer Control Handoff Requests (Exclusive)"}
                   </div>
                 </div>
-                <input
-                  type="checkbox"
-                  role="switch"
+                <Switch
                   className="pl-switch"
                   checked={s.allow_control_handoff ?? true}
                   disabled={busy || s.control_mode === "shared"}
@@ -2453,9 +2411,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     {zh ? "主控断开后自动递补并接管分辨率/键鼠（独占模式）" : "Auto-Promote Observer on Controller Disconnect (Exclusive)"}
                   </div>
                 </div>
-                <input
-                  type="checkbox"
-                  role="switch"
+                <Switch
                   className="pl-switch"
                   checked={s.auto_promote_observer_on_disconnect ?? true}
                   disabled={busy || s.control_mode === "shared"}
@@ -2476,7 +2432,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
             <div className="pl-grid-2">
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "剪贴板方向限制" : "Clipboard Direction"}</span>
-                <select
+                <Select
                   className="pl-select"
                   value={s.clipboard_direction}
                   onChange={(ev) => void handlePatch({ clipboard_direction: ev.target.value })}
@@ -2484,12 +2440,12 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   <option value="bidirectional">{zh ? "双向同步" : "Bidirectional"}</option>
                   <option value="client_to_host">{zh ? "仅接收客户端 → 本机" : "Client → Host Only"}</option>
                   <option value="host_to_client">{zh ? "仅发送本机 → 客户端" : "Host → Client Only"}</option>
-                </select>
+                </Select>
               </label>
 
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "文件传输限速上限 (MB/s)" : "File Rate Limit (MB/s)"}</span>
-                <input
+                <Input
                   type="number"
                   className="pl-input font-mono"
                   min={5}
@@ -2510,14 +2466,14 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
             <div style={{ display: "flex", flexWrap: "wrap", alignItems: "end", gap: "10px" }}>
               <label style={{ display: "grid", gap: "6px", flex: "1 1 260px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "客户端上传文件保存目录" : "Incoming File Save Directory"}</span>
-                <input
+                <Input
                   type="text"
                   className="pl-input font-mono"
                   value={fileSaveDirDraft}
                   onChange={(ev) => setFileSaveDirDraft(ev.target.value)}
                 />
               </label>
-              <button
+              <Button
                 type="button"
                 className="pl-btn"
                 disabled={busy}
@@ -2526,7 +2482,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 }
               >
                 {t("common.save")}
-              </button>
+              </Button>
             </div>
 
             <div
@@ -2546,9 +2502,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     {zh ? "严格限制在下方根目录内，自动拦截路径穿越与符号链接逃逸" : "Strictly sandboxed within the canonical root below (blocks traversal & symlink escape)"}
                   </div>
                 </div>
-                <input
-                  type="checkbox"
-                  role="switch"
+                <Switch
                   className="pl-switch"
                   checked={s.file_browser_enabled ?? true}
                   disabled={busy}
@@ -2560,7 +2514,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
                     {zh ? "远程文件浏览根目录（留空默认 PrismLink 共享目录）" : "Remote File Browser Root (blank = Scoped Share Dir)"}
                   </span>
-                  <input
+                  <Input
                     type="text"
                     className="pl-input font-mono"
                     placeholder={zh ? "留空使用安全共享目录" : "Scoped PrismLink share directory"}
@@ -2568,7 +2522,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     onChange={(ev) => setFileBrowserRootDraft(ev.target.value)}
                   />
                 </label>
-                <button
+                <Button
                   type="button"
                   className="pl-btn"
                   disabled={busy}
@@ -2580,7 +2534,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   }
                 >
                   {t("common.save")}
-                </button>
+                </Button>
               </div>
               <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
                 <div>
@@ -2588,9 +2542,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     {zh ? "允许远程删除文件/目录（高风险，默认关闭）" : "Allow Remote File/Folder Deletion (High Risk, Off by Default)"}
                   </div>
                 </div>
-                <input
-                  type="checkbox"
-                  role="switch"
+                <Switch
                   className="pl-switch"
                   checked={Boolean(s.allow_file_browser_delete)}
                   disabled={busy}
@@ -2615,7 +2567,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   <span>{zh ? "主动推送本机文件至已连接主控端" : "Push Local File to Connected Client"}</span>
                 </div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
-                  <input
+                  <Input
                     type="text"
                     className="pl-input font-mono"
                     style={{ flex: "1 1 240px" }}
@@ -2624,7 +2576,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     onChange={(ev) => setSendFilePath(ev.target.value)}
                   />
                   {overview.active_sessions.length > 0 && (
-                    <select
+                    <Select
                       className="pl-select"
                       style={{ inlineSize: "190px" }}
                       value={sendFileSessionId}
@@ -2636,9 +2588,9 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                           {sess.client_name} ({sess.session_id})
                         </option>
                       ))}
-                    </select>
+                    </Select>
                   )}
-                  <button
+                  <Button
                     type="button"
                     className="pl-btn pl-btn-primary"
                     disabled={busy || !sendFilePath.trim() || overview.active_sessions.length === 0}
@@ -2666,7 +2618,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   >
                     <Send size={13} aria-hidden="true" />
                     <span>{zh ? "立即推送" : "Push File"}</span>
-                  </button>
+                  </Button>
                 </div>
               </div>
             )}
@@ -2684,7 +2636,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 <span>{zh ? "主动推送本机文件至已连接主控端" : "Push Local File to Connected Client"}</span>
               </div>
               <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
-                <input
+                <Input
                   type="text"
                   className="pl-input font-mono"
                   style={{ flex: "1 1 240px" }}
@@ -2693,7 +2645,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   onChange={(ev) => setSendFilePath(ev.target.value)}
                 />
                 {overview.active_sessions.length > 0 && (
-                  <select
+                  <Select
                     className="pl-select"
                     style={{ inlineSize: "190px" }}
                     value={sendFileSessionId}
@@ -2705,9 +2657,9 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                         {sess.client_name} ({sess.session_id})
                       </option>
                     ))}
-                  </select>
+                  </Select>
                 )}
-                <button
+                <Button
                   type="button"
                   className="pl-btn pl-btn-primary"
                   disabled={busy || !sendFilePath.trim() || overview.active_sessions.length === 0}
@@ -2735,7 +2687,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 >
                   <Send size={13} aria-hidden="true" />
                   <span>{zh ? "立即推送" : "Push File"}</span>
-                </button>
+                </Button>
               </div>
             </section>
           )}
@@ -2755,9 +2707,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     : "Automatically starts the PrismLink Host daemon on sign-in"}
                 </div>
               </div>
-              <input
-                type="checkbox"
-                role="switch"
+              <Switch
                 className="pl-switch"
                 checked={s.autostart_enabled}
                 disabled={busy}
@@ -2766,7 +2716,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
             </label>
             <div className="pl-row-divider" style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
               {adapter.exportConfig && (
-                <button
+                <Button
                   type="button"
                   className="pl-btn"
                   onClick={async () => {
@@ -2783,19 +2733,19 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 >
                   <Download size={13} aria-hidden="true" />
                   <span>{zh ? "导出 Host JSON" : "Export JSON"}</span>
-                </button>
+                </Button>
               )}
               {adapter.importConfig && (
                 <>
-                  <button
+                  <Button
                     type="button"
                     className="pl-btn"
                     onClick={() => importInputRef.current?.click()}
                   >
                     <Upload size={13} aria-hidden="true" />
                     <span>{zh ? "导入 Host JSON" : "Import JSON"}</span>
-                  </button>
-                  <input
+                  </Button>
+                  <Input
                     ref={importInputRef}
                     type="file"
                     accept="application/json,.json"
@@ -2820,7 +2770,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 </>
               )}
               {adapter.resetConfig && (
-                <button
+                <Button
                   type="button"
                   className={confirmReset ? "pl-btn pl-btn-danger" : "pl-btn"}
                   onClick={async () => {
@@ -2844,7 +2794,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 >
                   <RotateCcw size={13} aria-hidden="true" />
                   <span>{confirmReset ? (zh ? "确认恢复默认？" : "Confirm Reset?") : zh ? "恢复默认" : "Reset"}</span>
-                </button>
+                </Button>
               )}
             </div>
           </section>
@@ -2863,7 +2813,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
             <div className="pl-grid-2">
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "连接前执行命令" : "Global Prep Command"}</span>
-                <input
+                <Input
                   type="text"
                   className="pl-input font-mono"
                   placeholder="echo prep >> /tmp/prismlink_hook.log"
@@ -2873,7 +2823,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
               </label>
               <label style={{ display: "grid", gap: "6px" }}>
                 <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "断开后清理命令" : "Global Undo Command"}</span>
-                <input
+                <Input
                   type="text"
                   className="pl-input font-mono"
                   placeholder="echo undo >> /tmp/prismlink_hook.log"
@@ -2883,7 +2833,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
               </label>
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px", alignItems: "center" }}>
-              <button
+              <Button
                 type="button"
                 className="pl-btn pl-btn-primary"
                 disabled={busy}
@@ -2898,14 +2848,14 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 }
               >
                 {zh ? "保存钩子命令" : "Save Lifecycle Hooks"}
-              </button>
+              </Button>
             </div>
           </section>
 
           <section className="pl-section">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
               <h3 className="pl-section-title">{zh ? "应用列表与启动项" : "Applications & Launch Commands"}</h3>
-              <button
+              <Button
                 type="button"
                 className="pl-btn"
                 onClick={() =>
@@ -2924,7 +2874,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
               >
                 <Plus size={13} aria-hidden="true" />
                 <span>{zh ? "添加应用" : "Add App"}</span>
-              </button>
+              </Button>
             </div>
             <div style={{ display: "grid", gap: "10px" }}>
               {appsDraft.map((app, idx) => (
@@ -2940,7 +2890,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   }}
                 >
                   <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-                    <input
+                    <Input
                       type="text"
                       className="pl-input"
                       value={app.name}
@@ -2950,7 +2900,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                         )
                       }
                     />
-                    <input
+                    <Input
                       type="text"
                       className="pl-input font-mono"
                       placeholder={zh ? "启动命令（Desktop 可留空）" : "Launch command (optional)"}
@@ -2964,21 +2914,21 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                       }
                     />
                     {appsDraft.length > 1 && (
-                      <button
+                      <Button
                         type="button"
                         className="pl-btn pl-btn-danger"
                         aria-label={zh ? "删除应用" : "Remove app"}
                         onClick={() => setAppsDraft((prev) => prev.filter((_, i) => i !== idx))}
                       >
                         <Trash2 size={13} aria-hidden="true" />
-                      </button>
+                      </Button>
                     )}
                   </div>
                 </div>
               ))}
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end", flexWrap: "wrap", gap: "8px" }}>
-              <button
+              <Button
                 type="button"
                 className="pl-btn pl-btn-primary"
                 disabled={busy}
@@ -2987,7 +2937,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 }
               >
                 {zh ? "保存应用列表" : "Save Applications"}
-              </button>
+              </Button>
             </div>
           </section>
           </>
@@ -3002,14 +2952,14 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 </h3>
               </div>
               {adapter.getAuditLog && (
-                <button
+                <Button
                   type="button"
                   className="pl-btn"
                   onClick={() => void adapter.getAuditLog!().then(setAuditLog).catch(() => {})}
                 >
                   <RefreshCw size={13} aria-hidden="true" />
                   <span>{t("hosts.refresh")}</span>
-                </button>
+                </Button>
               )}
             </div>
 
@@ -3058,10 +3008,10 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
         <div role="tabpanel" aria-labelledby="admin-tab-health" style={{ display: "grid", gap: "12px" }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <h3 style={{ margin: 0, fontSize: "15px", fontWeight: 600 }}>{t("admin.health.heading")}</h3>
-            <button type="button" className="pl-btn" onClick={() => void refreshAll()}>
+            <Button type="button" className="pl-btn" onClick={() => void refreshAll()}>
               <RefreshCw size={14} aria-hidden="true" />
               <span>{t("admin.health.recheck")}</span>
-            </button>
+            </Button>
           </div>
 
           <div style={{ display: "grid", gap: "10px" }}>
@@ -3122,7 +3072,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                       <code className="font-mono" style={{ fontSize: "12px", overflowX: "auto" }}>
                         {item.fix_command}
                       </code>
-                      <button
+                      <Button
                         type="button"
                         className="pl-btn"
                         onClick={() => void handleCopyCommand(item.component, item.fix_command!)}
@@ -3136,7 +3086,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                         <span>
                           {copiedCmdId === item.component ? t("admin.pin.copied") : t("admin.health.copy_cmd")}
                         </span>
-                      </button>
+                      </Button>
                     </div>
                   )}
                 </article>

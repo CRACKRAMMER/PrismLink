@@ -1,4 +1,6 @@
-import React, { useEffect, useRef, useState } from "react";
+import { useLayer } from "@crackrammer/prism-design-react";
+import { Button } from "../controls";
+import React, { useRef, useState } from "react";
 import {
   ArrowRight,
   Check,
@@ -150,23 +152,14 @@ export const HostCard: React.FC<HostCardProps> = ({
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    if (!menuOpen) return;
-    const onDocDown = (ev: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(ev.target as Node)) {
-        setMenuOpen(false);
-      }
-    };
-    const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") setMenuOpen(false);
-    };
-    document.addEventListener("mousedown", onDocDown);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDocDown);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [menuOpen]);
+  const menuTrigger = useRef<HTMLButtonElement | null>(null);
+  useLayer({
+    open: menuOpen,
+    panel: menuRef,
+    anchor: menuTrigger,
+    allowSameLayerClick: true,
+    onDismiss: () => setMenuOpen(false),
+  });
 
   const effectivePreset = host.presetOverride ?? activePreset;
   const st = badgeStyle(host.linkKind);
@@ -227,7 +220,7 @@ export const HostCard: React.FC<HostCardProps> = ({
   const renderPrimaryCta = () => {
     if (host.online) {
       return (
-        <button
+        <Button
           type="button"
           className="pl-btn pl-btn-primary"
           disabled={connecting}
@@ -236,13 +229,13 @@ export const HostCard: React.FC<HostCardProps> = ({
         >
           <span>{connecting ? t("hosts.connecting") : t("hosts.connect")}</span>
           <ArrowRight size={14} aria-hidden="true" />
-        </button>
+        </Button>
       );
     }
     if (canWake) {
       return (
         <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-          <button
+          <Button
             type="button"
             className="pl-btn"
             onClick={() => onWake?.(host)}
@@ -250,9 +243,9 @@ export const HostCard: React.FC<HostCardProps> = ({
           >
             <Power size={13} aria-hidden="true" />
             <span>{t("hosts.wol")}</span>
-          </button>
+          </Button>
           {host.primaryTcpAddr && (
-            <button
+            <Button
               type="button"
               className="pl-btn pl-btn-ghost"
               disabled={connecting}
@@ -262,14 +255,14 @@ export const HostCard: React.FC<HostCardProps> = ({
               style={{ padding: "5px 8px" }}
             >
               <ArrowRight size={14} aria-hidden="true" />
-            </button>
+            </Button>
           )}
         </div>
       );
     }
     if (host.primaryTcpAddr) {
       return (
-        <button
+        <Button
           type="button"
           className="pl-btn"
           disabled={connecting}
@@ -279,20 +272,20 @@ export const HostCard: React.FC<HostCardProps> = ({
         >
           <span>{connecting ? t("hosts.connecting") : zh ? "尝试连接" : "Try Connect"}</span>
           <ArrowRight size={14} aria-hidden="true" />
-        </button>
+        </Button>
       );
     }
     return (
-      <button type="button" className="pl-btn" disabled style={{ fontSize: "12.5px" }}>
+      <Button type="button" className="pl-btn" disabled style={{ fontSize: "12.5px" }}>
         <span>{t("badge.offline")}</span>
-      </button>
+      </Button>
     );
   };
 
   const renderActionButtons = () => (
-    <div style={{ display: "flex", alignItems: "center", gap: "2px", flexShrink: 0, position: "relative" }} ref={menuRef}>
+    <div style={{ display: "flex", alignItems: "center", gap: "2px", flexShrink: 0, position: "relative" }}>
       {onToggleFavorite && (
-        <button
+        <Button
           type="button"
           className="pl-btn pl-btn-ghost"
           aria-label={zh ? "收藏主机" : "Favorite host"}
@@ -307,10 +300,10 @@ export const HostCard: React.FC<HostCardProps> = ({
           }}
         >
           <Star size={14} fill={host.favorite ? "currentColor" : "none"} aria-hidden="true" />
-        </button>
+        </Button>
       )}
       {onConfigure && (
-        <button
+        <Button
           type="button"
           className="pl-btn pl-btn-ghost"
           aria-label={zh ? `主机独立设置：${displayName}` : `Host overrides for ${displayName}`}
@@ -339,12 +332,13 @@ export const HostCard: React.FC<HostCardProps> = ({
               }}
             />
           )}
-        </button>
+        </Button>
       )}
-      <button
+      <Button
         type="button"
         className="pl-btn pl-btn-ghost"
         aria-label={zh ? "更多主机操作" : "More host actions"}
+        ref={menuTrigger}
         aria-expanded={menuOpen}
         aria-haspopup="menu"
         onClick={() => setMenuOpen((v) => !v)}
@@ -356,10 +350,11 @@ export const HostCard: React.FC<HostCardProps> = ({
         }}
       >
         <MoreHorizontal size={15} aria-hidden="true" />
-      </button>
+      </Button>
 
       {menuOpen && (
         <div
+          ref={menuRef}
           role="menu"
           style={{
             position: "absolute",
@@ -377,7 +372,7 @@ export const HostCard: React.FC<HostCardProps> = ({
           }}
         >
           {copyTarget && (
-            <button
+            <Button
               type="button"
               role="menuitem"
               className="pl-btn pl-btn-ghost"
@@ -389,10 +384,10 @@ export const HostCard: React.FC<HostCardProps> = ({
             >
               <Copy size={13} aria-hidden="true" />
               <span>{zh ? "复制主机地址" : "Copy Address"}</span>
-            </button>
+            </Button>
           )}
           {onConfigure && (
-            <button
+            <Button
               type="button"
               role="menuitem"
               className="pl-btn pl-btn-ghost"
@@ -404,10 +399,10 @@ export const HostCard: React.FC<HostCardProps> = ({
             >
               <SlidersHorizontal size={13} aria-hidden="true" />
               <span>{zh ? "编辑与覆写设置" : "Edit & Overrides"}</span>
-            </button>
+            </Button>
           )}
           {host.wolMac && onWake && (
-            <button
+            <Button
               type="button"
               role="menuitem"
               className="pl-btn pl-btn-ghost"
@@ -419,10 +414,10 @@ export const HostCard: React.FC<HostCardProps> = ({
             >
               <Power size={13} aria-hidden="true" />
               <span>{t("hosts.wol")}</span>
-            </button>
+            </Button>
           )}
           {onRemoveHost && host.paired && (
-            <button
+            <Button
               type="button"
               role="menuitem"
               className="pl-btn pl-btn-ghost"
@@ -440,7 +435,7 @@ export const HostCard: React.FC<HostCardProps> = ({
             >
               <Trash2 size={13} aria-hidden="true" />
               <span>{zh ? "忘记此主机" : "Forget Host"}</span>
-            </button>
+            </Button>
           )}
         </div>
       )}
@@ -693,7 +688,7 @@ export const HostCard: React.FC<HostCardProps> = ({
                   {!host.hostIdSynthetic && host.shortFingerprint ? ` · ${host.shortFingerprint}` : ""}
                 </span>
                 {copyTarget && (
-                  <button
+                  <Button
                     type="button"
                     className="pl-btn pl-btn-ghost"
                     aria-label={zh ? "复制地址" : "Copy address"}
@@ -708,7 +703,7 @@ export const HostCard: React.FC<HostCardProps> = ({
                     }}
                   >
                     {copiedAddr ? <Check size={11} aria-hidden="true" /> : <Copy size={11} aria-hidden="true" />}
-                  </button>
+                  </Button>
                 )}
               </div>
             </div>
@@ -810,7 +805,7 @@ export const HostCard: React.FC<HostCardProps> = ({
         {host.online && nonDesktopApps.length > 0 && (
           <div style={{ display: "flex", flexWrap: "wrap", gap: "5px" }}>
             {nonDesktopApps.map((app) => (
-              <button
+              <Button
                 key={app.id}
                 type="button"
                 className="pl-btn"
@@ -826,7 +821,7 @@ export const HostCard: React.FC<HostCardProps> = ({
               >
                 <Play size={10} fill="currentColor" aria-hidden="true" />
                 <span>{app.name}</span>
-              </button>
+              </Button>
             ))}
           </div>
         )}

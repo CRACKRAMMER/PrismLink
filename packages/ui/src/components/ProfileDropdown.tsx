@@ -1,4 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useFloatingPosition, useLayer, usePortalContainer } from "@crackrammer/prism-design-react";
+import { Button, Input } from "../controls";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, Pencil, Plus, RefreshCw, Search, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { usePrismUi } from "../i18n";
@@ -48,13 +50,6 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
   const [newName, setNewName] = useState("");
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
-  const [menuPos, setMenuPos] = useState<{ top: number; left: number; width: number; maxHeight: number }>({
-    top: 0,
-    left: 0,
-    width: 310,
-    maxHeight: 380,
-  });
-
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
@@ -98,59 +93,33 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
     );
   }, [allItems, query]);
 
-  const updatePlacement = useCallback(() => {
-    const btn = triggerRef.current;
-    if (!btn || typeof window === "undefined") return;
-    const rect = btn.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const pad = 10;
-    const gap = 6;
-    const width = Math.min(Math.max(rect.width, 352), vw - pad * 2);
-    const left = Math.max(pad, Math.min(rect.right - width, vw - width - pad));
-    const spaceBelow = vh - rect.bottom - gap - pad;
-    const spaceAbove = rect.top - gap - pad;
-    const openAbove = spaceBelow < 230 && spaceAbove > spaceBelow;
-    const maxHeight = Math.max(180, Math.min(400, openAbove ? spaceAbove : spaceBelow));
-    const estHeight = Math.min(340, maxHeight);
-    const top = openAbove
-      ? Math.max(pad, rect.top - gap - estHeight)
-      : Math.max(pad, Math.min(rect.bottom + gap, vh - pad - estHeight));
-    setMenuPos({ top, left, width, maxHeight });
-  }, []);
-
-  useEffect(() => {
-    if (!open) return;
-    updatePlacement();
-    const raf = window.requestAnimationFrame(() => {
+  const container = usePortalContainer(triggerRef, open);
+  useLayer({
+    open: Boolean(container),
+    panel: popoverRef,
+    anchor: triggerRef,
+    onEscapeKeyDown: (event) => {
+      if (!creating && renamingId === null) return;
+      event.preventDefault();
+      setCreating(false);
+      setRenamingId(null);
       searchRef.current?.focus();
-    });
-    const onResize = () => updatePlacement();
-    const onPointerDown = (ev: MouseEvent) => {
-      const t = ev.target as Node | null;
-      if (!t) return;
-      if (triggerRef.current?.contains(t) || popoverRef.current?.contains(t)) return;
-      setOpen(false);
-    };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        ev.preventDefault();
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
-    };
-    window.addEventListener("resize", onResize);
-    window.addEventListener("scroll", onResize, true);
-    document.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.cancelAnimationFrame(raf);
-      window.removeEventListener("resize", onResize);
-      window.removeEventListener("scroll", onResize, true);
-      document.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open, updatePlacement]);
+    },
+    onDismiss: () => setOpen(false),
+  });
+
+  useFloatingPosition(triggerRef, popoverRef, Boolean(container), "bottom", 6, true, "end", {
+    viewportPadding: 10,
+    flipThreshold: 230,
+    minWidth: 352,
+    maxHeight: 400,
+  });
+
+  useLayoutEffect(() => {
+    if (!container) return;
+    const raf = window.requestAnimationFrame(() => searchRef.current?.focus({ preventScroll: true }));
+    return () => window.cancelAnimationFrame(raf);
+  }, [container]);
 
   useEffect(() => {
     if (creating) {
@@ -194,7 +163,7 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
 
   return (
     <>
-      <button
+      <Button
         ref={triggerRef}
         type="button"
         className="pl-btn"
@@ -261,10 +230,9 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
             transition: "transform 140ms ease",
           }}
         />
-      </button>
+      </Button>
 
-      {open &&
-        typeof document !== "undefined" &&
+      {container &&
         createPortal(
           <div
             ref={popoverRef}
@@ -272,10 +240,6 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
             aria-label={zh ? "选择配置方案" : "Select Profile"}
             style={{
               position: "fixed",
-              top: `${menuPos.top}px`,
-              left: `${menuPos.left}px`,
-              width: `${menuPos.width}px`,
-              maxHeight: `${menuPos.maxHeight}px`,
               zIndex: 1200,
               display: "flex",
               flexDirection: "column",
@@ -309,7 +273,7 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
                     pointerEvents: "none",
                   }}
                 />
-                <input
+                <Input
                   ref={searchRef}
                   type="text"
                   className="pl-input"
@@ -319,6 +283,7 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
                     setHighlightIdx(0);
                   }}
                   onKeyDown={(ev) => {
+                    if (ev.nativeEvent.isComposing || ev.keyCode === 229) return;
                     if (ev.key === "ArrowDown") {
                       ev.preventDefault();
                       setHighlightIdx((i) => Math.min(filteredItems.length - 1, i + 1));
@@ -340,7 +305,7 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
                   }}
                 />
                 {query && (
-                  <button
+                  <Button
                     type="button"
                     aria-label={zh ? "清空搜索" : "Clear search"}
                     onClick={() => {
@@ -361,7 +326,7 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
                     }}
                   >
                     <X size={13} />
-                  </button>
+                  </Button>
                 )}
               </div>
             </div>
@@ -447,29 +412,26 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
                             style={{ display: "flex", alignItems: "center", gap: "4px" }}
                             onClick={(ev) => ev.stopPropagation()}
                           >
-                            <input
+                            <Input
                               type="text"
                               className="pl-input"
                               autoFocus
                               value={renameDraft}
                               onChange={(ev) => setRenameDraft(ev.target.value)}
                               onKeyDown={(ev) => {
+                                if (ev.nativeEvent.isComposing || ev.keyCode === 229) return;
                                 if (ev.key === "Enter" && item.id) handleRenameSubmit(item.id);
-                                if (ev.key === "Escape") {
-                                  ev.stopPropagation();
-                                  setRenamingId(null);
-                                }
                               }}
                               style={{ padding: "4px 7px", fontSize: "12px" }}
                             />
-                            <button
+                            <Button
                               type="button"
                               className="pl-btn pl-btn-primary"
                               style={{ padding: "4px 8px", minBlockSize: "26px", fontSize: "11.5px" }}
                               onClick={() => item.id && handleRenameSubmit(item.id)}
                             >
                               <Check size={12} />
-                            </button>
+                            </Button>
                           </div>
                         ) : (
                           <>
@@ -531,7 +493,7 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
                           style={{ display: "inline-flex", alignItems: "center", gap: "2px", flexShrink: 0 }}
                           onClick={(ev) => ev.stopPropagation()}
                         >
-                          <button
+                          <Button
                             type="button"
                             className="pl-btn pl-btn-ghost"
                             aria-label={zh ? `重命名 ${item.name}` : `Rename ${item.name}`}
@@ -543,8 +505,8 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
                             style={{ padding: "4px", minBlockSize: "24px", minInlineSize: "24px" }}
                           >
                             <Pencil size={12} />
-                          </button>
-                          <button
+                          </Button>
+                          <Button
                             type="button"
                             className="pl-btn pl-btn-ghost"
                             aria-label={zh ? `删除 ${item.name}` : `Delete ${item.name}`}
@@ -562,7 +524,7 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
                             }}
                           >
                             <Trash2 size={12} />
-                          </button>
+                          </Button>
                         </div>
                       )}
                     </div>
@@ -582,7 +544,7 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
               }}
             >
               {activeProfile && modified && (
-                <button
+                <Button
                   type="button"
                   className="pl-btn pl-btn-primary"
                   title={zh ? `覆盖更新「${activeProfile.name}」` : `Update "${activeProfile.name}"`}
@@ -606,28 +568,25 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
                   >
                     {zh ? `覆盖更新「${activeProfile.name}」` : `Update "${activeProfile.name}"`}
                   </span>
-                </button>
+                </Button>
               )}
 
               {creating ? (
                 <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
-                  <input
+                  <Input
                     ref={newNameRef}
                     type="text"
                     className="pl-input"
                     value={newName}
                     onChange={(ev) => setNewName(ev.target.value)}
                     onKeyDown={(ev) => {
+                      if (ev.nativeEvent.isComposing || ev.keyCode === 229) return;
                       if (ev.key === "Enter") handleCreateSubmit();
-                      if (ev.key === "Escape") {
-                        ev.stopPropagation();
-                        setCreating(false);
-                      }
                     }}
                     placeholder={zh ? "输入方案名称…" : "Profile name…"}
                     style={{ padding: "5px 8px", fontSize: "12px" }}
                   />
-                  <button
+                  <Button
                     type="button"
                     className="pl-btn pl-btn-primary"
                     disabled={!newName.trim()}
@@ -635,10 +594,10 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
                     style={{ padding: "5px 10px", minBlockSize: "28px", fontSize: "12px", flexShrink: 0 }}
                   >
                     {zh ? "保存" : "Save"}
-                  </button>
+                  </Button>
                 </div>
               ) : (
-                <button
+                <Button
                   type="button"
                   className="pl-btn"
                   style={{ inlineSize: "100%", justifyContent: "center", minBlockSize: "30px", fontSize: "12px" }}
@@ -657,11 +616,11 @@ export const ProfileDropdown: React.FC<ProfileDropdownProps> = ({
                         ? "保存当前参数为方案"
                         : "Save Current as Profile"}
                   </span>
-                </button>
+                </Button>
               )}
             </div>
           </div>,
-          document.body,
+          container,
         )}
     </>
   );

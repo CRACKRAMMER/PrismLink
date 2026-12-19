@@ -1,3 +1,4 @@
+import { Button, Input, Select, Slider, Switch } from "../controls";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bell,
@@ -139,9 +140,7 @@ function SwitchRow({
           </div>
         )}
       </div>
-      <input
-        type="checkbox"
-        role="switch"
+      <Switch
         className="pl-switch"
         checked={checked}
         disabled={disabled}
@@ -180,8 +179,7 @@ function RangeSlider({
           {valueLabel}
         </span>
       </div>
-      <input
-        type="range"
+      <Slider
         className="pl-range"
         min={min}
         max={max}
@@ -285,10 +283,10 @@ function HostStoppedNotice({
         <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>{description}</div>
       </div>
       {onEnable && (
-        <button type="button" className="pl-btn pl-btn-primary" disabled={busy} onClick={onEnable}>
+        <Button type="button" className="pl-btn pl-btn-primary" disabled={busy} onClick={onEnable}>
           <Play size={12} fill="currentColor" aria-hidden="true" />
           <span>{busy ? (zh ? "启动中…" : "Starting…") : zh ? "开启本机被控" : "Enable Local Host"}</span>
-        </button>
+        </Button>
       )}
     </div>
   );
@@ -813,14 +811,14 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
           }}
         >
           <span>{errorMsg}</span>
-          <button
+          <Button
             type="button"
             className="pl-btn pl-btn-ghost"
             onClick={() => setErrorMsg(null)}
             style={{ color: "var(--status-danger)", padding: "2px 8px", minBlockSize: "24px" }}
           >
             <X size={13} aria-hidden="true" />
-          </button>
+          </Button>
         </div>
       )}
 
@@ -830,7 +828,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
           {/* Instant Cross-Group Search */}
           <div className="pl-search-box">
             <Search size={14} className="pl-search-icon" aria-hidden="true" />
-            <input
+            <Input
               ref={searchRef}
               type="search"
               className="pl-input"
@@ -840,7 +838,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
               aria-label={zh ? "搜索设置项" : "Search settings"}
             />
             {isSearching && (
-              <button
+              <Button
                 type="button"
                 className="pl-btn pl-btn-ghost"
                 aria-label={zh ? "清空搜索" : "Clear search"}
@@ -854,7 +852,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                 }}
               >
                 <X size={13} aria-hidden="true" />
-              </button>
+              </Button>
             )}
           </div>
 
@@ -863,7 +861,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
               const active = !isSearching && category === id;
               const matchCount = countByCategory ? countByCategory[id] : null;
               return (
-                <button
+                <Button
                   key={id}
                   type="button"
                   className="pl-settings-nav-btn"
@@ -894,7 +892,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       {matchCount}
                     </span>
                   )}
-                </button>
+                </Button>
               );
             })}
           </nav>
@@ -923,9 +921,9 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     ? `没有找到与 “${searchQuery.trim()}” 相关的设置项`
                     : `No settings match “${searchQuery.trim()}”`}
               </span>
-              <button type="button" className="pl-btn pl-btn-ghost" onClick={() => setSearchQuery("")}>
+              <Button type="button" className="pl-btn pl-btn-ghost" onClick={() => setSearchQuery("")}>
                 {zh ? "清除搜索" : "Clear"}
-              </button>
+              </Button>
             </div>
           )}
 
@@ -951,7 +949,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                         ["light", zh ? "浅色" : "Light", Sun],
                       ] as const
                     ).map(([m, lbl, Icon]) => (
-                      <button
+                      <Button
                         key={m}
                         type="button"
                         role="radio"
@@ -965,7 +963,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       >
                         <Icon size={13} aria-hidden="true" />
                         <span>{lbl}</span>
-                      </button>
+                      </Button>
                     ))}
                   </div>
                 </div>
@@ -988,7 +986,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                         ["en", "English"],
                       ] as const
                     ).map(([modeVal, lbl]) => (
-                      <button
+                      <Button
                         key={modeVal}
                         type="button"
                         role="radio"
@@ -1005,7 +1003,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       >
                         <Globe size={12} aria-hidden="true" />
                         <span>{lbl}</span>
-                      </button>
+                      </Button>
                     ))}
                   </div>
                 </div>
@@ -1019,14 +1017,14 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       <span style={{ fontSize: "12.5px", fontWeight: 530 }}>
                         {zh ? "本机显示名称（对端设备可见）" : "This Device Display Name"}
                       </span>
-                      <input
+                      <Input
                         type="text"
                         className="pl-input"
                         value={hostNameDraft}
                         onChange={(ev) => setHostNameDraft(ev.target.value)}
                       />
                     </label>
-                    <button
+                    <Button
                       type="button"
                       className="pl-btn"
                       disabled={hostBusy || !hostNameDraft.trim() || hostNameDraft.trim() === hs.host_name}
@@ -1038,7 +1036,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       }
                     >
                       {zh ? "保存名称" : "Save Name"}
-                    </button>
+                    </Button>
                   </div>
                 )}
 
@@ -1069,7 +1067,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                 <div className="pl-row-divider pl-grid-2">
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "串流内悬浮球 / HUD 样式" : "In-Stream HUD Style"}</span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={ui.hud_default_mode}
                       onChange={(ev) => patchUi({ hud_default_mode: ev.target.value as HudDisplayMode })}
@@ -1078,11 +1076,11 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       <option value="status_dot">{zh ? "极简状态点" : "Minimal Status Dot"}</option>
                       <option value="micro_pill">{zh ? "轻量胶囊（推荐）" : "Micro Pill (Recommended)"}</option>
                       <option value="detailed_bar">{zh ? "详细遥测条" : "Detailed Telemetry Bar"}</option>
-                    </select>
+                    </Select>
                   </label>
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "HUD 停靠位置" : "HUD Anchor"}</span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={ui.hud_position}
                       onChange={(ev) => patchUi({ hud_position: ev.target.value as HudPosition })}
@@ -1092,7 +1090,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       <option value="top_right">{zh ? "右上角" : "Top Right"}</option>
                       <option value="bottom_left">{zh ? "左下角" : "Bottom Left"}</option>
                       <option value="bottom_right">{zh ? "右下角" : "Bottom Right"}</option>
-                    </select>
+                    </Select>
                   </label>
                 </div>
 
@@ -1107,7 +1105,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   />
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "启动器窗口模式" : "Window Mode"}</span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={ui.gui_display_mode}
                       onChange={(ev) => patchUi({ gui_display_mode: ev.target.value })}
@@ -1115,7 +1113,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       <option value="windowed">{zh ? "窗口" : "Windowed"}</option>
                       <option value="maximized">{zh ? "最大化" : "Maximized"}</option>
                       <option value="fullscreen">{zh ? "全屏" : "Fullscreen"}</option>
-                    </select>
+                    </Select>
                   </label>
                 </div>
               </div>
@@ -1169,7 +1167,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
                       {zh ? "悬浮弹出通知位置" : "Popup Notification Corner"}
                     </span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={notif.toast_position === "bottom_right" ? "bottom_right" : "top_right"}
                       onChange={(ev) => {
@@ -1181,13 +1179,13 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     >
                       <option value="top_right">{zh ? "右上角（默认）" : "Top Right (Default)"}</option>
                       <option value="bottom_right">{zh ? "右下角" : "Bottom Right"}</option>
-                    </select>
+                    </Select>
                   </label>
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
                       {zh ? "通知自动消失时长" : "Auto-Dismiss Duration"}
                     </span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={String(notif.toast_duration_secs ?? 5)}
                       onChange={(ev) => {
@@ -1204,7 +1202,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       <option value="15">{zh ? "15 秒" : "15 seconds"}</option>
                       <option value="30">{zh ? "30 秒" : "30 seconds"}</option>
                       <option value="0">{zh ? "不自动消失（手动关闭）" : "Manual dismiss (sticky)"}</option>
-                    </select>
+                    </Select>
                   </label>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", marginTop: "2px" }}>
@@ -1213,7 +1211,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       ? "鼠标悬停或展开排查步骤时自动暂停倒计时，绝不挤压主画面区域。"
                       : "Countdown pauses automatically on hover or when troubleshooting details are expanded."}
                   </span>
-                  <button
+                  <Button
                     type="button"
                     className="pl-btn"
                     style={{ padding: "3px 10px", minBlockSize: "28px", fontSize: "12px", flexShrink: 0 }}
@@ -1233,7 +1231,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     }
                   >
                     {zh ? "预览弹窗" : "Preview Toast"}
-                  </button>
+                  </Button>
                 </div>
               </div>
 
@@ -1304,7 +1302,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   <div className="pl-grid-2" style={{ padding: "6px 0 10px" }}>
                     <label style={{ display: "grid", gap: "5px" }}>
                       <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{zh ? "最大重试次数" : "Max Attempts"}</span>
-                      <input
+                      <Input
                         type="number"
                         className="pl-input font-mono"
                         min={1}
@@ -1321,7 +1319,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     </label>
                     <label style={{ display: "grid", gap: "5px" }}>
                       <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{zh ? "重试间隔（秒）" : "Retry Interval (s)"}</span>
-                      <input
+                      <Input
                         type="number"
                         className="pl-input font-mono"
                         min={1}
@@ -1362,7 +1360,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
             <section className="pl-section">
               <SectionHeader title={zh ? "配置备份与重置" : "Backup & Reset"} role="shared" zh={zh} />
               <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
-                <button
+                <Button
                   type="button"
                   className="pl-btn"
                   onClick={async () => {
@@ -1379,12 +1377,12 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                 >
                   <Download size={13} aria-hidden="true" />
                   <span>{zh ? "导出主控配置" : "Export Controller"}</span>
-                </button>
-                <button type="button" className="pl-btn" onClick={() => clientImportRef.current?.click()}>
+                </Button>
+                <Button type="button" className="pl-btn" onClick={() => clientImportRef.current?.click()}>
                   <Upload size={13} aria-hidden="true" />
                   <span>{zh ? "导入主控配置" : "Import Controller"}</span>
-                </button>
-                <input
+                </Button>
+                <Input
                   ref={clientImportRef}
                   type="file"
                   accept="application/json,.json"
@@ -1403,7 +1401,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     }
                   }}
                 />
-                <button
+                <Button
                   type="button"
                   className={confirmClientReset ? "pl-btn pl-btn-danger" : "pl-btn"}
                   onClick={async () => {
@@ -1418,11 +1416,11 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                 >
                   <RotateCcw size={13} aria-hidden="true" />
                   <span>{confirmClientReset ? (zh ? "再次点击确认重置" : "Confirm Reset") : zh ? "重置主控" : "Reset Controller"}</span>
-                </button>
+                </Button>
 
                 {localHostRunning && adminAdapter.exportConfig && (
                   <>
-                    <button
+                    <Button
                       type="button"
                       className="pl-btn"
                       onClick={async () => {
@@ -1439,14 +1437,14 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     >
                       <Download size={13} aria-hidden="true" />
                       <span>{zh ? "导出被控配置" : "Export Host"}</span>
-                    </button>
+                    </Button>
                     {adminAdapter.importConfig && (
                       <>
-                        <button type="button" className="pl-btn" onClick={() => hostImportRef.current?.click()}>
+                        <Button type="button" className="pl-btn" onClick={() => hostImportRef.current?.click()}>
                           <Upload size={13} aria-hidden="true" />
                           <span>{zh ? "导入被控配置" : "Import Host"}</span>
-                        </button>
-                        <input
+                        </Button>
+                        <Input
                           ref={hostImportRef}
                           type="file"
                           accept="application/json,.json"
@@ -1468,7 +1466,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       </>
                     )}
                     {adminAdapter.resetConfig && (
-                      <button
+                      <Button
                         type="button"
                         className={confirmHostReset ? "pl-btn pl-btn-danger" : "pl-btn"}
                         onClick={async () => {
@@ -1485,7 +1483,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       >
                         <RotateCcw size={13} aria-hidden="true" />
                         <span>{confirmHostReset ? (zh ? "确认重置被控" : "Confirm Host Reset") : zh ? "重置被控" : "Reset Host"}</span>
-                      </button>
+                      </Button>
                     )}
                   </>
                 )}
@@ -1529,7 +1527,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
               <div className="pl-grid-2">
                 <label style={{ display: "grid", gap: "5px" }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "分辨率模式" : "Resolution Mode"}</span>
-                  <select
+                  <Select
                     className="pl-select"
                     value={v.resolution_mode}
                     onChange={(ev) => patchVideo({ resolution_mode: ev.target.value as ResolutionMode })}
@@ -1537,13 +1535,13 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     <option value="preset">{zh ? "标准预设" : "Standard Preset"}</option>
                     <option value="match_client">{zh ? "匹配本机窗口 / 屏幕" : "Match Client Display"}</option>
                     <option value="custom">{zh ? "自定义宽高" : "Custom Dimensions"}</option>
-                  </select>
+                  </Select>
                 </label>
 
                 {v.resolution_mode === "preset" && (
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "目标分辨率" : "Resolution"}</span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={isCustomRes ? "custom" : currentResVal}
                       onChange={(ev) => {
@@ -1565,7 +1563,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                           ))}
                         </optgroup>
                       ))}
-                    </select>
+                    </Select>
                   </label>
                 )}
 
@@ -1601,7 +1599,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
                     <label style={{ display: "grid", gap: "5px" }}>
                       <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{zh ? "宽 (px)" : "Width"}</span>
-                      <input
+                      <Input
                         type="number"
                         className="pl-input font-mono"
                         min={640}
@@ -1616,7 +1614,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     </label>
                     <label style={{ display: "grid", gap: "5px" }}>
                       <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{zh ? "高 (px)" : "Height"}</span>
-                      <input
+                      <Input
                         type="number"
                         className="pl-input font-mono"
                         min={360}
@@ -1646,7 +1644,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                             : "custom";
                       return (
                         <>
-                          <select
+                          <Select
                             className="pl-select"
                             style={{ flex: "1 1 0%", minInlineSize: 0 }}
                             value={selectVal}
@@ -1680,8 +1678,8 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                             {fpsMode !== "match_display" && !FPS_PRESETS.includes(v.fps) && (
                               <option value="custom">{v.fps} FPS</option>
                             )}
-                          </select>
-                          <input
+                          </Select>
+                          <Input
                             type="number"
                             className="pl-input font-mono"
                             style={{ inlineSize: "76px", flexShrink: 0, textAlign: "end" }}
@@ -1718,7 +1716,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     aria-label={zh ? "帧率输出模式" : "Frame Rate Mode"}
                     style={{ inlineSize: "100%" }}
                   >
-                    <button
+                    <Button
                       type="button"
                       className="pl-segmented-btn"
                       style={{ flex: "1 1 0%" }}
@@ -1726,8 +1724,8 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       onClick={() => patchVideo({ frame_rate_mode: "dynamic_vfr" as FrameRateMode })}
                     >
                       <span>{zh ? "动态节能 (VFR)" : "Dynamic (VFR)"}</span>
-                    </button>
-                    <button
+                    </Button>
+                    <Button
                       type="button"
                       className="pl-segmented-btn"
                       style={{ flex: "1 1 0%" }}
@@ -1735,7 +1733,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       onClick={() => patchVideo({ frame_rate_mode: "fixed_cfr" as FrameRateMode })}
                     >
                       <span>{zh ? "固定恒定 (CFR)" : "Fixed (CFR)"}</span>
-                    </button>
+                    </Button>
                   </div>
                   <span style={{ fontSize: "11px", color: "var(--text-muted)" }}>
                     {v.frame_rate_mode === "fixed_cfr"
@@ -1750,7 +1748,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
 
                 <label style={{ display: "grid", gap: "5px" }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "视频编码偏好" : "Video Codec"}</span>
-                  <select
+                  <Select
                     className="pl-select"
                     value={v.codec}
                     onChange={(ev) => patchVideo({ codec: ev.target.value as CodecPreference })}
@@ -1759,7 +1757,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     <option value="av1">AV1</option>
                     <option value="hevc">HEVC (H.265)</option>
                     <option value="h264">H.264</option>
-                  </select>
+                  </Select>
                 </label>
               </div>
 
@@ -1775,18 +1773,18 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
               <div className="pl-grid-2">
                 <label style={{ display: "grid", gap: "5px" }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "色彩采样" : "Chroma Subsampling"}</span>
-                  <select
+                  <Select
                     className="pl-select"
                     value={v.chroma}
                     onChange={(ev) => patchVideo({ chroma: ev.target.value as ChromaPreference })}
                   >
                     <option value="yuv420">{zh ? "YUV 4:2:0（游戏与常规低延迟）" : "YUV 4:2:0 (Gaming / Standard)"}</option>
                     <option value="yuv444">{zh ? "YUV 4:4:4（写代码锐利无彩边）" : "YUV 4:4:4 (Sharp Text / Code)"}</option>
-                  </select>
+                  </Select>
                 </label>
                 <label style={{ display: "grid", gap: "5px" }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "串流窗口模式" : "Stream Window"}</span>
-                  <select
+                  <Select
                     className="pl-select"
                     value={v.display_mode}
                     onChange={(ev) => patchVideo({ display_mode: ev.target.value as DisplayWindowMode })}
@@ -1794,7 +1792,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     <option value="windowed">{zh ? "窗口模式" : "Windowed"}</option>
                     <option value="borderless">{zh ? "无边框全屏" : "Borderless Fullscreen"}</option>
                     <option value="fullscreen">{zh ? "独占全屏" : "Exclusive Fullscreen"}</option>
-                  </select>
+                  </Select>
                 </label>
                 <label style={{ display: "grid", gap: "5px" }}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" }}>
@@ -1802,17 +1800,17 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       {zh ? "主控端输出显示器" : "Output Monitor (This Device)"}
                     </span>
                     {onRefreshLocalMonitors && (
-                      <button
+                      <Button
                         type="button"
                         className="pl-btn pl-btn-ghost"
                         style={{ padding: "1px 6px", fontSize: "11px" }}
                         onClick={onRefreshLocalMonitors}
                       >
                         {zh ? "刷新" : "Refresh"}
-                      </button>
+                      </Button>
                     )}
                   </div>
-                  <select
+                  <Select
                     className="pl-select"
                     value={v.target_display ?? ""}
                     onChange={(ev) =>
@@ -1840,11 +1838,11 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                           {zh ? `已保存（未连接）: ${v.target_display}` : `Saved (Disconnected): ${v.target_display}`}
                         </option>
                       )}
-                  </select>
+                  </Select>
                 </label>
                 <label style={{ display: "grid", gap: "5px" }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "画面缩放" : "Scaling"}</span>
-                  <select
+                  <Select
                     className="pl-select"
                     value={v.scale_mode}
                     onChange={(ev) => patchVideo({ scale_mode: ev.target.value as ScaleMode })}
@@ -1852,11 +1850,11 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     <option value="aspect_fit">{zh ? "等比适应" : "Aspect Fit"}</option>
                     <option value="native1_to1">{zh ? "1:1 原始像素" : "Native 1:1"}</option>
                     <option value="stretch">{zh ? "铺满拉伸" : "Stretch"}</option>
-                  </select>
+                  </Select>
                 </label>
                 <label style={{ display: "grid", gap: "5px" }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "光标渲染" : "Cursor Mode"}</span>
-                  <select
+                  <Select
                     className="pl-select"
                     value={v.cursor_mode === "dual_overlay" ? "dual_overlay" : "remote_game"}
                     onChange={(ev) => patchVideo({ cursor_mode: ev.target.value as CursorMode })}
@@ -1867,7 +1865,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     <option value="dual_overlay">
                       {zh ? "双光标叠加（高延迟网络定位辅助）" : "Show Local + Remote Cursors (High-Latency Assist)"}
                     </option>
-                  </select>
+                  </Select>
                 </label>
               </div>
 
@@ -1909,7 +1907,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                 <div className="pl-grid-2">
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "默认采集显示器" : "Capture Display"}</span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={hs.selected_display_id}
                       disabled={hostBusy}
@@ -1926,12 +1924,12 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                           {d.name} ({d.width}×{d.height}@{Math.round(d.refresh_mhz / 1000)}Hz)
                         </option>
                       ))}
-                    </select>
+                    </Select>
                   </label>
 
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "本机视频编码器" : "Host Video Encoder"}</span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={hs.forced_encoder}
                       disabled={hostBusy}
@@ -1947,7 +1945,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       <option value="video_toolbox">Apple VideoToolbox</option>
                       <option value="sw_x264">Software x264</option>
                       <option value="sw_x265">Software x265</option>
-                    </select>
+                    </Select>
                   </label>
                 </div>
 
@@ -1976,7 +1974,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     <div className="pl-grid-2" style={{ paddingInlineStart: "4px" }}>
                       <label style={{ display: "grid", gap: "5px" }}>
                         <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{zh ? "虚拟屏分辨率" : "Virtual Display Resolution"}</span>
-                        <select
+                        <Select
                           className="pl-select"
                           value={`${hs.virtual_display_width}x${hs.virtual_display_height}`}
                           disabled={hostBusy}
@@ -1990,11 +1988,11 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                           <option value="3840x2160">3840×2160 (4K)</option>
                           <option value="2560x1600">2560×1600 (16:10)</option>
                           <option value="3440x1440">3440×1440 (21:9)</option>
-                        </select>
+                        </Select>
                       </label>
                       <label style={{ display: "grid", gap: "5px" }}>
                         <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{zh ? "虚拟屏刷新率" : "Virtual Refresh Rate"}</span>
-                        <select
+                        <Select
                           className="pl-select"
                           value={hs.virtual_display_refresh_hz}
                           disabled={hostBusy}
@@ -2007,7 +2005,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                               {hz} Hz
                             </option>
                           ))}
-                        </select>
+                        </Select>
                       </label>
                     </div>
                   )}
@@ -2043,7 +2041,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                 <div className="pl-grid-2">
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "主控解码器后端" : "Client Decoder Backend"}</span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={v.decoder_mode}
                       onChange={(ev) => patchVideo({ decoder_mode: ev.target.value as DecoderPreference })}
@@ -2052,11 +2050,11 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       <option value="vaapi">VA-API / Native HW</option>
                       <option value="vulkan">Vulkan Video</option>
                       <option value="software">{zh ? "纯软件解码" : "Software"}</option>
-                    </select>
+                    </Select>
                   </label>
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "主控图形渲染后端" : "Client Render Backend"}</span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={v.render_backend}
                       onChange={(ev) => patchVideo({ render_backend: ev.target.value as RenderBackendPreference })}
@@ -2064,7 +2062,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       <option value="auto">{zh ? "自动" : "Auto"}</option>
                       <option value="vulkan">Vulkan (Zero-Copy)</option>
                       <option value="compatibility">{zh ? "兼容模式" : "Compatibility"}</option>
-                    </select>
+                    </Select>
                   </label>
                 </div>
                 <SwitchRow
@@ -2079,7 +2077,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       {hostOverview?.platform_os === "linux" && (
                         <label style={{ display: "grid", gap: "5px" }}>
                           <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "Linux Wayland 捕获路由" : "Wayland Backend"}</span>
-                          <select
+                          <Select
                             className="pl-select"
                             value={hs.wayland_backend}
                             disabled={hostBusy}
@@ -2089,12 +2087,12 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                             <option value="kde">KDE Plasma 6</option>
                             <option value="gnome">GNOME Mutter</option>
                             <option value="portal">XDG Portal</option>
-                          </select>
+                          </Select>
                         </label>
                       )}
                       <label style={{ display: "grid", gap: "5px" }}>
                         <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "软编预设 (SW Preset)" : "SW Encoder Preset"}</span>
-                        <select
+                        <Select
                           className="pl-select"
                           value={hs.sw_preset}
                           disabled={hostBusy}
@@ -2103,11 +2101,11 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                           <option value="ultrafast">Ultrafast</option>
                           <option value="superfast">Superfast</option>
                           <option value="veryfast">Veryfast</option>
-                        </select>
+                        </Select>
                       </label>
                       <label style={{ display: "grid", gap: "5px" }}>
                         <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "软编码率控制" : "SW Rate Control"}</span>
-                        <select
+                        <Select
                           className="pl-select"
                           value={hs.sw_rate_control}
                           disabled={hostBusy}
@@ -2116,11 +2114,11 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                           <option value="cbr">CBR</option>
                           <option value="vbr">VBR</option>
                           <option value="crf">CRF</option>
-                        </select>
+                        </Select>
                       </label>
                       <label style={{ display: "grid", gap: "5px" }}>
                         <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "软编线程数（0=自动）" : "SW Threads (0=Auto)"}</span>
-                        <input
+                        <Input
                           type="number"
                           className="pl-input font-mono"
                           min={0}
@@ -2132,7 +2130,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       </label>
                       <label style={{ display: "grid", gap: "5px" }}>
                         <span style={{ fontSize: "12.5px", fontWeight: 530 }}>CRF (14–36)</span>
-                        <input
+                        <Input
                           type="number"
                           className="pl-input font-mono"
                           min={14}
@@ -2144,7 +2142,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       </label>
                       <label style={{ display: "grid", gap: "5px" }}>
                         <span style={{ fontSize: "12.5px", fontWeight: 530 }}>VBV Buffer (ms)</span>
-                        <input
+                        <Input
                           type="number"
                           className="pl-input font-mono"
                           min={16}
@@ -2171,7 +2169,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
               <div className="pl-grid-2">
                 <label style={{ display: "grid", gap: "5px" }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "播放输出设备" : "Output Device"}</span>
-                  <select
+                  <Select
                     className="pl-select"
                     value={a.output_device ?? ""}
                     onChange={(ev) => patchAudio({ output_device: ev.target.value || null })}
@@ -2182,12 +2180,12 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                         {devName}
                       </option>
                     ))}
-                  </select>
+                  </Select>
                 </label>
 
                 <label style={{ display: "grid", gap: "5px" }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "声道布局" : "Channel Layout"}</span>
-                  <select
+                  <Select
                     className="pl-select"
                     value={a.channel_layout}
                     onChange={(ev) => patchAudio({ channel_layout: ev.target.value })}
@@ -2195,7 +2193,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     <option value="2.0">{zh ? "2.0 立体声" : "2.0 Stereo"}</option>
                     <option value="5.1">5.1 Surround</option>
                     <option value="7.1">7.1 Surround</option>
-                  </select>
+                  </Select>
                 </label>
               </div>
 
@@ -2223,7 +2221,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                 <div className="pl-grid-2">
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "麦克风输入设备" : "Microphone Device"}</span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={a.input_device ?? ""}
                       onChange={(ev) => patchAudio({ input_device: ev.target.value || null })}
@@ -2234,11 +2232,11 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                           {devName}
                         </option>
                       ))}
-                    </select>
+                    </Select>
                   </label>
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "麦克风触发模式" : "Mic Input Mode"}</span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={a.input_mode}
                       onChange={(ev) => patchAudio({ input_mode: ev.target.value as MicInputMode })}
@@ -2247,7 +2245,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       <option value="vad">{zh ? "人声自动激活 (VAD)" : "Voice Activity (VAD)"}</option>
                       <option value="open">{zh ? "持续收音" : "Open Mic"}</option>
                       <option value="muted">{zh ? "默认静音" : "Muted"}</option>
-                    </select>
+                    </Select>
                   </label>
                 </div>
 
@@ -2262,7 +2260,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   />
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "降噪等级" : "Noise Suppression"}</span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={a.noise_suppression}
                       onChange={(ev) => patchAudio({ noise_suppression: ev.target.value as NoiseSuppressionLevel })}
@@ -2271,7 +2269,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       <option value="low">{zh ? "轻度" : "Low"}</option>
                       <option value="medium">{zh ? "标准（推荐）" : "Medium"}</option>
                       <option value="high">{zh ? "强力降噪" : "High"}</option>
-                    </select>
+                    </Select>
                   </label>
                 </div>
 
@@ -2298,7 +2296,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                 <SectionHeader title={zh ? "本机音频采集与虚拟麦克风" : "Host Audio Capture & Virtual Mic"} role="host" zh={zh} />
                 <label style={{ display: "grid", gap: "5px" }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "系统音频捕获源" : "System Audio Capture Source"}</span>
-                  <select
+                  <Select
                     className="pl-select"
                     value={hs.preferred_audio_device ?? ""}
                     disabled={hostBusy}
@@ -2310,7 +2308,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                         {dev}
                       </option>
                     ))}
-                  </select>
+                  </Select>
                 </label>
                 <div>
                   <SwitchRow
@@ -2350,7 +2348,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                 <div className="pl-grid-2">
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "选择摄像头" : "Camera Device"}</span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={cam.device}
                       onChange={(ev) => patchCamera({ device: ev.target.value })}
@@ -2361,11 +2359,11 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                           {c.name}
                         </option>
                       ))}
-                    </select>
+                    </Select>
                   </label>
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "摄像头分辨率" : "Camera Resolution"}</span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={`${cam.width}x${cam.height}`}
                       onChange={(ev) => {
@@ -2376,7 +2374,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       <option value="640x480">640×480</option>
                       <option value="1280x720">1280×720 (720p)</option>
                       <option value="1920x1080">1920×1080 (1080p)</option>
-                    </select>
+                    </Select>
                   </label>
                 </div>
               )}
@@ -2402,7 +2400,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
               <div className="pl-grid-2">
                 <label style={{ display: "grid", gap: "5px" }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "鼠标输入模式" : "Mouse Mode"}</span>
-                  <select
+                  <Select
                     className="pl-select"
                     value={inp.mouse_mode}
                     onChange={(ev) => patchInput({ mouse_mode: ev.target.value as MouseMode })}
@@ -2412,11 +2410,11 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     </option>
                     <option value="relative_game">{zh ? "原始相对位移（FPS 游戏锁定）" : "Raw Relative (FPS Gaming)"}</option>
                     <option value="absolute_desktop">{zh ? "绝对坐标映射（办公桌面）" : "Absolute Coordinates (Desktop)"}</option>
-                  </select>
+                  </Select>
                 </label>
                 <label style={{ display: "grid", gap: "5px" }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "系统热键透传范围" : "System Shortcut Capture"}</span>
-                  <select
+                  <Select
                     className="pl-select"
                     value={inp.capture_system_shortcuts}
                     onChange={(ev) => patchInput({ capture_system_shortcuts: ev.target.value as ShortcutCaptureScope })}
@@ -2424,7 +2422,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     <option value="fullscreen">{zh ? "仅全屏时透传（推荐）" : "Fullscreen Only (Recommended)"}</option>
                     <option value="always">{zh ? "窗口聚焦时始终透传" : "Always When Focused"}</option>
                     <option value="never">{zh ? "不拦截系统热键" : "Never"}</option>
-                  </select>
+                  </Select>
                 </label>
               </div>
               <SwitchRow
@@ -2468,34 +2466,34 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   {!macosAccessibility.granted && (
                     <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0, flexWrap: "wrap" }}>
                       {onRequestMacosAccessibility && (
-                        <button
+                        <Button
                           type="button"
                           className="pl-btn pl-btn-primary"
                           style={{ whiteSpace: "nowrap", fontSize: "12px", padding: "5px 10px" }}
                           onClick={onRequestMacosAccessibility}
                         >
                           {zh ? "授予辅助功能权限" : "Grant Accessibility"}
-                        </button>
+                        </Button>
                       )}
                       {onResetMacosAccessibility && (
-                        <button
+                        <Button
                           type="button"
                           className="pl-btn pl-btn-secondary"
                           style={{ whiteSpace: "nowrap", fontSize: "12px", padding: "5px 10px" }}
                           onClick={onResetMacosAccessibility}
                         >
                           {zh ? "重置旧版授权" : "Reset Stale TCC"}
-                        </button>
+                        </Button>
                       )}
                       {onCheckMacosAccessibility && (
-                        <button
+                        <Button
                           type="button"
                           className="pl-btn pl-btn-ghost"
                           style={{ whiteSpace: "nowrap", fontSize: "12px", padding: "5px 8px" }}
                           onClick={onCheckMacosAccessibility}
                         >
                           {zh ? "重新检测" : "Recheck"}
-                        </button>
+                        </Button>
                       )}
                     </div>
                   )}
@@ -2514,8 +2512,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       {inp.scroll_sensitivity_percent ?? 100}%
                     </span>
                   </div>
-                  <input
-                    type="range"
+                  <Slider
                     className="pl-range"
                     min={50}
                     max={300}
@@ -2590,7 +2587,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   <div className="pl-disclosure-body">
                     <label style={{ display: "grid", gap: "5px" }}>
                       <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "虚拟手柄模拟后端" : "Gamepad Emulation"}</span>
-                      <select
+                      <Select
                         className="pl-select"
                         value={hs.gamepad_emulation === "xbox360" ? "xbox360" : "dualsense"}
                         disabled={hostBusy}
@@ -2598,7 +2595,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       >
                         <option value="dualsense">DualSense / PS5 ({zh ? "陀螺仪 / 触控板" : "Gyro / Touchpad"})</option>
                         <option value="xbox360">Xbox 360 / XInput</option>
-                      </select>
+                      </Select>
                     </label>
                   </div>
                 </details>
@@ -2638,7 +2635,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   <div className="pl-grid-2">
                     <label style={{ display: "grid", gap: "5px" }}>
                       <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "同步方向" : "Sync Direction"}</span>
-                      <select
+                      <Select
                         className="pl-select"
                         value={clip.direction}
                         onChange={(ev) => patchClipboard({ direction: ev.target.value as ClipboardDirection })}
@@ -2646,7 +2643,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                         <option value="bidirectional">{zh ? "双向同步" : "Bidirectional"}</option>
                         <option value="client_to_host">{zh ? "仅主控 → 被控" : "Controller → Host Only"}</option>
                         <option value="host_to_client">{zh ? "仅被控 → 主控" : "Host → Controller Only"}</option>
-                      </select>
+                      </Select>
                     </label>
                     <SwitchRow
                       label={zh ? "同步剪贴板图片" : "Sync Clipboard Images"}
@@ -2672,7 +2669,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     <div className="pl-grid-2">
                       <label style={{ display: "grid", gap: "5px" }}>
                         <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "被控端允许方向" : "Host Direction Policy"}</span>
-                        <select
+                        <Select
                           className="pl-select"
                           value={hs.clipboard_direction}
                           disabled={hostBusy}
@@ -2681,11 +2678,11 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                           <option value="bidirectional">{zh ? "双向同步" : "Bidirectional"}</option>
                           <option value="client_to_host">{zh ? "仅允许接收" : "Receive Only"}</option>
                           <option value="host_to_client">{zh ? "仅允许发出" : "Send Only"}</option>
-                        </select>
+                        </Select>
                       </label>
                       <label style={{ display: "grid", gap: "5px" }}>
                         <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "单条内容上限 (MB)" : "Max Item Size (MB)"}</span>
-                        <input
+                        <Input
                           type="number"
                           className="pl-input font-mono"
                           min={1}
@@ -2723,18 +2720,18 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   <div className="pl-grid-2">
                     <label style={{ display: "grid", gap: "5px" }}>
                       <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "收到远端文件时" : "When Receiving Files"}</span>
-                      <select
+                      <Select
                         className="pl-select"
                         value={ft.receive_mode ?? "prompt"}
                         onChange={(ev) => patchFile({ receive_mode: ev.target.value as FileReceiveMode })}
                       >
                         <option value="prompt">{zh ? "弹窗询问确认" : "Prompt Before Saving"}</option>
                         <option value="auto_save">{zh ? "自动保存到目录" : "Auto-Save to Folder"}</option>
-                      </select>
+                      </Select>
                     </label>
                     <label style={{ display: "grid", gap: "5px" }}>
                       <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "默认保存目录" : "Save Directory"}</span>
-                      <input
+                      <Input
                         type="text"
                         className="pl-input font-mono"
                         value={ft.default_save_dir}
@@ -2760,7 +2757,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "flex-end" }}>
                       <label style={{ display: "grid", gap: "5px", flex: "1 1 220px" }}>
                         <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "被控端接收目录" : "Host Save Directory"}</span>
-                        <input
+                        <Input
                           type="text"
                           className="pl-input font-mono"
                           value={hostFileDirDraft}
@@ -2769,7 +2766,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       </label>
                       <label style={{ display: "grid", gap: "5px", inlineSize: "120px" }}>
                         <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "限速 (MB/s)" : "Limit (MB/s)"}</span>
-                        <input
+                        <Input
                           type="number"
                           className="pl-input font-mono"
                           min={1}
@@ -2778,7 +2775,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                           onChange={(ev) => setHostFileRateDraft(ev.target.value)}
                         />
                       </label>
-                      <button
+                      <Button
                         type="button"
                         className="pl-btn"
                         disabled={hostBusy}
@@ -2793,7 +2790,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                         }
                       >
                         {zh ? "保存" : "Save"}
-                      </button>
+                      </Button>
                     </div>
                   )}
 
@@ -2809,7 +2806,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                         <div style={{ display: "flex", gap: "8px", alignItems: "flex-end", flexWrap: "wrap" }}>
                           <label style={{ display: "grid", gap: "5px", flex: "1 1 240px" }}>
                             <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "远程文件浏览根目录（留空为当前用户主目录）" : "File Browser Root Directory"}</span>
-                            <input
+                            <Input
                               type="text"
                               className="pl-input font-mono"
                               placeholder="~"
@@ -2817,7 +2814,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                               onChange={(ev) => setHostBrowserRootDraft(ev.target.value)}
                             />
                           </label>
-                          <button
+                          <Button
                             type="button"
                             className="pl-btn"
                             disabled={hostBusy}
@@ -2829,7 +2826,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                             }
                           >
                             {zh ? "保存根目录" : "Save Root"}
-                          </button>
+                          </Button>
                         </div>
                         <SwitchRow
                           label={zh ? "允许远端通过文件浏览器删除本机文件" : "Allow Remote File Deletion"}
@@ -2901,7 +2898,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
                       {zh ? "主控默认中继地址" : "Controller Default Relay"}
                     </span>
-                    <input
+                    <Input
                       type="text"
                       className="pl-input font-mono"
                       placeholder="relay.example.com:48995"
@@ -2913,8 +2910,10 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
                       {zh ? "主控中继鉴权密钥" : "Controller Relay Key"}
                     </span>
-                    <input
+                    <Input
                       type="password"
+                      visibilityToggle={false}
+                      nativeAppearance
                       className="pl-input font-mono"
                       placeholder={zh ? "HMAC 共享密钥" : "HMAC shared key"}
                       value={sess.relay_key ?? ""}
@@ -2929,7 +2928,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
                         {zh ? "本机被控注册中继地址" : "Host Registered Relay"}
                       </span>
-                      <input
+                      <Input
                         type="text"
                         className="pl-input font-mono"
                         placeholder="relay.example.com:48995"
@@ -2941,15 +2940,17 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
                         {zh ? "被控中继密钥（留空保持不变）" : "Host Relay Key"}
                       </span>
-                      <input
+                      <Input
                         type="password"
+                        visibilityToggle={false}
+                        nativeAppearance
                         className="pl-input font-mono"
                         placeholder={hostOverview?.relay_key_configured ? "••••••••" : ""}
                         value={hostRelayKeyDraft}
                         onChange={(ev) => setHostRelayKeyDraft(ev.target.value)}
                       />
                     </label>
-                    <button
+                    <Button
                       type="button"
                       className="pl-btn"
                       disabled={hostBusy}
@@ -2964,7 +2965,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       }
                     >
                       {zh ? "保存被控中继" : "Save Host Relay"}
-                    </button>
+                    </Button>
                   </div>
                 )}
               </div>
@@ -3015,14 +3016,14 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       </div>
                     </div>
                     {onNavigateToTrustedDevices && (
-                      <button
+                      <Button
                         type="button"
                         className="pl-btn pl-btn-primary"
                         style={{ fontSize: "12px" }}
                         onClick={onNavigateToTrustedDevices}
                       >
                         {zh ? "前往管理信任设备" : "Manage Trusted Devices"}
-                      </button>
+                      </Button>
                     )}
                   </div>
 
@@ -3045,7 +3046,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                         <code className="font-mono" style={{ fontSize: "11px", color: "var(--text-secondary)", wordBreak: "break-all" }}>
                           sudo /usr/share/prismlink/setup-sddm-unattended.sh --mode autologin-lock --user "$USER" --session plasma
                         </code>
-                        <button
+                        <Button
                           type="button"
                           className="pl-btn pl-btn-ghost"
                           style={{ padding: "2px 8px", minBlockSize: "24px", fontSize: "11px" }}
@@ -3058,7 +3059,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                         >
                           {copiedKey === "sddm-b" ? <Check size={12} /> : <Copy size={12} />}
                           <span>{zh ? "复制" : "Copy"}</span>
-                        </button>
+                        </Button>
                       </div>
                     </div>
                   )}
@@ -3081,15 +3082,17 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       </span>
                     </div>
                     <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-                      <input
+                      <Input
                         type="password"
+                        visibilityToggle={false}
+                        nativeAppearance
                         className="pl-input font-mono"
                         style={{ flex: "1 1 200px" }}
                         placeholder={zh ? "输入新密码（至少 8 位）" : "New password (8+ chars)"}
                         value={unattendedPwDraft}
                         onChange={(ev) => setUnattendedPwDraft(ev.target.value)}
                       />
-                      <button
+                      <Button
                         type="button"
                         className="pl-btn pl-btn-primary"
                         disabled={hostBusy || unattendedPwDraft.length < 8}
@@ -3108,9 +3111,9 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                         }}
                       >
                         {zh ? "保存密码" : "Set Password"}
-                      </button>
+                      </Button>
                       {hostOverview.unattended_password_configured && (
-                        <button
+                        <Button
                           type="button"
                           className="pl-btn pl-btn-danger"
                           disabled={hostBusy}
@@ -3128,7 +3131,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                           }}
                         >
                           {zh ? "清除" : "Clear"}
-                        </button>
+                        </Button>
                       )}
                     </div>
                   </div>
@@ -3185,7 +3188,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                             : "Total concurrent controller and observer sessions allowed (1–16)"}
                         </div>
                       </div>
-                      <input
+                      <Input
                         type="number"
                         className="pl-input font-mono"
                         style={{ inlineSize: "76px", textAlign: "center" }}
@@ -3210,7 +3213,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                             : "Exclusive allows 1 active controller; Shared lets all non-view-only controllers operate and mix virtual mic voice simultaneously (live hot-switch)"}
                         </div>
                       </div>
-                      <select
+                      <Select
                         className="pl-select"
                         style={{ inlineSize: "172px" }}
                         value={hs.control_mode === "shared" ? "shared" : "exclusive"}
@@ -3223,7 +3226,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       >
                         <option value="exclusive">{zh ? "单控独占（默认）" : "Exclusive (Default)"}</option>
                         <option value="shared">{zh ? "多控共享（同时控制）" : "Shared (Simultaneous)"}</option>
-                      </select>
+                      </Select>
                     </label>
                     <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
                       <div>
@@ -3236,7 +3239,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                             : "Identical profiles share 1 encoder; distinct resolution/FPS/codec spawn independent encoders & ABR; observers can tune their own stream when >1"}
                         </div>
                       </div>
-                      <input
+                      <Input
                         type="number"
                         className="pl-input font-mono"
                         style={{ inlineSize: "76px", textAlign: "center" }}
@@ -3292,27 +3295,27 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                 <div className="pl-grid-2">
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{zh ? "监听 IP" : "Bind IP"}</span>
-                    <input type="text" className="pl-input font-mono" value={bindIpDraft} onChange={(ev) => setBindIpDraft(ev.target.value)} />
+                    <Input type="text" className="pl-input font-mono" value={bindIpDraft} onChange={(ev) => setBindIpDraft(ev.target.value)} />
                   </label>
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>TCP Port</span>
-                    <input type="number" className="pl-input font-mono" value={tcpPortDraft} onChange={(ev) => setTcpPortDraft(ev.target.value)} />
+                    <Input type="number" className="pl-input font-mono" value={tcpPortDraft} onChange={(ev) => setTcpPortDraft(ev.target.value)} />
                   </label>
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>UDP Port</span>
-                    <input type="number" className="pl-input font-mono" value={udpPortDraft} onChange={(ev) => setUdpPortDraft(ev.target.value)} />
+                    <Input type="number" className="pl-input font-mono" value={udpPortDraft} onChange={(ev) => setUdpPortDraft(ev.target.value)} />
                   </label>
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>Web Port</span>
-                    <input type="number" className="pl-input font-mono" value={webPortDraft} onChange={(ev) => setWebPortDraft(ev.target.value)} />
+                    <Input type="number" className="pl-input font-mono" value={webPortDraft} onChange={(ev) => setWebPortDraft(ev.target.value)} />
                   </label>
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>Admin Loopback Port</span>
-                    <input type="number" className="pl-input font-mono" value={adminPortDraft} onChange={(ev) => setAdminPortDraft(ev.target.value)} />
+                    <Input type="number" className="pl-input font-mono" value={adminPortDraft} onChange={(ev) => setAdminPortDraft(ev.target.value)} />
                   </label>
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{zh ? "日志级别" : "Log Level"}</span>
-                    <select
+                    <Select
                       className="pl-select"
                       value={hs.log_level}
                       disabled={hostBusy}
@@ -3322,23 +3325,23 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       <option value="warn">warn</option>
                       <option value="info">info</option>
                       <option value="debug">debug</option>
-                    </select>
+                    </Select>
                   </label>
                 </div>
 
                 <div className="pl-grid-2">
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>Web TLS Cert</span>
-                    <input type="text" className="pl-input font-mono" value={tlsCertDraft} onChange={(ev) => setTlsCertDraft(ev.target.value)} placeholder="/path/to/cert.pem" />
+                    <Input type="text" className="pl-input font-mono" value={tlsCertDraft} onChange={(ev) => setTlsCertDraft(ev.target.value)} placeholder="/path/to/cert.pem" />
                   </label>
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>Web TLS Key</span>
-                    <input type="text" className="pl-input font-mono" value={tlsKeyDraft} onChange={(ev) => setTlsKeyDraft(ev.target.value)} placeholder="/path/to/key.pem" />
+                    <Input type="text" className="pl-input font-mono" value={tlsKeyDraft} onChange={(ev) => setTlsKeyDraft(ev.target.value)} placeholder="/path/to/key.pem" />
                   </label>
                 </div>
 
                 <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                  <button
+                  <Button
                     type="button"
                     className="pl-btn pl-btn-primary"
                     disabled={hostBusy}
@@ -3358,7 +3361,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     }
                   >
                     {zh ? "应用端口与监听变更" : "Apply Ports & TLS"}
-                  </button>
+                  </Button>
                 </div>
 
                 <div className="pl-row-divider" style={{ display: "grid", gap: "12px" }}>
@@ -3376,7 +3379,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   <div className="pl-grid-2">
                     <label style={{ display: "grid", gap: "5px" }}>
                       <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{zh ? "RS-FEC 策略" : "RS-FEC Mode"}</span>
-                      <select
+                      <Select
                         className="pl-select"
                         value={hs.fec_mode === "manual" ? "manual" : "auto"}
                         disabled={hostBusy}
@@ -3384,11 +3387,11 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                       >
                         <option value="auto">{zh ? "三档自适应（推荐）" : "Adaptive (Recommended)"}</option>
                         <option value="manual">{zh ? "手动固定最小冗余" : "Manual Minimum Parity"}</option>
-                      </select>
+                      </Select>
                     </label>
                     <label style={{ display: "grid", gap: "5px" }}>
                       <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{zh ? "最小 FEC 冗余 (%)" : "Min FEC Parity (%)"}</span>
-                      <input
+                      <Input
                         type="number"
                         className="pl-input font-mono"
                         min={0}
@@ -3405,7 +3408,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     </label>
                     <label style={{ display: "grid", gap: "5px" }}>
                       <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{zh ? "链路档位覆盖" : "Link Profile Override"}</span>
-                      <select
+                      <Select
                         className="pl-select"
                         value={hs.link_profile_override}
                         disabled={hostBusy}
@@ -3415,7 +3418,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                         <option value="lan">{zh ? "强制 LAN 档 (1420B)" : "Force LAN (1420B)"}</option>
                         <option value="tailscale_p2p">{zh ? "强制 P2P 档 (1180B)" : "Force P2P (1180B)"}</option>
                         <option value="tailscale_derp">{zh ? "强制 DERP 档 (1150B)" : "Force DERP (1150B)"}</option>
-                      </select>
+                      </Select>
                     </label>
                     <SwitchRow
                       label={zh ? "持久化 Tailscale WhoIs 互信到磁盘" : "Persist Tailscale WhoIs to Disk"}
@@ -3436,7 +3439,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                 <div className="pl-grid-2">
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{zh ? "连入前 Prep 命令" : "Global Prep Command"}</span>
-                    <input
+                    <Input
                       type="text"
                       className="pl-input font-mono"
                       value={prepCmdDraft}
@@ -3446,7 +3449,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   </label>
                   <label style={{ display: "grid", gap: "5px" }}>
                     <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{zh ? "断开后 Undo 命令" : "Global Undo Command"}</span>
-                    <input
+                    <Input
                       type="text"
                       className="pl-input font-mono"
                       value={undoCmdDraft}
@@ -3456,7 +3459,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   </label>
                 </div>
                 <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                  <button
+                  <Button
                     type="button"
                     className="pl-btn"
                     disabled={hostBusy}
@@ -3471,13 +3474,13 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     }
                   >
                     {zh ? "保存钩子" : "Save Hooks"}
-                  </button>
+                  </Button>
                 </div>
 
                 <div className="pl-row-divider" style={{ display: "grid", gap: "8px" }}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                     <span style={{ fontSize: "12.5px", fontWeight: 600 }}>{zh ? "托管应用列表" : "Applications"}</span>
-                    <button
+                    <Button
                       type="button"
                       className="pl-btn"
                       onClick={() =>
@@ -3496,11 +3499,11 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     >
                       <Plus size={12} aria-hidden="true" />
                       <span>{zh ? "添加应用" : "Add App"}</span>
-                    </button>
+                    </Button>
                   </div>
                   {appsDraft.map((app, idx) => (
                     <div key={app.id} style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-                      <input
+                      <Input
                         type="text"
                         className="pl-input"
                         style={{ flex: "0 1 180px" }}
@@ -3509,7 +3512,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                           setAppsDraft((prev) => prev.map((it, i) => (i === idx ? { ...it, name: ev.target.value } : it)))
                         }
                       />
-                      <input
+                      <Input
                         type="text"
                         className="pl-input font-mono"
                         style={{ flex: 1 }}
@@ -3522,26 +3525,26 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                         }
                       />
                       {appsDraft.length > 1 && (
-                        <button
+                        <Button
                           type="button"
                           className="pl-btn pl-btn-danger"
                           aria-label={zh ? "删除应用" : "Remove app"}
                           onClick={() => setAppsDraft((prev) => prev.filter((_, i) => i !== idx))}
                         >
                           <Trash2 size={13} aria-hidden="true" />
-                        </button>
+                        </Button>
                       )}
                     </div>
                   ))}
                   <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                    <button
+                    <Button
                       type="button"
                       className="pl-btn pl-btn-primary"
                       disabled={hostBusy}
                       onClick={() => void patchHost({ apps: appsDraft }, zh ? "已保存应用列表" : "Saved apps")}
                     >
                       {zh ? "保存应用列表" : "Save Apps"}
-                    </button>
+                    </Button>
                   </div>
                 </div>
               </div>
