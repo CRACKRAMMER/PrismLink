@@ -313,7 +313,7 @@ export async function checkAppUpdate(
   if (!isTauriRuntime()) {
     return {
       current_version:
-        typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.6",
+        typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.7",
       latest_version: null,
       has_update: false,
       status: "up_to_date",
@@ -416,7 +416,7 @@ export async function listLocalCameras(): Promise<LocalCameraDto[]> {
 }
 
 export async function getAppVersion(): Promise<string> {
-  const fallback = typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.6";
+  const fallback = typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.7";
   if (!isTauriRuntime()) {
     return fallback;
   }
