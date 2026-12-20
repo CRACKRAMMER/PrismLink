@@ -14,6 +14,7 @@ pub mod runtime;
 pub mod server;
 pub mod test_pattern;
 pub mod traits;
+pub mod tray;
 pub mod webrtc;
 pub mod webrtc_str0m;
 

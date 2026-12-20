@@ -134,6 +134,12 @@ export async function listenSessionEvents(
   return unlisten;
 }
 
+export async function setTrayLocale(locale: "zh-CN" | "en"): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const { emit } = await import("@tauri-apps/api/event");
+  await emit("prismlink-tray-locale", locale);
+}
+
 export async function listenTrayActions(
   handler: (action: "toggle_host" | "pin_qr") => void,
 ): Promise<() => void> {

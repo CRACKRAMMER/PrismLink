@@ -4165,7 +4165,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-client-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -4186,7 +4186,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-client-desktop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ash",
  "bytemuck",
@@ -4218,7 +4218,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-host-bin"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "prismlink-host-core",
@@ -4232,7 +4232,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-host-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "argon2",
  "async-trait",
@@ -4249,17 +4249,19 @@ dependencies = [
  "serde",
  "serde_json",
  "str0m",
+ "sys-locale",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
  "toml 0.8.23",
  "tracing",
+ "tray-icon 0.26.1",
  "zeroize",
 ]
 
 [[package]]
 name = "prismlink-host-linux"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4284,7 +4286,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-host-macos"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4298,12 +4300,11 @@ dependencies = [
  "prismlink-protocol",
  "tokio",
  "tracing",
- "tray-icon 0.26.1",
 ]
 
 [[package]]
 name = "prismlink-host-windows"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4313,13 +4314,12 @@ dependencies = [
  "prismlink-protocol",
  "tokio",
  "tracing",
- "tray-icon 0.26.1",
  "windows 0.62.2",
 ]
 
 [[package]]
 name = "prismlink-launcher"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "libloading 0.8.9",
@@ -4341,7 +4341,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-media-common"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "cc",
@@ -4356,7 +4356,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-net"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4383,7 +4383,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes-gcm",
  "blake3",
@@ -5813,6 +5813,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "sys-locale"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

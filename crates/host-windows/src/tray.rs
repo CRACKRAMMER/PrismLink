@@ -2,11 +2,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use prismlink_host_core::tray::native::{NativeTray, TrayAction};
 use prismlink_host_core::{AdminSettingsPatch, HostAdminHandle, HostShutdownKind};
 use tokio::runtime::Handle as TokioHandle;
 use tracing::warn;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
@@ -35,16 +34,10 @@ unsafe extern "system" fn endsession_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// Builds a native Win32 `tray-icon` on the Windows main thread and returns it along with menu IDs.
+/// Builds a native Win32 `tray-icon` on the Windows main thread and returns it.
 pub struct WindowsTray {
-    _tray: TrayIcon,
+    tray: NativeTray,
     endsession_hwnd: Option<isize>,
-    id_pin: tray_icon::menu::MenuId,
-    id_open_admin: tray_icon::menu::MenuId,
-    id_disconnect: tray_icon::menu::MenuId,
-    id_toggle_web: tray_icon::menu::MenuId,
-    id_toggle_vd: tray_icon::menu::MenuId,
-    id_quit: tray_icon::menu::MenuId,
     web_enabled: bool,
     vd_active: bool,
 }
@@ -58,7 +51,12 @@ impl Drop for WindowsTray {
 }
 
 impl WindowsTray {
-    pub fn create(host_name: &str, web_enabled: bool) -> Result<Self, String> {
+    pub fn create(
+        host_name: &str,
+        web_enabled: bool,
+        admin: &HostAdminHandle,
+    ) -> Result<Self, String> {
+        let tray = NativeTray::create(host_name, admin)?;
         OS_ENDSESSION_REQUESTED.store(false, Ordering::Release);
         let endsession_hwnd = unsafe {
             let cls_name: Vec<u16> = "PrismLinkEndSessionWnd\0".encode_utf16().collect();
@@ -85,43 +83,9 @@ impl WindowsTray {
             .ok()
             .map(|h| h.0 as isize)
         };
-        let menu = Menu::new();
-        let header = MenuItem::new(format!("PrismLink Host · {host_name}"), false, None);
-        let item_pin = MenuItem::new("Generate 6-Digit PIN & QR Code", true, None);
-        let item_disconnect = MenuItem::new("Disconnect Active Sessions", true, None);
-        let item_toggle_vd = MenuItem::new("Toggle Virtual Display", true, None);
-        let item_toggle_web = MenuItem::new("Toggle Web Portal", true, None);
-        let item_open_admin = MenuItem::new("Open Local Admin Console (/admin)", true, None);
-        let item_quit = MenuItem::new("Quit PrismLink Host", true, None);
-
-        let _ = menu.append(&header);
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        let _ = menu.append(&item_pin);
-        let _ = menu.append(&item_disconnect);
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        let _ = menu.append(&item_toggle_vd);
-        let _ = menu.append(&item_toggle_web);
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        let _ = menu.append(&item_open_admin);
-        let _ = menu.append(&item_quit);
-
-        let icon = build_rgba_prism_icon()?;
-        let tray = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_tooltip(format!("PrismLink Host · {host_name}"))
-            .with_icon(icon)
-            .build()
-            .map_err(|e| e.to_string())?;
-
         Ok(Self {
-            _tray: tray,
+            tray,
             endsession_hwnd,
-            id_pin: item_pin.id().clone(),
-            id_open_admin: item_open_admin.id().clone(),
-            id_disconnect: item_disconnect.id().clone(),
-            id_toggle_web: item_toggle_web.id().clone(),
-            id_toggle_vd: item_toggle_vd.id().clone(),
-            id_quit: item_quit.id().clone(),
             web_enabled,
             vd_active: false,
         })
@@ -140,51 +104,59 @@ impl WindowsTray {
             admin.request_shutdown_with_kind(HostShutdownKind::OsPowerOff);
             return;
         }
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            if ev.id == self.id_pin {
-                let admin_c = admin.clone();
-                rt.spawn(async move {
-                    let _ = admin_c.issue_pin().await;
-                    let url = admin_c.build_tray_admin_url(Some("pair"));
+        self.tray.refresh_language(admin);
+        while let Some(action) = self.tray.next_action() {
+            match action {
+                TrayAction::Pin => {
+                    let admin_c = admin.clone();
+                    rt.spawn(async move {
+                        let _ = admin_c.issue_pin().await;
+                        let url = admin_c.build_tray_admin_url(Some("pair"));
+                        open_browser_windows(&url);
+                    });
+                }
+                TrayAction::Admin => {
+                    let url = admin.build_tray_admin_url(None);
                     open_browser_windows(&url);
-                });
-            } else if ev.id == self.id_open_admin {
-                let url = admin.build_tray_admin_url(None);
-                open_browser_windows(&url);
-            } else if ev.id == self.id_disconnect {
-                admin.disconnect_all_sessions();
-            } else if ev.id == self.id_toggle_web {
-                self.web_enabled = !self.web_enabled;
-                let want = self.web_enabled;
-                let admin_c = admin.clone();
-                rt.spawn(async move {
-                    if let Err(e) = admin_c
-                        .update_settings(AdminSettingsPatch {
-                            enable_webrtc_gateway: Some(want),
-                            ..Default::default()
-                        })
-                        .await
-                    {
-                        warn!(error = %e, "Windows tray web toggle failed");
-                    }
-                });
-            } else if ev.id == self.id_toggle_vd {
-                self.vd_active = !self.vd_active;
-                let want = self.vd_active;
-                let admin_c = admin.clone();
-                rt.spawn(async move {
-                    if let Err(e) = admin_c
-                        .update_settings(AdminSettingsPatch {
-                            virtual_display_active: Some(want),
-                            ..Default::default()
-                        })
-                        .await
-                    {
-                        warn!(error = %e, "Windows tray virtual display toggle failed");
-                    }
-                });
-            } else if ev.id == self.id_quit {
-                admin.request_shutdown();
+                }
+                TrayAction::Disconnect => {
+                    admin.disconnect_all_sessions();
+                }
+                TrayAction::ToggleWeb => {
+                    self.web_enabled = !self.web_enabled;
+                    let want = self.web_enabled;
+                    let admin_c = admin.clone();
+                    rt.spawn(async move {
+                        if let Err(e) = admin_c
+                            .update_settings(AdminSettingsPatch {
+                                enable_webrtc_gateway: Some(want),
+                                ..Default::default()
+                            })
+                            .await
+                        {
+                            warn!(error = %e, "Windows tray web toggle failed");
+                        }
+                    });
+                }
+                TrayAction::ToggleDisplay => {
+                    self.vd_active = !self.vd_active;
+                    let want = self.vd_active;
+                    let admin_c = admin.clone();
+                    rt.spawn(async move {
+                        if let Err(e) = admin_c
+                            .update_settings(AdminSettingsPatch {
+                                virtual_display_active: Some(want),
+                                ..Default::default()
+                            })
+                            .await
+                        {
+                            warn!(error = %e, "Windows tray virtual display toggle failed");
+                        }
+                    });
+                }
+                TrayAction::Quit => {
+                    admin.request_shutdown();
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -201,30 +173,4 @@ fn open_browser_windows(url: &str) {
     let _ = Command::new("rundll32.exe")
         .args(["url.dll,FileProtocolHandler", url])
         .spawn();
-}
-
-fn build_rgba_prism_icon() -> Result<Icon, String> {
-    const SIZE: u32 = 32;
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let cx = x as f32 - 15.5;
-            let cy = y as f32 - 15.5;
-            let dist = cx.abs() + cy.abs();
-            let idx = ((y * SIZE + x) * 4) as usize;
-            if dist <= 13.5 {
-                let accent = dist >= 10.5 || dist <= 5.5;
-                let (r, g, b, a) = if accent {
-                    (0x38, 0xBD, 0xF8, 0xFF)
-                } else {
-                    (0x12, 0x14, 0x1A, 0xF0)
-                };
-                rgba[idx] = r;
-                rgba[idx + 1] = g;
-                rgba[idx + 2] = b;
-                rgba[idx + 3] = a;
-            }
-        }
-    }
-    Icon::from_rgba(rgba, SIZE, SIZE).map_err(|e| e.to_string())
 }

@@ -137,7 +137,7 @@ export function translateErrorToGuide(
         ? "配对码有效期为 60 秒且仅限单次使用。请在被控端重新生成后再输入。"
         : "Pairing PINs expire after 60 seconds and are single-use. Generate a fresh code on the host.",
       fixSteps: zh
-        ? ["在被控端托盘右键选择「生成 6 位配对码 & 二维码」", "直接整串粘贴 6 位数字或配对链接即可自动填充"]
+        ? ["在被控端托盘右键选择「生成 6 位配对码和二维码」", "直接整串粘贴 6 位数字或配对链接即可自动填充"]
         : ["Open the host tray menu and select 'Generate 6-Digit PIN & QR'", "Paste all 6 digits or the prismlink://pair link directly"],
       primaryActionLabel: zh ? "重新输入配对码" : "Enter PIN Again",
       primaryActionKind: "open_pin",

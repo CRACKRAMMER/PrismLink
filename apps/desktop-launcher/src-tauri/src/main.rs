@@ -9,9 +9,10 @@ mod settings;
 use std::ffi::OsString;
 use std::path::Path;
 
+use prismlink_host_core::tray::TrayLocale;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Listener, Manager};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -165,7 +166,19 @@ fn load_linux_indicator<T>(open: impl FnMut(&'static str) -> Option<T>) -> std::
     })
 }
 
-fn setup_unified_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+fn launcher_tray_labels(lang: TrayLocale) -> [&'static str; 4] {
+    [
+        lang.open(),
+        lang.text("Toggle Remote Control", "切换远程控制"),
+        lang.text("Generate 6-Digit PIN && QR", "生成 6 位配对码和二维码"),
+        lang.text("Quit PrismLink", "退出 PrismLink"),
+    ]
+}
+
+fn setup_unified_tray(
+    app: &tauri::App,
+    lang: TrayLocale,
+) -> Result<(), Box<dyn std::error::Error>> {
     // Keep the handle alive until the tray backend has acquired its own.
     #[cfg(target_os = "linux")]
     let _indicator = load_linux_indicator(|name| {
@@ -174,11 +187,11 @@ fn setup_unified_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>
         unsafe { libloading::Library::new(name) }.ok()
     })?;
 
-    let open_item = MenuItemBuilder::with_id("open", "Open PrismLink").build(app)?;
-    let toggle_host_item =
-        MenuItemBuilder::with_id("toggle_host", "Toggle Remote Control").build(app)?;
-    let pin_item = MenuItemBuilder::with_id("pin_qr", "Generate 6-Digit PIN & QR").build(app)?;
-    let quit_item = MenuItemBuilder::with_id("quit", "Quit PrismLink").build(app)?;
+    let [open, toggle, pin, quit] = launcher_tray_labels(lang);
+    let open_item = MenuItemBuilder::with_id("open", open).build(app)?;
+    let toggle_host_item = MenuItemBuilder::with_id("toggle_host", toggle).build(app)?;
+    let pin_item = MenuItemBuilder::with_id("pin_qr", pin).build(app)?;
+    let quit_item = MenuItemBuilder::with_id("quit", quit).build(app)?;
 
     let menu = MenuBuilder::new(app)
         .item(&open_item)
@@ -229,6 +242,21 @@ fn setup_unified_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>
             }
         })
         .build(app)?;
+
+    // The webview reports the resolved language, including live OS language changes.
+    let items = [open_item, toggle_host_item, pin_item, quit_item];
+    app.listen("prismlink-tray-locale", move |event| {
+        let lang = match serde_json::from_str::<&str>(event.payload()) {
+            Ok("zh-CN") => TrayLocale::Zh,
+            Ok("en") => TrayLocale::En,
+            _ => return,
+        };
+        for (item, text) in items.iter().zip(launcher_tray_labels(lang)) {
+            if let Err(error) = item.set_text(text) {
+                tracing::warn!(%error, "Could not update tray label");
+            }
+        }
+    });
 
     #[cfg(target_os = "linux")]
     if let Some(lock_file) = acquire_linux_gui_tray_lock() {
@@ -286,7 +314,9 @@ fn main() {
             {
                 let _ = win.set_icon(icon);
             }
-            match setup_unified_tray(app) {
+            let settings = settings::get_client_settings();
+            let lang = TrayLocale::resolve(settings.as_ref().map_or("system", |s| s.ui.locale.as_str()));
+            match setup_unified_tray(app, lang) {
                 Ok(()) => {
                     app.state::<TrayAvailable>()
                         .0
@@ -296,7 +326,7 @@ fn main() {
                     tracing::warn!(error = %e, "System tray unavailable; continuing without tray icon");
                 }
             }
-            if let Ok(loaded) = settings::get_client_settings() {
+            if let Ok(loaded) = settings {
                 settings::apply_window_display_mode(app.handle(), &loaded.ui.gui_display_mode);
                 // Honor remembered "Allow Remote Control" preference (defaults to false on first install).
                 if loaded.ui.allow_remote_control {
@@ -483,6 +513,23 @@ fn configure_linux_webkit_compat_before_threads() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn launcher_tray_localizes_each_action_in_menu_order() {
+        assert_eq!(
+            super::launcher_tray_labels(super::TrayLocale::Zh),
+            [
+                "打开 PrismLink",
+                "切换远程控制",
+                "生成 6 位配对码和二维码",
+                "退出 PrismLink"
+            ]
+        );
+        assert_eq!(
+            super::launcher_tray_labels(super::TrayLocale::En)[1],
+            "Toggle Remote Control"
+        );
+    }
+
     use super::*;
 
     #[cfg(target_os = "linux")]

@@ -97,6 +97,7 @@ import {
   listLocalMonitors,
   listenSessionEvents,
   listenTrayActions,
+  setTrayLocale,
   removeKnownHost,
   requestMacosAccessibility,
   resetClientSettings,
@@ -1093,6 +1094,10 @@ export const App: React.FC = () => {
     const next: LocaleMode = locale === "zh-CN" ? "en" : "zh-CN";
     setLocaleMode(next);
     persistClientSettings({ ...clientSettings, ui: { ...clientSettings.ui, locale: next } });
+    if (localHost.running) {
+      void adminAdapter.updateSettings({ ui_language: next })
+        .catch((error) => console.warn("Host language update failed", error));
+    }
   };
 
   const toggleLocalHostCore = useCallback(
@@ -1157,6 +1162,10 @@ export const App: React.FC = () => {
     setCopiedBannerField(field);
     window.setTimeout(() => setCopiedBannerField((cur) => (cur === field ? null : cur)), 1600);
   };
+
+  useEffect(() => {
+    void setTrayLocale(locale).catch((error) => console.warn("Tray language update failed", error));
+  }, [locale]);
 
   // Wire unified system tray menu actions ("toggle_host" and "pin_qr").
   useEffect(() => {

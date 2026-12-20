@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu};
 use ksni::{Icon, ToolTip, Tray, TrayMethods};
+use prismlink_host_core::tray::TrayLocale;
 use prismlink_host_core::{ActiveSessionInfo, AdminSettingsPatch, HostAdminHandle};
 use tokio::runtime::Handle as TokioHandle;
 use tracing::{debug, info, warn};
@@ -62,6 +63,7 @@ fn is_gui_tray_active() -> bool {
 /// Cached snapshot rendered inside the KDE/GNOME StatusNotifierItem tray without blocking D-Bus.
 #[derive(Debug, Clone)]
 struct TraySnapshot {
+    locale: TrayLocale,
     host_name: String,
     active_sessions: Vec<ActiveSessionInfo>,
     web_peers: usize,
@@ -70,6 +72,26 @@ struct TraySnapshot {
     virtual_display_supported: bool,
     virtual_display_active: bool,
     active_pin: Option<String>,
+}
+
+impl TraySnapshot {
+    fn status(&self, total: usize) -> String {
+        let name = &self.host_name;
+        match (self.locale, total) {
+            (TrayLocale::Zh, 0) => format!("PrismLink · {name}（空闲）"),
+            (TrayLocale::Zh, _) => format!("PrismLink · {name}（{total} 个连接）"),
+            (TrayLocale::En, 0) => format!("PrismLink · {name} (Idle)"),
+            (TrayLocale::En, _) => format!("PrismLink · {name} ({total} active)"),
+        }
+    }
+
+    fn pin_label(&self) -> String {
+        match (&self.active_pin, self.locale) {
+            (Some(pin), TrayLocale::Zh) => format!("当前配对码：{pin} — 显示二维码或刷新"),
+            (Some(pin), TrayLocale::En) => format!("Active PIN: {pin} — Show QR / Refresh"),
+            (None, lang) => lang.generate_pin().to_owned(),
+        }
+    }
 }
 
 struct PrismLinkLinuxTray {
@@ -128,10 +150,12 @@ impl Tray for PrismLinkLinuxTray {
 
     fn tool_tip(&self) -> ToolTip {
         let total = self.snap.active_sessions.len() + self.snap.web_peers;
-        let desc = if total > 0 {
-            format!("{} · {} active connection(s)", self.snap.host_name, total)
-        } else {
-            format!("{} · Ready (Idle)", self.snap.host_name)
+        let name = &self.snap.host_name;
+        let desc = match (self.snap.locale, total) {
+            (TrayLocale::Zh, 0) => format!("{name} · 就绪（空闲）"),
+            (TrayLocale::Zh, _) => format!("{name} · {total} 个活动连接"),
+            (TrayLocale::En, 0) => format!("{name} · Ready (Idle)"),
+            (TrayLocale::En, _) => format!("{name} · {total} active connection(s)"),
         };
         ToolTip {
             title: "PrismLink".to_owned(),
@@ -146,24 +170,19 @@ impl Tray for PrismLinkLinuxTray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let total = self.snap.active_sessions.len() + self.snap.web_peers;
-        let status_label = if total > 0 {
-            format!("PrismLink · {} ({total} active)", self.snap.host_name)
-        } else {
-            format!("PrismLink · {} (Idle)", self.snap.host_name)
-        };
-
-        let pin_label = match &self.snap.active_pin {
-            Some(pin) => format!("Active PIN: {pin} — Show QR / Refresh"),
-            None => "Generate 6-Digit PIN & QR Code".to_owned(),
-        };
-
+        let lang = self.snap.locale;
         let mut session_items: Vec<MenuItem<Self>> = self
             .snap
             .active_sessions
             .iter()
             .map(|s| {
                 let sid = s.session_id.clone();
-                let label = format!("Disconnect {} ({})", s.client_name, s.link_profile);
+                let label = format!(
+                    "{} {} ({})",
+                    lang.text("Disconnect", "断开"),
+                    s.client_name,
+                    s.link_profile
+                );
                 MenuItem::Standard(StandardItem {
                     label,
                     activate: Box::new(move |tray: &mut Self| {
@@ -176,14 +195,16 @@ impl Tray for PrismLinkLinuxTray {
 
         if session_items.is_empty() {
             session_items.push(MenuItem::Standard(StandardItem {
-                label: "No active native connections".to_owned(),
+                label: lang
+                    .text("No active native connections", "暂无原生客户端连接")
+                    .to_owned(),
                 enabled: false,
                 ..Default::default()
             }));
         } else {
             session_items.push(MenuItem::Separator);
             session_items.push(MenuItem::Standard(StandardItem {
-                label: "Disconnect All".to_owned(),
+                label: lang.text("Disconnect All", "断开所有连接").to_owned(),
                 activate: Box::new(|tray: &mut Self| {
                     tray.admin.disconnect_all_sessions();
                 }),
@@ -196,12 +217,12 @@ impl Tray for PrismLinkLinuxTray {
 
         vec![
             MenuItem::Standard(StandardItem {
-                label: status_label,
+                label: self.snap.status(total),
                 enabled: false,
                 ..Default::default()
             }),
             MenuItem::Standard(StandardItem {
-                label: "Open PrismLink".to_owned(),
+                label: lang.open().to_owned(),
                 activate: Box::new(|tray: &mut Self| {
                     tray.open_desktop_app_or_admin(None);
                 }),
@@ -209,7 +230,7 @@ impl Tray for PrismLinkLinuxTray {
             }),
             MenuItem::Separator,
             MenuItem::Standard(StandardItem {
-                label: pin_label,
+                label: self.snap.pin_label(),
                 activate: Box::new(|tray: &mut Self| {
                     let admin = tray.admin.clone();
                     tray.rt.spawn(async move {
@@ -236,13 +257,13 @@ impl Tray for PrismLinkLinuxTray {
                 ..Default::default()
             }),
             MenuItem::SubMenu(SubMenu {
-                label: format!("Active Connections ({total})"),
+                label: format!("{} ({total})", lang.text("Active Connections", "活动连接")),
                 submenu: session_items,
                 ..Default::default()
             }),
             MenuItem::Separator,
             MenuItem::Checkmark(CheckmarkItem {
-                label: "Virtual Display".to_owned(),
+                label: lang.text("Virtual Display", "虚拟显示器").to_owned(),
                 checked: self.snap.virtual_display_active,
                 enabled: self.snap.virtual_display_supported,
                 activate: Box::new(move |tray: &mut Self| {
@@ -262,7 +283,11 @@ impl Tray for PrismLinkLinuxTray {
                 ..Default::default()
             }),
             MenuItem::Checkmark(CheckmarkItem {
-                label: format!("Web Portal (:{})", self.snap.web_port),
+                label: format!(
+                    "{} (:{})",
+                    lang.text("Web Portal", "Web 门户"),
+                    self.snap.web_port
+                ),
                 checked: self.snap.web_enabled,
                 activate: Box::new(move |tray: &mut Self| {
                     let admin = tray.admin.clone();
@@ -282,7 +307,7 @@ impl Tray for PrismLinkLinuxTray {
             }),
             MenuItem::Separator,
             MenuItem::Standard(StandardItem {
-                label: "Open Local Admin Console (/admin)".to_owned(),
+                label: lang.admin().to_owned(),
                 activate: Box::new(|tray: &mut Self| {
                     let url = tray.admin.build_tray_admin_url(None);
                     Self::open_url(&url);
@@ -290,7 +315,7 @@ impl Tray for PrismLinkLinuxTray {
                 ..Default::default()
             }),
             MenuItem::Standard(StandardItem {
-                label: "Quit PrismLink Host".to_owned(),
+                label: lang.quit_host().to_owned(),
                 activate: Box::new(|tray: &mut Self| {
                     tray.admin.request_shutdown();
                 }),
@@ -321,6 +346,7 @@ async fn collect_tray_snapshot(admin: &HostAdminHandle) -> TraySnapshot {
     let ov = admin.overview().await;
     let pin = admin.pin_status().await.pin;
     TraySnapshot {
+        locale: TrayLocale::resolve(&ov.settings.ui_language),
         host_name: ov.host_name,
         active_sessions: ov.active_sessions,
         web_peers: ov.web_active_peers,
@@ -471,6 +497,29 @@ fn render_prism_tray_icon(active: bool) -> Icon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_localizes_idle_and_active_states_without_changing_pin_or_name() {
+        let mut snap = TraySnapshot {
+            locale: TrayLocale::Zh,
+            host_name: "PrismLink-Host".into(),
+            active_sessions: vec![],
+            web_peers: 0,
+            web_enabled: false,
+            web_port: 48991,
+            virtual_display_supported: false,
+            virtual_display_active: false,
+            active_pin: None,
+        };
+        assert_eq!(snap.status(0), "PrismLink · PrismLink-Host（空闲）");
+        assert_eq!(snap.pin_label(), "生成 6 位配对码和二维码");
+        snap.active_pin = Some("012345".into());
+        assert_eq!(snap.status(1), "PrismLink · PrismLink-Host（1 个连接）");
+        assert_eq!(snap.pin_label(), "当前配对码：012345 — 显示二维码或刷新");
+        snap.locale = TrayLocale::En;
+        assert_eq!(snap.status(1), "PrismLink · PrismLink-Host (1 active)");
+        assert_eq!(snap.pin_label(), "Active PIN: 012345 — Show QR / Refresh");
+    }
 
     #[test]
     fn gui_tray_lock_coordinates_single_tray_ownership() {

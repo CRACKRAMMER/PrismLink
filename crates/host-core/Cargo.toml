@@ -20,6 +20,7 @@ rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 str0m = { version = "0.24", default-features = false, features = ["rust-crypto"] }
+sys-locale = "0.3.2"
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
@@ -29,3 +30,6 @@ zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+tray-icon = "0.26"

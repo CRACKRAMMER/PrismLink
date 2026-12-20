@@ -166,16 +166,8 @@ pub mod macos_impl {
                 }
             });
         admin.set_event_notifier(Some(Arc::new(move |ev, ui_lang| {
-            let is_zh = if ui_lang.eq_ignore_ascii_case("en") {
-                false
-            } else if ui_lang.to_ascii_lowercase().starts_with("zh") {
-                true
-            } else {
-                std::env::var("LC_ALL")
-                    .or_else(|_| std::env::var("LANG"))
-                    .map(|l| l.to_ascii_lowercase().starts_with("zh"))
-                    .unwrap_or(false)
-            };
+            let is_zh = prismlink_host_core::tray::TrayLocale::resolve(ui_lang)
+                == prismlink_host_core::tray::TrayLocale::Zh;
             let (title, body): (String, String) = match ev {
                 prismlink_host_core::HostEventNotification::ClientConnected {
                     client_name,
@@ -273,7 +265,8 @@ pub mod macos_impl {
 
         unsafe { crate::clipboard_macos::pl_macos_install_poweroff_observer() };
 
-        if enable_tray && let Ok(mut tray) = crate::tray::MacOsTray::create(&host_name, web_enabled)
+        if enable_tray
+            && let Ok(mut tray) = crate::tray::MacOsTray::create(&host_name, web_enabled, &admin)
         {
             // Drive macOS menu bar tray events & AppKit NSRunLoop directly on the main thread.
             while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {

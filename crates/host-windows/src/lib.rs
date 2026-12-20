@@ -148,15 +148,8 @@ pub mod windows_impl {
                 }
             });
         admin.set_event_notifier(Some(Arc::new(move |ev, ui_lang| {
-            let is_zh = if ui_lang.eq_ignore_ascii_case("en") {
-                false
-            } else if ui_lang.to_ascii_lowercase().starts_with("zh") {
-                true
-            } else {
-                std::env::var("LANG")
-                    .map(|l| l.to_ascii_lowercase().starts_with("zh"))
-                    .unwrap_or(false)
-            };
+            let is_zh = prismlink_host_core::tray::TrayLocale::resolve(ui_lang)
+                == prismlink_host_core::tray::TrayLocale::Zh;
             let (title, body): (String, String) = match ev {
                 prismlink_host_core::HostEventNotification::ClientConnected {
                     client_name,
@@ -288,7 +281,7 @@ pub mod windows_impl {
         }
 
         if enable_tray
-            && let Ok(mut tray) = crate::tray::WindowsTray::create(&host_name, web_enabled)
+            && let Ok(mut tray) = crate::tray::WindowsTray::create(&host_name, web_enabled, &admin)
         {
             // Keep tray event polling on the Windows OS main thread while bridging both Ctrl+C
             // and tray Quit / `/admin/api/shutdown` into `stop_flag` (R2-M9).

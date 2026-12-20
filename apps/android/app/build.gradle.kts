@@ -69,7 +69,7 @@ android {
     val baseVersionName = (project.findProperty("prismlinkVersionName") as String?)
         ?.trim()
         ?.takeIf { it.isNotEmpty() }
-        ?: "0.2.0"
+        ?: "0.2.1"
     val localBuildSeq = (project.findProperty("prismlinkLocalSeq") as String?)
         ?.trim()
         ?.toIntOrNull()

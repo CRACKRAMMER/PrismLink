@@ -581,15 +581,7 @@ pub mod linux_impl {
                 // Install Linux D-Bus desktop notifications for connect/disconnect/chat/file events.
                 let rt_events = tokio::runtime::Handle::current();
                 admin_for_notif.set_event_notifier(Some(Arc::new(move |ev, ui_lang| {
-                    let is_zh = if ui_lang.eq_ignore_ascii_case("en") {
-                        false
-                    } else if ui_lang.to_ascii_lowercase().starts_with("zh") {
-                        true
-                    } else {
-                        std::env::var("LANG")
-                            .map(|l| l.to_ascii_lowercase().starts_with("zh"))
-                            .unwrap_or(false)
-                    };
+                    let is_zh = prismlink_host_core::tray::TrayLocale::resolve(ui_lang) == prismlink_host_core::tray::TrayLocale::Zh;
                     let (title, body, with_open_action): (String, String, bool) = match ev {
                         prismlink_host_core::HostEventNotification::ClientConnected {
                             client_name,
