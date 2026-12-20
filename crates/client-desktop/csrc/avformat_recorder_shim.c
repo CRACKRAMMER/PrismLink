@@ -4,11 +4,13 @@
  * plus optional Opus audio packets straight to disk with zero CPU re-encoding overhead.
  */
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <libavcodec/avcodec.h>
+#include <libavcodec/bsf.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/mathematics.h>
@@ -25,7 +27,6 @@ typedef struct {
     int64_t base_ts_us;
     int64_t last_video_pts;
     int64_t last_audio_pts;
-    uint64_t bytes_written;
 } PrismRecorderCtx;
 
 /* codec_id: 0 = H264, 1 = HEVC, 2 = AV1 */
@@ -213,6 +214,43 @@ static void extract_annexb_extradata(
     }
 }
 
+/* Matroska needs the AV1 sequence header in CodecPrivate. Run the standard
+ * extractor only on the first keyframe. The original payload is never recoded. */
+static int extract_av1_config(AVStream *stream, AVPacket *pkt) {
+    const AVBitStreamFilter *filter = av_bsf_get_by_name("extract_extradata");
+    if (!filter) {
+        return AVERROR_BSF_NOT_FOUND;
+    }
+    AVBSFContext *bsf = NULL;
+    int rc = av_bsf_alloc(filter, &bsf);
+    if (rc < 0) {
+        return rc;
+    }
+    bsf->time_base_in = stream->time_base;
+    rc = avcodec_parameters_copy(bsf->par_in, stream->codecpar);
+    if (rc >= 0) rc = av_bsf_init(bsf);
+    if (rc >= 0) rc = av_bsf_send_packet(bsf, pkt);
+    if (rc >= 0) rc = av_bsf_receive_packet(bsf, pkt);
+    if (rc >= 0) {
+        size_t size = 0;
+        const uint8_t *config = av_packet_get_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, &size);
+        if (!config || !size || size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) {
+            rc = AVERROR_INVALIDDATA;
+        } else {
+            AVCodecParameters *par = stream->codecpar;
+            par->extradata = av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
+            if (!par->extradata) {
+                rc = AVERROR(ENOMEM);
+            } else {
+                memcpy(par->extradata, config, size);
+                par->extradata_size = (int)size;
+            }
+        }
+    }
+    av_bsf_free(&bsf);
+    return rc;
+}
+
 int prismlink_rec_write_video(
     void *opaque,
     const uint8_t *data,
@@ -225,18 +263,34 @@ int prismlink_rec_write_video(
         return -1;
     }
 
+    if (!ctx->header_written && !is_idr) {
+        return 0;
+    }
+    if (len > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) {
+        return AVERROR(EINVAL);
+    }
+    AVPacket *pkt = av_packet_alloc();
+    if (!pkt || av_new_packet(pkt, (int)len) < 0) {
+        av_packet_free(&pkt);
+        return AVERROR(ENOMEM);
+    }
+    memcpy(pkt->data, data, len);
     if (!ctx->header_written) {
-        /* Wait for the first IDR keyframe before writing container header so playback starts cleanly */
-        if (!is_idr) {
-            return 0;
+        int rc = 0;
+        if (ctx->video_st->codecpar->codec_id == AV_CODEC_ID_AV1) {
+            rc = extract_av1_config(ctx->video_st, pkt);
+        } else {
+            extract_annexb_extradata(ctx->video_st->codecpar, data, len);
         }
-        extract_annexb_extradata(ctx->video_st->codecpar, data, len);
-        AVDictionary *opts = NULL;
-        av_dict_set(&opts, "movflags", "+frag_keyframe+empty_moov", 0);
-        int rc = avformat_write_header(ctx->fmt_ctx, &opts);
-        av_dict_free(&opts);
+        if (rc >= 0) {
+            AVDictionary *opts = NULL;
+            av_dict_set(&opts, "movflags", "+frag_keyframe+empty_moov", 0);
+            rc = avformat_write_header(ctx->fmt_ctx, &opts);
+            av_dict_free(&opts);
+        }
         if (rc < 0) {
             ctx->header_failed = 1;
+            av_packet_free(&pkt);
             return rc;
         }
         ctx->header_written = 1;
@@ -244,15 +298,6 @@ int prismlink_rec_write_video(
         ctx->base_ts_us = (int64_t)pts_us;
     }
 
-    AVPacket *pkt = av_packet_alloc();
-    if (!pkt) {
-        return -12;
-    }
-    if (av_new_packet(pkt, (int)len) < 0) {
-        av_packet_free(&pkt);
-        return -12;
-    }
-    memcpy(pkt->data, data, len);
     pkt->stream_index = ctx->video_st->index;
     if (is_idr) {
         pkt->flags |= AV_PKT_FLAG_KEY;
@@ -272,8 +317,8 @@ int prismlink_rec_write_video(
 
     int rc = av_interleaved_write_frame(ctx->fmt_ctx, pkt);
     av_packet_free(&pkt);
-    if (rc >= 0) {
-        ctx->bytes_written += (uint64_t)len;
+    if (rc >= 0 && ctx->fmt_ctx->pb && ctx->fmt_ctx->pb->error < 0) {
+        return ctx->fmt_ctx->pb->error;
     }
     return rc;
 }
@@ -314,15 +359,10 @@ int prismlink_rec_write_audio(
 
     int rc = av_interleaved_write_frame(ctx->fmt_ctx, pkt);
     av_packet_free(&pkt);
-    if (rc >= 0) {
-        ctx->bytes_written += (uint64_t)len;
+    if (rc >= 0 && ctx->fmt_ctx->pb && ctx->fmt_ctx->pb->error < 0) {
+        return ctx->fmt_ctx->pb->error;
     }
     return rc;
-}
-
-uint64_t prismlink_rec_bytes_written(void *opaque) {
-    PrismRecorderCtx *ctx = (PrismRecorderCtx *)opaque;
-    return ctx ? ctx->bytes_written : 0;
 }
 
 int prismlink_rec_close(void *opaque) {
@@ -336,7 +376,10 @@ int prismlink_rec_close(void *opaque) {
             rc = av_write_trailer(ctx->fmt_ctx);
         }
         if (!(ctx->fmt_ctx->oformat->flags & AVFMT_NOFILE) && ctx->fmt_ctx->pb) {
-            avio_closep(&ctx->fmt_ctx->pb);
+            avio_flush(ctx->fmt_ctx->pb);
+            int io_error = ctx->fmt_ctx->pb->error;
+            int close_rc = avio_closep(&ctx->fmt_ctx->pb);
+            if (rc >= 0) rc = io_error < 0 ? io_error : close_rc;
         }
         avformat_free_context(ctx->fmt_ctx);
     }

@@ -269,6 +269,12 @@ mod tests {
 
     #[tokio::test]
     async fn live_tls13_mutual_ed25519_ekm_to_encrypted_udp_and_path_migration() {
+        tokio::time::timeout(Duration::from_secs(10), exercise_path_migration())
+            .await
+            .expect("loopback path migration did not complete within 10 seconds");
+    }
+
+    async fn exercise_path_migration() {
         let host_id_kp = IdentityKeypair::generate();
         let client_id_kp = IdentityKeypair::generate();
         let host_node_id = host_id_kp.node_id();
@@ -295,6 +301,7 @@ mod tests {
                 .unwrap();
         let client_udp_1 = Arc::new(client_udp_1);
         let client_udp_1_addr = client_udp_1.local_addr().unwrap();
+        assert_ne!(host_udp_addr, client_udp_1_addr);
 
         let acceptor = TlsAcceptor::from(server_cfg);
         let host_udp_clone = host_udp.clone();

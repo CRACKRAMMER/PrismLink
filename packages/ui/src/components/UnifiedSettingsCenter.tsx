@@ -25,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { usePrismUi } from "../i18n";
+import { downloadSettings } from "./downloadSettings";
 import { useToast } from "./ToastViewport";
 import {
   FPS_PRESETS,
@@ -102,6 +103,7 @@ export interface UnifiedSettingsCenterProps {
   onImportClientJson?: (raw: string) => Promise<void>;
   onResetClientDefault?: () => Promise<void>;
   appVersion?: string;
+  onUpdatesReady?: () => void;
   onCheckAppUpdate?: (includePrerelease: boolean) => Promise<AppUpdateCheckResult>;
   onOpenExternalUrl?: (url: string) => Promise<void> | void;
 }
@@ -441,6 +443,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
   onImportClientJson,
   onResetClientDefault,
   appVersion,
+  onUpdatesReady,
   onCheckAppUpdate,
   onOpenExternalUrl,
 }) => {
@@ -465,11 +468,45 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
   }, [errorMsg, toast, zh]);
 
   // Client drafts
-  const [confirmClientReset, setConfirmClientReset] = useState(false);
-  const [confirmHostReset, setConfirmHostReset] = useState(false);
+  const [resetTarget, setResetTarget] = useState<"client" | "host" | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
+
+  useEffect(() => { setResetTarget(null); }, [category, searchQuery]);
+  useEffect(() => {
+    if (!resetTarget) return;
+    const timer = window.setTimeout(() => setResetTarget(null), 8000);
+    return () => window.clearTimeout(timer);
+  }, [resetTarget]);
   const clientImportRef = useRef<HTMLInputElement | null>(null);
   const hostImportRef = useRef<HTMLInputElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
+  const updatesRef = useRef<HTMLElement>(null);
+  const requestedTop = useRef<number | null>(null);
+  const revealUpdateResult = useCallback(() => {
+    const card = updatesRef.current;
+    const top = requestedTop.current;
+    requestedTop.current = null;
+    // A slow response must not pull the user back after they scroll or move focus.
+    if (!card || top === null || document.activeElement !== card) return;
+    const rect = card.getBoundingClientRect();
+    if (Math.abs(rect.top - top) > 1 || rect.bottom <= window.innerHeight) return;
+    card.scrollIntoView({ block: rect.height > window.innerHeight ? "start" : "nearest" });
+  }, []);
+
+  useEffect(() => {
+    if (!onUpdatesReady) return;
+    if (category !== "general" || searchQuery) {
+      setCategory("general");
+      setSearchQuery("");
+      return;
+    }
+    if (!updatesRef.current) return;
+    updatesRef.current.focus({ preventScroll: true });
+    const card = updatesRef.current;
+    card.scrollIntoView({ block: card.offsetHeight > window.innerHeight ? "start" : "center" });
+    requestedTop.current = card.getBoundingClientRect().top;
+    onUpdatesReady();
+  }, [category, searchQuery, onUpdatesReady]);
 
   const [customW, setCustomW] = useState<string>(String(settings.video.width));
   const [customH, setCustomH] = useState<string>(String(settings.video.height));
@@ -543,6 +580,20 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
     },
     [toast],
   );
+
+  const runBackup = async (action: () => Promise<void>, success: string) => {
+    setResetTarget(null);
+    setBackupBusy(true);
+    try {
+      await action();
+      setErrorMsg(null);
+      flash(success);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBackupBusy(false);
+    }
+  };
 
   const hydrateHostDrafts = useCallback((ov: AdminOverviewResponse) => {
     setHostNameDraft(ov.settings.host_name);
@@ -1359,21 +1410,18 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
           {showCard("general-backup", "general") && (
             <section className="pl-section">
               <SectionHeader title={zh ? "配置备份与重置" : "Backup & Reset"} role="shared" zh={zh} />
-              <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
+              <fieldset
+                disabled={backupBusy}
+                aria-busy={backupBusy}
+                style={{ display: "flex", flexWrap: "wrap", gap: "8px", border: 0, padding: 0, margin: 0, minInlineSize: 0 }}
+              >
                 <Button
                   type="button"
                   className="pl-btn"
-                  onClick={async () => {
+                  onClick={() => void runBackup(async () => {
                     const raw = onExportClientJson ? await onExportClientJson() : JSON.stringify(settings, null, 2);
-                    const blob = new Blob([raw], { type: "application/json" });
-                    const url = URL.createObjectURL(blob);
-                    const el = document.createElement("a");
-                    el.href = url;
-                    el.download = "prismlink-client-settings.json";
-                    el.click();
-                    URL.revokeObjectURL(url);
-                    flash(zh ? "已导出主控配置 JSON" : "Exported controller settings");
-                  }}
+                    downloadSettings(raw, "client");
+                  }, zh ? "已导出主控配置 JSON" : "Exported controller settings")}
                 >
                   <Download size={13} aria-hidden="true" />
                   <span>{zh ? "导出主控配置" : "Export Controller"}</span>
@@ -1387,121 +1435,106 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   type="file"
                   accept="application/json,.json"
                   hidden
-                  onChange={async (ev) => {
+                  onChange={(ev) => {
                     const f = ev.target.files?.[0];
                     ev.target.value = "";
                     if (!f) return;
-                    try {
+                    void runBackup(async () => {
                       const txt = await f.text();
                       if (onImportClientJson) await onImportClientJson(txt);
                       else onChange(JSON.parse(txt) as ClientSettings);
-                      flash(zh ? "主控配置已导入" : "Controller settings imported");
-                    } catch (err) {
-                      setErrorMsg(err instanceof Error ? err.message : String(err));
-                    }
+                    }, zh ? "主控配置已导入" : "Controller settings imported");
                   }}
                 />
-                <Button
-                  type="button"
-                  className={confirmClientReset ? "pl-btn pl-btn-danger" : "pl-btn"}
-                  onClick={async () => {
-                    if (!confirmClientReset) {
-                      setConfirmClientReset(true);
-                      return;
-                    }
-                    setConfirmClientReset(false);
-                    if (onResetClientDefault) await onResetClientDefault();
-                    flash(zh ? "已恢复主控默认配置" : "Controller settings reset");
-                  }}
-                >
-                  <RotateCcw size={13} aria-hidden="true" />
-                  <span>{confirmClientReset ? (zh ? "再次点击确认重置" : "Confirm Reset") : zh ? "重置主控" : "Reset Controller"}</span>
-                </Button>
-
+                {onResetClientDefault && (
+                  <Button
+                    type="button"
+                    className={resetTarget === "client" ? "pl-btn pl-btn-danger" : "pl-btn"}
+                    onClick={() => {
+                      if (resetTarget !== "client") return setResetTarget("client");
+                      void runBackup(onResetClientDefault, zh ? "已恢复主控默认配置" : "Controller settings reset");
+                    }}
+                  >
+                    <RotateCcw size={13} aria-hidden="true" />
+                    <span>{resetTarget === "client" ? (zh ? "再次点击确认重置" : "Confirm Reset") : zh ? "重置主控" : "Reset Controller"}</span>
+                  </Button>
+                )}
                 {localHostRunning && adminAdapter.exportConfig && (
+                  <Button
+                    type="button"
+                    className="pl-btn"
+                    onClick={() => void runBackup(async () => {
+                      downloadSettings(await adminAdapter.exportConfig!(), "host");
+                    }, zh ? "已导出被控配置 JSON" : "Exported host settings")}
+                  >
+                    <Download size={13} aria-hidden="true" />
+                    <span>{zh ? "导出被控配置" : "Export Host"}</span>
+                  </Button>
+                )}
+                {localHostRunning && adminAdapter.importConfig && (
                   <>
-                    <Button
-                      type="button"
-                      className="pl-btn"
-                      onClick={async () => {
-                        const raw = await adminAdapter.exportConfig!();
-                        const blob = new Blob([raw], { type: "application/json" });
-                        const url = URL.createObjectURL(blob);
-                        const el = document.createElement("a");
-                        el.href = url;
-                        el.download = "prismlink-host-settings.json";
-                        el.click();
-                        URL.revokeObjectURL(url);
-                        flash(zh ? "已导出被控配置 JSON" : "Exported host settings");
-                      }}
-                    >
-                      <Download size={13} aria-hidden="true" />
-                      <span>{zh ? "导出被控配置" : "Export Host"}</span>
+                    <Button type="button" className="pl-btn" onClick={() => hostImportRef.current?.click()}>
+                      <Upload size={13} aria-hidden="true" />
+                      <span>{zh ? "导入被控配置" : "Import Host"}</span>
                     </Button>
-                    {adminAdapter.importConfig && (
-                      <>
-                        <Button type="button" className="pl-btn" onClick={() => hostImportRef.current?.click()}>
-                          <Upload size={13} aria-hidden="true" />
-                          <span>{zh ? "导入被控配置" : "Import Host"}</span>
-                        </Button>
-                        <Input
-                          ref={hostImportRef}
-                          type="file"
-                          accept="application/json,.json"
-                          hidden
-                          onChange={async (ev) => {
-                            const f = ev.target.files?.[0];
-                            ev.target.value = "";
-                            if (!f) return;
-                            try {
-                              const ov = await adminAdapter.importConfig!(await f.text());
-                              setHostOverview(ov);
-                              hydrateHostDrafts(ov);
-                              flash(zh ? "被控配置已导入" : "Host settings imported");
-                            } catch (err) {
-                              setErrorMsg(err instanceof Error ? err.message : String(err));
-                            }
-                          }}
-                        />
-                      </>
-                    )}
-                    {adminAdapter.resetConfig && (
-                      <Button
-                        type="button"
-                        className={confirmHostReset ? "pl-btn pl-btn-danger" : "pl-btn"}
-                        onClick={async () => {
-                          if (!confirmHostReset) {
-                            setConfirmHostReset(true);
-                            return;
-                          }
-                          setConfirmHostReset(false);
-                          const ov = await adminAdapter.resetConfig!();
+                    <Input
+                      ref={hostImportRef}
+                      type="file"
+                      accept="application/json,.json"
+                      hidden
+                      onChange={(ev) => {
+                        const f = ev.target.files?.[0];
+                        ev.target.value = "";
+                        if (!f) return;
+                        void runBackup(async () => {
+                          const ov = await adminAdapter.importConfig!(await f.text());
                           setHostOverview(ov);
                           hydrateHostDrafts(ov);
-                          flash(zh ? "已恢复被控默认配置" : "Host settings reset");
-                        }}
-                      >
-                        <RotateCcw size={13} aria-hidden="true" />
-                        <span>{confirmHostReset ? (zh ? "确认重置被控" : "Confirm Host Reset") : zh ? "重置被控" : "Reset Host"}</span>
-                      </Button>
-                    )}
+                        }, zh ? "被控配置已导入" : "Host settings imported");
+                      }}
+                    />
                   </>
                 )}
-              </div>
+                {localHostRunning && adminAdapter.resetConfig && (
+                  <Button
+                    type="button"
+                    className={resetTarget === "host" ? "pl-btn pl-btn-danger" : "pl-btn"}
+                    onClick={() => {
+                      if (resetTarget !== "host") return setResetTarget("host");
+                      void runBackup(async () => {
+                        const ov = await adminAdapter.resetConfig!();
+                        setHostOverview(ov);
+                        hydrateHostDrafts(ov);
+                      }, zh ? "已恢复被控默认配置" : "Host settings reset");
+                    }}
+                  >
+                    <RotateCcw size={13} aria-hidden="true" />
+                    <span>{resetTarget === "host" ? (zh ? "确认重置被控" : "Confirm Host Reset") : zh ? "重置被控" : "Reset Host"}</span>
+                  </Button>
+                )}
+              </fieldset>
             </section>
           )}
 
           {showCard("general-updates", "general") && (onCheckAppUpdate || adminAdapter.checkAppUpdate) && (
-            <section className="pl-section" id="prismlink-updates-card">
+            <section className="pl-section" id="prismlink-updates-card" tabIndex={-1} ref={updatesRef}>
               <AppUpdateCard
-                currentVersion={appVersion || "0.1.7"}
+                onResultReady={revealUpdateResult}
+                currentVersion={appVersion}
                 onCheckUpdate={
                   onCheckAppUpdate ??
                   ((includePre) => adminAdapter.checkAppUpdate!(includePre))
                 }
                 onOpenExternalUrl={onOpenExternalUrl}
                 onNotify={(msg, sev) => {
-                  if (sev === "error") {
+                  if (sev === "error" && toast.hasProvider) {
+                    toast.pushToast({
+                      id: "app-update-error",
+                      tone: "error",
+                      title: zh ? "软件更新" : "Software Update",
+                      message: msg,
+                    });
+                  } else if (sev === "error") {
                     setErrorMsg(msg);
                   } else {
                     flash(msg);

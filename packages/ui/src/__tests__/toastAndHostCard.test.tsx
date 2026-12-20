@@ -53,7 +53,7 @@ describe("ToastViewport preferences and queue logic", () => {
     expect(list.map((i) => i.id)).toEqual(["sticky-1", "t2", "t3"]);
   });
 
-  it("renders ToastProvider cleanly without errors", () => {
+  it("mounts both empty live regions before any notifications arrive", () => {
     const html = renderToStaticMarkup(
       <PrismUiProvider initialLocale="zh-CN">
         <ToastProvider initialPosition="bottom_right" initialDurationSecs={5}>
@@ -62,6 +62,9 @@ describe("ToastViewport preferences and queue logic", () => {
       </PrismUiProvider>,
     );
     expect(html).toContain("main-content");
+    expect(html).toContain('role="status" aria-live="polite" aria-atomic="true"></div>');
+    expect(html).toContain('role="alert" aria-live="assertive" aria-atomic="true"></div>');
+    expect(html).not.toContain('data-slot="toast-viewport"');
   });
 });
 

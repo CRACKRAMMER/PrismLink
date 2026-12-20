@@ -134,6 +134,12 @@ impl VideoReceiveEngine {
         }
     }
 
+    /// A full decoder queue dropped a reference frame. Keep the FEC window
+    /// and metrics, but require a new decodable starting point.
+    pub(crate) fn wait_for_keyframe(&mut self) {
+        self.last_delivered_frame_id = None;
+    }
+
     pub fn total_fec_recovered_shards(&self) -> u64 {
         self.total_fec_recovered_shards
     }
@@ -193,9 +199,12 @@ impl VideoReceiveEngine {
             // Frame 1 (initial IDR) never arrived before this orphaned P-frame: immediately ask
             // Host for a keyframe instead of locking last_delivered_frame_id onto an undecodable P-frame.
             self.unrecovered_frame_gaps = self.unrecovered_frame_gaps.saturating_add(1);
-            request_idr = true;
+            return VideoIngestOutcome {
+                frame: None,
+                request_idr: true,
+            };
         } else if let Some(prev) = self.last_delivered_frame_id
-            && frame.frame_id > prev + 1
+            && frame.frame_id > prev.saturating_add(1)
             && !frame.is_idr
         {
             self.unrecovered_frame_gaps += u64::from(frame.frame_id - prev - 1);
@@ -290,6 +299,43 @@ mod tests {
     }
 
     #[test]
+    fn queue_loss_waits_for_a_recovery_keyframe_then_resumes() {
+        let mut rx = VideoReceiveEngine::new();
+        for (id, is_idr, expected) in [
+            (1, true, true),
+            (2, false, true),
+            (3, false, false),
+            (4, false, false),
+            (5, true, true),
+            (6, false, true),
+        ] {
+            if id == 3 {
+                rx.wait_for_keyframe();
+            }
+            let mut delivered = false;
+            let mut requested = false;
+            for shard in VideoFrameFecEncoder::encode_frame(
+                id,
+                u64::from(id),
+                0,
+                is_idr,
+                is_idr,
+                b"video",
+                &LinkProfile::lan_direct(),
+                50,
+            )
+            .unwrap()
+            {
+                let out = rx.ingest_verified_shard(shard).unwrap();
+                delivered |= out.frame.is_some();
+                requested |= out.request_idr;
+            }
+            assert_eq!(delivered, expected);
+            assert_eq!(requested, !expected);
+        }
+    }
+
+    #[test]
     fn video_receive_engine_requests_immediate_idr_when_orphan_p_frame_arrives_first() {
         let profile = LinkProfile::lan_direct();
         let mut rx = VideoReceiveEngine::new();
@@ -303,6 +349,10 @@ mod tests {
         let mut saw_pli = false;
         for sh in shards {
             let outcome = rx.ingest_verified_shard(sh).unwrap();
+            assert!(
+                outcome.frame.is_none(),
+                "orphaned frame must not reach the decoder"
+            );
             if outcome.request_idr {
                 saw_pli = true;
             }

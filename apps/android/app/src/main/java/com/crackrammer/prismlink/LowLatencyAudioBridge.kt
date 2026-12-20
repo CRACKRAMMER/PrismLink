@@ -15,28 +15,18 @@ class LowLatencyAudioBridge {
     private val handleLock = ReentrantReadWriteLock()
     private var nativeHandle: Long = 0L
 
-    fun start(outputChannels: Int = 2, enableMicCapture: Boolean = true) {
+    fun start(outputChannels: Int = 2) {
         handleLock.write {
             if (nativeHandle != 0L) {
                 nativeStop(nativeHandle)
                 nativeHandle = 0L
             }
-            nativeHandle = nativeStart(outputChannels, enableMicCapture)
+            nativeHandle = nativeStart(outputChannels)
         }
     }
 
-    fun openMicIfNeeded(): Boolean {
-        return handleLock.write {
-            if (nativeHandle != 0L) nativeOpenMicIfNeeded(nativeHandle) else false
-        }
-    }
-
-    fun setMicEnabled(enabled: Boolean) {
-        handleLock.read {
-            if (nativeHandle != 0L) {
-                nativeSetMicEnabled(nativeHandle, enabled)
-            }
-        }
+    fun setMicEnabled(enabled: Boolean): Boolean = handleLock.write {
+        nativeHandle != 0L && nativeSetMicEnabled(nativeHandle, enabled)
     }
 
     fun writePlaybackPcmBytes(pcmF32Le: ByteArray, byteCount: Int = pcmF32Le.size): Int {
@@ -82,9 +72,8 @@ class LowLatencyAudioBridge {
         }
     }
 
-    private external fun nativeStart(outChannels: Int, openMic: Boolean): Long
-    private external fun nativeOpenMicIfNeeded(handle: Long): Boolean
-    private external fun nativeSetMicEnabled(handle: Long, enabled: Boolean)
+    private external fun nativeStart(outChannels: Int): Long
+    private external fun nativeSetMicEnabled(handle: Long, enabled: Boolean): Boolean
     private external fun nativeWritePlaybackPcm(handle: Long, pcm: FloatArray, count: Int): Int
     private external fun nativeWritePlaybackPcmBytes(handle: Long, pcmBytes: ByteArray, byteCount: Int): Int
     private external fun nativeReadMicPcm(handle: Long, outPcm: FloatArray, maxSamples: Int): Int

@@ -23,12 +23,21 @@ def _seed_manifests(root: Path, version: str = '0.1.0') -> None:
     (root / 'packaging/arch/prismlink').mkdir(parents=True, exist_ok=True)
     (root / 'packaging/arch/prismlink-relay').mkdir(parents=True, exist_ok=True)
     (root / 'packaging/linux').mkdir(parents=True, exist_ok=True)
-    (root / 'packaging/macos').mkdir(parents=True, exist_ok=True)
+    (root / 'packaging/macos/PrismLinkAudioPlugin').mkdir(parents=True, exist_ok=True)
 
     (root / 'Cargo.toml').write_text(f'[workspace]\n[workspace.package]\nversion = "{version}"\n', encoding='utf-8')
     (root / 'apps/desktop-launcher/src-tauri/Cargo.toml').write_text(
         f'[package]\nname = "prismlink-launcher"\nversion = "{version}"\n', encoding='utf-8'
     )
+    for rel in ('Cargo.lock', 'apps/desktop-launcher/src-tauri/Cargo.lock'):
+        (root / rel).write_text(
+            'version = 4\n\n'
+            f'[[package]]\nname = "prismlink-net"\nversion = "{version}"\n\n'
+            f'[[package]]\nname = "prismlink-protocol"\nversion = "{version}"\n\n'
+            '[[package]]\nname = "prismlink-external"\nversion = "8.0.0"\nsource = "registry+example"\n\n'
+            '[[package]]\nname = "unrelated"\nversion = "0.2.3"\n',
+            encoding='utf-8',
+        )
     for rel in (
         'package.json',
         'apps/web/package.json',
@@ -42,16 +51,22 @@ def _seed_manifests(root: Path, version: str = '0.1.0') -> None:
         f'val baseVersionName = (project.findProperty("prismlinkVersionName") as String?) ?: "{version}"\n',
         encoding='utf-8',
     )
-    arch_ver = version.replace('-', '.')
+    arch_ver = version.replace('-', '', 1).replace('-', '.')
     for rel in ('packaging/arch/prismlink/PKGBUILD', 'packaging/arch/prismlink-relay/PKGBUILD'):
-        (root / rel).write_text(f'pkgver={arch_ver}\npkgrel=1\n', encoding='utf-8')
+        (root / rel).write_text(f'pkgver={arch_ver}\n_sourcever={version}\npkgrel=1\n', encoding='utf-8')
     spec_ver = version.replace('-', '~')
     (root / 'packaging/linux/prismlink.spec').write_text(
         f'%{{!?pkg_version:%define pkg_version {spec_ver}}}\nVersion: %{{pkg_version}}\n',
         encoding='utf-8',
     )
     (root / 'packaging/macos/Info.plist').write_text(
-        f'<dict><key>CFBundleShortVersionString</key><string>{version}</string></dict>\n',
+        f'<dict><key>CFBundleShortVersionString</key><string>{version}</string>'
+        '<key>CFBundleVersion</key><string>7</string></dict>\n',
+        encoding='utf-8',
+    )
+    (root / 'packaging/macos/PrismLinkAudioPlugin/Info.plist').write_text(
+        f'<dict><key>CFBundleShortVersionString</key><string>{version}</string>'
+        f'<key>CFBundleVersion</key><string>{version}</string></dict>\n',
         encoding='utf-8',
     )
 
@@ -69,7 +84,18 @@ class ReleaseScriptTests(unittest.TestCase):
             self.assertEqual(release.validate_version(root, 'v0.1.0'), '0.1.0')
 
             updated = build_local_release.bump_repo_version(root, 'v1.4.0-rc.2')
-            self.assertEqual(len(updated), 12)
+            self.assertEqual(len(updated), 15)
+            for rel in ('Cargo.lock', 'apps/desktop-launcher/src-tauri/Cargo.lock'):
+                text = (root / rel).read_text(encoding='utf-8')
+                self.assertEqual(text.count('version = "1.4.0-rc.2"'), 2)
+                self.assertIn('version = "8.0.0"', text)
+                self.assertIn('version = "0.2.3"', text)
+            self.assertIn('pkgver=1.4.0rc.2', (root / 'packaging/arch/prismlink/PKGBUILD').read_text())
+            hal = (root / 'packaging/macos/PrismLinkAudioPlugin/Info.plist').read_text()
+            self.assertIn('<string>1.4.0-rc.2</string>', hal)
+            self.assertIn('<string>1.4.0</string>', hal)
+            build_local_release.bump_repo_version(root, 'v1.4.0-rc.2')
+            self.assertIn('<string>8</string>', (root / 'packaging/macos/Info.plist').read_text())
             self.assertEqual(release.validate_version(root, 'v1.4.0-rc.2'), '1.4.0-rc.2')
 
             (root / 'packaging/macos/Info.plist').write_text(
@@ -78,6 +104,35 @@ class ReleaseScriptTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, 'Info.plist'):
                 release.validate_version(root, 'v1.4.0-rc.2')
+
+    def test_validation_detects_stale_lock_and_hal_metadata(self) -> None:
+        for rel, field in (
+            ('packaging/arch/prismlink/PKGBUILD', '_sourcever'),
+            ('packaging/arch/prismlink-relay/PKGBUILD', '_sourcever'),
+            ('Cargo.lock', 'prismlink-protocol'),
+            ('apps/desktop-launcher/src-tauri/Cargo.lock', 'prismlink-protocol'),
+            ('packaging/macos/PrismLinkAudioPlugin/Info.plist', 'CFBundleShortVersionString'),
+            ('packaging/macos/PrismLinkAudioPlugin/Info.plist', 'CFBundleVersion'),
+        ):
+            with self.subTest(rel=rel, field=field), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _seed_manifests(root)
+                path = root / rel
+                head, _, tail = path.read_text(encoding='utf-8').partition(field)
+                path.write_text(head + field + tail.replace('0.1.0', '0.0.9', 1), encoding='utf-8')
+                with self.assertRaisesRegex(ValueError, field):
+                    release.validate_version(root, 'v0.1.0')
+
+    def test_empty_cargo_lock_rejected_before_changing_the_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_manifests(root)
+            (root / 'Cargo.lock').write_text('version = 4\n', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'Cargo.lock'):
+                release.validate_version(root, 'v0.1.0')
+            with self.assertRaisesRegex(ValueError, 'Cargo.lock'):
+                build_local_release.bump_repo_version(root, '0.1.1')
+            self.assertEqual(build_local_release.read_repo_version(root), '0.1.0')
 
     def test_collect_selects_highest_attempt_and_writes_checksums(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

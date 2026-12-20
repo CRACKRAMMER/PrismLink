@@ -10,7 +10,6 @@ import {
   Download,
   FileUp,
   Globe,
-  HardDrive,
   KeyRound,
   Monitor,
   Network,
@@ -33,10 +32,8 @@ import type {
   AdminHealthItem,
   AdminOverviewResponse,
   AdminSettingsPatch,
-  AuditLogEntry,
   AuthorizedClient,
   AuthorizedClientPolicyPatch,
-  ChatLogEntry,
   ForcedEncoder,
   HostAdminAdapter,
   HostAppConfig,
@@ -47,6 +44,9 @@ import type {
   SwRateControl,
   UnifiedSettingsCategory,
 } from "../types";
+import { downloadSettings } from "./downloadSettings";
+import { SessionChat, useChatReplies } from "./SessionChat";
+import { AuditLogSection } from "./AuditLogSection";
 import { AppUpdateCard } from "./AppUpdateCard";
 import { QrPairingPanel } from "./QrPairingPanel";
 import { useToast } from "./ToastViewport";
@@ -94,13 +94,11 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
   const [pinStatus, setPinStatus] = useState<PinStatusSnapshot | null>(null);
   const [devices, setDevices] = useState<AuthorizedClient[]>([]);
   const [health, setHealth] = useState<AdminHealthItem[]>([]);
-  const [auditLog, setAuditLog] = useState<AuditLogEntry[]>([]);
+  const [auditRevision, refreshAudit] = React.useReducer((value: number) => value + 1, 0);
   const [approvals, setApprovals] = useState<PendingApprovalInfo[]>([]);
   const [unattendedPwDraft, setUnattendedPwDraft] = useState("");
   const [fileBrowserRootDraft, setFileBrowserRootDraft] = useState("");
   const [openChatSessionId, setOpenChatSessionId] = useState<string | null>(null);
-  const [sessionChats, setSessionChats] = useState<Record<string, ChatLogEntry[]>>({});
-  const [chatReplyDraft, setChatReplyDraft] = useState("");
 
   // Drafts for multi-field explicit save groups (ports, host name, hooks, send file)
   const [hostNameDraft, setHostNameDraft] = useState("");
@@ -132,12 +130,27 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
   const [confirmReset, setConfirmReset] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const replyFor = useChatReplies(overview, adapter, setErrorMsg);
   const [copiedCmdId, setCopiedCmdId] = useState<string | null>(null);
   const [liveStatus, setLiveStatus] = useState("");
   const lastAnnounceRef = useRef("");
   const lastPinJsonRef = useRef("");
   const lastOverviewJsonRef = useRef("");
   const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setConfirmReset(false);
+    setConfirmRevokeId(null);
+  }, [tab, adapter]);
+
+  useEffect(() => {
+    if (!confirmReset && !confirmRevokeId) return;
+    const timer = window.setTimeout(() => {
+      setConfirmReset(false);
+      setConfirmRevokeId(null);
+    }, 8000);
+    return () => window.clearTimeout(timer);
+  }, [confirmReset, confirmRevokeId]);
 
   const announce = useCallback(
     (msg: string) => {
@@ -196,19 +209,17 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
 
   const refreshAll = useCallback(async () => {
     try {
-      const [ov, pin, devs, hlth, logs, apprs] = await Promise.all([
+      const [ov, pin, devs, hlth, apprs] = await Promise.all([
         adapter.getOverview(),
         adapter.getPinStatus(),
         adapter.listDevices(),
         adapter.getHealth(),
-        adapter.getAuditLog ? adapter.getAuditLog().catch(() => []) : Promise.resolve([]),
         adapter.listApprovals ? adapter.listApprovals().catch(() => []) : Promise.resolve([]),
       ]);
       setOverview(ov);
       setPinStatus(pin);
       setDevices(devs);
       setHealth(hlth);
-      setAuditLog(logs);
       setApprovals(apprs);
       if (!draftsInitializedRef.current) {
         hydrateDrafts(ov);
@@ -264,6 +275,32 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
       setBusy(false);
     }
   };
+
+  const runAdminAction = async (action: () => Promise<void>) => {
+    setBusy(true);
+    try {
+      await action();
+      refreshAudit();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const decide = (request: PendingApprovalInfo, choice: "control" | "view" | "reject") =>
+    runAdminAction(async () => {
+      const { decided } = await adapter.decideApproval!(
+        request.request_id,
+        choice === "reject" ? { accepted: false, reason: "rejected_by_host" } : { accepted: true, view_only: choice === "view" },
+      );
+      setApprovals(prev => prev.filter(item => item.request_id !== request.request_id));
+      if (!decided) throw new Error(zh ? "此请求已失效" : "This request is no longer pending");
+      const name = request.client_name;
+      if (choice === "reject") announce(zh ? `已拒绝 ${name}` : `Rejected ${name}`);
+      else if (choice === "view") announce(zh ? `已允许 ${name} 仅观看` : `Approved ${name} (View-Only)`);
+      else announce(zh ? `已允许 ${name} 控制` : `Approved ${name}`);
+    });
 
   const handleRevoke = async (clientId: string) => {
     if (confirmRevokeId !== clientId) {
@@ -331,9 +368,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
       if (patch.enable_webrtc_gateway !== undefined || patch.tcp_port !== undefined) {
         setPinStatus(await adapter.getPinStatus().catch(() => pinStatus));
       }
-      if (adapter.getAuditLog) {
-        void adapter.getAuditLog().then(setAuditLog).catch(() => {});
-      }
+      refreshAudit();
       if (next.rebound_admin_port) {
         announce(
           zh
@@ -365,9 +400,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
       setDevices((prev) => prev.map((d) => (d.client_id === clientId ? updated : d)));
       setErrorMsg(null);
       announce(successMsg);
-      if (adapter.getAuditLog) {
-        void adapter.getAuditLog().then(setAuditLog).catch(() => {});
-      }
+      refreshAudit();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -386,8 +419,118 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
     }
   };
 
+  const tabList = React.useRef<HTMLDivElement>(null);
+  const previousTab = useRef(tab);
+  React.useLayoutEffect(() => {
+    const list = tabList.current;
+    const selected = list?.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (!list || !selected) return;
+    if (previousTab.current !== tab) {
+      previousTab.current = tab;
+      const panel = list.nextElementSibling;
+      if (panel instanceof HTMLElement && panel.getBoundingClientRect().top < list.getBoundingClientRect().bottom) {
+        // The tab list is sticky. Anchor on the panel below it in the scrollable content.
+        const inset = Number.parseFloat(getComputedStyle(list).insetBlockStart) || 0;
+        panel.style.scrollMarginBlockStart = `${inset + list.offsetHeight + 12}px`;
+        panel.scrollIntoView({ block: "start", inline: "nearest" });
+        panel.style.removeProperty("scroll-margin-block-start");
+      }
+    }
+    // Reveal the selected tab without scrolling the page on a deep link.
+    const { left, right } = list.getBoundingClientRect();
+    const rect = selected.getBoundingClientRect();
+    if (rect.left < left) list.scrollLeft += rect.left - left;
+    else if (rect.right > right) list.scrollLeft += rect.right - right;
+  }, [tab, locale, opsOnly]);
+
   const okCount = health.filter((h) => h.ok).length;
   const s = overview?.settings;
+
+  // Bind the draft to the displayed session. A polling refresh must never
+  // redirect a pending push when the selected client leaves or reconnects.
+  const sessions = overview?.active_sessions ?? [];
+  const recipientId = sendFileSessionId || (!sendFilePath && sessions.length === 1 ? sessions[0].session_id : "");
+  const recipient = sessions.find((session) => session.session_id === recipientId);
+  const canReceive = (session: (typeof sessions)[number]) =>
+    session.transport !== "webrtc-str0m" && session.is_controller !== false
+      && !session.permissions?.view_only && session.permissions?.allow_file_transfer !== false;
+  const canPush = s?.file_transfer_enabled !== false && recipient && canReceive(recipient);
+  const filePushControls = (
+    <>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
+        <Input
+          type="text"
+          className="pl-input font-mono"
+          style={{ flex: "1 1 240px", minInlineSize: 0 }}
+          aria-label={zh ? "本机文件路径" : "Local file path"}
+          placeholder="/tmp/sample.bin"
+          value={sendFilePath}
+          disabled={busy}
+          onChange={(ev) => {
+            if (!sendFileSessionId && recipientId) setSendFileSessionId(recipientId);
+            setSendFilePath(ev.target.value);
+          }}
+        />
+        <Select
+          className="pl-select"
+          style={{ inlineSize: "210px", maxInlineSize: "100%" }}
+          aria-label={zh ? "文件接收会话" : "File recipient"}
+          value={recipientId}
+          disabled={busy || sessions.length === 0}
+          onChange={(ev) => setSendFileSessionId(ev.target.value)}
+        >
+          <option value="" disabled>{zh ? "选择接收端" : "Choose a recipient"}</option>
+          {recipientId && !recipient && (
+            <option value={recipientId} disabled>{zh ? "接收端已断开" : "Recipient disconnected"}</option>
+          )}
+          {sessions.map((session) => (
+            <option key={session.session_id} value={session.session_id} disabled={!canReceive(session)}>
+              {session.client_name} ({session.session_id})
+              {session.transport === "webrtc-str0m"
+                ? (zh ? " · Web 端需主动下载" : " · Web clients download directly")
+                : canReceive(session) ? "" : zh ? " · 不可接收" : " · Unavailable"}
+            </option>
+          ))}
+        </Select>
+        <Button
+          type="button"
+          className="pl-btn pl-btn-primary"
+          disabled={busy || !sendFilePath.trim() || !canPush}
+          onClick={async () => {
+            if (!adapter.sendFileToSession || !canPush || !recipient) return;
+            setBusy(true);
+            try {
+              const res = await adapter.sendFileToSession(sendFilePath.trim(), recipient.session_id);
+              if (!res.transfer_started) throw new Error(zh ? "文件未加入发送队列" : "File was not queued");
+              setSendFilePath("");
+              setErrorMsg(null);
+              announce(zh ? `已将文件加入发往 ${recipient.client_name} 的队列` : `File queued for ${recipient.client_name}`);
+            } catch (err) {
+              setErrorMsg(err instanceof Error ? err.message : String(err));
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          <Send size={13} aria-hidden="true" />
+          <span>{zh ? "立即推送" : "Push File"}</span>
+        </Button>
+      </div>
+      {!canPush && (
+        <div className="pl-muted" style={{ fontSize: "12px" }}>
+          {s?.file_transfer_enabled === false
+            ? (zh ? "被控端已关闭文件传输" : "File transfer is disabled on the host")
+            : !sessions.length
+              ? (zh ? "等待主控端连接" : "Waiting for a client to connect")
+              : recipient?.transport === "webrtc-str0m"
+                ? (zh ? "Web 端不接收推送，请在远端文件浏览器中下载" : "Web clients cannot receive pushes. Download from Remote Files instead.")
+              : recipient
+                ? (zh ? "此会话没有文件接收权限" : "This session cannot receive files")
+                : (zh ? "请选择接收文件的会话" : "Select the session that should receive this file")}
+        </div>
+      )}
+    </>
+  );
 
   const adminTabs: Array<{ id: AdminTab; label: string; Icon: React.FC<{ size?: number }> }> = opsOnly
     ? [
@@ -414,7 +557,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
 
   return (
     <div
-      className="pl-view-enter"
+      className="pl-view-enter pl-admin-console"
       style={{
         display: "grid",
         gridTemplateColumns: "minmax(0, 1fr)",
@@ -476,7 +619,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   : `127.0.0.1:${overview.admin_port}`}
               </span>
             )}
-            <Button type="button" className="pl-btn" onClick={() => void refreshAll()}>
+            <Button type="button" className="pl-btn" onClick={() => { refreshAudit(); void refreshAll(); }}>
               <RefreshCw size={14} aria-hidden="true" />
               <span>{t("hosts.refresh")}</span>
             </Button>
@@ -489,7 +632,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
         <div
           style={{
             display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))",
+            gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 210px), 1fr))",
             gap: "10px",
           }}
         >
@@ -664,11 +807,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     type="button"
                     className="pl-btn pl-btn-primary"
                     disabled={busy}
-                    onClick={async () => {
-                      await adapter.decideApproval!(ap.request_id, { accepted: true, view_only: false });
-                      setApprovals((prev) => prev.filter((x) => x.request_id !== ap.request_id));
-                      announce(zh ? `已允许 ${ap.client_name} 控制` : `Approved ${ap.client_name}`);
-                    }}
+                    onClick={() => void decide(ap, "control")}
                   >
                     {zh ? "允许完全控制" : "Accept"}
                   </Button>
@@ -676,11 +815,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     type="button"
                     className="pl-btn"
                     disabled={busy}
-                    onClick={async () => {
-                      await adapter.decideApproval!(ap.request_id, { accepted: true, view_only: true });
-                      setApprovals((prev) => prev.filter((x) => x.request_id !== ap.request_id));
-                      announce(zh ? `已允许 ${ap.client_name} 仅观看` : `Approved ${ap.client_name} (View-Only)`);
-                    }}
+                    onClick={() => void decide(ap, "view")}
                   >
                     {zh ? "仅观看" : "View-Only"}
                   </Button>
@@ -688,11 +823,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     type="button"
                     className="pl-btn pl-btn-danger"
                     disabled={busy}
-                    onClick={async () => {
-                      await adapter.decideApproval!(ap.request_id, { accepted: false, reason: "rejected_by_host" });
-                      setApprovals((prev) => prev.filter((x) => x.request_id !== ap.request_id));
-                      announce(zh ? `已拒绝 ${ap.client_name}` : `Rejected ${ap.client_name}`);
-                    }}
+                    onClick={() => void decide(ap, "reject")}
                   >
                     {zh ? "拒绝" : "Reject"}
                   </Button>
@@ -704,8 +835,8 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
       )}
 
       {/* Single-row scrollable WAI-ARIA sticky Tablist */}
-      <div className="pl-tablist pl-tablist-sticky" role="tablist" aria-label={zh ? "主机管理模块" : "Host admin sections"}>
-        {adminTabs.map(({ id, label, Icon }) => (
+      <div ref={tabList} className="pl-tablist pl-tablist-sticky" role="tablist" aria-label={zh ? "主机管理模块" : "Host admin sections"}>
+        {adminTabs.map(({ id, label, Icon }, index) => (
           <Button
             key={id}
             id={`admin-tab-${id}`}
@@ -713,12 +844,25 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
             role="tab"
             className="pl-tab"
             aria-selected={tab === id}
-            onClick={(ev) => {
-              setTab(id);
-              ev.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
-              if (id === "ops" && adapter.getAuditLog) {
-                void adapter.getAuditLog().then(setAuditLog).catch(() => {});
+            tabIndex={tab === id ? 0 : -1}
+            onKeyDown={(ev) => {
+              if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+              const count = adminTabs.length;
+              let next: number;
+              switch (ev.key) {
+                case "ArrowLeft": next = (index + count - 1) % count; break;
+                case "ArrowRight": next = (index + 1) % count; break;
+                case "Home": next = 0; break;
+                case "End": next = count - 1; break;
+                default: return;
               }
+              ev.preventDefault();
+              setTab(adminTabs[next].id);
+              tabList.current?.querySelectorAll<HTMLElement>('[role="tab"]')[next]?.focus();
+            }}
+            onClick={() => {
+              setTab(id);
+              if (id === "ops" && tab === "ops") refreshAudit();
             }}
           >
             <Icon size={14} />
@@ -734,7 +878,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
           aria-labelledby="admin-tab-pair"
           style={{
             display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(310px, 1fr))",
+            gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 310px), 1fr))",
             gap: "16px",
             alignItems: "start",
           }}
@@ -836,7 +980,8 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                                 onClick={async () => {
                                   setBusy(true);
                                   try {
-                                    await adapter.grantControl!(sess.session_id);
+                                    const granted = await adapter.grantControl!(sess.session_id);
+                                    if (!granted) throw new Error(zh ? "未能移交控制权" : "Control transfer failed");
                                     setOverview(await adapter.getOverview());
                                     announce(
                                       zh
@@ -883,14 +1028,14 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                                     borderColor: active ? "var(--accent-primary)" : "var(--border-subtle)",
                                     color: active ? "var(--accent-text)" : "var(--text-muted)",
                                   }}
-                                  onClick={async () => {
+                                  onClick={() => void runAdminAction(async () => {
                                     const nextVal = !active;
                                     await adapter.updateSessionPermissions!(sess.session_id, {
                                       [key]: nextVal,
                                     });
                                     setOverview(await adapter.getOverview());
-                                    announce(zh ? `已实时更新会话权限` : `Updated session permissions`);
-                                  }}
+                                    announce(zh ? "已实时更新会话权限" : "Updated session permissions");
+                                  })}
                                 >
                                   {active ? (
                                     <Check size={11} aria-hidden="true" />
@@ -914,92 +1059,21 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                                       ? "var(--accent-primary)"
                                       : "var(--border-subtle)",
                                 }}
-                                onClick={async () => {
-                                  if (openChatSessionId === sess.session_id) {
-                                    setOpenChatSessionId(null);
-                                  } else {
-                                    setOpenChatSessionId(sess.session_id);
-                                    const msgs = await adapter.listSessionChat!(sess.session_id).catch(() => []);
-                                    setSessionChats((prev) => ({ ...prev, [sess.session_id]: msgs }));
-                                  }
-                                }}
+                                aria-expanded={openChatSessionId === sess.session_id}
+                                onClick={() => setOpenChatSessionId(prev => prev === sess.session_id ? null : sess.session_id)}
                               >
                                 {zh ? "聊天" : "Chat"}
                               </Button>
                             )}
                           </div>
                         )}
-                        {openChatSessionId === sess.session_id && adapter.sendSessionChat && (
-                          <div
-                            style={{
-                              display: "grid",
-                              gap: "6px",
-                              padding: "8px",
-                              borderRadius: "7px",
-                              background: "var(--bg-surface)",
-                              border: "1px solid var(--border-subtle)",
-                            }}
-                          >
-                            <div
-                              style={{
-                                maxBlockSize: "120px",
-                                overflowY: "auto",
-                                display: "grid",
-                                gap: "4px",
-                                fontSize: "11.5px",
-                              }}
-                            >
-                              {(sessionChats[sess.session_id] ?? []).length === 0 ? (
-                                <span style={{ color: "var(--text-muted)" }}>
-                                  {zh ? "暂无会话消息" : "No chat messages yet"}
-                                </span>
-                              ) : (
-                                (sessionChats[sess.session_id] ?? []).map((m) => (
-                                  <div key={m.message_id}>
-                                    <strong style={{ color: m.from_host ? "var(--accent-text)" : "var(--text-primary)" }}>
-                                      {m.sender_name}:
-                                    </strong>{" "}
-                                    <span>{m.text}</span>
-                                  </div>
-                                ))
-                              )}
-                            </div>
-                            <div style={{ display: "flex", gap: "6px" }}>
-                              <Input
-                                className="pl-input"
-                                style={{ flex: 1, fontSize: "12px", padding: "4px 8px" }}
-                                value={chatReplyDraft}
-                                onChange={(e) => setChatReplyDraft(e.target.value)}
-                                placeholder={zh ? "回复客户端消息…" : "Reply to client…"}
-                                onKeyDown={async (e) => {
-                                  if (e.key === "Enter" && chatReplyDraft.trim()) {
-                                    const msg = await adapter.sendSessionChat!(sess.session_id, chatReplyDraft.trim());
-                                    setChatReplyDraft("");
-                                    setSessionChats((prev) => ({
-                                      ...prev,
-                                      [sess.session_id]: [...(prev[sess.session_id] ?? []), msg],
-                                    }));
-                                  }
-                                }}
-                              />
-                              <Button
-                                type="button"
-                                className="pl-btn"
-                                style={{ padding: "4px 10px", fontSize: "11.5px" }}
-                                onClick={async () => {
-                                  if (!chatReplyDraft.trim()) return;
-                                  const msg = await adapter.sendSessionChat!(sess.session_id, chatReplyDraft.trim());
-                                  setChatReplyDraft("");
-                                  setSessionChats((prev) => ({
-                                    ...prev,
-                                    [sess.session_id]: [...(prev[sess.session_id] ?? []), msg],
-                                  }));
-                                }}
-                              >
-                                {zh ? "发送" : "Send"}
-                              </Button>
-                            </div>
-                          </div>
+                        {adapter.listSessionChat && adapter.sendSessionChat && (
+                          <SessionChat
+                            sessionId={sess.session_id}
+                            adapter={adapter}
+                            open={openChatSessionId === sess.session_id}
+                            {...replyFor(sess.session_id)}
+                          />
                         )}
                       </div>
                     );
@@ -2060,7 +2134,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                       className="pl-btn pl-btn-ghost"
                       style={{ padding: "2px 8px", fontSize: "11px" }}
                       onClick={() =>
-                        void navigator.clipboard?.writeText(
+                        void handleCopyCommand("sddm",
                           'sudo /usr/share/prismlink/setup-sddm-unattended.sh --mode autologin-lock --user "$USER" --session plasma',
                         )
                       }
@@ -2077,7 +2151,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                       className="pl-btn pl-btn-ghost"
                       style={{ padding: "2px 8px", fontSize: "11px" }}
                       onClick={() =>
-                        void navigator.clipboard?.writeText(
+                        void handleCopyCommand("sddm",
                           'sudo /usr/share/prismlink/setup-sddm-unattended.sh --mode greeter-kms --user "$USER"',
                         )
                       }
@@ -2566,60 +2640,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   <FileUp size={14} style={{ color: "var(--accent-primary)" }} aria-hidden="true" />
                   <span>{zh ? "主动推送本机文件至已连接主控端" : "Push Local File to Connected Client"}</span>
                 </div>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
-                  <Input
-                    type="text"
-                    className="pl-input font-mono"
-                    style={{ flex: "1 1 240px" }}
-                    placeholder="/tmp/sample.bin"
-                    value={sendFilePath}
-                    onChange={(ev) => setSendFilePath(ev.target.value)}
-                  />
-                  {overview.active_sessions.length > 0 && (
-                    <Select
-                      className="pl-select"
-                      style={{ inlineSize: "190px" }}
-                      value={sendFileSessionId}
-                      onChange={(ev) => setSendFileSessionId(ev.target.value)}
-                    >
-                      <option value="">{zh ? "当前首个活跃会话" : "First Active Session"}</option>
-                      {overview.active_sessions.map((sess) => (
-                        <option key={sess.session_id} value={sess.session_id}>
-                          {sess.client_name} ({sess.session_id})
-                        </option>
-                      ))}
-                    </Select>
-                  )}
-                  <Button
-                    type="button"
-                    className="pl-btn pl-btn-primary"
-                    disabled={busy || !sendFilePath.trim() || overview.active_sessions.length === 0}
-                    onClick={async () => {
-                      if (!adapter.sendFileToSession) return;
-                      setBusy(true);
-                      try {
-                        const res = await adapter.sendFileToSession(
-                          sendFilePath.trim(),
-                          sendFileSessionId || undefined,
-                        );
-                        setSendFilePath("");
-                        setErrorMsg(null);
-                        announce(
-                          zh
-                            ? `已开始推送至会话 ${res.session_id} (SHA-256: ${res.sha256.slice(0, 12)}…)`
-                            : `File push started to ${res.session_id} (SHA-256: ${res.sha256.slice(0, 12)}…)`,
-                        );
-                      } catch (err) {
-                        setErrorMsg(err instanceof Error ? err.message : String(err));
-                      } finally {
-                        setBusy(false);
-                      }
-                    }}
-                  >
-                    <Send size={13} aria-hidden="true" />
-                    <span>{zh ? "立即推送" : "Push File"}</span>
-                  </Button>
-                </div>
+                {filePushControls}
               </div>
             )}
           </section>
@@ -2635,60 +2656,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 <FileUp size={15} style={{ color: "var(--accent-primary)" }} aria-hidden="true" />
                 <span>{zh ? "主动推送本机文件至已连接主控端" : "Push Local File to Connected Client"}</span>
               </div>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
-                <Input
-                  type="text"
-                  className="pl-input font-mono"
-                  style={{ flex: "1 1 240px" }}
-                  placeholder="/tmp/sample.bin"
-                  value={sendFilePath}
-                  onChange={(ev) => setSendFilePath(ev.target.value)}
-                />
-                {overview.active_sessions.length > 0 && (
-                  <Select
-                    className="pl-select"
-                    style={{ inlineSize: "190px" }}
-                    value={sendFileSessionId}
-                    onChange={(ev) => setSendFileSessionId(ev.target.value)}
-                  >
-                    <option value="">{zh ? "当前首个活跃会话" : "First Active Session"}</option>
-                    {overview.active_sessions.map((sess) => (
-                      <option key={sess.session_id} value={sess.session_id}>
-                        {sess.client_name} ({sess.session_id})
-                      </option>
-                    ))}
-                  </Select>
-                )}
-                <Button
-                  type="button"
-                  className="pl-btn pl-btn-primary"
-                  disabled={busy || !sendFilePath.trim() || overview.active_sessions.length === 0}
-                  onClick={async () => {
-                    if (!adapter.sendFileToSession) return;
-                    setBusy(true);
-                    try {
-                      const res = await adapter.sendFileToSession(
-                        sendFilePath.trim(),
-                        sendFileSessionId || undefined,
-                      );
-                      setSendFilePath("");
-                      setErrorMsg(null);
-                      announce(
-                        zh
-                          ? `已开始推送至会话 ${res.session_id} (SHA-256: ${res.sha256.slice(0, 12)}…)`
-                          : `File push started to ${res.session_id} (SHA-256: ${res.sha256.slice(0, 12)}…)`,
-                      );
-                    } catch (err) {
-                      setErrorMsg(err instanceof Error ? err.message : String(err));
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                >
-                  <Send size={13} aria-hidden="true" />
-                  <span>{zh ? "立即推送" : "Push File"}</span>
-                </Button>
-              </div>
+              {filePushControls}
             </section>
           )}
 
@@ -2719,16 +2687,17 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                 <Button
                   type="button"
                   className="pl-btn"
+                  disabled={busy}
                   onClick={async () => {
-                    const json = await adapter.exportConfig!();
-                    const blob = new Blob([json], { type: "application/json" });
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement("a");
-                    a.href = url;
-                    a.download = "prismlink-host-settings.json";
-                    a.click();
-                    URL.revokeObjectURL(url);
-                    announce(zh ? "已导出 Host 配置 JSON" : "Exported Host JSON");
+                    setBusy(true);
+                    try {
+                      downloadSettings(await adapter.exportConfig!(), "host");
+                      announce(zh ? "已导出 Host 配置 JSON" : "Exported Host JSON");
+                    } catch (err) {
+                      setErrorMsg(err instanceof Error ? err.message : String(err));
+                    } finally {
+                      setBusy(false);
+                    }
                   }}
                 >
                   <Download size={13} aria-hidden="true" />
@@ -2740,6 +2709,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   <Button
                     type="button"
                     className="pl-btn"
+                    disabled={busy}
                     onClick={() => importInputRef.current?.click()}
                   >
                     <Upload size={13} aria-hidden="true" />
@@ -2759,6 +2729,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                         const ov = await adapter.importConfig!(await f.text());
                         setOverview(ov);
                         hydrateDrafts(ov);
+                        refreshAudit();
                         announce(zh ? "已导入 Host 配置" : "Imported Host config");
                       } catch (err) {
                         setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -2772,6 +2743,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
               {adapter.resetConfig && (
                 <Button
                   type="button"
+                  disabled={busy}
                   className={confirmReset ? "pl-btn pl-btn-danger" : "pl-btn"}
                   onClick={async () => {
                     if (!confirmReset) {
@@ -2784,6 +2756,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                       const ov = await adapter.resetConfig!();
                       setOverview(ov);
                       hydrateDrafts(ov);
+                      refreshAudit();
                       announce(zh ? "已恢复 Host 默认配置" : "Host config reset");
                     } catch (err) {
                       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -2943,63 +2916,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
           </>
           )}
 
-          <section className="pl-section">
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                <HardDrive size={15} style={{ color: "var(--accent-primary)" }} aria-hidden="true" />
-                <h3 className="pl-section-title">
-                  {zh ? `安全与会话审计日志 (${auditLog.length})` : `Connection & Operations Audit Log (${auditLog.length})`}
-                </h3>
-              </div>
-              {adapter.getAuditLog && (
-                <Button
-                  type="button"
-                  className="pl-btn"
-                  onClick={() => void adapter.getAuditLog!().then(setAuditLog).catch(() => {})}
-                >
-                  <RefreshCw size={13} aria-hidden="true" />
-                  <span>{t("hosts.refresh")}</span>
-                </Button>
-              )}
-            </div>
-
-            {auditLog.length === 0 ? (
-              <div style={{ fontSize: "12.5px", color: "var(--text-muted)" }}>
-                {zh ? "暂无审计事件记录" : "No audit log entries recorded yet"}
-              </div>
-            ) : (
-              <div className="pl-table-wrap" style={{ maxBlockSize: "340px", overflowY: "auto" }}>
-                <table className="pl-table">
-                  <thead>
-                    <tr>
-                      <th>{zh ? "时间" : "Time"}</th>
-                      <th>{zh ? "事件" : "Event"}</th>
-                      <th>{zh ? "客户端 / 来源" : "Client / Peer"}</th>
-                      <th>{zh ? "详情" : "Detail"}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {auditLog.slice(0, 40).map((entry, idx) => (
-                      <tr key={`${entry.timestamp_unix}-${idx}`}>
-                        <td className="font-mono" style={{ whiteSpace: "nowrap", color: "var(--text-muted)" }}>
-                          {new Date(entry.timestamp_unix * 1000).toLocaleTimeString()}
-                        </td>
-                        <td className="font-mono" style={{ fontWeight: 600, color: "var(--accent-primary)" }}>
-                          {entry.event}
-                        </td>
-                        <td className="font-mono" style={{ whiteSpace: "nowrap" }}>
-                          {entry.client_name} · {entry.peer_addr}
-                        </td>
-                        <td style={{ color: "var(--text-secondary)" }}>
-                          {entry.detail}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </section>
+          <AuditLogSection adapter={adapter} revision={auditRevision} onRefresh={refreshAudit} />
         </div>
       )}
 
@@ -3096,9 +3013,8 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
           {mode === "full" && adapter.checkAppUpdate && (
             <section className="pl-section" style={{ marginTop: "12px" }}>
               <AppUpdateCard
-                currentVersion="0.1.7"
                 onCheckUpdate={(includePre) => adapter.checkAppUpdate!(includePre)}
-                onNotify={(msg) => announce(msg)}
+                onNotify={(msg, severity) => severity === "error" ? setErrorMsg(msg) : announce(msg)}
               />
             </section>
           )}

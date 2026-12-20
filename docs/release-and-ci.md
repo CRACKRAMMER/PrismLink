@@ -6,7 +6,7 @@
 
 ## 1. 本地打包（统一输出至 `./releases/`）
 
-仓库根目录 `.gitignore` 已忽略 `/releases/` 与本地签名目录 `keystore/`、`keystore.properties`。本地打包由 [scripts/build_local_release.py](../scripts/build_local_release.py) 主导编排（[scripts/package-local.sh](../scripts/package-local.sh) 作为兼容包装入口），默认维护 `./releases/.local_build_seq.json` 单调本地构建序号（`.local.<N>`），确保本地测试包与正式发布版在 Android 与 Arch 上始终平滑升级、永不降级冲突。
+仓库根目录 `.gitignore` 已忽略 `/releases/` 与本地签名目录 `keystore/`、`keystore.properties`。本地打包由 [scripts/build_local_release.py](../scripts/build_local_release.py) 主导编排（[scripts/package-local.sh](../scripts/package-local.sh) 作为兼容包装入口），默认在 `./releases/.local_build_seq.json` 为每个基础版本记录本地构建序号 `N`（1–998）。Android 用该序号生成本地 versionCode，Arch 用它生成本地 pkgrel。同一基础版本的正式包排在本地包之后。
 
 ### Linux / macOS / Android（Python 主入口 & Shell 包装）
 
@@ -30,17 +30,23 @@ python3 scripts/build_local_release.py --targets android --offline
 # 如需包含 x86_64 模拟器 ABI：
 python3 scripts/build_local_release.py --targets android --android-abis arm64-v8a,x86_64 --offline
 
-# 同步全仓库 12 处版本号（Cargo / npm / Tauri / Gradle / Arch PKGBUILD / RPM spec / macOS Info.plist）
-python3 scripts/build_local_release.py --bump-version 0.2.0 --targets arch --skip-build
+# 同步 15 份清单（含工作区与 Tauri 的 Cargo.lock、macOS 应用与 HAL 插件的 Info.plist）并重建 Arch 包
+python3 scripts/build_local_release.py --bump-version 0.2.0 --targets arch
 ```
 
-本地常见产物命名（带单调 `.local.<N>` 序号；传入 `--release-version` 时去除 `-local.<N>`）：
+本地常见产物命名如下。传入 `--release-version` 时使用正式版本号和包修订号。
 
-- Arch Linux：`prismlink-<ver>.local.<N>-1-x86_64.pkg.tar.zst`、`prismlink-relay-<ver>.local.<N>-1-x86_64.pkg.tar.zst`
-- Linux Tarball / RPM / DEB / AppImage：`prismlink-v<ver>-local.<N>-linux-x64.tar.gz`、`prismlink-<base>-0.local.<N>.x86_64.rpm`、`prismlink_<ver>~local.<N>_amd64.deb`、`prismlink-v<ver>-local.<N>-linux-x64.AppImage`（`linux-appimage` 会自动复用系统 `appimagetool` 或本地缓存的 `~/.cache/tauri/linuxdeploy-plugin-appimage.AppImage` + `runtime-x86_64`）
+- Arch Linux 的本地包为 `prismlink-<ver>-0.<N>-x86_64.pkg.tar.zst`、`prismlink-relay-<ver>-0.<N>-x86_64.pkg.tar.zst`。正式包默认使用 `pkgrel=1`。
+- Linux Tarball / RPM / DEB / AppImage：`prismlink-v<ver>-local.<N>-linux-x64.tar.gz`、`prismlink-<rpm_version>-0.local.<N>.x86_64.rpm`、`prismlink_<ver>~local.<N>_amd64.deb`、`prismlink-v<ver>-local.<N>-linux-x64.AppImage`（`linux-appimage` 会自动复用系统 `appimagetool` 或本地缓存的 `~/.cache/tauri/linuxdeploy-plugin-appimage.AppImage` + `runtime-x86_64`）
 - 独立中继服务端：`prismlink-v<ver>-local.<N>-relay-linux-x64.tar.gz`
 - Android APK：`prismlink-v<ver>-local.<N>-android-arm64.apk`（有本地 Keystore）或 `prismlink-v<ver>-local.<N>-android-arm64-debug.apk`（本地无 Keystore 自动回退 Debug）
 - macOS：`prismlink-v<ver>-local.<N>-macos-arm64.dmg`
+
+每次发布使用独立输出目录，避免旧安装包进入校验和清单。RPM 将预览版的连字符转为 `~`。例如 `1.4.0-rc.2` 的本地包、预览包、同基础版本本地包与正式包依次为 `1.4.0~rc.2-0.local.5`、`1.4.0~rc.2-1`、`1.4.0-0.local.5`、`1.4.0-1`。选包器只接受指定版本和架构，候选重复时会报错。
+
+DEB 在具备 dpkg 包数据库的构建环境中用 [dpkg-shlibdeps](https://manpages.debian.org/trixie/dpkg-dev/dpkg-shlibdeps.1.en.html) 检查桌面程序和中继的动态依赖。其他发行版上使用 ELF 依赖名推断包名，目标发行版未必提供对应的库版本。正式分发前请在目标系统构建并验证安装。AppImage 工具退出成功且产物可执行后才替换目标文件。
+
+Arch 使用 `vercmp` 比较版本。例如，预览标签 `v0.1.7-rc.2` 对应 `0.1.7rc.2-1`，升级顺序为 `0.1.7rc.2-1` → `0.1.7-0.1` → `0.1.7-0.998` → `0.1.7-1`。旧格式 `0.1.7.local.1-1` 和 `0.1.7.rc.2-1` 排在 `0.1.7-1` 之后，已安装旧格式的用户可随下一个更高的基础版本正常升级。
 
 校验产物完整性：
 
@@ -55,6 +61,10 @@ python3 scripts/build_local_release.py --bump-version 0.2.0 --targets arch --ski
 pwsh -File scripts/package-local.ps1
 ```
 
+使用 x64 MSVC 工具链和 WiX 4。设置 `FFMPEG_DIR` 指向包含 `bin`、`include` 与 `lib` 的 FFmpeg 目录，`SDL3_DIR` 指向包含 `lib\x64\SDL3.dll` 的 SDL3 开发包。脚本使用 `llvm-readobj` 或 Visual Studio 的 `dumpbin` 核对实际导入表，缺少匹配版本的媒体 DLL 或混入其他架构时会停止打包。
+
+独立中继使用静态 CRT，桌面程序沿用原编译配置。`-SkipBuild` 优先读取 `target\x86_64-pc-windows-msvc\release\prismlink-relay.exe`，找不到时检查旧目录 `target\release`。若复用的中继仍依赖动态 VC 运行库，去掉 `-SkipBuild` 重新构建。当前批次的校验文件只记录本次输出的 MSI 和 ZIP。
+
 若配置了 `WINDOWS_CERTIFICATE` + `WINDOWS_CERTIFICATE_PASSWORD`（或 `WINDOWS_CERT_PFX_PATH` + `WINDOWS_CERT_PASSWORD`）且存在 `signtool.exe`，脚本会对 `.exe` 与 `.msi` 执行 SHA-256 Authenticode 签名；未配置时自动回退未签名安装包。
 
 ---
@@ -64,15 +74,17 @@ pwsh -File scripts/package-local.ps1
 | 工作流 | 触发时机 | 职责摘要 |
 | :--- | :--- | :--- |
 | [ci.yml](../.github/workflows/ci.yml) | Push `main`/`master`、PR、`workflow_dispatch`、`workflow_call` | 前端 Typecheck/Vitest、Python 打包脚本单测、品牌清洁度门禁、Linux/Windows/macOS Rust + Clippy + Tauri + CoreAudio HAL 编译与单测、Android NDK 16 KB ELF 页对齐 `.so` + JUnit + Debug APK |
-| [release.yml](../.github/workflows/release.yml) | Push `v*` 标签、`workflow_dispatch` | 先调用 `ci.yml` 与 [scripts/release.py](../scripts/release.py) 强校验全仓库 12 处清单版本；并行构建并归一化全平台产物；推送标签时创建 **Draft Prerelease** + `SHA256SUMS.txt` |
-| [arch-repo.yml](../.github/workflows/arch-repo.yml) | `v*` 标签、Release Published、`workflow_dispatch` | 在 `archlinux:base-devel` 容器原生编译 `prismlink` 与 `prismlink-relay`，增量合并推送至 `CRACKRAMMER/arch-repo`（`[crackrammer]`，未设 Token 时回退本仓 `gh-pages` `[prismlink]`），并附加 `.pkg.tar.zst` 到对应 Release |
-| [homebrew-tap.yml](../.github/workflows/homebrew-tap.yml) | Release Published、`workflow_dispatch` | 读取 `SHA256SUMS.txt` 中 `prismlink-macos-arm64.dmg` 的校验和，自动更新 `CRACKRAMMER/homebrew-tap` 的 `Casks/prismlink.rb` |
+| [release.yml](../.github/workflows/release.yml) | Push `v*` 标签、`workflow_dispatch` | 先调用 `ci.yml` 与 [scripts/release.py](../scripts/release.py) 核对全仓库 15 份清单的版本；并行构建并归一化全平台产物；推送标签时创建 **Draft Prerelease** + `SHA256SUMS.txt` |
+| [arch-repo.yml](../.github/workflows/arch-repo.yml) | `v*` 标签、Release Published、`workflow_dispatch` | 在 `archlinux:base-devel` 编译桌面端与中继。校验 Git 标签、附件目标与 15 份版本清单，按原始标签附加包。推送标签只构建和尝试附加，正式 Release 发布或手动选择 `publish_pages` 时才更新稳定源。 |
+| [homebrew-tap.yml](../.github/workflows/homebrew-tap.yml) | Release Published、`workflow_dispatch` | 从正式 Release 的 `SHA256SUMS.txt` 获取 Apple Silicon DMG 校验和，更新 `CRACKRAMMER/homebrew-tap` 的 `Casks/prismlink.rb`。 |
+
+两个稳定源仅接收已公开、未标记预发布且标签形如 `vX.Y.Z` 的版本。手动触发时也会核对目标 Release。预览版的 Arch 附件沿用原始 Git 标签，例如 `v1.4.0-rc.2`，包内版本使用 `1.4.0rc.2`。
 
 ### 正式 Release 标准化资产命名（CI）
 
 | 平台 Job | 产出文件名 |
 | :--- | :--- |
-| `package-linux` (`ubuntu-24.04`) | `prismlink-linux-x64.tar.gz`、`prismlink-linux-x64.deb`、`prismlink-linux-x64.rpm`、`prismlink-linux-x64.AppImage` |
+| `package-linux` (`ubuntu-latest`) | `prismlink-linux-x64.tar.gz`、`prismlink-linux-x64.deb`、`prismlink-linux-x64.rpm`、`prismlink-linux-x64.AppImage` |
 | `package-windows` (`windows-latest`) | `prismlink-windows-x64.msi`、`prismlink-windows-x64.zip` |
 | `package-macos` (`macos-latest`) | `prismlink-macos-arm64.dmg`（内含 `PrismLink.app` + `PrismLinkVirtualMic.driver`） |
 | `package-relay` (`ubuntu-24.04`) | `prismlink-relay-linux-x64.tar.gz`、`prismlink-relay-linux-arm64.tar.gz` |
@@ -105,4 +117,4 @@ keyPassword=your-key-password
 ## 4. AUR 源码构建模板与无头中继部署
 
 - AUR 模板位于 [packaging/aur/prismlink-git/PKGBUILD](../packaging/aur/prismlink-git/PKGBUILD) 与 [packaging/aur/prismlink-relay-git/PKGBUILD](../packaging/aur/prismlink-relay-git/PKGBUILD)，桌面包与中继包文件完全隔离，可共存安装（`pacman -S prismlink prismlink-relay`）。
-- 独立零知识中继 tarball（`prismlink-relay-linux-{x64,arm64}.tar.gz`）解压即含静态/轻依赖 `prismlink-relay` 二进制、`prismlink-relay.service` 及 `Dockerfile`，适用于无图形环境的 Linux x64 / ARM64 VPS 快速部署。
+- 独立中继压缩包（`prismlink-relay-linux-{x64,arm64}.tar.gz`）包含对应架构的二进制、systemd 服务、[部署说明](../packaging/relay/README.md)和直接使用二进制的 Dockerfile。在解压目录执行 `docker build -t prismlink-relay .`。从源码构建时，在仓库根目录使用 `docker build -f packaging/relay/Dockerfile -t prismlink-relay .`。Linux 本地单独打包只需执行 `python3 scripts/build_local_release.py --targets relay`，无需构建桌面端。

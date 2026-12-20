@@ -3,6 +3,9 @@ use prismlink_host_core::{HostConfig, HostError};
 
 pub mod keymap;
 
+#[cfg(any(target_os = "macos", test))]
+mod vmic_ring;
+
 #[cfg(target_os = "macos")]
 pub mod audio_sck;
 #[cfg(target_os = "macos")]
@@ -25,8 +28,8 @@ pub mod macos_impl {
     use std::sync::Arc;
 
     use prismlink_host_core::{
-        GamepadInjector, HostConfig, HostError, HostServer, PlatformHealthItem,
-        TestPatternPipelineFactory, VideoPipelineFactory,
+        AudioBackend, GamepadInjector, HostConfig, HostError, HostServer, PlatformHealthItem,
+        TestPatternPipelineFactory, VideoPipelineFactory, VirtualMicStatus,
     };
     use prismlink_media_common::{GamepadHapticsEvent, GamepadKind, GamepadState};
     use prismlink_protocol::proto::PlatformOs;
@@ -76,18 +79,15 @@ pub mod macos_impl {
 
     pub fn collect_health_checks() -> Vec<PlatformHealthItem> {
         let mut checks = collect_tcc_health_checks();
-        let hal_ready = std::path::Path::new(
-            "/Library/Audio/Plug-Ins/HAL/PrismLinkVirtualMic.driver/Contents/MacOS/PrismLinkVirtualMic",
-        )
-        .is_file();
+        let (ok, detail) = match MacOsSckAudioBackend.check_virtual_mic_readiness() {
+            VirtualMicStatus::Ready { device_name } => (true, format!("{device_name} ready")),
+            VirtualMicStatus::MissingDriver { guidance }
+            | VirtualMicStatus::PermissionRequired { guidance } => (false, guidance),
+        };
         checks.push(PlatformHealthItem {
             component: "macos-coreaudio-plugin".into(),
-            ok: hal_ready,
-            detail: if hal_ready {
-                "CoreAudio AudioServerPlugIn virtual mic ready (/Library/Audio/Plug-Ins/HAL/PrismLinkVirtualMic.driver)".into()
-            } else {
-                "PrismLinkVirtualMic.driver not installed (install HAL plugin for virtual mic or use driverless ASR voice typing)".into()
-            },
+            ok,
+            detail,
         });
         checks
     }

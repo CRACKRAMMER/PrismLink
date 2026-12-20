@@ -1,6 +1,7 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import "@prismlink/ui/tokens.css";
+import "./web.css";
 import { PrismUiProvider, ToastProvider } from "@prismlink/ui";
 import { App } from "./App";
 

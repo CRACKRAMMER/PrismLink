@@ -2,13 +2,16 @@
 
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use prismlink_media_common::VideoCodec;
 
 use crate::decoder::{DecodedVideoFrame, MappedPlanesView, PixelLayout};
 
 unsafe extern "C" {
+    fn av_strerror(error: c_int, buffer: *mut c_char, size: usize) -> c_int;
     fn prismlink_rec_open(
         path: *const c_char,
         video_codec_id: c_int,
@@ -30,15 +33,25 @@ unsafe extern "C" {
         len: usize,
         pts_us: u64,
     ) -> c_int;
-    fn prismlink_rec_bytes_written(opaque: *mut c_void) -> u64;
     fn prismlink_rec_close(opaque: *mut c_void) -> c_int;
+}
+
+fn mux_error(code: c_int) -> String {
+    let mut buffer = [0_u8; 128];
+    // SAFETY: av_strerror receives a writable buffer with the matching capacity.
+    unsafe {
+        av_strerror(code, buffer.as_mut_ptr().cast(), buffer.len());
+    }
+    let len = buffer.iter().position(|b| *b == 0).unwrap_or(buffer.len());
+    format!("{} ({code})", String::from_utf8_lossy(&buffer[..len]))
 }
 
 /// Zero-reencode Matroska (`.mkv`) / MP4 (`.mp4`) stream recorder fed directly from incoming
 /// reassembled bitstream frames on the decode thread (zero GPU readback, zero re-encoding CPU).
 pub struct LocalStreamRecorder {
     ctx: *mut c_void,
-    pub output_path: PathBuf,
+    output_path: PathBuf,
+    pending: Option<tempfile::TempPath>,
     frames_written: u64,
     awaiting_idr: bool,
 }
@@ -60,7 +73,19 @@ impl LocalStreamRecorder {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create recordings dir {}: {e}", parent.display()))?;
         }
-        let path_str = output_path
+        // Keep the extension so FFmpeg selects the right muxer. Never let avio_open
+        // truncate the user's requested destination or a previous capture.
+        let extension = output_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| "missing recording extension".to_owned())?;
+        let pending = tempfile::Builder::new()
+            .prefix("prismlink-incomplete-")
+            .suffix(&format!(".{extension}"))
+            .tempfile_in(output_path.parent().unwrap_or(Path::new(".")))
+            .map_err(|e| format!("{}: {e}", output_path.display()))?
+            .into_temp_path();
+        let path_str = pending
             .to_str()
             .ok_or_else(|| "non-UTF8 recording path".to_owned())?;
         let c_path =
@@ -89,6 +114,7 @@ impl LocalStreamRecorder {
         Ok(Self {
             ctx,
             output_path,
+            pending: Some(pending),
             frames_written: 0,
             awaiting_idr: true,
         })
@@ -116,7 +142,7 @@ impl LocalStreamRecorder {
             )
         };
         if rc < 0 {
-            return Err(format!("libavformat write_video failed ({rc})"));
+            return Err(mux_error(rc));
         }
         if is_idr {
             self.awaiting_idr = false;
@@ -132,31 +158,309 @@ impl LocalStreamRecorder {
         let rc =
             unsafe { prismlink_rec_write_audio(self.ctx, payload.as_ptr(), payload.len(), pts_us) };
         if rc < 0 {
-            return Err(format!("libavformat write_audio failed ({rc})"));
+            return Err(mux_error(rc));
         }
         Ok(())
     }
 
-    pub fn frames_written(&self) -> u64 {
-        self.frames_written
-    }
-
-    pub fn bytes_written(&self) -> u64 {
-        if self.ctx.is_null() {
-            0
-        } else {
-            unsafe { prismlink_rec_bytes_written(self.ctx) }
+    fn finish(&mut self, write_error: Option<String>) -> Result<Option<SavedRecording>, String> {
+        let Some(mut pending) = self.pending.take() else {
+            return Ok(None);
+        };
+        let ctx = std::mem::replace(&mut self.ctx, std::ptr::null_mut());
+        // SAFETY: taking pending transfers sole ownership of the open muxer to this call.
+        let rc = unsafe { prismlink_rec_close(ctx) };
+        let bytes = pending
+            .metadata()
+            .map_err(|e| {
+                pending.disable_cleanup(true);
+                format!("{e} · {}", pending.display())
+            })?
+            .len();
+        let error = write_error.or_else(|| (rc < 0).then(|| mux_error(rc)));
+        if let Some(error) = error {
+            if bytes > 0 {
+                pending.disable_cleanup(true);
+                return Err(format!("{error} · {}", pending.display()));
+            }
+            return Err(error);
         }
+        if self.frames_written == 0 {
+            return Ok(None);
+        }
+        if bytes == 0 {
+            return Err("0 B".into());
+        }
+        pending
+            .persist_noclobber(&self.output_path)
+            .map_err(|mut e| {
+                e.path.disable_cleanup(true);
+                format!("{} · {}", e.error, e.path.display())
+            })?;
+        Ok(Some(SavedRecording {
+            path: self.output_path.clone(),
+            frames: self.frames_written,
+            bytes,
+        }))
     }
 }
 
 impl Drop for LocalStreamRecorder {
     fn drop(&mut self) {
-        if !self.ctx.is_null() {
-            unsafe {
-                let _ = prismlink_rec_close(self.ctx);
+        if let Err(error) = self.finish(None) {
+            tracing::warn!(%error, "Could not finalize local recording");
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct SavedRecording {
+    pub path: PathBuf,
+    pub frames: u64,
+    pub bytes: u64,
+}
+
+pub enum CaptureEvent {
+    Recording(Result<Option<SavedRecording>, String>),
+    Screenshot(Result<PathBuf, String>),
+    ScreenshotCancelled,
+}
+
+impl CaptureEvent {
+    // Closing a decoder can finalize a recording and cancel a screenshot
+    // together. Preserve the recording's recovery path in the single HUD toast.
+    pub fn notification(events: &[Self], zh: bool) -> Option<(String, String)> {
+        match events {
+            [] => None,
+            [event] => {
+                let (title, body) = event.message(zh);
+                Some((title.to_owned(), body))
             }
-            self.ctx = std::ptr::null_mut();
+            _ => {
+                let title = if zh { "录制与截图" } else { "Captures" };
+                let lines = events
+                    .iter()
+                    .map(|event| {
+                        let (label, body) = event.message(zh);
+                        format!("{label} · {body}")
+                    })
+                    .collect::<Vec<_>>();
+                Some((title.to_owned(), lines.join("\n")))
+            }
+        }
+    }
+
+    pub fn message(&self, zh: bool) -> (&'static str, String) {
+        match self {
+            Self::Recording(Ok(Some(saved))) => {
+                let path = saved.path.display();
+                let frames = saved.frames;
+                let kib = saved.bytes.div_ceil(1024);
+                if zh {
+                    ("录制已保存", format!("{path}（{frames} 帧，{kib} KiB）"))
+                } else {
+                    (
+                        "Recording saved",
+                        format!("{path} ({frames} frames, {kib} KiB)"),
+                    )
+                }
+            }
+            Self::Recording(Ok(None)) if zh => {
+                ("未保存录制", "停止前未收到关键帧，请重新录制。".into())
+            }
+            Self::Recording(Ok(None)) => (
+                "No recording saved",
+                "Stopped before the first keyframe. Try recording again.".into(),
+            ),
+            Self::Recording(Err(e)) => (
+                if zh {
+                    "录制失败"
+                } else {
+                    "Recording failed"
+                },
+                e.clone(),
+            ),
+            Self::Screenshot(Ok(path)) => (
+                if zh {
+                    "截图已保存"
+                } else {
+                    "Screenshot saved"
+                },
+                path.display().to_string(),
+            ),
+            Self::Screenshot(Err(e)) => (
+                if zh {
+                    "截图失败"
+                } else {
+                    "Screenshot failed"
+                },
+                e.clone(),
+            ),
+            Self::ScreenshotCancelled if zh => ("截图已取消", "未收到可用画面，请重试。".into()),
+            Self::ScreenshotCancelled => (
+                "Screenshot cancelled",
+                "No frame was available. Try again.".into(),
+            ),
+        }
+    }
+}
+
+type AudioTap = crossbeam_channel::Receiver<(bytes::Bytes, u64)>;
+
+/// Video capture timestamps are relative to the Host pipeline (possibly shared
+/// with earlier clients). The Opus tap uses elapsed time on this client session.
+/// Anchor both to the first usable video frame, preserving Host frame spacing.
+#[derive(Default)]
+struct RecordingClock {
+    origin: Option<(u64, u64)>,
+    last_host_us: u64,
+    first_video_us: Option<u64>,
+}
+
+impl RecordingClock {
+    fn video_pts(&mut self, host_us: u64, session_us: u64) -> u64 {
+        self.first_video_us.get_or_insert(session_us);
+        // Switching to a different shared profile can move the Host epoch in
+        // either direction. Allow 250 ms of arrival jitter. A long static
+        // interval advances both clocks and should not change the anchor.
+        const MAX_SKEW_US: u64 = 250_000;
+        let previous = self.last_host_us;
+        self.last_host_us = host_us;
+        if let Some((base_host, base_session)) = self.origin
+            && host_us > previous
+        {
+            let mapped = base_session.saturating_add(host_us - base_host);
+            if mapped.abs_diff(session_us) <= MAX_SKEW_US {
+                return mapped;
+            }
+        }
+        self.origin = Some((host_us, session_us));
+        session_us
+    }
+}
+
+struct Recording {
+    writer: LocalStreamRecorder,
+    clock: RecordingClock,
+    session_epoch: Instant,
+    audio: AudioTap,
+    events: mpsc::Sender<CaptureEvent>,
+}
+
+impl Recording {
+    fn write_video(
+        &mut self,
+        data: &[u8],
+        host_us: u64,
+        idr: bool,
+        now: Instant,
+    ) -> Result<(), String> {
+        if data.is_empty() || (self.writer.awaiting_idr && !idr) {
+            return Ok(());
+        }
+        let session_us = now
+            .saturating_duration_since(self.session_epoch)
+            .as_micros() as u64;
+        let pts = self.clock.video_pts(host_us, session_us);
+        self.writer.write_video_packet(data, pts, idr)
+    }
+
+    fn drain_audio(&mut self) -> Result<(), String> {
+        // Bound work per iteration even if new audio keeps arriving.
+        for (opus, pts_us) in self.audio.try_iter().take(self.audio.len()) {
+            if self
+                .clock
+                .first_video_us
+                .is_some_and(|start| pts_us >= start)
+            {
+                self.writer.write_audio_packet(&opus, pts_us)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, error: Option<String>) {
+        let result = self.writer.finish(error);
+        if let Err(e) = &result {
+            tracing::warn!(error = %e, "Recording failed");
+        }
+        let _ = self.events.send(CaptureEvent::Recording(result));
+    }
+}
+
+/// Keep the audio receiver and its writer in a single slot. The render thread
+/// can read the active flag without contending with FFmpeg writes.
+#[derive(Default)]
+pub struct RecordingSlot {
+    current: Mutex<Option<Recording>>,
+    active: AtomicBool,
+    closed: AtomicBool,
+}
+
+impl RecordingSlot {
+    pub fn start(
+        &self,
+        writer: LocalStreamRecorder,
+        audio: AudioTap,
+        session_elapsed: Duration,
+        events: mpsc::Sender<CaptureEvent>,
+    ) -> bool {
+        let mut current = self.current.lock().unwrap();
+        // The decoder can exit while the render thread opens the destination.
+        if self.closed.load(Ordering::Acquire) || current.is_some() {
+            let _ = events.send(CaptureEvent::Recording(Ok(None)));
+            return false;
+        }
+        *current = Some(Recording {
+            writer,
+            clock: RecordingClock::default(),
+            session_epoch: Instant::now() - session_elapsed,
+            audio,
+            events,
+        });
+        self.active.store(true, Ordering::Release);
+        true
+    }
+
+    pub fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.stop();
+    }
+
+    pub fn active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub fn write(&self, video: Option<(&[u8], u64, bool)>) {
+        if self.active() {
+            self.write_at(video, Instant::now());
+        }
+    }
+
+    fn write_at(&self, video: Option<(&[u8], u64, bool)>, now: Instant) {
+        let mut current = self.current.lock().unwrap();
+        let Some(rec) = current.as_mut() else { return };
+        let result = match video {
+            Some((data, pts, idr)) => rec.write_video(data, pts, idr, now),
+            None => Ok(()),
+        }
+        .and_then(|()| rec.drain_audio());
+        if let Err(e) = result {
+            self.active.store(false, Ordering::Release);
+            let failed = current.take().unwrap();
+            drop(current);
+            failed.finish(Some(e));
+        }
+    }
+
+    pub fn stop(&self) {
+        let mut current = self.current.lock().unwrap();
+        self.active.store(false, Ordering::Release);
+        let recording = current.take();
+        drop(current);
+        if let Some(mut rec) = recording {
+            let error = rec.drain_audio().err();
+            rec.finish(error);
         }
     }
 }
@@ -174,7 +478,7 @@ pub fn default_capture_path(kind: &str, ext: &str) -> PathBuf {
     };
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
     home.join(subdir)
         .join("PrismLink")
@@ -373,9 +677,9 @@ pub fn save_mapped_planes_png(
         }
     }
 
-    let file = std::fs::File::create(output_path)
+    let mut file = tempfile::NamedTempFile::new_in(output_path.parent().unwrap_or(Path::new(".")))
         .map_err(|e| format!("create PNG {}: {e}", output_path.display()))?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), view.width, view.height);
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(&mut file), view.width, view.height);
     enc.set_color(png::ColorType::Rgb);
     enc.set_depth(png::BitDepth::Eight);
     let mut writer = enc
@@ -384,6 +688,9 @@ pub fn save_mapped_planes_png(
     writer
         .write_image_data(&rgb)
         .map_err(|e| format!("write PNG data: {e}"))?;
+    writer.finish().map_err(|e| format!("finish PNG: {e}"))?;
+    file.persist_noclobber(output_path)
+        .map_err(|e| format!("{}: {}", output_path.display(), e.error))?;
     Ok(output_path.to_path_buf())
 }
 
@@ -447,6 +754,235 @@ pub fn save_decoded_frame_png(
 mod tests {
     use super::*;
 
+    // One black 16x16 frame encoded locally with libaom, including the sequence OBU.
+    const AV1_IDR: &[u8] = &[
+        0x12, 0x00, 0x0a, 0x0a, 0, 0, 0, 1, 0x9f, 0xf9, 0xb5, 0xf2, 0, 0x80, 0x32, 0x0e, 0x10, 0,
+        0x90, 0, 0, 2, 0, 0, 0, 0, 0x57, 0xb6, 0xd0, 0xe9,
+    ];
+
+    fn begin(out: &Path) -> (RecordingSlot, mpsc::Receiver<CaptureEvent>) {
+        let writer =
+            LocalStreamRecorder::start(out.to_owned(), VideoCodec::Av1, 16, 16, 30, 2).unwrap();
+        let slot = RecordingSlot::default();
+        let (send, recv) = mpsc::channel();
+        let (_, audio) = crossbeam_channel::bounded(1);
+        assert!(slot.start(writer, audio, Duration::ZERO, send));
+        (slot, recv)
+    }
+
+    #[test]
+    fn host_and_session_clocks_stay_aligned_across_pipeline_restarts() {
+        let mut clock = RecordingClock::default();
+        // Join an existing stream one hour late. Network jitter must not change frame spacing.
+        assert_eq!(clock.video_pts(3_600_000_000, 500_000), 500_000);
+        assert_eq!(clock.video_pts(3_600_033_333, 545_000), 533_333);
+        assert_eq!(clock.video_pts(3_630_000_000, 30_511_000), 30_500_000);
+        assert_eq!(clock.video_pts(250_000, 30_555_000), 30_555_000);
+        assert_eq!(clock.video_pts(280_000, 30_599_000), 30_585_000);
+        assert_eq!(clock.video_pts(3_630_000_000, 30_620_000), 30_620_000);
+        // After a long static period the same Host timeline still applies.
+        assert_eq!(clock.video_pts(3_690_000_000, 90_680_000), 90_620_000);
+        assert_eq!(clock.first_video_us, Some(500_000));
+    }
+
+    #[test]
+    fn shared_host_recording_keeps_thirty_seconds_of_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("shared.mkv");
+        let writer =
+            LocalStreamRecorder::start(out.clone(), VideoCodec::Av1, 16, 16, 30, 2).unwrap();
+        let (events, results) = mpsc::channel();
+        let (send, audio) = crossbeam_channel::bounded(8);
+        let slot = RecordingSlot::default();
+        assert!(slot.start(writer, audio, Duration::from_secs(1), events));
+        let silence = bytes::Bytes::from_static(&[0xf8, 0xff, 0xfe]);
+        send.send((silence.clone(), 40_000)).unwrap(); // queued before first frame
+        let base = 1_000_000;
+        let epoch = slot.current.lock().unwrap().as_ref().unwrap().session_epoch;
+        for tick in 0..4500 {
+            let us = 1_000_000 * tick / 150;
+            if tick % 3 == 0 {
+                send.send((silence.clone(), base + us)).unwrap();
+            }
+            if tick % 5 == 0 {
+                // Switch at 15 s to a profile started another hour earlier.
+                let host_epoch = if tick < 2250 {
+                    3_601_000_000
+                } else {
+                    7_201_000_000
+                };
+                slot.write_at(
+                    Some((AV1_IDR, host_epoch + us, true)),
+                    epoch + Duration::from_micros(base + us),
+                );
+            }
+        }
+        slot.stop(); // must also drain the last queued Opus packet
+        let CaptureEvent::Recording(Ok(Some(saved))) = results.try_recv().unwrap() else {
+            panic!("recording did not finish");
+        };
+        assert_eq!(saved.frames, 900);
+        assert_eq!(send.len(), 0);
+        // Native packaging may supply only FFmpeg libraries. When the CLI is
+        // available, independently demux and verify every packet timestamp.
+        let probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_packets",
+                "-show_entries",
+                "packet=stream_index,pts_time",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(out)
+            .output();
+        if matches!(&probe, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            return;
+        }
+        let probe = probe.unwrap();
+        assert!(
+            probe.status.success(),
+            "{}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let mut counts = [0, 0];
+        let mut last = [0.0; 2];
+        for line in std::str::from_utf8(&probe.stdout).unwrap().lines() {
+            let (stream, pts) = line.split_once(',').unwrap();
+            let i = stream.parse::<usize>().unwrap();
+            let pts = pts.parse::<f64>().unwrap();
+            let expected = f64::from(counts[i]) / [30.0, 50.0][i];
+            assert!((pts - expected).abs() < 0.001, "{i} {pts} != {expected}");
+            counts[i] += 1;
+            last[i] = pts;
+        }
+        assert_eq!(counts, [900, 1500]);
+        eprintln!("demuxed video/audio packet counts {counts:?}, last PTS {last:?}");
+    }
+
+    #[test]
+    fn simultaneous_screenshot_cancellation_preserves_recording_failure() {
+        let events = [
+            CaptureEvent::Recording(Err("disk full · partial.mkv".into())),
+            CaptureEvent::ScreenshotCancelled,
+        ];
+        for zh in [true, false] {
+            let (_, body) = CaptureEvent::notification(&events, zh).unwrap();
+            assert!(body.contains("partial.mkv"));
+            assert!(body.contains(events[0].message(zh).0));
+            assert!(body.contains(events[1].message(zh).0));
+        }
+    }
+
+    #[test]
+    fn shutdown_does_not_accept_late_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = RecordingSlot::default();
+        let (events, results) = mpsc::channel();
+        let (_, audio) = crossbeam_channel::bounded(1);
+        let rec = LocalStreamRecorder::start(
+            dir.path().join("test.mkv"),
+            VideoCodec::H264,
+            16,
+            16,
+            30,
+            0,
+        )
+        .unwrap();
+        slot.shutdown();
+        assert!(!slot.start(rec, audio, Duration::ZERO, events));
+        assert!(!slot.active());
+        assert!(matches!(
+            results.try_recv(),
+            Ok(CaptureEvent::Recording(Ok(None)))
+        ));
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn recording_stopped_before_first_idr_leaves_no_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (slot, events) = begin(&dir.path().join("test.mkv"));
+        slot.write(Some((AV1_IDR, 0, false)));
+        slot.stop();
+        slot.stop();
+        assert!(!slot.active());
+        let outcome = events.try_recv().unwrap();
+        assert!(matches!(outcome, CaptureEvent::Recording(Ok(None))));
+        assert_eq!(outcome.message(true).0, "未保存录制");
+        assert!(events.try_recv().is_err());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn av1_first_keyframe_supplies_matroska_sequence_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("录制 01.mkv");
+        let (slot, events) = begin(&out);
+        slot.write(Some((AV1_IDR, 1000, true)));
+        assert!(!out.exists());
+        slot.stop();
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.message(false).0, "Recording saved");
+        let bytes = std::fs::read(out).unwrap();
+        assert!(bytes.windows(5).any(|s| s == b"V_AV1"));
+        assert!(bytes.windows(12).any(|s| s == &AV1_IDR[2..14]));
+    }
+
+    #[test]
+    fn invalid_keyframe_stops_once_and_reports_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("test.mkv");
+        let (slot, events) = begin(&out);
+        slot.write(Some((&AV1_IDR[..2], 0, true)));
+        assert!(!slot.active());
+        slot.write(Some((AV1_IDR, 1, true)));
+        slot.stop();
+        assert_eq!(events.try_recv().unwrap().message(true).0, "录制失败");
+        assert!(events.try_recv().is_err());
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn recording_collision_preserves_both_files_and_reports_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("test.mkv");
+        let (slot, events) = begin(&out);
+        slot.write(Some((AV1_IDR, 0, true)));
+        std::fs::write(&out, b"previous").unwrap();
+        slot.stop();
+        let (title, body) = events.try_recv().unwrap().message(false);
+        assert_eq!(title, "Recording failed");
+        let partial = dir
+            .path()
+            .read_dir()
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|f| f != &out)
+            .unwrap();
+        assert!(body.contains(partial.to_str().unwrap()));
+        assert!(partial.metadata().unwrap().len() > 0);
+        assert_eq!(std::fs::read(out).unwrap(), b"previous");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn buffered_disk_full_error_reaches_recorder_on_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("full.mkv");
+        std::os::unix::fs::symlink("/dev/full", &out).unwrap();
+        let path = CString::new(out.to_str().unwrap()).unwrap();
+        // Exercise the C boundary directly. Normal captures always use fresh temp files.
+        unsafe {
+            let ctx = prismlink_rec_open(path.as_ptr(), 2, 16, 16, 30, 0);
+            assert!(!ctx.is_null());
+            let write = prismlink_rec_write_video(ctx, AV1_IDR.as_ptr(), AV1_IDR.len(), 0, 1);
+            let close = prismlink_rec_close(ctx);
+            assert!(write == -libc::ENOSPC || close == -libc::ENOSPC);
+        }
+    }
+
     #[test]
     fn zero_reencode_mkv_recorder_writes_valid_ebml_container_from_idr() {
         let out =
@@ -459,7 +995,7 @@ mod tests {
             // Non-IDR before first IDR is ignored cleanly
             rec.write_video_packet(&[0, 0, 0, 1, 0x41, 0x9A, 0x01], 1000, false)
                 .unwrap();
-            assert_eq!(rec.frames_written(), 0);
+            assert_eq!(rec.frames_written, 0);
 
             // Minimal Annex-B SPS + PPS + IDR slice
             let idr: &[u8] = &[
@@ -471,8 +1007,11 @@ mod tests {
             rec.write_video_packet(&[0, 0, 0, 1, 0x41, 0x9A, 0x22, 0x33], 33_333, false)
                 .unwrap();
             rec.write_audio_packet(&[0xF8, 0xFF, 0xFE], 36_666).unwrap();
-            assert_eq!(rec.frames_written(), 2);
-            assert!(rec.bytes_written() > 0);
+            assert_eq!(rec.frames_written, 2);
+            let saved = rec.finish(None).unwrap().unwrap();
+            assert_eq!(saved.path, out);
+            assert_eq!(saved.frames, 2);
+            assert_eq!(saved.bytes, std::fs::metadata(&out).unwrap().len());
         }
         let bytes = std::fs::read(&out).expect("mkv file created");
         // Matroska EBML magic header `1A 45 DF A3`
@@ -506,6 +1045,9 @@ mod tests {
         };
         save_mapped_planes_png(&view, &out).expect("save png");
         let bytes = std::fs::read(&out).expect("png readable");
+        assert!(bytes.ends_with(b"IEND\xaeB`\x82"));
+        assert!(save_mapped_planes_png(&view, &out).is_err());
+        assert_eq!(std::fs::read(&out).unwrap(), bytes);
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         let _ = std::fs::remove_file(&out);
 

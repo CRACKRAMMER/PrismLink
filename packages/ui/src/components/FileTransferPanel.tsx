@@ -37,53 +37,61 @@ export const FileTransferPanel: React.FC<FileTransferPanelProps> = ({
   };
 
   return (
-    <div style={{ display: "grid", gap: "12px" }}>
-      <div
+    <div style={{ display: "grid", gap: "12px", minInlineSize: 0 }}>
+      <Input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        hidden
+        disabled={disabled}
+        onChange={(ev) => {
+          handleFiles(ev.target.files);
+          ev.target.value = "";
+        }}
+      />
+      <Button
         className="pl-dropzone"
+        type="button"
+        disabled={disabled}
         data-active={dragging ? "true" : "false"}
         onClick={() => {
           if (!disabled) fileInputRef.current?.click();
         }}
         onDragOver={(ev) => {
           ev.preventDefault();
+          ev.stopPropagation();
           if (!disabled) setDragging(true);
         }}
         onDragLeave={() => setDragging(false)}
         onDrop={(ev) => {
           ev.preventDefault();
+          ev.stopPropagation();
           setDragging(false);
           handleFiles(ev.dataTransfer.files);
         }}
         style={{
+          display: "grid",
+          justifyItems: "center",
+          whiteSpace: "normal",
+          blockSize: "auto",
           padding: compact ? "14px 12px" : "20px 16px",
           opacity: disabled ? 0.55 : 1,
           cursor: disabled ? "not-allowed" : "pointer",
         }}
       >
-        <Input
-          ref={fileInputRef}
-          type="file"
-          multiple
-          hidden
-          disabled={disabled}
-          onChange={(ev) => {
-            handleFiles(ev.target.files);
-            ev.target.value = "";
-          }}
-        />
         <FileUp size={20} style={{ color: "var(--accent-primary)" }} aria-hidden="true" />
-        <div style={{ fontWeight: 580, fontSize: "13px" }}>
-          {zh ? "拖拽文件到此处，或点击选择发送" : "Drop files here or click to send"}
-        </div>
-        <div style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
-          {zh
-            ? "24 KB 低优限速分块 + SHA-256 端到端校验 + 路径穿越防护（绝不阻塞音视频帧）"
-            : "24 KB paced low-priority chunks · SHA-256 verified · zero video jitter"}
-        </div>
-      </div>
+        <span style={{ fontWeight: 580, fontSize: "13px" }}>
+          {disabled
+            ? zh ? "当前无法上传文件" : "Uploads unavailable"
+            : zh ? "拖拽文件到此处，或点击选择发送" : "Drop files here or click to send"}
+        </span>
+        <span style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
+          {zh ? "支持多选 · 接收后校验 SHA-256" : "Select multiple files · SHA-256 checked on receipt"}
+        </span>
+      </Button>
 
       {items.length > 0 && (
-        <div style={{ display: "grid", gap: "8px", maxBlockSize: compact ? "180px" : "280px", overflowY: "auto" }}>
+        <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr)", gap: "8px", maxBlockSize: compact ? "180px" : "280px", overflowY: "auto" }}>
           {items.map((item) => {
             const pct =
               item.totalBytes > 0
@@ -126,6 +134,8 @@ export const FileTransferPanel: React.FC<FileTransferPanelProps> = ({
                   </div>
 
                   <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0 }}>
+                    {item.status === "cancelled" && <span style={{ fontSize: "11px" }}>{zh ? "已取消" : "Cancelled"}</span>}
+                    {item.status === "queued" && <span style={{ fontSize: "11px" }}>{zh ? "排队中" : "Queued"}</span>}
                     {item.status === "completed" && (
                       <span
                         style={{
@@ -159,11 +169,11 @@ export const FileTransferPanel: React.FC<FileTransferPanelProps> = ({
                         <span>{zh ? "失败" : "Failed"}</span>
                       </span>
                     )}
-                    {(item.status === "active" || item.status === "queued") && onCancelTransfer && (
+                    {(item.status === "active" || item.status === "queued") && item.canCancel !== false && onCancelTransfer && (
                       <Button
                         type="button"
                         className="pl-btn pl-btn-ghost"
-                        aria-label={zh ? "取消传输" : "Cancel transfer"}
+                        aria-label={zh ? `取消传输 ${item.filename}` : `Cancel transfer ${item.filename}`}
                         onClick={() => onCancelTransfer(item.id)}
                         style={{ padding: "2px", minInlineSize: "24px", minBlockSize: "24px" }}
                       >
@@ -180,6 +190,7 @@ export const FileTransferPanel: React.FC<FileTransferPanelProps> = ({
                   style={{
                     display: "flex",
                     justifyContent: "space-between",
+                    gap: "4px", flexWrap: "wrap", overflowWrap: "anywhere",
                     fontSize: "11px",
                     color: "var(--text-muted)",
                   }}
@@ -187,7 +198,7 @@ export const FileTransferPanel: React.FC<FileTransferPanelProps> = ({
                   <span>
                     {formatBytes(item.bytesTransferred)} / {formatBytes(item.totalBytes)}
                   </span>
-                  <span>{item.detail ? item.detail : `${pct}%`}</span>
+                  {item.detail ? <span>{item.detail}</span> : item.status === "active" && <span>{pct}%</span>}
                 </div>
               </div>
             );

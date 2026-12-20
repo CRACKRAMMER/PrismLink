@@ -1,3 +1,5 @@
+mod gamepads;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -96,6 +98,10 @@ pub struct ControlArbiter {
     shared_control_mode: AtomicBool,
     shared_controllers: RwLock<HashSet<u64>>,
     input: Arc<dyn InputInjector>,
+    // Serialize discrete OS events with revocation and release. Never hold
+    // the participant table across platform calls or touch the motion path.
+    discrete_gate: Mutex<()>,
+    gamepads: Mutex<gamepads::Gamepads>,
     inner: Mutex<ArbiterInner>,
 }
 
@@ -106,6 +112,8 @@ impl ControlArbiter {
             shared_control_mode: AtomicBool::new(false),
             shared_controllers: RwLock::new(HashSet::new()),
             input,
+            discrete_gate: Mutex::new(()),
+            gamepads: Mutex::default(),
             inner: Mutex::new(ArbiterInner {
                 participants: HashMap::new(),
                 pending_handoff: None,
@@ -137,6 +145,102 @@ impl ControlArbiter {
         self.controller_session_id.load(Ordering::Acquire) == session_id
     }
 
+    fn can_inject(&self, id: u64) -> bool {
+        self.is_controller(id)
+            && self
+                .base_permissions_of(id)
+                .is_some_and(|p| p.can_keyboard_mouse())
+    }
+
+    /// Keep a chord atomic with ordinary input and handoffs. Keys already down,
+    /// including those held by this session, belong to their original owners.
+    pub(crate) fn inject_special_key(&self, id: u64, action: proto::SpecialKeyAction) {
+        use proto::SpecialKeyAction::*;
+        let chord: &[u16] = match action {
+            CtrlAltDel => &[0xe0, 0xe2, 0x4c],
+            AltF4 => &[0xe2, 0x3d],
+            WinSuper => &[0xe3],
+            Esc => &[0x29],
+            Unspecified => return,
+        };
+        let _gate = self.discrete_gate.lock().unwrap();
+        if !self.can_inject(id) {
+            return;
+        }
+        let missing: Vec<_> = {
+            let inner = self.inner.lock().unwrap();
+            chord
+                .iter()
+                .copied()
+                .filter(|key| {
+                    !inner
+                        .participants
+                        .values()
+                        .any(|peer| peer.held_keys.contains(key))
+                })
+                .collect()
+        };
+        // Stop at a failed modifier, then unwind only successful presses.
+        let pressed = missing
+            .iter()
+            .take_while(|&&key| self.input.key_event(key, true).is_ok())
+            .count();
+        for &key in missing[..pressed].iter().rev() {
+            let _ = self.input.key_event(key, false);
+        }
+    }
+
+    pub(crate) fn inject_key(&self, id: u64, key: u16, pressed: bool) {
+        let _gate = self.discrete_gate.lock().unwrap();
+        if !self.can_inject(id) {
+            return;
+        }
+        self.record_key_state(id, key, pressed);
+        if !pressed
+            && self.is_shared_mode()
+            && self
+                .inner
+                .lock()
+                .unwrap()
+                .participants
+                .values()
+                .any(|p| p.held_keys.contains(&key))
+        {
+            return;
+        }
+        let _ = self.input.key_event(key, pressed);
+    }
+
+    pub(crate) fn inject_mouse_button(&self, id: u64, button: MouseButton, pressed: bool) {
+        let _gate = self.discrete_gate.lock().unwrap();
+        if !self.can_inject(id) {
+            return;
+        }
+        self.record_mouse_button_state(id, button, pressed);
+        if !pressed
+            && self.is_shared_mode()
+            && self
+                .inner
+                .lock()
+                .unwrap()
+                .participants
+                .values()
+                .any(|p| p.held_mouse_buttons.contains(&button))
+        {
+            return;
+        }
+        let _ = self.input.mouse_button(button, pressed);
+    }
+
+    fn reset_inputs(&self) -> Result<(), crate::HostError> {
+        for participant in self.inner.lock().unwrap().participants.values_mut() {
+            participant.held_keys.clear();
+            participant.held_mouse_buttons.clear();
+        }
+        self.release_inactive_pads();
+        self.input.release_all_inputs()
+    }
+
     /// Record a discrete keyboard key press/release for `session_id` so disconnecting in shared
     /// control mode releases ONLY keys exclusively held by that disconnecting client.
     pub fn record_key_state(&self, session_id: u64, hid_usage: u16, pressed: bool) {
@@ -166,6 +270,7 @@ impl ControlArbiter {
     /// multi-controller Shared mode (`shared = true`), updating every session's effective permissions
     /// and broadcasting `BecameController`/`BecameObserver` + `ControlStateSnapshot` atomically.
     pub fn set_shared_control_mode(&self, shared: bool, allow_handoff: bool) {
+        let _gate = self.discrete_gate.lock().unwrap();
         let need_input_release = {
             let mut inner = self.inner.lock().unwrap();
             let prev = self.shared_control_mode.swap(shared, Ordering::AcqRel);
@@ -254,7 +359,7 @@ impl ControlArbiter {
             }
         };
         if need_input_release {
-            let _ = self.input.release_all_inputs();
+            let _ = self.reset_inputs();
         }
     }
 
@@ -512,6 +617,7 @@ impl ControlArbiter {
 
     /// Unregister a disconnecting session. Returns `true` if this session held control.
     pub fn unregister(&self, session_id: u64, auto_promote: bool, allow_handoff: bool) -> bool {
+        let _gate = self.discrete_gate.lock().unwrap();
         enum DisconnectRelease {
             None,
             ReleaseAll,
@@ -647,23 +753,55 @@ impl ControlArbiter {
             }
         };
 
+        self.unregister_pads(session_id);
         match release_plan {
             DisconnectRelease::None => {}
             DisconnectRelease::ReleaseAll => {
-                if let Err(e) = self.input.release_all_inputs() {
+                if let Err(e) = self.reset_inputs() {
                     debug!(error = %e, "release_all_inputs on controller disconnect failed");
                 }
             }
             DisconnectRelease::ReleaseSpecific { keys, buttons } => {
-                for hid in keys {
-                    let _ = self.input.key_event(hid, false);
-                }
-                for btn in buttons {
-                    let _ = self.input.mouse_button(btn, false);
-                }
+                self.release_specific(keys, buttons);
             }
         }
         was_controller
+    }
+
+    fn take_unshared_holds(
+        inner: &mut ArbiterInner,
+        id: u64,
+    ) -> (HashSet<u16>, HashSet<MouseButton>) {
+        let Some(rec) = inner.participants.get_mut(&id) else {
+            return Default::default();
+        };
+        let mut keys = std::mem::take(&mut rec.held_keys);
+        let mut buttons = std::mem::take(&mut rec.held_mouse_buttons);
+        for other in inner.participants.values() {
+            keys.retain(|k| !other.held_keys.contains(k));
+            buttons.retain(|b| !other.held_mouse_buttons.contains(b));
+        }
+        (keys, buttons)
+    }
+
+    fn release_specific(
+        &self,
+        keys: impl IntoIterator<Item = u16>,
+        buttons: impl IntoIterator<Item = MouseButton>,
+    ) {
+        for key in keys {
+            let _ = self.input.key_event(key, false);
+        }
+        for button in buttons {
+            let _ = self.input.mouse_button(button, false);
+        }
+    }
+
+    /// A peer can pause its own input without giving up the controller role.
+    pub(crate) fn release_held_inputs(&self, id: u64) {
+        let _gate = self.discrete_gate.lock().unwrap();
+        let (keys, buttons) = Self::take_unshared_holds(&mut self.inner.lock().unwrap(), id);
+        self.release_specific(keys, buttons);
     }
 
     /// Update a session's base permissions (e.g. from `/admin` live toggle).
@@ -674,11 +812,21 @@ impl ControlArbiter {
         auto_promote: bool,
         allow_handoff: bool,
     ) {
+        let _gate = self.discrete_gate.lock().unwrap();
+        let mut keys = HashSet::new();
+        let mut buttons = HashSet::new();
         let need_input_release = {
             let mut inner = self.inner.lock().unwrap();
             let shared_mode = self.shared_control_mode.load(Ordering::Acquire);
             let mut controller_sid = self.controller_session_id.load(Ordering::Acquire);
             let mut demoted_ctrl = false;
+
+            if !new_base.can_keyboard_mouse()
+                && let Some(rec) = inner.participants.get_mut(&session_id)
+                && rec.base_permissions.can_keyboard_mouse()
+            {
+                (keys, buttons) = Self::take_unshared_holds(&mut inner, session_id);
+            }
 
             if shared_mode {
                 if let Some(rec) = inner.participants.get_mut(&session_id) {
@@ -749,8 +897,13 @@ impl ControlArbiter {
             }
         };
 
+        if !new_base.can_gamepad() {
+            self.release_pads(session_id);
+        }
         if need_input_release {
-            let _ = self.input.release_all_inputs();
+            let _ = self.reset_inputs();
+        } else {
+            self.release_specific(keys, buttons);
         }
     }
 
@@ -1002,6 +1155,7 @@ impl ControlArbiter {
         reason: String,
         allow_handoff: bool,
     ) -> Result<(), String> {
+        let _gate = self.discrete_gate.lock().unwrap();
         let (res, need_input_release) = {
             let mut inner = self.inner.lock().unwrap();
             let active_ctrl = self.controller_session_id.load(Ordering::Acquire);
@@ -1100,7 +1254,7 @@ impl ControlArbiter {
             }
         };
 
-        if need_input_release && let Err(e) = self.input.release_all_inputs() {
+        if need_input_release && let Err(e) = self.reset_inputs() {
             debug!(error = %e, "release_all_inputs on control handoff failed");
         }
         res
@@ -1108,6 +1262,7 @@ impl ControlArbiter {
 
     /// Active controller voluntarily releases control, leaving the seat vacant.
     pub fn release_control(&self, controller_sid: u64, allow_handoff: bool) -> bool {
+        let _gate = self.discrete_gate.lock().unwrap();
         let released = {
             let mut inner = self.inner.lock().unwrap();
             let active_ctrl = self.controller_session_id.load(Ordering::Acquire);
@@ -1138,13 +1293,14 @@ impl ControlArbiter {
             true
         };
         if released {
-            let _ = self.input.release_all_inputs();
+            let _ = self.reset_inputs();
         }
         released
     }
 
     /// Authoritative `/admin` override: transfer control immediately to `target_sid`.
     pub fn admin_grant_control(&self, target_sid: u64, allow_handoff: bool) -> Result<(), String> {
+        let _gate = self.discrete_gate.lock().unwrap();
         let need_input_release = {
             let mut inner = self.inner.lock().unwrap();
             if !inner.participants.contains_key(&target_sid) {
@@ -1226,7 +1382,7 @@ impl ControlArbiter {
         };
 
         if need_input_release {
-            let _ = self.input.release_all_inputs();
+            let _ = self.reset_inputs();
         }
         Ok(())
     }
@@ -1254,6 +1410,7 @@ mod tests {
         keys_released: AtomicUsize,
         buttons_released: AtomicUsize,
         released_key_codes: Mutex<Vec<u16>>,
+        fail_press: Option<u16>,
         released_mouse_btns: Mutex<Vec<MouseButton>>,
     }
 
@@ -1274,6 +1431,9 @@ mod tests {
             Ok(())
         }
         fn key_event(&self, hid: u16, p: bool) -> Result<(), HostError> {
+            if p && self.fail_press == Some(hid) {
+                return Err(HostError::Unsupported("synthetic key failure".into()));
+            }
             if !p {
                 self.released_key_codes.lock().unwrap().push(hid);
             }
@@ -1443,6 +1603,113 @@ mod tests {
         assert!(arbiter.is_controller(20));
         assert!(!prx2.borrow().view_only);
         assert_eq!(input.keys_released.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn chords_preserve_held_keys_and_require_a_current_controller() {
+        use proto::SpecialKeyAction::*;
+        let input = Arc::new(CountingInput::default());
+        let arbiter = ControlArbiter::new(input.clone());
+        for id in [1, 2] {
+            let (tx, _) = watch::channel(SessionPermissions::default());
+            arbiter.register(
+                id,
+                id.to_string(),
+                SessionPermissions::default(),
+                id == 2,
+                tx,
+                true,
+            );
+        }
+        arbiter.inject_special_key(2, WinSuper); // Observer
+        arbiter.inject_special_key(1, Unspecified);
+        arbiter.inject_key(1, 0xe2, true);
+        arbiter.inject_special_key(1, AltF4);
+        assert_eq!(*input.released_key_codes.lock().unwrap(), [0x3d]);
+        arbiter.set_shared_control_mode(true, true);
+        arbiter.inject_key(2, 0xe0, true);
+        arbiter.inject_special_key(1, CtrlAltDel);
+        arbiter.release_held_inputs(1);
+        arbiter.release_held_inputs(1);
+        arbiter.inject_special_key(2, CtrlAltDel);
+        arbiter.inject_key(2, 0xe0, false);
+        arbiter.inject_special_key(1, CtrlAltDel);
+        arbiter.inject_special_key(2, WinSuper);
+        arbiter.inject_special_key(2, Esc);
+        assert_eq!(
+            *input.released_key_codes.lock().unwrap(),
+            [
+                0x3d, 0x4c, 0xe2, 0x4c, 0xe2, 0xe0, 0x4c, 0xe2, 0xe0, 0xe3, 0x29
+            ]
+        );
+        assert!(arbiter.is_controller(1));
+        assert!(arbiter.is_controller(2));
+    }
+
+    #[test]
+    fn failed_modifier_unwinds_previous_keys_without_firing_the_shortcut() {
+        let input = Arc::new(CountingInput {
+            fail_press: Some(0xe2),
+            ..Default::default()
+        });
+        let arbiter = ControlArbiter::new(input.clone());
+        let (tx, _) = watch::channel(SessionPermissions::default());
+        arbiter.register(
+            1,
+            "test".into(),
+            SessionPermissions::default(),
+            false,
+            tx,
+            true,
+        );
+        arbiter.inject_special_key(1, proto::SpecialKeyAction::CtrlAltDel);
+        assert_eq!(*input.released_key_codes.lock().unwrap(), [0xe0]);
+    }
+
+    #[test]
+    fn revoke_keyboard_releases_only_unshared_inputs_and_forgets_old_holds() {
+        for view_only in [false, true] {
+            let input = Arc::new(CountingInput::default());
+            let arbiter = ControlArbiter::new(input.clone());
+            arbiter.set_shared_control_mode(true, true);
+            for id in [1, 2] {
+                let (tx, _) = watch::channel(SessionPermissions::default());
+                let _ = arbiter.register(
+                    id,
+                    "Shared".to_owned(),
+                    SessionPermissions::default(),
+                    id == 2,
+                    tx,
+                    true,
+                );
+                arbiter.inject_key(id, 4, true);
+                arbiter.inject_mouse_button(id, MouseButton::Left, true);
+            }
+            arbiter.inject_key(1, 5, true);
+            arbiter.inject_mouse_button(1, MouseButton::Right, true);
+            let restricted = SessionPermissions {
+                view_only,
+                allow_keyboard_mouse: view_only,
+                ..SessionPermissions::default()
+            };
+            arbiter.update_base_permissions(1, restricted, false, true);
+            arbiter.inject_key(1, 5, false);
+            arbiter.inject_mouse_button(1, MouseButton::Right, false);
+            assert_eq!(*input.released_key_codes.lock().unwrap(), [5]);
+            assert_eq!(
+                *input.released_mouse_btns.lock().unwrap(),
+                [MouseButton::Right]
+            );
+            assert_eq!(input.keys_released.load(Ordering::Acquire), 0);
+            arbiter.update_base_permissions(1, SessionPermissions::default(), false, true);
+            arbiter.inject_key(2, 4, false);
+            arbiter.inject_mouse_button(2, MouseButton::Left, false);
+            assert_eq!(*input.released_key_codes.lock().unwrap(), [5, 4]);
+            assert_eq!(
+                *input.released_mouse_btns.lock().unwrap(),
+                [MouseButton::Right, MouseButton::Left]
+            );
+        }
     }
 
     #[test]

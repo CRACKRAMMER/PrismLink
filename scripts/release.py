@@ -12,6 +12,11 @@ import shutil
 import subprocess
 import sys
 
+if __package__:
+    from . import release_versions
+else:
+    import release_versions
+
 PLATFORMS: dict[str, tuple[str, ...]] = {
     'linux-x64': ('.tar.gz', '.deb', '.rpm', '.AppImage'),
     'windows-x64': ('.msi', '.zip'),
@@ -71,29 +76,39 @@ def validate_version(root: Path, tag: str) -> str:
         raise ValueError('apps/android/app/build.gradle.kts is missing prismlinkVersionName default')
     checks.append(('apps/android/app/build.gradle.kts', gradle_match.group(1).strip(), expected))
 
-    arch_expected = expected.replace('-', '.')
+    arch_expected = release_versions.normalize_pkgver(expected)
     for rel in ('packaging/arch/prismlink/PKGBUILD', 'packaging/arch/prismlink-relay/PKGBUILD'):
         pkg_text = (root / rel).read_text(encoding='utf-8')
         pkg_match = re.search(r'^pkgver=([^\s]+)', pkg_text, re.M)
         if not pkg_match:
             raise ValueError(f'{rel} is missing pkgver')
         checks.append((rel, pkg_match.group(1).strip(), arch_expected))
+        source_match = re.search(r'^_sourcever=([^\s]+)', pkg_text, re.M)
+        if not source_match:
+            raise ValueError(f'{rel} is missing _sourcever')
+        checks.append((f'{rel} [_sourcever]', source_match.group(1), expected))
 
-    spec_expected = expected.replace('-', '~')
+    spec_expected = release_versions.rpm_version(expected)
     spec_text = (root / 'packaging/linux/prismlink.spec').read_text(encoding='utf-8')
     spec_match = re.search(r'^%\{\!\?pkg_version:%define\s+pkg_version\s+([^}\s]+)\}', spec_text, re.M)
     if not spec_match:
         raise ValueError('packaging/linux/prismlink.spec is missing pkg_version macro default')
     checks.append(('packaging/linux/prismlink.spec', spec_match.group(1).strip(), spec_expected))
 
-    plist_text = (root / 'packaging/macos/Info.plist').read_text(encoding='utf-8')
-    plist_match = re.search(
-        r'<key>CFBundleShortVersionString</key>\s*<string>([^<]+)</string>',
-        plist_text,
-    )
-    if not plist_match:
-        raise ValueError('packaging/macos/Info.plist is missing CFBundleShortVersionString')
-    checks.append(('packaging/macos/Info.plist', plist_match.group(1).strip(), expected))
+    for rel in release_versions.CARGO_LOCKS:
+        _, entries = release_versions.local_lock_entries(root / rel)
+        for entry in entries:
+            checks.append((f"{rel} [{entry['name']}]", entry['version'], expected))
+
+    for rel, fields in release_versions.plist_versions(expected).items():
+        text = (root / rel).read_text(encoding='utf-8')
+        if rel == release_versions.APP_PLIST:
+            build = release_versions.plist_field(text, 'CFBundleVersion', rel)[1]
+            if not build.isdecimal():
+                raise ValueError(f'{rel} CFBundleVersion must be an integer')
+        for field, version in fields.items():
+            value = release_versions.plist_field(text, field, rel)[1].strip()
+            checks.append((f'{rel} [{field}]', value, version))
 
     mismatches = [
         f'{rel} ({actual!r} != {exp!r})'

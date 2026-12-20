@@ -41,19 +41,15 @@ def resolve_commit(root: Path) -> str:
     return 'local'
 
 
-def _locate_relay_binary(root: Path, target: str) -> Path:
-    candidates = [root / 'target' / target / 'release' / 'prismlink-relay']
-    try:
-        if target == detect_host_triple():
-            candidates.append(root / 'target' / 'release' / 'prismlink-relay')
-    except Exception:
-        pass
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    raise FileNotFoundError(
-        f'Prebuilt prismlink-relay binary not found in: {", ".join(str(c) for c in candidates)}'
-    )
+def _check_relay_binary(path: Path, platform: str) -> None:
+    """Check ELF class, byte order and machine before labelling an archive."""
+    with path.open('rb') as binary:
+        header = binary.read(64)
+    machine = {'linux-x64': 62, 'linux-arm64': 183}[platform]
+    if (len(header) != 64 or header[:7] != b'\x7fELF\x02\x01\x01'
+            or int.from_bytes(header[16:18], 'little') not in (2, 3)
+            or int.from_bytes(header[18:20], 'little') != machine):
+        raise ValueError(f'Expected a {platform} ELF binary at {path}')
 
 
 def build_relay(
@@ -63,10 +59,15 @@ def build_relay(
     platform: str | None = None,
     output_dir: Path | None = None,
     skip_build: bool = False,
+    binary: Path | None = None,
 ) -> Path:
     if target not in RELAY_TARGETS:
         raise ValueError(f'Unsupported relay target {target!r} (expected one of {sorted(RELAY_TARGETS)})')
-    resolved_platform = platform or RELAY_TARGETS[target]
+    resolved_platform = RELAY_TARGETS[target]
+    if platform is not None and platform != resolved_platform:
+        raise ValueError(f'Platform {platform!r} does not match target {target!r}')
+    if binary is not None and not skip_build:
+        raise ValueError('--binary requires --skip-build')
 
     env = os.environ.copy()
     if target == 'aarch64-unknown-linux-gnu':
@@ -81,7 +82,13 @@ def build_relay(
             check=True,
         )
 
-    binary_path = _locate_relay_binary(root, target)
+    target_dir = root / env.get('CARGO_TARGET_DIR', 'target')
+    binary_path = target_dir / target / 'release' / 'prismlink-relay'
+    if binary is not None:
+        binary_path = root / binary
+    elif skip_build and not binary_path.is_file() and target == detect_host_triple():
+        binary_path = target_dir / 'release' / 'prismlink-relay'
+    _check_relay_binary(binary_path, resolved_platform)
 
     out_dir = output_dir if output_dir is not None else (root / 'artifacts')
     if not out_dir.is_absolute():
@@ -101,16 +108,11 @@ def build_relay(
 
         for rel_src, dst_name in (
             ('packaging/relay/prismlink-relay.service', 'prismlink-relay.service'),
-            ('packaging/relay/Dockerfile', 'Dockerfile'),
+            ('packaging/relay/Dockerfile.prebuilt', 'Dockerfile'),
+            ('packaging/relay/README.md', 'README.md'),
+            ('LICENSE', 'LICENSE'),
         ):
-            src_path = root / rel_src
-            if src_path.is_file():
-                shutil.copy2(src_path, stage / dst_name)
-
-        for optional_doc in ('README.md', 'LICENSE'):
-            doc_path = root / optional_doc
-            if doc_path.is_file():
-                shutil.copy2(doc_path, stage / optional_doc)
+            shutil.copy2(root / rel_src, stage / dst_name)
 
         (stage / 'SOURCE_COMMIT.txt').write_text(resolve_commit(root) + '\n', encoding='utf-8')
 
@@ -132,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument('--platform', default=None, help='Archive platform suffix (e.g. linux-x64, linux-arm64)')
     parser.add_argument('--output-dir', type=Path, default=None, help='Destination directory for .tar.gz')
+    parser.add_argument('--binary', type=Path, help='Explicit relay executable for --skip-build')
     parser.add_argument('--skip-build', action='store_true', help='Reuse existing release binary instead of rebuilding')
     args = parser.parse_args(argv)
 
@@ -142,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
         platform=args.platform,
         output_dir=args.output_dir,
         skip_build=args.skip_build,
+        binary=args.binary,
     )
     print(archive)
     return 0

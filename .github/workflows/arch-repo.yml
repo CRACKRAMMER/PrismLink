@@ -9,12 +9,12 @@ on:
         default: '1'
         type: string
       publish_pages:
-        description: Publish static Pacman repo to gh-pages branch
+        description: Publish the matching stable release to gh-pages
         required: false
         default: true
         type: boolean
       attach_release_tag:
-        description: Optional GitHub Release tag to attach .pkg.tar.zst assets (defaults to v<version> if release exists)
+        description: Optional expected Release tag (must match v<version>)
         required: false
         default: ''
         type: string
@@ -37,6 +37,7 @@ jobs:
     timeout-minutes: 45
     outputs:
       pkgver: ${{ steps.stage.outputs.pkgver }}
+      release_tag: ${{ steps.stage.outputs.release_tag }}
       pkgrel: ${{ steps.stage.outputs.pkgrel }}
       target_repo: ${{ steps.target.outputs.target_repo }}
       repo_name: ${{ steps.target.outputs.repo_name }}
@@ -82,6 +83,7 @@ jobs:
         id: stage
         env:
           PKGREL: ${{ inputs.pkgrel || '1' }}
+          INPUT_TAG: ${{ inputs.attach_release_tag || '' }}
         run: |
           mkdir -p arch-work/staged arch-work/existing-site arch-out
           python3 packaging/arch/build_repo.py stage-pkgbuilds \
@@ -91,6 +93,14 @@ jobs:
           cat arch-work/stage.json
           PKGVER="$(python3 -c 'import json; print(json.load(open("arch-work/stage.json"))["pkgver"])')"
           PKGREL_OUT="$(python3 -c 'import json; print(json.load(open("arch-work/stage.json"))["pkgrel"])')"
+          TAG="$(python3 -c 'import json; print(json.load(open("arch-work/stage.json"))["tag"])')"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$TAG" ]] ||
+             [[ -n "$INPUT_TAG" && "$INPUT_TAG" != "$TAG" ]]; then
+            echo "::error::Expected the tag and attachment target to match $TAG"
+            exit 1
+          fi
+          RELEASE_VALIDATE_ONLY=1 GITHUB_REF_NAME="$TAG" python3 scripts/release.py
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "pkgver=$PKGVER" >> "$GITHUB_OUTPUT"
           echo "pkgrel=$PKGREL_OUT" >> "$GITHUB_OUTPUT"
 
@@ -101,11 +111,15 @@ jobs:
           TARGET_REPO: ${{ steps.target.outputs.target_repo }}
         run: |
           rm -rf arch-work/existing-site
-          if git clone --depth 1 --branch gh-pages "https://x-access-token:${ARCH_REPO_TOKEN}@github.com/${TARGET_REPO}.git" arch-work/existing-site 2>/dev/null; then
-            echo "==> Loaded existing gh-pages site from ${TARGET_REPO} for incremental merge"
-          else
-            echo "==> No existing gh-pages branch in ${TARGET_REPO} yet; initializing fresh Pacman site"
+          REMOTE="https://x-access-token:${ARCH_REPO_TOKEN}@github.com/${TARGET_REPO}.git"
+          if git ls-remote --exit-code "$REMOTE" refs/heads/gh-pages > /dev/null; then
+            git clone --depth 1 --branch gh-pages "$REMOTE" arch-work/existing-site
+          elif [ "$?" -eq 2 ]; then
+            echo "==> No existing gh-pages branch; initializing fresh Pacman site"
             mkdir -p arch-work/existing-site
+          else
+            echo "::error::Cannot read existing Pacman repository"
+            exit 1
           fi
 
       - name: Build packages and Pacman database inside archlinux:base-devel
@@ -169,8 +183,20 @@ jobs:
           name: prismlink-arch-x86_64-${{ github.sha }}-${{ github.run_attempt }}
           path: arch-packages
 
+      - name: Check eligibility for the stable Pacman repository
+        id: stable
+        if: (github.event_name == 'release' && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && inputs.publish_pages)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build-arch.outputs.release_tag }}
+        run: |
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            PUBLISHED="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '(.isDraft == false and .isPrerelease == false)')"
+            echo "publish=$PUBLISHED" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Push compact orphan commit to gh-pages
-        if: github.event_name != 'workflow_dispatch' || inputs.publish_pages != false
+        if: steps.stable.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           ARCH_REPO_TOKEN: ${{ secrets.ARCH_REPO_TOKEN }}
@@ -202,17 +228,9 @@ jobs:
       - name: Attach .pkg.tar.zst packages to matching GitHub Release if present
         env:
           GH_TOKEN: ${{ github.token }}
-          INPUT_TAG: ${{ inputs.attach_release_tag || '' }}
-          PKGVER: ${{ needs.build-arch.outputs.pkgver }}
+          TARGET_TAG: ${{ needs.build-arch.outputs.release_tag }}
           REPO_NAME: ${{ needs.build-arch.outputs.repo_name }}
         run: |
-          if [ -n "$INPUT_TAG" ]; then
-            TARGET_TAG="$INPUT_TAG"
-          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            TARGET_TAG="${GITHUB_REF_NAME}"
-          else
-            TARGET_TAG="v${PKGVER}"
-          fi
           if gh release view "$TARGET_TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             shopt -s nullglob
             FILES=(arch-packages/*.pkg.tar.zst arch-packages/*.pkg.tar.zst.sig)
@@ -224,5 +242,5 @@ jobs:
               gh release upload "$TARGET_TAG" --repo "${GITHUB_REPOSITORY}" --clobber "${FILES[@]}"
             fi
           else
-            echo "==> No GitHub Release found for $TARGET_TAG yet; skipping release attachment (gh-pages repo is live)."
+            echo "==> No GitHub Release found for $TARGET_TAG yet; skipping release attachment."
           fi

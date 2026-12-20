@@ -613,13 +613,9 @@ async fn probe_known_hosts_concurrently(
             let udp_addr = ep.udp_addr;
             join_set.spawn(async move {
                 let udp_budget = timeout.max(Duration::from_millis(180));
-                if let Some((info_opt, u)) = probe_udp_host_info(udp_addr, udp_budget).await {
-                    if let Some(info) = info_opt
-                        && info.host_id != host_id
-                    {
-                        // DHCP IP was reassigned to a different PrismLink host; reject stale card hit.
-                        return None;
-                    }
+                if let Some((Some(info), u)) = probe_udp_host_info(udp_addr, udp_budget).await
+                    && info.host_id == host_id
+                {
                     return Some((host_id, tcp_addr, u));
                 }
                 None
@@ -861,7 +857,7 @@ pub async fn discover_unified_hosts_with_relay(
     let mut dead_probed_ips: HashSet<IpAddr> = HashSet::new();
 
     // Tailscale-only known peers (no LAN mDNS/ZeroTier/static hit) must prove live Host UDP
-    // reachability (matching HostID if returned) before showing online.
+    // reachability (matching HostID) before showing online.
     let ts_only_ids: Vec<NodeId> = live_by_id
         .iter()
         .filter(|(id, h)| {
@@ -883,9 +879,8 @@ pub async fn discover_unified_hosts_with_relay(
                     let udp_addr = ep.udp_addr;
                     verify_set.spawn(async move {
                         let rtt = match probe_udp_host_info(udp_addr, tcp_probe_timeout).await {
-                            Some((Some(info), _)) if info.host_id != expected_id => None,
-                            Some((_, ur)) => Some(ur),
-                            None => None,
+                            Some((Some(info), ur)) if info.host_id == expected_id => Some(ur),
+                            _ => None,
                         };
                         (expected_id, tcp_addr.ip(), rtt)
                     });
@@ -1032,9 +1027,8 @@ pub async fn discover_unified_hosts_with_relay(
         for (id, tcp_addr, udp_addr) in missing_endpoints {
             extra_set.spawn(async move {
                 let rtt = match probe_udp_host_info(udp_addr, extra_budget).await {
-                    Some((Some(info), _)) if info.host_id != id => None,
-                    Some((_, u)) => Some(u),
-                    None => None,
+                    Some((Some(info), u)) if info.host_id == id => Some(u),
+                    _ => None,
                 };
                 (id, tcp_addr.ip(), rtt)
             });

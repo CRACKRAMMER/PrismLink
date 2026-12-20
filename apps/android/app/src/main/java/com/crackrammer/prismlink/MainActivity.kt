@@ -29,6 +29,7 @@ import android.view.View
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -39,6 +40,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -52,6 +54,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -60,6 +63,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -69,12 +73,16 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -101,6 +109,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -123,7 +132,9 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -138,7 +149,10 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -167,11 +181,13 @@ import uniffi.prismlink_client_ffi.AndroidAnnotationPoint
 import uniffi.prismlink_client_ffi.AndroidChatMessage
 import uniffi.prismlink_client_ffi.AndroidConnectConfig
 import uniffi.prismlink_client_ffi.AndroidControlHandoffEvent
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import uniffi.prismlink_client_ffi.AndroidControlState
 import uniffi.prismlink_client_ffi.AndroidDiscoveredHost
 import uniffi.prismlink_client_ffi.AndroidDisplayInfo
 import uniffi.prismlink_client_ffi.AndroidFileEntry
-import uniffi.prismlink_client_ffi.AndroidFileTransferEvent
 import uniffi.prismlink_client_ffi.AndroidPendingApproval
 import uniffi.prismlink_client_ffi.AndroidTelemetrySnapshot
 import uniffi.prismlink_client_ffi.PrismLinkAndroidClient
@@ -180,12 +196,35 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 enum class TouchControlMode { Trackpad, DirectTouch }
 
 private enum class HomeTab { Devices, Settings }
+
+// Android can filter mDNS on Wi-Fi. Release the lock even if a connection
+// is still waiting for the host operator after the discovery phase.
+private suspend fun <T> withLanMulticast(context: Context, block: () -> T): T = coroutineScope {
+    val lock = runCatching {
+        context.applicationContext.getSystemService(WifiManager::class.java)
+            ?.createMulticastLock("prismlink-mdns")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+    }.getOrNull() ?: return@coroutineScope block()
+    val expiry = launch(start = CoroutineStart.UNDISPATCHED) {
+        try {
+            delay(4000)
+        } finally {
+            runCatching { lock.release() }
+        }
+    }
+    try {
+        block()
+    } finally {
+        expiry.cancel()
+    }
+}
 
 private data class ConnectTargetSnapshot(
     val candidates: List<String>,
@@ -230,6 +269,7 @@ class MainActivity : ComponentActivity() {
     private var streamingActive: Boolean = false
     @Volatile
     private var modalOverlayOpen: Boolean = false
+    private var hardwarePadActive = false
     private var hwGamepadButtons: Int = 0
     private var hwLx: Short = 0
     private var hwLy: Short = 0
@@ -312,6 +352,18 @@ class MainActivity : ComponentActivity() {
                         if (!active) modalOverlayOpen = false
                     },
                     onModalOverlayChanged = { open -> modalOverlayOpen = open },
+                    onHardwarePadChanged = { active ->
+                        hardwarePadActive = active
+                        if (!active) {
+                            hwGamepadButtons = 0
+                            hwLx = 0
+                            hwLy = 0
+                            hwRx = 0
+                            hwRy = 0
+                            hwLt = 0u
+                            hwRt = 0u
+                        }
+                    },
                     onKeepScreenOnChanged = { enabled -> keepScreenOn = enabled },
                 )
             }
@@ -330,6 +382,7 @@ class MainActivity : ComponentActivity() {
             val isGamepad = (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
                 (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
             if (isGamepad) {
+                if (!hardwarePadActive) return super.dispatchKeyEvent(event)
                 val bit = AndroidHidMapper.gamepadButtonBit(event.keyCode)
                 if (bit != null && event.repeatCount == 0) {
                     val pressed = event.action == KeyEvent.ACTION_DOWN
@@ -357,7 +410,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
-        if (streamingActive && !modalOverlayOpen &&
+        if (streamingActive && hardwarePadActive && !modalOverlayOpen &&
             (event.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK &&
             event.action == MotionEvent.ACTION_MOVE
         ) {
@@ -417,6 +470,7 @@ private fun PrismLinkApp(
     onDeepLinkConsumed: () -> Unit,
     onStreamingChanged: (Boolean) -> Unit,
     onModalOverlayChanged: (Boolean) -> Unit,
+    onHardwarePadChanged: (Boolean) -> Unit,
     onKeepScreenOnChanged: (Boolean) -> Unit,
 ) {
     val zh = lang == AndroidLang.ZhCn
@@ -431,7 +485,7 @@ private fun PrismLinkApp(
     var scanningLan by remember { mutableStateOf(false) }
 
     var activeTab by remember { mutableStateOf(HomeTab.Devices) }
-    var filterMode by remember { mutableStateOf("all") }
+    var filterMode by remember { mutableStateOf(DeviceFilter.All) }
     var searchQuery by remember { mutableStateOf("") }
 
     var showQuickPairSheet by remember { mutableStateOf(false) }
@@ -489,24 +543,20 @@ private fun PrismLinkApp(
         if (scanningLan) return
         scanningLan = true
         scope.launch {
-            val found = withContext(Dispatchers.IO) {
-                val wifiMgr = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                val mLock = runCatching {
-                    wifiMgr?.createMulticastLock("prismlink-mdns")?.apply {
-                        setReferenceCounted(false)
-                        acquire()
-                    }
-                }.getOrNull()
-                try {
-                    client.discoverLanHosts(1200u)
-                } finally {
-                    runCatching { mLock?.release() }
+            try {
+                val found = withContext(Dispatchers.IO) {
+                    withLanMulticast(context) { client.discoverLanHosts(1200u) }
                 }
-            }
-            discoveredHosts = found
-            scanningLan = false
-            if (found.isEmpty()) {
-                showNotice(if (zh) "未在局域网发现新主机" else "No new hosts discovered on LAN")
+                discoveredHosts = found
+                if (found.isEmpty()) {
+                    showNotice(if (zh) "未在局域网发现新主机" else "No new hosts discovered on LAN")
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                showNotice(if (zh) "扫描局域网失败，请重试" else "LAN scan failed. Try again.")
+            } finally {
+                scanningLan = false
             }
         }
     }
@@ -541,10 +591,33 @@ private fun PrismLinkApp(
         )
     }
 
+    fun reportConnectionFailure(target: ConnectTargetSnapshot, err: Throwable) {
+        when (err) {
+            is PrismLinkFfiException.PinRequired -> {
+                pinChallenge = PinChallengeState(
+                    target = target,
+                    hostName = err.hostName,
+                    fingerprint = err.fingerprint,
+                    unattendedPasswordAccepted = err.unattendedPasswordAccepted,
+                )
+            }
+            is PrismLinkFfiException.ApprovalDenied -> {
+                showNotice(
+                    if (zh) "被控端操作者拒绝了本次连接：${err.reason}"
+                    else "Host operator denied connection: ${err.reason}",
+                )
+            }
+            else -> {
+                showNotice(
+                    err.message ?: if (zh) "无法连接至目标主机，请检查网络或中继设置" else "Connection failed",
+                )
+            }
+        }
+    }
+
     fun triggerConnect(target: ConnectTargetSnapshot) {
         if (connecting) return
         connecting = true
-        lastTarget = target
         scope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching { client.connectWithConfig(buildConnectConfig(target)) }
@@ -555,6 +628,7 @@ private fun PrismLinkApp(
                 pinChallenge = null
                 val primaryAddr = target.candidates.firstOrNull()?.let { formatEndpointHostPort(it) } ?: ""
                 val verifiedHostId = client.connectedHostId() ?: target.hostId
+                lastTarget = target.copy(hostId = verifiedHostId, pin = "")
                 val verifiedName = client.connectedHostName()?.takeIf { it.isNotBlank() } ?: target.nameHint
                 savedHosts = SavedHostStore.upsert(
                     hostPrefs,
@@ -574,27 +648,7 @@ private fun PrismLinkApp(
                 client.setAecEnabled(settings.aec3Enabled)
                 connectedCodec = negotiated
             }.onFailure { err ->
-                when (err) {
-                    is PrismLinkFfiException.PinRequired -> {
-                        pinChallenge = PinChallengeState(
-                            target = target,
-                            hostName = err.hostName,
-                            fingerprint = err.fingerprint,
-                            unattendedPasswordAccepted = err.unattendedPasswordAccepted,
-                        )
-                    }
-                    is PrismLinkFfiException.ApprovalDenied -> {
-                        showNotice(
-                            if (zh) "被控端操作者拒绝了本次连接：${err.reason}"
-                            else "Host operator denied connection: ${err.reason}",
-                        )
-                    }
-                    else -> {
-                        showNotice(
-                            err.message ?: if (zh) "无法连接至目标主机，请检查网络或中继设置" else "Connection failed",
-                        )
-                    }
-                }
+                reportConnectionFailure(target, err)
             }
         }
     }
@@ -619,14 +673,34 @@ private fun PrismLinkApp(
             settings = settings,
             negotiatedCodec = connectedCodec!!,
             onModalOverlayChanged = onModalOverlayChanged,
+            onHardwarePadChanged = onHardwarePadChanged,
             onReconnect = {
-                val target = lastTarget ?: return@StreamScreen null
+                val target = lastTarget ?: throw CancellationException("Session closed")
+                val config = buildConnectConfig(target)
                 withContext(Dispatchers.IO) {
-                    runCatching { client.connectWithConfig(buildConnectConfig(target)) }.getOrNull()
+                    runCatching {
+                        if (config.candidateTcpAddrs.isEmpty()) client.reconnectWithConfig(config)
+                        else withLanMulticast(context) { client.reconnectWithConfig(config) }
+                    }
+                }.onSuccess { codec ->
+                    if (lastTarget !== target) throw CancellationException("Session closed")
+                    connectedCodec = codec
+                    client.setAecEnabled(settings.aec3Enabled)
+                }
+            },
+            onReconnectFailed = { error ->
+                if (error != null) {
+                    lastTarget?.let { reportConnectionFailure(it, error) }
+                } else {
+                    showNotice(
+                        if (zh) "重连失败，请检查网络后重新连接"
+                        else "Couldn’t reconnect. Check your network and try again.",
+                    )
                 }
             },
             onDisconnect = {
                 client.disconnect()
+                lastTarget = null
                 connectedCodec = null
             },
         )
@@ -900,32 +974,11 @@ private fun PrismLinkApp(
                     modifier = Modifier.padding(contentPadding),
                 )
             } else {
-                val filteredSaved = remember(savedHosts, filterMode, searchQuery) {
-                    savedHosts.filter { h ->
-                        val matchFilter = when (filterMode) {
-                            "favorites" -> h.favorite
-                            "lan" -> h.linkBadge.contains("LAN", ignoreCase = true)
-                            "relay" -> h.linkBadge.contains("Relay", ignoreCase = true) ||
-                                h.linkBadge.contains("Tailscale", ignoreCase = true)
-                            else -> true
-                        }
-                        val q = searchQuery.trim().lowercase()
-                        val matchSearch = q.isEmpty() ||
-                            h.displayName.lowercase().contains(q) ||
-                            h.tcpAddr.lowercase().contains(q) ||
-                            (h.hostId?.lowercase()?.contains(q) == true)
-                        matchFilter && matchSearch
-                    }
+                val devices = remember(savedHosts, discoveredHosts, filterMode, searchQuery) {
+                    deviceList(savedHosts, discoveredHosts, filterMode, searchQuery)
                 }
-
-                // Deduplicate LAN discovered hosts that are already saved by hostId or tcpAddr
-                val unsavedDiscovered = remember(discoveredHosts, savedHosts) {
-                    val savedIds = savedHosts.mapNotNull { it.hostId }.toSet()
-                    val savedAddrs = savedHosts.map { it.tcpAddr }.toSet()
-                    discoveredHosts.filter { d ->
-                        d.hostId !in savedIds && d.primaryTcpAddr !in savedAddrs
-                    }
-                }
+                val filteredSaved = devices.saved
+                val unsavedDiscovered = devices.discovered
 
                 LazyColumn(
                     modifier = Modifier
@@ -961,9 +1014,8 @@ private fun PrismLinkApp(
                         }
                     }
 
-                    // Filter & Search bar when saved hosts exist
-                    if (savedHosts.isNotEmpty()) {
-                        if (savedHosts.size >= 4) {
+                    if (devices.total > 0 || devices.hasCriteria) {
+                        if (devices.showSearch) {
                             item {
                                 OutlinedTextField(
                                     value = searchQuery,
@@ -971,6 +1023,18 @@ private fun PrismLinkApp(
                                     placeholder = { Text(if (zh) "搜索主机名称或 IP…" else "Search hosts or IP…") },
                                     leadingIcon = {
                                         Icon(PrismIcons.Search, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(18.dp))
+                                    },
+                                    trailingIcon = {
+                                        if (searchQuery.isNotEmpty()) {
+                                            IconButton(onClick = { searchQuery = "" }) {
+                                                Icon(
+                                                    PrismIcons.Close,
+                                                    contentDescription = if (zh) "清空搜索" else "Clear search",
+                                                    tint = colors.textMuted,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            }
+                                        }
                                     },
                                     singleLine = true,
                                     shape = RoundedCornerShape(12.dp),
@@ -981,14 +1045,15 @@ private fun PrismLinkApp(
 
                         item {
                             LazyRow(
+                                modifier = Modifier.selectableGroup(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 val filters = listOf(
-                                    "all" to (if (zh) "全部 (${savedHosts.size})" else "All (${savedHosts.size})"),
-                                    "favorites" to (if (zh) "收藏" else "Favorites"),
-                                    "lan" to "LAN",
-                                    "relay" to (if (zh) "异地/中继" else "Remote"),
+                                    DeviceFilter.All to (if (zh) "全部 (${devices.total})" else "All (${devices.total})"),
+                                    DeviceFilter.Favorites to (if (zh) "收藏" else "Favorites"),
+                                    DeviceFilter.Lan to "LAN",
+                                    DeviceFilter.Remote to (if (zh) "异地/中继" else "Remote"),
                                 )
                                 items(filters) { (key, label) ->
                                     val selected = filterMode == key
@@ -1001,12 +1066,12 @@ private fun PrismLinkApp(
                                                 if (selected) colors.accentPrimary else colors.hairlineBorder,
                                                 RoundedCornerShape(999.dp),
                                             )
-                                            .clickable { filterMode = key }
+                                            .selectable(selected = selected, role = Role.Tab) { filterMode = key }
                                             .padding(horizontal = 12.dp, vertical = 6.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                                     ) {
-                                        if (key == "favorites") {
+                                        if (key == DeviceFilter.Favorites) {
                                             Icon(
                                                 imageVector = if (selected) PrismIcons.StarFilled else PrismIcons.StarOutline,
                                                 contentDescription = null,
@@ -1062,7 +1127,27 @@ private fun PrismLinkApp(
                     }
 
                     // Saved Hosts list or Rich Empty State
-                    if (filteredSaved.isEmpty() && unsavedDiscovered.isEmpty()) {
+                    if (devices.noMatches) {
+                        item {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    if (zh) "没有符合条件的设备" else "No matching devices",
+                                    color = colors.textSecondary,
+                                    fontSize = 14.sp,
+                                )
+                                OutlinedButton(onClick = {
+                                    searchQuery = ""
+                                    filterMode = DeviceFilter.All
+                                }) {
+                                    Text(if (zh) "清除搜索和筛选" else "Clear search and filters")
+                                }
+                            }
+                        }
+                    } else if (devices.total == 0) {
                         item {
                             Surface(
                                 modifier = Modifier
@@ -1114,6 +1199,7 @@ private fun PrismLinkApp(
                                     ) {
                                         OutlinedButton(
                                             onClick = { scanLanHosts() },
+                                            enabled = !scanningLan,
                                             modifier = Modifier.weight(1f),
                                             shape = RoundedCornerShape(12.dp),
                                         ) {
@@ -1437,7 +1523,9 @@ private fun StreamScreen(
     settings: AndroidClientSettings,
     negotiatedCodec: String,
     onModalOverlayChanged: (Boolean) -> Unit,
-    onReconnect: suspend () -> String?,
+    onHardwarePadChanged: (Boolean) -> Unit,
+    onReconnect: suspend () -> Result<String>,
+    onReconnectFailed: (Throwable?) -> Unit,
     onDisconnect: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -1453,7 +1541,6 @@ private fun StreamScreen(
     var activeLayoutId by remember { mutableStateOf(GamepadLayoutStore.load(layoutPrefs).second) }
     val activeLayout = layoutProfiles.firstOrNull { it.id == activeLayoutId } ?: layoutProfiles.first()
 
-    var micEnabled by remember { mutableStateOf(false) }
     var hostAudioMuted by remember { mutableStateOf(settings.muteHostSpeakers) }
     var showPcKeyboard by remember { mutableStateOf(false) }
     var showDictationBar by remember { mutableStateOf(false) }
@@ -1465,7 +1552,32 @@ private fun StreamScreen(
     var activeVirtualDisplayId by remember { mutableStateOf(client.activeVirtualDisplayId()) }
     var privacyOn by remember { mutableStateOf(false) }
     var reconnectingAttempt by remember { mutableIntStateOf(0) }
+    var waitingForNetwork by remember { mutableStateOf(false) }
+    val streamNetwork = remember { StreamNetwork() }
     var userEnded by remember { mutableStateOf(false) }
+    var awaitingApproval by remember { mutableStateOf(false) }
+    DisposableEffect(streamNetwork, client, context) {
+        val stop = streamNetwork.listen(context) {
+            if (!userEnded && reconnectingAttempt == 0) client.notifyNetworkChanged()
+        }
+        onDispose(stop)
+    }
+    LaunchedEffect(reconnectingAttempt) {
+        awaitingApproval = false
+        while (isActive && reconnectingAttempt > 0) {
+            awaitingApproval = client.pendingApproval() != null
+            delay(200)
+        }
+    }
+    val audioBridge = remember { LowLatencyAudioBridge() }
+    val mic = remember(audioBridge, client) {
+        MicCapture(audioBridge::setMicEnabled, client::setVoiceTxActive)
+    }
+    fun cancelReconnect() {
+        mic.stop()
+        userEnded = true
+        onDisconnect()
+    }
     var showDisconnectConfirm by remember { mutableStateOf(false) }
 
     // Video aspect ratio tracking (M2 fix: never stretch 16:9 onto 20:9 phone screen!)
@@ -1486,12 +1598,20 @@ private fun StreamScreen(
         ActivityResultContracts.RequestPermission(),
     ) { }
 
-    LaunchedEffect(settings.notificationsEnabled) {
-        if (settings.notificationsEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
+    val activity = LocalActivity.current
+    LaunchedEffect(activity, settings) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || activity == null) return@LaunchedEffect
+        val permission = Manifest.permission.POST_NOTIFICATIONS
+        val prompt = notificationPrompt(
+            settings,
+            handled = context.notificationAccessHandled(),
+            granted = ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED,
+            previouslyDenied = activity.shouldShowRequestPermissionRationale(permission),
+        )
+        if (prompt == NotificationPrompt.SKIP) return@LaunchedEffect
+        // Persist before launching so recreation during the dialog cannot prompt again.
+        context.rememberNotificationChoice()
+        if (prompt == NotificationPrompt.REQUEST_ONCE) notifPermLauncher.launch(permission)
     }
 
     LaunchedEffect(streamToastNonce) {
@@ -1512,12 +1632,23 @@ private fun StreamScreen(
     var showFilesSheet by remember { mutableStateOf(false) }
     var remotePath by remember { mutableStateOf("") }
     var remoteEntries by remember { mutableStateOf<List<AndroidFileEntry>>(emptyList()) }
-    var activeTransfer by remember { mutableStateOf<AndroidFileTransferEvent?>(null) }
-    var completedDownloadFile by remember { mutableStateOf<File?>(null) }
-    var pendingFileOffer by remember { mutableStateOf<AndroidFileTransferEvent?>(null) }
+    var browserAvailable by remember { mutableStateOf<Boolean?>(null) }
+    var uploadTarget by rememberSaveable { mutableStateOf("") }
+    val transfers = remember { TransferQueue() }
+    var exportingPath by rememberSaveable { mutableStateOf<String?>(null) }
+    val uploadChecks = remember { UploadChecks() }
+    val stagedUploads = remember { mutableMapOf<ULong, File>() }
+    fun releaseUploads() {
+        stagedUploads.values.forEach(::removeUpload)
+        stagedUploads.clear()
+        transfers.resetSession()
+        uploadChecks.disconnect()
+        browserAvailable = null
+        remoteEntries = emptyList()
+    }
+    val pendingFileOffer = transfers.pending
     var fileStatusText by remember { mutableStateOf<String?>(null) }
     var newFolderName by remember { mutableStateOf("") }
-    var confirmDeletePath by remember { mutableStateOf<String?>(null) }
 
     var showControlsSheet by remember { mutableStateOf(false) }
     var confirmPowerAction by remember { mutableStateOf<String?>(null) }
@@ -1553,6 +1684,7 @@ private fun StreamScreen(
             showPcKeyboard -> showPcKeyboard = false
             showWhiteboard -> showWhiteboard = false
             editGamepadLayout -> editGamepadLayout = false
+            reconnectingAttempt > 0 -> cancelReconnect()
             else -> showDisconnectConfirm = true
         }
     }
@@ -1560,46 +1692,56 @@ private fun StreamScreen(
     // M2 Upload File Picker (`OpenDocument`)
     val uploadPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
+        val targetDir = uploadTarget
         scope.launch(Dispatchers.IO) {
-            runCatching {
+            var staged: File? = null
+            try {
                 val displayName = context.contentResolver.query(uri, null, null, null, null)?.use { c ->
                     val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                     if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
                 } ?: "upload_${System.currentTimeMillis()}"
-                val safeName = displayName.replace(Regex("[^A-Za-z0-9._\\-\\u4e00-\\u9fff]"), "_")
-                val uploadDir = File(context.cacheDir, "uploads").apply { mkdirs() }
-                val tmp = File(uploadDir, safeName)
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    tmp.outputStream().use { out -> input.copyTo(out) }
-                }
-                val targetDir = if (remotePath.isBlank()) "" else "@browse:$remotePath"
-                client.uploadFile(tmp.absolutePath, targetDir)
+                val tmp = stageUpload(context.cacheDir, displayName) { context.contentResolver.openInputStream(uri) }
+                staged = tmp
                 withContext(Dispatchers.Main) {
-                    fileStatusText = if (zh) "正在上传：$safeName…" else "Uploading $safeName…"
+                    fileStatusText = if (zh) "正在确认上传目录…" else "Checking upload folder…"
+                    check(uploadChecks.ready(
+                        targetDir,
+                        connected = { reconnectingAttempt == 0 && !client.isDisconnected() },
+                        list = { client.fileBrowserList(it) },
+                    ))
+                    check(client.sessionPermissions().canTransferFiles(client.controlState().isController))
+                    val id = client.uploadFile(tmp.absolutePath, targetDir)
+                    check(id != 0uL)
+                    stagedUploads[id] = tmp
+                    staged = null
+                    fileStatusText = if (zh) "已加入上传队列 · ${tmp.name}" else "Upload queued · ${tmp.name}"
                 }
-            }.onFailure { err ->
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    fileStatusText = err.message ?: (if (zh) "读取文件失败" else "Failed to read file")
+                    fileStatusText = if (zh) "无法读取或发送文件，请重试" else "Cannot read or send the file. Try again."
                 }
+            } finally {
+                staged?.let(::removeUpload)
             }
         }
     }
 
-    // M2 Export Downloaded File via SAF (`CreateDocument`)
+    // The picker may stay open while other downloads finish.
     val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri: Uri? ->
-        val src = completedDownloadFile ?: return@rememberLauncherForActivityResult
-        if (uri == null || !src.isFile) return@rememberLauncherForActivityResult
+        val src = exportingPath?.let { File(it) } ?: return@rememberLauncherForActivityResult
+        exportingPath = null
+        if (uri == null) return@rememberLauncherForActivityResult
         scope.launch(Dispatchers.IO) {
-            runCatching {
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    src.inputStream().use { inp -> inp.copyTo(out) }
-                }
-                withContext(Dispatchers.Main) {
-                    fileStatusText = if (zh) "已导出至所选目录：${src.name}" else "Exported ${src.name}"
-                }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) {
-                    fileStatusText = err.message ?: (if (zh) "导出失败" else "Export failed")
+            val ok = runCatching {
+                exportDownload(src) { context.contentResolver.openOutputStream(uri) }
+            }.isSuccess
+            withContext(Dispatchers.Main) {
+                fileStatusText = if (ok) {
+                    if (zh) "已导出 · ${src.name}" else "Exported ${src.name}"
+                } else {
+                    if (zh) "无法导出 · ${src.name}" else "Export failed · ${src.name}"
                 }
             }
         }
@@ -1608,23 +1750,75 @@ private fun StreamScreen(
     var controlState by remember { mutableStateOf<AndroidControlState?>(null) }
     var pendingHandoff by remember { mutableStateOf<AndroidControlHandoffEvent?>(null) }
     var handoffBannerMsg by remember { mutableStateOf<String?>(null) }
+    val canTransferFiles = hostPerms.canTransferFiles(controlState?.isController == true)
     val effectiveViewOnly =
         hostPerms.viewOnly || !hostPerms.allowKeyboardMouse || (controlState?.isController == false)
     val effectiveShowGamepad = (showGamepadManual || editGamepadLayout) && (!peripherals.hasHardwareGamepad || editGamepadLayout)
+    // The physical pad and the overlay share one local slot. Rebind on a
+    // successful reconnect even when Compose coalesces the intermediate state.
+    var streamSession by remember { mutableIntStateOf(0) }
+    val padSource = gamepadSource(
+        controller = controlState?.isController == true && !hostPerms.viewOnly &&
+            !userEnded && reconnectingAttempt == 0,
+        allowed = hostPerms.allowGamepad,
+        hardware = peripherals.hasHardwareGamepad,
+        touch = effectiveShowGamepad && !editGamepadLayout,
+    )
+    val padPaused = anyOverlayOpen || editGamepadLayout
+    DisposableEffect(client, streamSession, padSource) {
+        if (padSource != GamepadSource.NONE) client.attachGamepad(0u)
+        onDispose {
+            if (padSource != GamepadSource.NONE) client.detachGamepad(0u)
+        }
+    }
+    DisposableEffect(streamSession, padSource, padPaused) {
+        onHardwarePadChanged(padSource == GamepadSource.HARDWARE && !padPaused)
+        if (padSource != GamepadSource.NONE && padPaused) {
+            client.sendGamepadState(0u, 0u, 0, 0, 0, 0, 0u, 0u)
+        }
+        onDispose { onHardwarePadChanged(false) }
+    }
     val latestViewOnly by rememberUpdatedState(effectiveViewOnly)
     val latestHasExternalInput by rememberUpdatedState(peripherals.hasExternalMouseOrKeyboard)
     val latestNegotiatedCodec by rememberUpdatedState(negotiatedCodec)
 
-    val audioBridge = remember { LowLatencyAudioBridge() }
     var decoder by remember { mutableStateOf<LowLatencyVideoDecoder?>(null) }
+
+    val lifecycle = (activity as? LifecycleOwner)?.lifecycle
+    fun micAllowed() = lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) == true &&
+        !userEnded && reconnectingAttempt == 0 && !client.isDisconnected() &&
+        !client.sessionPermissions().viewOnly && client.controlState().isController
+
+    fun reportMic(result: MicResult) {
+        streamToastBody = when (result) {
+            MicResult.RESTRICTED -> if (zh) "取得主机控制权后才能开启麦克风。" else "Take control of the host to use the microphone."
+            MicResult.DENIED -> if (zh) "请在系统设置中允许 PrismLink 使用麦克风。" else "Allow microphone access for PrismLink in Android settings."
+            MicResult.UNAVAILABLE -> if (zh) "无法启动录音，请检查音频设备后重试。" else "Recording failed. Check your audio device and try again."
+            else -> return
+        }
+        streamToastTitle = if (zh) "麦克风已关闭" else "Microphone off"
+        streamToastOpenChat = false
+        streamToastNonce += 1
+    }
 
     val micPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        if (granted) {
-            audioBridge.openMicIfNeeded()
-            micEnabled = true
-            audioBridge.setMicEnabled(true)
+        reportMic(mic.permissionResult(micAllowed(), granted))
+    }
+
+    DisposableEffect(lifecycle, mic) {
+        val observer = LifecycleEventObserver { _, event ->
+            // Home can pause and resume without ever reaching STOP. The system
+            // permission dialog also pauses us, so keep its pending request alive.
+            if (event == Lifecycle.Event.ON_STOP || (event == Lifecycle.Event.ON_PAUSE && mic.enabled)) {
+                mic.stop()
+            }
+        }
+        lifecycle?.addObserver(observer)
+        onDispose {
+            lifecycle?.removeObserver(observer)
+            mic.stop()
         }
     }
 
@@ -1638,21 +1832,37 @@ private fun StreamScreen(
     }
 
     DisposableEffect(Unit) {
-        val hasMicPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
-        audioBridge.start(outputChannels = 2, enableMicCapture = hasMicPerm)
-        client.attachGamepad(0u)
+        audioBridge.start(outputChannels = 2)
         onDispose {
+            mic.stop()
+            releaseUploads()
             audioBridge.stop()
             decoder?.stop()
         }
     }
 
-    LaunchedEffect(decoder) {
+    val streaming = !userEnded && reconnectingAttempt == 0
+    var firstFrameNotice by remember(decoder, streamSession, streaming) {
+        mutableStateOf<LowLatencyVideoDecoder.Output?>(null)
+    }
+    LaunchedEffect(decoder, streamSession, streaming) {
         val activeDec = decoder ?: return@LaunchedEffect
+        if (!streaming) return@LaunchedEffect
+        monitorDecoderOutput(
+            output = activeDec.output,
+            connected = { !client.isDisconnected() },
+            requestIdr = { client.requestIdr(it) },
+            showNotice = { firstFrameNotice = it },
+        )
+    }
+
+    LaunchedEffect(decoder, streamSession, streaming) {
+        val activeDec = decoder ?: return@LaunchedEffect
+        if (!streaming) return@LaunchedEffect
         launch(Dispatchers.IO) {
             while (isActive) {
                 val frame = client.pollVideoFrame(16u)
+                if (!isActive) break
                 if (frame != null) {
                     val fw = frame.width.toInt()
                     val fh = frame.height.toInt()
@@ -1670,6 +1880,7 @@ private fun StreamScreen(
                         frameHeight = fh,
                     )
                 } else {
+                    activeDec.drainPendingOutput()
                     delay(8)
                 }
             }
@@ -1685,10 +1896,10 @@ private fun StreamScreen(
                     audioBridge.writePlaybackPcmBytes(pcm.pcmF32Le, pcm.pcmF32Le.size)
                 }
                 client.setAecDelayMs(audioBridge.playbackBufferedMs().roundToInt())
-                if (micEnabled) {
-                    val micReadBytes = audioBridge.readMicPcmBytes(micBytesScratch)
-                    if (micReadBytes >= 4) {
-                        client.pushMicPcm(micBytesScratch.copyOf(micReadBytes))
+                if (mic.enabled) {
+                    val result = mic.pump(micBytesScratch, audioBridge::readMicPcmBytes, client::pushMicPcm)
+                    if (result != MicResult.NONE) withContext(Dispatchers.Main) {
+                        if (!mic.enabled) reportMic(result)
                     }
                 }
                 val hap = client.pollHaptics()
@@ -1726,6 +1937,7 @@ private fun StreamScreen(
                 var refreshRemotePath: String? = null
                 val endedByUser = withContext(Dispatchers.Main) {
                     telemetry = nextTelemetry
+                    if (isDisc || nextPerms.viewOnly || !nextControlState.isController) mic.stop()
                     hostPerms = nextPerms
                     controlState = nextControlState
                     if (!nextControlState.isController) {
@@ -1799,27 +2011,33 @@ private fun StreamScreen(
                     }
 
                     for (fb in fbResps) {
+                        if (uploadChecks.consume(fb)) continue
                         if (fb.ok) {
                             if (fb.op == "list") {
+                                if (remotePath != fb.currentPath) fileStatusText = null
+                                browserAvailable = true
                                 remotePath = fb.currentPath
                                 remoteEntries = fb.entries
-                                fileStatusText = null
                             } else if (fb.op == "mkdir" || fb.op == "delete") {
                                 refreshRemotePath = remotePath
                             }
                         } else if (fb.error.isNotBlank()) {
-                            fileStatusText = fb.error
+                            if (fb.op == "list" && fb.error == "remote file browser disabled by host policy") {
+                                browserAvailable = false
+                                remoteEntries = emptyList()
+                                remotePath = ""
+                            }
+                            fileStatusText = transferFailure(fb.error, zh)
                         }
                     }
                     for (ft in ftEvents) {
+                        transfers.applyEvent(ft)
+                        if (ft.direction == "upload" && (ft.status == "failed" || ft.status == "completed")) {
+                            stagedUploads.remove(ft.transferId)?.let(::removeUpload)
+                        }
                         when (ft.status) {
-                            "pending" -> pendingFileOffer = ft
+                            "pending" -> Unit
                             "completed" -> {
-                                activeTransfer = null
-                                if (ft.direction == "download" && ft.detail.isNotBlank()) {
-                                    val saved = File(ft.detail)
-                                    if (saved.isFile) completedDownloadFile = saved
-                                }
                                 if (ft.direction == "upload") {
                                     refreshRemotePath = remotePath
                                 }
@@ -1834,14 +2052,7 @@ private fun StreamScreen(
                                     showClientNotification(title, body, openChat = false, notifId = 4102)
                                 }
                             }
-                            "failed" -> {
-                                activeTransfer = null
-                                fileStatusText = "${ft.filename}: ${ft.detail}"
-                            }
-                            else -> {
-                                activeTransfer = ft
-                                fileStatusText = "${ft.filename}: ${ft.bytesTransferred / 1024uL} / ${(ft.totalBytes / 1024uL).coerceAtLeast(1uL)} KB"
-                            }
+                            "failed" -> fileStatusText = null // Per-file details stay in Recent.
                         }
                     }
                     userEnded
@@ -1850,6 +2061,7 @@ private fun StreamScreen(
                 refreshRemotePath?.let { path -> client.fileBrowserList(path) }
 
                 if (!endedByUser && isDisc) {
+                    withContext(Dispatchers.Main) { releaseUploads() }
                     if (discReason != null && !discReason.allowReconnect) {
                         withContext(Dispatchers.Main) {
                             if (settings.notificationsEnabled && settings.notifyOnDisconnect) {
@@ -1875,27 +2087,46 @@ private fun StreamScreen(
                         break
                     }
                     var recovered = false
+                    // Leave a margin within the Host's 30s session resume window.
+                    val waitUntil = android.os.SystemClock.elapsedRealtime() + 24_000L
                     for (attempt in 1..5) {
                         val abort = withContext(Dispatchers.Main) { userEnded }
                         if (abort || !isActive) break
-                        withContext(Dispatchers.Main) { reconnectingAttempt = attempt }
-                        delay(attempt * 1200L)
-                        val newCodec = onReconnect()
+                        val result = withContext(Dispatchers.Main) {
+                            reconnectingAttempt = attempt
+                            val remaining = waitUntil - android.os.SystemClock.elapsedRealtime()
+                            val retry = streamNetwork.awaitRetry(attempt, remaining) { waitingForNetwork = it }
+                            if (userEnded || !retry) null else onReconnect()
+                        } ?: break
+                        val failure = result.exceptionOrNull()
+                        if (failure is PrismLinkFfiException.PinRequired ||
+                            failure is PrismLinkFfiException.ApprovalDenied
+                        ) {
+                            withContext(Dispatchers.Main) {
+                                if (!userEnded) {
+                                    onReconnectFailed(failure)
+                                    onDisconnect()
+                                }
+                            }
+                            return@launch
+                        }
+                        val newCodec = result.getOrNull()
                         if (newCodec != null) {
                             recovered = true
                             withContext(Dispatchers.Main) {
                                 reconnectingAttempt = 0
+                                streamSession++
                                 decoder?.reset(newCodec)
+                                if (showFilesSheet) client.fileBrowserList(remotePath)
                             }
-                            client.attachGamepad(0u)
                             client.requestIdr("android-reconnected")
                             break
                         }
                     }
                     if (!recovered) {
-                        val aborted = withContext(Dispatchers.Main) { userEnded }
-                        if (!aborted) {
-                            withContext(Dispatchers.Main) {
+                        withContext(Dispatchers.Main) {
+                            if (!userEnded) {
+                                onReconnectFailed(null)
                                 if (settings.notificationsEnabled && settings.notifyOnDisconnect) {
                                     postPrismLinkNotification(
                                         context,
@@ -1907,8 +2138,8 @@ private fun StreamScreen(
                                 reconnectingAttempt = 0
                                 onDisconnect()
                             }
-                            break
                         }
+                        break
                     }
                 }
                 delay(200)
@@ -1930,7 +2161,8 @@ private fun StreamScreen(
                 .aspectRatio(videoRatio)
                 .fillMaxSize()
                 .onSizeChanged { videoBoxSize = it }
-                .pointerInput(touchMode, zoomScale, panOffset, videoBoxSize, effectiveViewOnly, showWhiteboard, editGamepadLayout, settings.trackpadSensitivity) {
+                // Updating the viewport must not cancel the pointer coroutine mid-pinch.
+                .pointerInput(touchMode, videoBoxSize, effectiveViewOnly, showWhiteboard, editGamepadLayout, settings.trackpadSensitivity) {
                     if (effectiveViewOnly || showWhiteboard || editGamepadLayout) return@pointerInput
                     awaitEachGesture {
                         val firstDown = awaitFirstDown(requireUnconsumed = false)
@@ -1940,6 +2172,7 @@ private fun StreamScreen(
                         var multiTouchSeen = false
                         var lastSinglePos = downPos
                         var scrollAccumY = 0f
+                        val viewport = ViewportGesture(zoomScale)
 
                         fun mapToVideoNorm(pt: Offset): Pair<Float, Float> {
                             val w = videoBoxSize.width.coerceAtLeast(1).toFloat()
@@ -1963,30 +2196,18 @@ private fun StreamScreen(
 
                             if (pressed.size >= 2) {
                                 multiTouchSeen = true
-                                val zoomChange = event.calculateZoom()
+                                val nextZoom = viewport.nextZoom(event.calculateZoom())
                                 val panChange = event.calculatePan()
-                                if (abs(zoomChange - 1f) > 0.015f) {
-                                    val nextZoom = (zoomScale * zoomChange).coerceIn(1f, 3f)
-                                    zoomScale = nextZoom
-                                    if (nextZoom <= 1.03f) {
-                                        zoomScale = 1f
-                                        panOffset = Offset.Zero
-                                    } else {
-                                        val maxPanX = videoBoxSize.width * (nextZoom - 1f) / 2f
-                                        val maxPanY = videoBoxSize.height * (nextZoom - 1f) / 2f
-                                        panOffset = Offset(
-                                            (panOffset.x + panChange.x).coerceIn(-maxPanX, maxPanX),
-                                            (panOffset.y + panChange.y).coerceIn(-maxPanY, maxPanY),
-                                        )
-                                    }
-                                } else if (zoomScale > 1.03f) {
-                                    // M2: Pure 2-finger pan while zoomed in
-                                    val maxPanX = videoBoxSize.width * (zoomScale - 1f) / 2f
-                                    val maxPanY = videoBoxSize.height * (zoomScale - 1f) / 2f
-                                    panOffset = Offset(
-                                        (panOffset.x + panChange.x).coerceIn(-maxPanX, maxPanX),
-                                        (panOffset.y + panChange.y).coerceIn(-maxPanY, maxPanY),
+                                if (nextZoom != null) {
+                                    panOffset = viewportPan(
+                                        videoBoxSize,
+                                        panOffset,
+                                        event.calculateCentroid(useCurrent = false),
+                                        panChange,
+                                        zoomScale,
+                                        nextZoom,
                                     )
+                                    zoomScale = nextZoom
                                 } else {
                                     scrollAccumY += panChange.y
                                     val steps = (scrollAccumY / 36f).toInt()
@@ -2215,7 +2436,7 @@ private fun StreamScreen(
                 },
                 onExitEditMode = { editGamepadLayout = false },
                 onGamepadState = { btns, lx, ly, rx, ry, lt, rt ->
-                    if (!effectiveViewOnly && hostPerms.allowGamepad) {
+                    if (padSource == GamepadSource.TOUCH && !padPaused) {
                         client.sendGamepadState(0u, btns, lx, ly, rx, ry, lt, rt)
                     }
                 },
@@ -2241,11 +2462,22 @@ private fun StreamScreen(
             if (reconnectingAttempt > 0) {
                 Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(colors.statusDerp))
                 Text(
-                    text = if (zh) "重连中 ($reconnectingAttempt/5)…" else "Reconnecting ($reconnectingAttempt/5)…",
-                    color = colors.statusDerp,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
+                    text = when {
+                        awaitingApproval && zh -> "等待主机批准…"
+                        awaitingApproval -> "Awaiting approval…"
+                        waitingForNetwork && zh -> "等待网络恢复…"
+                        waitingForNetwork -> "Waiting for network…"
+                        zh -> "重连中 ($reconnectingAttempt/5)…"
+                        else -> "Reconnecting ($reconnectingAttempt/5)…"
+                    },
+                    color = colors.textPrimary,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
+                TextButton(onClick = ::cancelReconnect) {
+                    Text(if (zh) "取消" else "Cancel", color = colors.accentPrimary)
+                }
             } else {
                 telemetry?.let { t ->
                     val lc = linkBadgeTint(t.linkLabel, colors)
@@ -2304,14 +2536,14 @@ private fun StreamScreen(
                     fontWeight = FontWeight.Bold,
                 )
             }
-            if (zoomScale > 1.05f) {
+            if (zoomScale > 1f) {
                 Text(
-                    text = "${"%.1f".format(zoomScale)}×",
+                    text = "${"%.2f".format(zoomScale).removeSuffix("0")}×",
                     color = colors.accentPrimary,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace,
-                    modifier = Modifier.clickable {
+                    modifier = Modifier.clickable(onClickLabel = if (zh) "还原缩放" else "Reset zoom") {
                         zoomScale = 1f
                         panOffset = Offset.Zero
                     },
@@ -2463,19 +2695,16 @@ private fun StreamScreen(
                 if (!editGamepadLayout) showGamepadManual = true
                 editGamepadLayout = !editGamepadLayout
             },
-            micEnabled = micEnabled,
+            micEnabled = mic.enabled,
             onToggleMic = {
-                if (!micEnabled) {
-                    val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-                        PackageManager.PERMISSION_GRANTED
-                    if (!hasPerm) {
-                        micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                        return@FloatingControlOrb
-                    }
-                    audioBridge.openMicIfNeeded()
+                val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+                val result = mic.toggle(micAllowed(), granted)
+                if (result == MicResult.REQUEST_PERMISSION) {
+                    micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                } else {
+                    reportMic(result)
                 }
-                micEnabled = !micEnabled
-                audioBridge.setMicEnabled(micEnabled)
             },
             showPcKeyboard = showPcKeyboard,
             onTogglePcKeyboard = { showPcKeyboard = !showPcKeyboard },
@@ -2505,27 +2734,34 @@ private fun StreamScreen(
                 }
             },
             onDisconnect = {
+                mic.stop()
                 userEnded = true
                 onDisconnect()
             },
         )
 
-        if (streamToastTitle != null) {
+        // Chat and host events keep priority. Local decoder notices never post to Android.
+        val showVideoNotice = streamToastTitle == null && firstFrameNotice != null
+        val unavailable = firstFrameNotice == LowLatencyVideoDecoder.Output.UNAVAILABLE
+        fun dismissStreamToast() {
+            if (showVideoNotice) firstFrameNotice = null else streamToastTitle = null
+        }
+        if (streamToastTitle != null || showVideoNotice) {
             Row(
                 modifier = Modifier
-                    .align(Alignment.TopCenter)
+                    .align(Alignment.TopEnd)
                     .statusBarsPadding()
                     .displayCutoutPadding()
-                    .padding(top = 12.dp, start = 16.dp, end = 16.dp)
+                    .padding(top = if (reconnectingAttempt > 0) 76.dp else 48.dp, start = 16.dp, end = 16.dp)
                     .clip(RoundedCornerShape(14.dp))
                     .background(colors.hudGlass)
                     .border(1.dp, colors.accentPrimary.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
                     .clickable {
-                        if (streamToastOpenChat) {
+                        if (!showVideoNotice && streamToastOpenChat) {
                             chatUnread = 0
                             showChatSheet = true
                         }
-                        streamToastTitle = null
+                        dismissStreamToast()
                     }
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -2533,23 +2769,32 @@ private fun StreamScreen(
             ) {
                 Column(modifier = Modifier.widthIn(max = 260.dp)) {
                     Text(
-                        text = streamToastTitle.orEmpty(),
+                        text = streamToastTitle ?: when {
+                            unavailable -> if (zh) "无法启动视频解码器" else "Video decoder unavailable"
+                            else -> if (zh) "正在等待主机画面" else "Waiting for video"
+                        },
                         color = colors.textPrimary,
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                     )
-                    if (streamToastBody.isNotBlank()) {
+                    val body = when {
+                        !showVideoNotice -> streamToastBody
+                        unavailable -> if (zh) "请返回设备列表，更换视频编码后重连。" else "Go back, change the video codec and reconnect."
+                        zh -> "已请求新画面。若仍无画面，请检查主机的屏幕共享权限。"
+                        else -> "Requested a fresh frame. If the screen stays blank, check screen capture access on the host."
+                    }
+                    if (body.isNotBlank()) {
                         Text(
-                            text = streamToastBody,
+                            text = body,
                             color = colors.textSecondary,
                             fontSize = 11.5.sp,
-                            maxLines = 2,
+                            maxLines = if (showVideoNotice) 4 else 2,
                         )
                     }
                 }
                 IconButton(
-                    onClick = { streamToastTitle = null },
+                    onClick = { dismissStreamToast() },
                     modifier = Modifier.size(22.dp),
                 ) {
                     Icon(
@@ -2624,6 +2869,7 @@ private fun StreamScreen(
                     Button(
                         onClick = {
                             showDisconnectConfirm = false
+                            mic.stop()
                             userEnded = true
                             onDisconnect()
                         },
@@ -2640,25 +2886,27 @@ private fun StreamScreen(
             )
         }
 
-        // M2 Unsolicited Incoming File Offer Prompt
+        // Confirm each offer independently, including browser downloads.
         pendingFileOffer?.let { offer ->
             AlertDialog(
                 onDismissRequest = {
                     client.respondIncomingFileOffer(offer.transferId, false)
-                    pendingFileOffer = null
+                    transfers.dismiss(offer.transferId)
                 },
                 containerColor = colors.cardSurface,
                 titleContentColor = colors.textPrimary,
                 textContentColor = colors.textSecondary,
-                title = { Text(if (zh) "接收远端推送的文件？" else "Accept Incoming File?") },
+                title = { Text(if (zh) "接收此文件？" else "Accept Incoming File?") },
                 text = {
-                    Text("${offer.filename} (${(offer.totalBytes / 1024uL).coerceAtLeast(1uL)} KB)")
+                    val size = androidFileSize(offer.totalBytes)
+                    Text("${offer.filename} ($size)")
                 },
                 confirmButton = {
                     Button(
+                        enabled = canTransferFiles,
                         onClick = {
                             client.respondIncomingFileOffer(offer.transferId, true)
-                            pendingFileOffer = null
+                            transfers.dismiss(offer.transferId)
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = colors.accentPrimary, contentColor = Color.White),
                     ) {
@@ -2669,7 +2917,7 @@ private fun StreamScreen(
                     TextButton(
                         onClick = {
                             client.respondIncomingFileOffer(offer.transferId, false)
-                            pendingFileOffer = null
+                            transfers.dismiss(offer.transferId)
                         },
                     ) {
                         Text(if (zh) "拒绝" else "Decline")
@@ -2770,22 +3018,34 @@ private fun StreamScreen(
 
         // Frosted ModalBottomSheet 2: Remote File Browser + Upload + Download Export
         if (showFilesSheet) {
+            val fileList = rememberLazyListState()
+            var showHistory by remember(remotePath) { mutableStateOf(false) }
+            var confirmDeletePath by remember(remotePath, browserAvailable, canTransferFiles) { mutableStateOf<String?>(null) }
+            val destination = uploadDestination(remotePath, browserAvailable)
+            LaunchedEffect(remotePath) { fileList.scrollToItem(0) }
             val filesSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
             ModalBottomSheet(
                 onDismissRequest = { showFilesSheet = false },
                 sheetState = filesSheetState,
+                dragHandle = {
+                    if (WindowInsets.isImeVisible) Spacer(Modifier.height(14.dp))
+                    else BottomSheetDefaults.DragHandle()
+                },
                 containerColor = colors.cardSurface,
                 contentColor = colors.textPrimary,
             ) {
+                val focusManager = LocalFocusManager.current
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(max = 480.dp)
                         .navigationBarsPadding()
                         .imePadding()
                         .padding(horizontal = 18.dp, vertical = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Row(
+                    // Landscape keyboards can leave less than one toolbar of usable height.
+                    if (!WindowInsets.isImeVisible) Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
@@ -2797,7 +3057,11 @@ private fun StreamScreen(
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                text = "/$remotePath",
+                                text = when (destination) {
+                                    null -> if (zh) "等待目录信息" else "Waiting for folder"
+                                    "" -> if (zh) "默认接收目录" else "Default upload folder"
+                                    else -> "/$remotePath"
+                                },
                                 color = colors.textMuted,
                                 fontSize = 11.5.sp,
                                 fontFamily = FontFamily.Monospace,
@@ -2805,112 +3069,168 @@ private fun StreamScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        fileStatusText?.let {
+                            Text(
+                                it, modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
+                                color = colors.accentPrimary, fontSize = 12.sp,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (transfers.recent.size > 1) {
+                                TextButton(onClick = {
+                                    showHistory = !showHistory
+                                    scope.launch { fileList.scrollToItem(0) }
+                                }) {
+                                    Text(
+                                        if (showHistory) {
+                                            if (zh) "收起记录" else "Collapse"
+                                        } else {
+                                            if (zh) "全部记录 (${transfers.recent.size})" else "History (${transfers.recent.size})"
+                                        },
+                                    )
+                                }
+                            }
                             OutlinedButton(
-                                enabled = !effectiveViewOnly && hostPerms.allowFileTransfer,
-                                onClick = { uploadPicker.launch(arrayOf("*/*")) },
+                                enabled = destination != null && canTransferFiles,
+                                onClick = {
+                                    uploadTarget = destination ?: return@OutlinedButton
+                                    try {
+                                        uploadPicker.launch(arrayOf("*/*"))
+                                    } catch (e: android.content.ActivityNotFoundException) {
+                                        fileStatusText = if (zh) "无法打开文件选择器" else "File picker unavailable"
+                                    }
+                                },
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                             ) {
                                 Icon(PrismIcons.Upload, contentDescription = null, modifier = Modifier.size(14.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(if (zh) "上传" else "Upload", fontSize = 12.sp)
                             }
-                            IconButton(onClick = { client.fileBrowserList(remotePath) }) {
+                            IconButton(onClick = {
+                                fileStatusText = null
+                                client.fileBrowserList(remotePath)
+                            }) {
                                 Icon(PrismIcons.Refresh, contentDescription = if (zh) "刷新" else "Refresh", tint = colors.textSecondary, modifier = Modifier.size(18.dp))
                             }
                         }
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (remotePath.isNotEmpty()) {
-                            OutlinedButton(
-                                onClick = {
-                                    val parent = remotePath.substringBeforeLast('/', "")
-                                    client.fileBrowserList(parent)
-                                },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            ) {
-                                Text("..", fontFamily = FontFamily.Monospace)
-                            }
-                        }
-                        OutlinedTextField(
-                            value = newFolderName,
-                            onValueChange = { newFolderName = it },
-                            placeholder = { Text(if (zh) "新建目录名" else "New folder") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Button(
-                            enabled = newFolderName.isNotBlank() && !effectiveViewOnly,
-                            onClick = {
-                                val name = newFolderName.trim().trim('/')
-                                if (name.isNotEmpty()) {
-                                    val target = if (remotePath.isEmpty()) name else "$remotePath/$name"
-                                    client.fileBrowserMkdir(target)
-                                    newFolderName = ""
-                                }
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = colors.accentPrimary, contentColor = Color.White),
-                        ) {
-                            Text(if (zh) "新建" else "Mkdir", fontSize = 12.sp)
-                        }
-                    }
-
-                    activeTransfer?.let { tx ->
-                        val frac = if (tx.totalBytes > 0uL) {
-                            (tx.bytesTransferred.toFloat() / tx.totalBytes.toFloat()).coerceIn(0f, 1f)
-                        } else {
-                            0f
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(colors.elevatedSurface)
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(tx.filename, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
-                            }
-                            TextButton(onClick = {
-                                client.cancelFileTransfer(tx.transferId)
-                                activeTransfer = null
-                            }) {
-                                Text(if (zh) "取消" else "Cancel", color = colors.statusDanger, fontSize = 11.5.sp)
-                            }
-                        }
-                    }
-
-                    fileStatusText?.let { status ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(status, color = colors.accentPrimary, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                            completedDownloadFile?.let { dl ->
-                                OutlinedButton(
-                                    onClick = { exportPicker.launch(dl.name) },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                ) {
-                                    Icon(PrismIcons.Share, contentDescription = null, modifier = Modifier.size(13.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(if (zh) "另存导出" else "Save Copy", fontSize = 11.5.sp)
-                                }
-                            }
-                        }
-                    }
-
+                    // Keep a single scroll range even when the IME or transfer history fills the screen.
                     LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 120.dp, max = 260.dp),
+                        state = fileList,
+                        modifier = Modifier.fillMaxWidth().weight(1f),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        items(remoteEntries, key = { it.relPath }) { ent ->
+                        if (browserAvailable == true || remotePath.isNotEmpty()) {
+                            item("folder") {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    if (remotePath.isNotEmpty()) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                val parent = remotePath.substringBeforeLast('/', "")
+                                                client.fileBrowserList(parent)
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                        ) {
+                                            Text("..", fontFamily = FontFamily.Monospace)
+                                        }
+                                    }
+                                    OutlinedTextField(
+                                        value = newFolderName,
+                                        onValueChange = { newFolderName = it },
+                                        placeholder = { Text(if (zh) "新建目录名" else "New folder") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Button(
+                                        enabled = browserAvailable == true && newFolderName.isNotBlank() && canTransferFiles,
+                                        onClick = {
+                                            val name = newFolderName.trim().trim('/')
+                                            if (name.isNotEmpty()) {
+                                                val target = if (remotePath.isEmpty()) name else "$remotePath/$name"
+                                                focusManager.clearFocus()
+                                                client.fileBrowserMkdir(target)
+                                                newFolderName = ""
+                                            }
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = colors.accentPrimary, contentColor = Color.White),
+                                    ) {
+                                        Text(if (zh) "新建" else "Create", fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                        items(transfers.active, key = { "active:${it.transferId}" }) { tx ->
+                            val frac = if (tx.totalBytes > 0uL) {
+                                (tx.bytesTransferred.toFloat() / tx.totalBytes.toFloat()).coerceIn(0f, 1f)
+                            } else {
+                                0f
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(colors.elevatedSurface)
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(tx.filename, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
+                                }
+                                if (tx.bytesTransferred < tx.totalBytes) {
+                                    TextButton(onClick = { client.cancelFileTransfer(tx.transferId) }) {
+                                        Text(if (zh) "取消" else "Cancel", color = colors.statusDanger, fontSize = 11.5.sp)
+                                    }
+                                } else {
+                                    Text(if (zh) "校验中" else "Verifying", fontSize = 11.5.sp)
+                                }
+                            }
+                        }
+                        val recent = transfers.recent
+                        items(if (showHistory) recent else recent.take(1)) { result ->
+                            if (result.status == "failed") {
+                                Text(
+                                    "${result.filename} · ${transferFailure(result.detail, zh)}",
+                                    fontSize = 12.sp, color = colors.statusDanger,
+                                    modifier = Modifier.padding(vertical = 4.dp),
+                                )
+                            } else {
+                                val dl = File(result.detail)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(dl.name, modifier = Modifier.weight(1f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    OutlinedButton(
+                                        enabled = exportingPath == null,
+                                        onClick = {
+                                            exportingPath = dl.absolutePath
+                                            try {
+                                                exportPicker.launch(dl.name)
+                                            } catch (e: android.content.ActivityNotFoundException) {
+                                                exportingPath = null
+                                                fileStatusText = if (zh) "无法打开文件选择器" else "File picker unavailable"
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    ) {
+                                        Icon(PrismIcons.Share, contentDescription = null, modifier = Modifier.size(13.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(if (zh) "另存导出" else "Save Copy", fontSize = 11.5.sp)
+                                    }
+                                }
+                            }
+                        }
+                        if (browserAvailable == true && remoteEntries.isEmpty()) {
+                            item("empty") {
+                                Text(
+                                    if (zh) "此目录为空" else "This folder is empty",
+                                    color = colors.textMuted, fontSize = 13.sp,
+                                    modifier = Modifier.padding(vertical = 8.dp),
+                                )
+                            }
+                        }
+                        items(remoteEntries, key = { "entry:${it.relPath}" }) { ent ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -2942,7 +3262,7 @@ private fun StreamScreen(
                                         )
                                         if (!ent.isDir) {
                                             Text(
-                                                text = "${(ent.sizeBytes / 1024uL).coerceAtLeast(1uL)} KB",
+                                                text = androidFileSize(ent.sizeBytes),
                                                 color = colors.textMuted,
                                                 fontSize = 11.sp,
                                                 fontFamily = FontFamily.Monospace,
@@ -2953,16 +3273,16 @@ private fun StreamScreen(
                                 Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
                                     if (!ent.isDir) {
                                         IconButton(
-                                            enabled = hostPerms.allowFileTransfer,
+                                            enabled = canTransferFiles,
                                             onClick = { client.fileBrowserDownload(ent.relPath) },
                                             modifier = Modifier.size(36.dp),
                                         ) {
-                                            Icon(PrismIcons.Download, contentDescription = if (zh) "下载" else "Download", tint = colors.accentPrimary, modifier = Modifier.size(17.dp))
+                                            Icon(PrismIcons.Download, contentDescription = if (zh) "下载" else "Download", tint = if (canTransferFiles) colors.accentPrimary else colors.textMuted, modifier = Modifier.size(17.dp))
                                         }
                                     }
                                     val armed = confirmDeletePath == ent.relPath
                                     TextButton(
-                                        enabled = !effectiveViewOnly,
+                                        enabled = canTransferFiles,
                                         onClick = {
                                             if (!armed) {
                                                 confirmDeletePath = ent.relPath
@@ -2975,7 +3295,7 @@ private fun StreamScreen(
                                         if (armed) {
                                             Text(if (zh) "确认?" else "Sure?", color = colors.statusDanger, fontSize = 11.sp)
                                         } else {
-                                            Icon(PrismIcons.Trash, contentDescription = if (zh) "删除" else "Delete", tint = colors.statusDanger, modifier = Modifier.size(16.dp))
+                                            Icon(PrismIcons.Trash, contentDescription = if (zh) "删除" else "Delete", tint = if (canTransferFiles) colors.statusDanger else colors.textMuted, modifier = Modifier.size(16.dp))
                                         }
                                     }
                                 }
@@ -3140,8 +3460,6 @@ private fun StreamScreen(
         }
     }
 }
-
-private const val PRISMLINK_NOTIF_CHANNEL_ID = "prismlink_events"
 
 private fun postPrismLinkNotification(
     context: Context,

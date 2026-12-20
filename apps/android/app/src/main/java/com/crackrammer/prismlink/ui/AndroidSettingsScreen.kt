@@ -1,10 +1,12 @@
 package com.crackrammer.prismlink.ui
 
+import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,11 +22,16 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
@@ -37,6 +44,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,27 +55,27 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import com.crackrammer.prismlink.BuildConfig
 import com.crackrammer.prismlink.AndroidClientSettings
+import com.crackrammer.prismlink.PRISMLINK_NOTIF_CHANNEL_ID
+import com.crackrammer.prismlink.rememberNotificationChoice
 import com.crackrammer.prismlink.TouchControlMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.prismlink_client_ffi.AndroidAppUpdateResult
 import kotlin.math.roundToInt
-
-private enum class AndroidSettingsCategory {
-    General,
-    Display,
-    Audio,
-    Input,
-    Network,
-}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -89,24 +97,20 @@ fun AndroidSettingsScreen(
     val installedVersion = remember(context) {
         runCatching {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "0.1.7"
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: BuildConfig.VERSION_NAME
     }
-    var checkingUpdate by remember { mutableStateOf(false) }
     var includePrerelease by remember { mutableStateOf(false) }
-    var updateResult by remember { mutableStateOf<AndroidAppUpdateResult?>(null) }
+    var updateCheck by remember(includePrerelease) { mutableStateOf<UpdateCheck>(UpdateCheck.Idle) }
+    val checkingUpdate = updateCheck == UpdateCheck.Checking
+    val updateResult = (updateCheck as? UpdateCheck.Complete)?.result
     var copiedId by remember { mutableStateOf(false) }
     var selectedCategory by remember { mutableStateOf(AndroidSettingsCategory.General) }
     var query by remember { mutableStateOf("") }
 
-    val normQuery = query.trim().lowercase()
-    val searching = normQuery.isNotEmpty()
-
-    fun matchesCard(cat: AndroidSettingsCategory, keywords: String): Boolean {
-        if (!searching) return selectedCategory == cat
-        val tokens = normQuery.split(Regex("\\s+")).filter { it.isNotEmpty() }
-        val hay = keywords.lowercase()
-        return tokens.all { hay.contains(it) }
-    }
+    val searching = query.isNotBlank()
+    val sections = remember(selectedCategory, query) { visibleSettingsSections(selectedCategory, query) }
+    val listState = rememberLazyListState()
+    LaunchedEffect(sections) { listState.scrollToItem(0) }
 
     val categories = remember(zh) {
         listOf(
@@ -117,37 +121,6 @@ fun AndroidSettingsScreen(
             Triple(AndroidSettingsCategory.Network, if (zh) "网络与安全" else "Network", PrismIcons.Wifi),
         )
     }
-
-    val showGeneralAppearance = matchesCard(
-        AndroidSettingsCategory.General,
-        "常规 外观 主题 深色 浅色 跟随系统 语言 中文 english 屏幕常亮 本机指纹 身份 theme dark light language screen awake identity ed25519",
-    )
-    val showGeneralNotifications = matchesCard(
-        AndroidSettingsCategory.General,
-        "通知 提醒 聊天 文件 断线 notification alert toast chat file disconnect",
-    )
-    val showGeneralUpdates = matchesCard(
-        AndroidSettingsCategory.General,
-        "更新 检查更新 版本 新版本 apk github release update version about 关于",
-    )
-    val showDisplay = matchesCard(
-        AndroidSettingsCategory.Display,
-        "画面 画质 解码 分辨率 720p 1080p 1440p 4k 帧率 fps 编码 codec h264 hevc av1 码率 bitrate 444 4:4:4 hdr hdr10",
-    )
-    val showAudio = matchesCard(
-        AndroidSettingsCategory.Audio,
-        "音频 声道 2.0 5.1 7.1 语音 麦克风 aec3 回声消除 静音扬声器 audio mic voice mute",
-    )
-    val showInput = matchesCard(
-        AndroidSettingsCategory.Input,
-        "触控 触控板 直点 灵敏度 操控 touch trackpad direct sensitivity control",
-    )
-    val showNetwork = matchesCard(
-        AndroidSettingsCategory.Network,
-        "网络 安全 中继 relay 打洞 密钥 自动解锁 自动登录 sddm 锁屏 设备 unlock lock screen key",
-    )
-
-    val anyMatched = showGeneralAppearance || showGeneralNotifications || showDisplay || showAudio || showInput || showNetwork
 
     Column(modifier = modifier.fillMaxSize()) {
         // Compact Sticky Search + 5-Category Horizontal Pill Bar
@@ -196,6 +169,7 @@ fun AndroidSettingsScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .selectableGroup()
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(7.dp),
             ) {
@@ -210,7 +184,7 @@ fun AndroidSettingsScreen(
                                 if (selected) colors.accentPrimary else colors.hairlineBorder,
                                 RoundedCornerShape(999.dp),
                             )
-                            .clickable {
+                            .selectable(selected = selected, role = Role.Tab) {
                                 query = ""
                                 selectedCategory = cat
                             }
@@ -238,11 +212,12 @@ fun AndroidSettingsScreen(
         HorizontalDivider(color = colors.hairlineBorder, thickness = 0.75.dp)
 
         LazyColumn(
+            state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            if (!anyMatched) {
+            if (sections.isEmpty()) {
                 item {
                     Surface(
                         modifier = Modifier
@@ -262,7 +237,7 @@ fun AndroidSettingsScreen(
             }
 
             // Group 1A: General — Appearance, Language & Device Identity
-            if (showGeneralAppearance) {
+            if (SettingsSection.Appearance in sections) {
                 item {
                     SettingsCard(
                         icon = PrismIcons.Globe,
@@ -359,7 +334,7 @@ fun AndroidSettingsScreen(
             }
 
             // Group 1B: General — Notifications
-            if (showGeneralNotifications) {
+            if (SettingsSection.Notifications in sections) {
                 item {
                     SettingsCard(
                         icon = PrismIcons.Bell,
@@ -372,6 +347,7 @@ fun AndroidSettingsScreen(
                             onCheckedChange = { onChange(settings.copy(notificationsEnabled = it)) },
                         )
                         if (settings.notificationsEnabled) {
+                            SystemNotificationAccess(zh)
                             HorizontalDivider(color = colors.hairlineBorder, thickness = 0.75.dp)
                             SettingsSwitchRow(
                                 title = if (zh) "聊天消息通知" else "Chat Message Alerts",
@@ -397,7 +373,7 @@ fun AndroidSettingsScreen(
             }
 
             // Group 1C: General — Software Updates (GitHub Releases + SHA-256)
-            if (showGeneralUpdates) {
+            if (SettingsSection.Updates in sections) {
                 item {
                     SettingsCard(
                         icon = PrismIcons.Download,
@@ -408,7 +384,10 @@ fun AndroidSettingsScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Column(
+                                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
                                 Text(
                                     text = "PrismLink v$installedVersion",
                                     color = colors.textPrimary,
@@ -416,18 +395,9 @@ fun AndroidSettingsScreen(
                                     fontWeight = FontWeight.SemiBold,
                                     fontFamily = FontFamily.Monospace,
                                 )
-                                val statusText = when {
-                                    checkingUpdate -> if (zh) "正在从 GitHub Releases 检查更新…" else "Checking GitHub Releases…"
-                                    updateResult?.hasUpdate == true ->
-                                        if (zh) "发现新版本 v${updateResult!!.latestVersion}" else "Update v${updateResult!!.latestVersion} available"
-                                    updateResult?.status == "up_to_date" ->
-                                        if (zh) "当前已是最新版本" else "Up to date"
-                                    updateResult?.status == "error" ->
-                                        updateResult?.message?.ifBlank { if (zh) "检查更新失败" else "Update check failed" } ?: ""
-                                    else -> if (zh) "点击检查 GitHub 最新正式版" else "Check GitHub for latest release"
-                                }
                                 Text(
-                                    text = statusText,
+                                    text = updateCheck.statusText(zh, includePrerelease),
+                                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                                     color = if (updateResult?.hasUpdate == true) colors.accentPrimary else colors.textSecondary,
                                     fontSize = 12.sp,
                                 )
@@ -435,14 +405,11 @@ fun AndroidSettingsScreen(
                             OutlinedButton(
                                 enabled = !checkingUpdate,
                                 onClick = {
-                                    checkingUpdate = true
-                                    scope.launch(Dispatchers.IO) {
-                                        val res = runCatching {
-                                            onCheckAppUpdate(installedVersion, includePrerelease)
-                                        }.getOrNull()
-                                        withContext(Dispatchers.Main) {
-                                            if (res != null) updateResult = res
-                                            checkingUpdate = false
+                                    val preview = includePrerelease
+                                    updateCheck = UpdateCheck.Checking
+                                    scope.launch {
+                                        updateCheck = withContext(Dispatchers.IO) {
+                                            checkForUpdates { onCheckAppUpdate(installedVersion, preview) }
                                         }
                                     }
                                 },
@@ -466,6 +433,7 @@ fun AndroidSettingsScreen(
                             title = if (zh) "包含预览版 (Pre-release)" else "Include Pre-releases",
                             subtitle = if (zh) "接收测试版 APK 更新提醒" else "Check beta/pre-release APKs as well",
                             checked = includePrerelease,
+                            enabled = !checkingUpdate,
                             onCheckedChange = { includePrerelease = it },
                         )
 
@@ -526,7 +494,7 @@ fun AndroidSettingsScreen(
             }
 
             // Group 2: Display & Video Decoding
-            if (showDisplay) {
+            if (SettingsSection.Display in sections) {
                 item {
                     SettingsCard(
                         icon = PrismIcons.Monitor,
@@ -626,7 +594,7 @@ fun AndroidSettingsScreen(
             }
 
             // Group 3: Audio & Voice
-            if (showAudio) {
+            if (SettingsSection.Audio in sections) {
                 item {
                     SettingsCard(
                         icon = PrismIcons.Mic,
@@ -663,7 +631,7 @@ fun AndroidSettingsScreen(
             }
 
             // Group 4: Touch & Controls
-            if (showInput) {
+            if (SettingsSection.Input in sections) {
                 item {
                     SettingsCard(
                         icon = PrismIcons.Touchpad,
@@ -713,7 +681,7 @@ fun AndroidSettingsScreen(
             }
 
             // Group 5: Network & Security (Per-Device Auto-Unlock Notice + Default Relay)
-            if (showNetwork) {
+            if (SettingsSection.AutoUnlock in sections) {
                 item {
                     SettingsCard(
                         icon = PrismIcons.Key,
@@ -731,7 +699,8 @@ fun AndroidSettingsScreen(
                         )
                     }
                 }
-
+            }
+            if (SettingsSection.Relay in sections) {
                 item {
                     SettingsCard(
                         icon = PrismIcons.Wifi,
@@ -857,13 +826,15 @@ private fun SettingsSwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     val colors = LocalPrismColors.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
+            .heightIn(min = 48.dp)
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
             .padding(vertical = 2.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
@@ -877,6 +848,45 @@ private fun SettingsSwitchRow(
             Text(text = title, color = colors.textPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
             Text(text = subtitle, color = colors.textMuted, fontSize = 11.5.sp)
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, enabled = enabled, onCheckedChange = null)
+    }
+}
+
+@Composable
+private fun SystemNotificationAccess(zh: Boolean) {
+    val context = LocalContext.current
+    val manager = remember(context) { context.getSystemService(NotificationManager::class.java) }
+    fun blocked() = !manager.areNotificationsEnabled() ||
+        manager.getNotificationChannel(PRISMLINK_NOTIF_CHANNEL_ID)?.importance == NotificationManager.IMPORTANCE_NONE
+
+    var notificationsBlocked by remember(context) { mutableStateOf(blocked()) }
+    LifecycleResumeEffect(context) {
+        notificationsBlocked = blocked()
+        onPauseOrDispose { }
+    }
+    if (!notificationsBlocked) return
+    var openFailed by remember { mutableStateOf(false) }
+    Text(
+        text = when {
+            openFailed && zh -> "请在系统设置中打开 PrismLink 的通知权限。"
+            openFailed -> "Open Android settings and allow notifications for PrismLink."
+            zh -> "系统通知已关闭。串流时仍可看到聊天和文件提醒。"
+            else -> "System notifications are off. Chat and file alerts can still appear during streaming."
+        },
+        color = LocalPrismColors.current.textSecondary,
+        fontSize = 12.sp,
+    )
+    OutlinedButton(
+        onClick = {
+            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            openFailed = runCatching { context.startActivity(intent) }
+                .recoverCatching {
+                    context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")))
+                }.isFailure
+            if (!openFailed) context.rememberNotificationChoice()
+        },
+    ) {
+        Text(if (zh) "管理系统通知" else "Manage system notifications")
     }
 }

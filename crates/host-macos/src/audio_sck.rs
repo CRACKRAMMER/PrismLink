@@ -1,6 +1,8 @@
 use std::ffi::c_void;
-use std::fs::OpenOptions;
-use std::os::fd::AsRawFd;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::ptr;
 use std::slice;
@@ -12,10 +14,11 @@ use core_graphics::display::CGDisplay;
 use crossbeam_channel::{Receiver, Sender};
 use prismlink_host_core::{AudioBackend, AudioStreamHandle, HostError, VirtualMicStatus};
 use prismlink_media_common::{AudioCaptureConfig, AudioPcmFrame, VirtualMicConfig};
-use tracing::{info, warn};
+use tracing::info;
 
-use crate::keymap::{COREAUDIO_SHM_MAGIC, COREAUDIO_SHM_RING_FRAMES, COREAUDIO_SHM_TOTAL_BYTES};
+use crate::keymap::COREAUDIO_SHM_TOTAL_BYTES;
 use crate::pipeline_sck_vt::{pl_sck_vt_create, pl_sck_vt_destroy};
+use crate::vmic_ring::{MicWriter, PlVmicShmLayout};
 
 const COREAUDIO_HAL_DRIVER_PATH: &str = "/Library/Audio/Plug-Ins/HAL/PrismLinkVirtualMic.driver";
 const COREAUDIO_HAL_BIN_PATH: &str =
@@ -23,13 +26,59 @@ const COREAUDIO_HAL_BIN_PATH: &str =
 const COREAUDIO_SHM_DIR: &str = "/Library/Application Support/PrismLink";
 const COREAUDIO_SHM_PATH: &str = "/Library/Application Support/PrismLink/vmic.shm";
 
-#[repr(C)]
-struct PlVmicShmLayout {
-    magic: u32,
-    sample_rate: u32,
-    write_idx: AtomicU32,
-    read_idx: AtomicU32,
-    samples: [f32; COREAUDIO_SHM_RING_FRAMES],
+/// Probe without creating anything, or open the writer relative to the verified installer directory.
+fn virtual_mic_file(create: bool) -> io::Result<Option<File>> {
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(COREAUDIO_SHM_DIR)?;
+    let owner = unsafe { libc::geteuid() };
+    let metadata = dir.metadata()?;
+    if metadata.uid() != owner || metadata.mode() & 0o700 != 0o700 || metadata.mode() & 0o002 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "check virtual mic directory owner and permissions",
+        ));
+    }
+    let mut flags = libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    if create {
+        flags |= libc::O_CREAT;
+    }
+    // SAFETY: dir stays open throughout openat, and the file name is a fixed C literal.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c"vmic.shm".as_ptr(),
+            flags,
+            0o644 as libc::c_int,
+        )
+    };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        return if !create && err.kind() == io::ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(err)
+        };
+    }
+    // SAFETY: openat returned a new descriptor now owned by this File.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != owner {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "expected a single local virtual mic file owned by the host account",
+        ));
+    }
+    if create {
+        // Only one host can publish samples at a time. CoreAudio reads without locking.
+        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        file.set_len(COREAUDIO_SHM_TOTAL_BYTES as u64)?;
+    }
+    Ok(Some(file))
 }
 
 struct MacAudioHandle {
@@ -160,57 +209,25 @@ impl AudioBackend for MacOsSckAudioBackend {
         config: VirtualMicConfig,
         pcm_rx: Receiver<AudioPcmFrame>,
     ) -> Result<Box<dyn AudioStreamHandle>, HostError> {
+        if !Path::new(COREAUDIO_HAL_BIN_PATH).is_file() {
+            return Err(HostError::Audio(
+                "CoreAudio virtual microphone driver is not installed".into(),
+            ));
+        }
+        if config.channels != 1 || config.sample_rate_hz != 48_000 {
+            return Err(HostError::Audio(
+                "CoreAudio virtual microphone requires 48 kHz mono".into(),
+            ));
+        }
+        let shm_file = virtual_mic_file(true)
+            .map_err(HostError::Io)?
+            .ok_or_else(|| HostError::Audio("CoreAudio virtual mic file unavailable".into()))?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
-
+        let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
         let join = thread::Builder::new()
             .name("prismlink-macos-vmic".into())
             .spawn(move || {
-                use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-                let _ = std::fs::create_dir_all(COREAUDIO_SHM_DIR);
-                let _ = std::fs::set_permissions(
-                    COREAUDIO_SHM_DIR,
-                    std::fs::Permissions::from_mode(0o755),
-                );
-                let my_uid = unsafe { libc::geteuid() };
-                if let Ok(dir_meta) = std::fs::symlink_metadata(COREAUDIO_SHM_DIR)
-                    && (dir_meta.mode() & 0o002) != 0
-                {
-                    warn!(
-                        dir = COREAUDIO_SHM_DIR,
-                        "Refusing world-writable CoreAudio SHM directory; re-run install-hal-plugin.sh"
-                    );
-                    return;
-                }
-                let shm_res = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .mode(0o644)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(COREAUDIO_SHM_PATH)
-                    .and_then(|f| {
-                        let meta = f.metadata()?;
-                        if !meta.file_type().is_file() || meta.nlink() > 1 || meta.uid() != my_uid {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::PermissionDenied,
-                                "refusing non-regular, hardlinked, or foreign-owned SHM file",
-                            ));
-                        }
-                        // Ensure `_coreaudiod` (uid 202) can open SHM `O_RDONLY` regardless of umask (H11).
-                        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o644));
-                        f.set_len(COREAUDIO_SHM_TOTAL_BYTES as u64)?;
-                        Ok(f)
-                    });
-                let shm_file = match shm_res {
-                    Ok(f) => f,
-                    Err(e) => {
-                        warn!(error = %e, path = COREAUDIO_SHM_PATH, "Failed to open CoreAudio AudioServerPlugIn SHM ring");
-                        return;
-                    }
-                };
-
                 let ptr = unsafe {
                     libc::mmap(
                         ptr::null_mut(),
@@ -222,60 +239,52 @@ impl AudioBackend for MacOsSckAudioBackend {
                     )
                 };
                 if ptr == libc::MAP_FAILED || ptr.is_null() {
-                    warn!("mmap failed for CoreAudio AudioServerPlugIn SHM ring");
+                    let _ = ready_tx.send(Err(io::Error::last_os_error()));
                     return;
                 }
-                let layout = unsafe { &mut *(ptr as *mut PlVmicShmLayout) };
-                layout.magic = COREAUDIO_SHM_MAGIC;
-                layout.sample_rate = config.sample_rate_hz;
-                let mut write_idx = layout.write_idx.load(Ordering::Acquire);
-
+                // SAFETY: the mapping spans the checked C ABI layout. CoreAudio can read
+                // concurrently, so use shared references and publish sample bits atomically.
+                let layout = unsafe { &*ptr.cast::<PlVmicShmLayout>() };
+                let mut writer = MicWriter::new(layout);
+                let _ = ready_tx.send(Ok(()));
                 info!(
                     shm = COREAUDIO_SHM_PATH,
                     rate = config.sample_rate_hz,
                     "macOS CoreAudio AudioServerPlugIn atomic mmap SHM writer active"
                 );
                 while !stop_bg.load(Ordering::Acquire) {
-                    if let Ok(frame) = pcm_rx.recv_timeout(std::time::Duration::from_millis(20)) {
-                        for &sample in &frame.samples {
-                            layout.samples[(write_idx as usize) % COREAUDIO_SHM_RING_FRAMES] =
-                                sample;
-                            write_idx = write_idx.wrapping_add(1);
-                        }
-                        layout.write_idx.store(write_idx, Ordering::Release);
-                    }
+                    let pcm = match pcm_rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                        Ok(frame) => frame.samples,
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => Vec::new(),
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    };
+                    writer.update(&pcm, std::time::Instant::now());
                 }
-                // Clear SHM sample ring cleanly on shutdown so no stale voice tail can replay.
-                layout.samples.fill(0.0);
+                drop(writer);
                 unsafe {
                     libc::munmap(ptr, COREAUDIO_SHM_TOTAL_BYTES);
                 }
             })
             .map_err(HostError::Io)?;
 
-        Ok(Box::new(MacAudioHandle {
+        let handle = MacAudioHandle {
             stop,
             join: Some(join),
-        }))
+        };
+        ready_rx
+            .recv()
+            .map_err(|_| HostError::Audio("CoreAudio virtual mic exited during startup".into()))?
+            .map_err(HostError::Io)?;
+        Ok(Box::new(handle))
     }
 
     fn check_virtual_mic_readiness(&self) -> VirtualMicStatus {
         if Path::new(COREAUDIO_HAL_BIN_PATH).is_file() {
-            let shm_dir = Path::new(COREAUDIO_SHM_DIR);
-            let shm_writable = if shm_dir.is_dir() {
-                // SAFETY: `COREAUDIO_SHM_DIR` is a static NUL-free ASCII path; verify write+exec
-                // permission for the current unprivileged user via `access(W_OK | X_OK)`.
-                std::ffi::CString::new(COREAUDIO_SHM_DIR)
-                    .ok()
-                    .is_some_and(|c| unsafe {
-                        libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0
-                    })
-            } else {
-                std::fs::create_dir_all(shm_dir).is_ok()
-            };
-            if !shm_writable {
-                return VirtualMicStatus::MissingDriver {
-                    guidance: "PrismLinkVirtualMic.driver is installed, but /Library/Application Support/PrismLink is not writable; re-run install-hal-plugin.sh to prepare permissions".into(),
+            if let Err(error) = virtual_mic_file(false) {
+                return VirtualMicStatus::PermissionRequired {
+                    guidance: format!(
+                        "Cannot access {COREAUDIO_SHM_PATH} ({error}). Run install-hal-plugin.sh from the account that runs PrismLink."
+                    ),
                 };
             }
             VirtualMicStatus::Ready {

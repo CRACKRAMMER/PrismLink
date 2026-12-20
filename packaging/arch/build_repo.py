@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
+from release_versions import normalize_pkgver  # noqa: E402
 
 PACKAGES = ('prismlink', 'prismlink-relay')
 PKG_FILENAME_RE = re.compile(r'^(?P<name>.+)-[^-]+-[^-]+-[^-]+\.pkg\.tar(?:\.[A-Za-z0-9]+)?$')
@@ -25,13 +27,6 @@ def parse_arch_pkgname(filename: str) -> str:
     if m:
         return m.group('name')
     return filename
-
-
-def normalize_pkgver(raw: str) -> str:
-    cleaned = raw.strip().lstrip('v').replace('-', '.')
-    if not re.fullmatch(r'[0-9A-Za-z._+]+', cleaned):
-        raise ValueError(f'Invalid Arch pkgver: {raw!r}')
-    return cleaned
 
 
 def validate_pkgrel(raw: str) -> str:
@@ -71,6 +66,9 @@ def read_project_version(repo_root: Path) -> str:
 
 def rewrite_pkgbuild(text: str, pkgver: str, pkgrel: str, tarball_sha256: str) -> str:
     out, count_ver = re.subn(r'^pkgver=.*$', f'pkgver={pkgver}', text, count=1, flags=re.M)
+    # Staged builds use the bundled git archive and its normalized directory.
+    out = re.sub(r'^_sourcever=.*$', '_sourcever=${pkgver}', out, count=1, flags=re.M)
+    out = re.sub(r'^source=.*$', 'source=("PrismLink-${pkgver}.tar.gz")', out, count=1, flags=re.M)
     out, count_rel = re.subn(r'^pkgrel=.*$', f'pkgrel={pkgrel}', out, count=1, flags=re.M)
     out, count_sum = re.subn(
         r"^sha256sums=\('[^']*'\)$",
@@ -132,6 +130,7 @@ def stage_pkgbuilds(
         shutil.copy2(staged_tarball, pkg_tarball)
 
     return {
+        'tag': 'v' + raw_version.strip().lstrip('vV'),
         'pkgver': pkgver,
         'pkgrel': rel,
         'tarball': str(staged_tarball),

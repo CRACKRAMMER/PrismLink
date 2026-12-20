@@ -283,12 +283,10 @@ fn stress_all_three_link_profiles_strict_mtu_fec_recovery_and_abr() {
                 assert_eq!(plain[0], ChannelId::VideoDown as u8);
                 let parsed_shard = VideoFecShard::decode_inner_plaintext(&plain).unwrap();
                 let outcome = rx_engine.ingest_verified_shard(parsed_shard).unwrap();
+                pli_triggers += usize::from(outcome.request_idr);
                 if let Some(reconstructed) = outcome.frame {
                     assert_eq!(reconstructed.payload.as_slice(), frame_data.as_slice());
                     frames_recovered += 1;
-                    if outcome.request_idr {
-                        pli_triggers += 1;
-                    }
                 }
             }
         }
@@ -297,6 +295,7 @@ fn stress_all_three_link_profiles_strict_mtu_fec_recovery_and_abr() {
         assert!(max_observed_wire <= max_wire_bytes);
         match kind {
             LinkProfileKind::LanDirect => {
+                assert_eq!(pli_triggers, 0, "clean LAN must not request a recovery IDR");
                 assert_eq!(
                     frames_recovered, 180,
                     "LAN 0% loss must recover 100% frames"
@@ -309,6 +308,7 @@ fn stress_all_three_link_profiles_strict_mtu_fec_recovery_and_abr() {
                 );
             }
             LinkProfileKind::TailscaleDerp | LinkProfileKind::RelayTunnel => {
+                assert!(pli_triggers > 0, "the seeded DERP losses must exercise PLI");
                 assert!(
                     frames_recovered >= 100,
                     "DERP mode must keep streaming and trigger PLI recovery (got {frames_recovered}/180, pli={pli_triggers})"
@@ -411,24 +411,35 @@ async fn virtual_display_hot_restart_emits_immediate_idr_and_cleanly_restores() 
     let first = sess.video_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     assert!(first.is_idr);
 
+    // Advance the receiver's high-water mark before switching. The test pattern embeds
+    // its encoder-local frame number after the five-byte Annex-B header. Require the
+    // new encoder's FIRST frame, not a later periodic IDR or one from the old encoder.
+    let wait_for_switch = |previous: u32| {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if let Ok(frame) = sess.video_rx.recv_timeout(Duration::from_millis(200))
+                && frame.is_idr
+                && frame.payload.get(5..9) == Some(&1u32.to_be_bytes()[..])
+            {
+                assert!(frame.frame_id > previous);
+                return frame.frame_id;
+            }
+        }
+        panic!("new encoder's initial IDR was not delivered after wire frame {previous}")
+    };
+    let mut previous = first.frame_id;
+    for _ in 0..12 {
+        previous = sess
+            .video_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .frame_id;
+    }
+
     // 2. Request a dynamic 4K60 HDR virtual display -> must hot-restart pipeline & emit immediate IDR!
     sess.create_virtual_display(3840, 2160, 60_000, true);
 
-    let mut saw_vd_idr = false;
-    let deadline = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < deadline {
-        if let Ok(vf) = sess.video_rx.recv_timeout(Duration::from_millis(200))
-            && vf.is_idr
-            && !vd_backend.created_specs.lock().unwrap().is_empty()
-        {
-            saw_vd_idr = true;
-            break;
-        }
-    }
-    assert!(
-        saw_vd_idr,
-        "Virtual display switch must hot-restart VideoPipeline and immediately emit IDR"
-    );
+    let virtual_frame = wait_for_switch(previous);
     {
         let specs = vd_backend.created_specs.lock().unwrap();
         assert_eq!(specs.len(), 1);
@@ -440,21 +451,7 @@ async fn virtual_display_hot_restart_emits_immediate_idr_and_cleanly_restores() 
 
     // 3. Destroy virtual display -> must restore physical display with immediate IDR!
     sess.destroy_virtual_display(1);
-    let mut saw_restore_idr = false;
-    let deadline2 = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < deadline2 {
-        if let Ok(vf) = sess.video_rx.recv_timeout(Duration::from_millis(200))
-            && vf.is_idr
-            && !vd_backend.destroyed_ids.lock().unwrap().is_empty()
-        {
-            saw_restore_idr = true;
-            break;
-        }
-    }
-    assert!(
-        saw_restore_idr,
-        "Destroying virtual display must restore physical stream with IDR"
-    );
+    wait_for_switch(virtual_frame);
     assert_eq!(vd_backend.destroyed_ids.lock().unwrap().as_slice(), &[1]);
 
     sess.disconnect();
@@ -587,4 +584,225 @@ async fn long_run_stability_2000_frames_and_bounded_fd_count() {
 
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(tmp_dir);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameLoss {
+    None,
+    OneDataShard,
+    WholeFrame,
+    AllButFirst,
+}
+
+#[derive(Default)]
+struct MediaWindow {
+    sent: u32,
+    dropped: u32,
+    missing: u32,
+}
+
+impl MediaWindow {
+    /// Drop shards before reassembly and return the real receiver's keyframe request.
+    fn feed_frame(
+        &mut self,
+        profile: &LinkProfile,
+        rx: &mut VideoReceiveEngine,
+        frame_id: u32,
+        is_idr: bool,
+        fec_permille: u16,
+        loss: FrameLoss,
+    ) -> bool {
+        let timestamp = u64::from(frame_id) * 1_000_000 / 60;
+        let mut payload = vec![0x5a; if is_idr { 16_000 } else { 6_000 }];
+        payload[..4].copy_from_slice(&frame_id.to_le_bytes());
+        let shards = VideoFrameFecEncoder::encode_frame(
+            frame_id,
+            timestamp,
+            0,
+            is_idr,
+            is_idr,
+            &payload,
+            profile,
+            fec_permille,
+        )
+        .unwrap();
+
+        let mut delivered = false;
+        let mut request = false;
+        for shard in shards {
+            self.sent += 1;
+            let slot = u32::from(shard.header.shard_idx);
+            let drop_shard = match loss {
+                FrameLoss::None => false,
+                FrameLoss::OneDataShard => slot == frame_id % u32::from(shard.header.data_shards),
+                FrameLoss::WholeFrame => true,
+                FrameLoss::AllButFirst => slot != 0,
+            };
+            if drop_shard {
+                self.dropped += 1;
+                continue;
+            }
+            let outcome = rx.ingest_verified_shard(shard).unwrap();
+            // An eviction can signal a missing reference without emitting a frame.
+            request |= outcome.request_idr;
+            if let Some(frame) = outcome.frame {
+                assert!(!delivered, "{:?} duplicate frame {frame_id}", profile.kind);
+                assert_eq!(frame.frame_id, frame_id);
+                assert_eq!(frame.timestamp_us, timestamp);
+                assert_eq!(frame.is_idr, is_idr);
+                assert_eq!(frame.has_codec_config, is_idr);
+                assert_eq!(
+                    frame.fec_recovered_shards,
+                    usize::from(loss == FrameLoss::OneDataShard)
+                );
+                assert_eq!(frame.payload, payload);
+                delivered = true;
+            }
+        }
+        let recoverable = matches!(loss, FrameLoss::None | FrameLoss::OneDataShard);
+        assert_eq!(
+            delivered, recoverable,
+            "{:?} frame {frame_id}",
+            profile.kind
+        );
+        self.missing += u32::from(!delivered);
+        request
+    }
+}
+
+/// Keep the same receiver, ABR history and frame clock for the entire run. Each round
+/// includes a repairable loss, a missing frame, a burst beyond FEC, then clean video.
+/// Drive the encoder from the receiver's keyframe requests, not from a fixed GOP.
+fn exercise_media_recovery(minimum_per_profile: Duration) {
+    const WINDOW: u32 = 12; // 200 ms at 60 fps
+    const CLEAN_WINDOWS: u32 = 30;
+
+    for (profile, rtt_us) in [
+        (LinkProfile::lan_direct(), 2_000),
+        (LinkProfile::tailscale_p2p(), 18_000),
+        (LinkProfile::tailscale_derp(None), 60_000),
+    ] {
+        let kind = profile.kind;
+        let ceiling = profile.default_bitrate_kbps;
+        let mut abr = AbrController::new_with_initial_bitrate(profile.clone(), ceiling);
+        let mut rx = VideoReceiveEngine::new();
+        let mut frame_id = 0_u32;
+        let mut next_idr = true;
+        let mut rounds = 0_u32;
+        let mut lost_frames = 0_u32;
+        let mut recovered_idrs = 0_u32;
+        let mut min_kbps = ceiling;
+        let mut peak_fec = profile.base_fec_ratio_permille;
+        let start = Instant::now();
+        loop {
+            let initial_repairs = rx.total_fec_recovered_shards();
+            let initial_gaps = rx.unrecovered_frame_gaps();
+            for window in 0..3 + CLEAN_WINDOWS {
+                let mut sample = MediaWindow::default();
+                for index in 0..WINDOW {
+                    frame_id += 1;
+                    let is_idr = next_idr;
+                    let loss = match (window, index) {
+                        (0, 3) => FrameLoss::OneDataShard,
+                        (1, 2) => FrameLoss::WholeFrame,
+                        // Five partial frames exceed the four-frame receive queue.
+                        (2, 2..=6) => FrameLoss::AllButFirst,
+                        // Both recovery keyframes must survive an extra missing shard.
+                        (1, 4) | (2, 7) => {
+                            assert!(is_idr, "{kind:?} no recovery keyframe at {frame_id}");
+                            recovered_idrs += 1;
+                            FrameLoss::OneDataShard
+                        }
+                        _ => FrameLoss::None,
+                    };
+                    let request = sample.feed_frame(
+                        &profile,
+                        &mut rx,
+                        frame_id,
+                        is_idr,
+                        abr.current_fec_permille(),
+                        loss,
+                    );
+                    if matches!((window, index), (1, 3) | (2, 6)) {
+                        assert!(request, "{kind:?} no keyframe request at frame {frame_id}");
+                    } else if window != 2 || !(2..=7).contains(&index) {
+                        assert!(!request, "{kind:?} unexpected request at frame {frame_id}");
+                    }
+                    // Coalesce evictions reported while already assembling the repair IDR.
+                    next_idr = request && !is_idr;
+                }
+
+                assert_eq!(
+                    rx.take_dropped_incomplete_frames(),
+                    if window == 2 { 5 } else { 0 }
+                );
+                lost_frames += sample.missing;
+                let previous = abr.current_bitrate_kbps();
+                let decision = abr.on_telemetry(NetworkTelemetry {
+                    rtt_us,
+                    jitter_us: 500,
+                    packet_loss_permille: (sample.dropped * 1000 / sample.sent) as u16,
+                    unrecovered_frames: sample.missing,
+                });
+                assert_eq!(decision.request_idr, sample.missing > 0);
+                next_idr |= decision.request_idr;
+                min_kbps = min_kbps.min(decision.target_bitrate_kbps);
+                peak_fec = peak_fec.max(decision.fec_ratio_permille);
+                assert!(
+                    (profile.min_bitrate_kbps..=ceiling).contains(&decision.target_bitrate_kbps)
+                );
+                assert!(
+                    (profile.base_fec_ratio_permille..=profile.max_fec_ratio_permille)
+                        .contains(&decision.fec_ratio_permille)
+                );
+                if sample.missing > 0 {
+                    assert!(
+                        decision.target_bitrate_kbps < previous,
+                        "{kind:?} no backoff"
+                    );
+                }
+                if window == 2 {
+                    assert!(decision.fec_ratio_permille > profile.base_fec_ratio_permille);
+                }
+            }
+
+            assert_eq!(rx.total_fec_recovered_shards() - initial_repairs, 3);
+            assert!(rx.unrecovered_frame_gaps() > initial_gaps);
+            assert_eq!(
+                abr.current_bitrate_kbps(),
+                ceiling,
+                "{kind:?} failed to ramp back up"
+            );
+            assert_eq!(abr.current_fec_permille(), profile.base_fec_ratio_permille);
+            rounds += 1;
+            if start.elapsed() >= minimum_per_profile {
+                break;
+            }
+        }
+        assert_eq!(lost_frames, rounds * 6);
+        assert_eq!(recovered_idrs, rounds * 2);
+        eprintln!(
+            "{kind:?} elapsed={:.2?} rounds={rounds} frames={frame_id} lost={lost_frames} fec_repaired={} recovery_idrs={recovered_idrs} min_kbps={min_kbps} final_kbps={ceiling} peak_fec_permille={peak_fec}",
+            start.elapsed(),
+            rx.total_fec_recovered_shards(),
+        );
+    }
+}
+
+#[test]
+fn media_loss_recovery_all_profiles() {
+    exercise_media_recovery(Duration::ZERO);
+}
+
+/// Offline wall-clock soak. Run with `cargo test --locked -p prismlink-client-core
+/// --test stress_network_profiles media_loss_recovery_soak -- --exact --ignored --nocapture`.
+/// Frames run as fast as possible. Set PRISMLINK_MEDIA_SOAK_SECS for seconds per profile.
+#[test]
+#[ignore = "sustained offline media loss and recovery, 60 seconds per profile by default"]
+fn media_loss_recovery_soak() {
+    let seconds = std::env::var("PRISMLINK_MEDIA_SOAK_SECS")
+        .map(|value| value.parse::<u64>().expect("expected seconds per profile"))
+        .unwrap_or(60);
+    assert!(seconds > 0, "soak duration must be positive");
+    exercise_media_recovery(Duration::from_secs(seconds));
 }

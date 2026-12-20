@@ -6,6 +6,8 @@ import android.media.MediaFormat
 import android.os.Build
 import android.util.Log
 import android.view.Surface
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Hardware zero-copy Android MediaCodec video decoder outputting directly to a SurfaceView Surface.
@@ -35,9 +37,14 @@ class LowLatencyVideoDecoder(
     private var renderedCount: Long = 0
     private var noInputCount: Long = 0
 
+    enum class Output { WAITING, RENDERED, UNAVAILABLE }
+
+    private val outputState = MutableStateFlow(Output.WAITING)
+    val output = outputState.asStateFlow()
+
     fun start() {
         synchronized(lock) {
-            startLocked(curWidth, curHeight)
+            tryStartLocked(curWidth, curHeight)
         }
     }
 
@@ -45,12 +52,17 @@ class LowLatencyVideoDecoder(
         synchronized(lock) {
             codecName = newCodecName
             forceSoftwareFallback = false
-            runCatching { startLocked(curWidth, curHeight) }
-                .onFailure { err ->
-                    Log.w(TAG, "Reset MediaCodec($newCodecName) failed (${err.message}); trying SW")
-                    forceSoftwareFallback = true
-                    runCatching { startLocked(curWidth, curHeight) }
-                }
+            tryStartLocked(curWidth, curHeight)
+        }
+    }
+
+    private fun tryStartLocked(width: Int, height: Int) {
+        outputState.value = Output.WAITING
+        try {
+            startLocked(width, height)
+        } catch (error: Exception) {
+            outputState.value = Output.UNAVAILABLE
+            Log.e(TAG, "Unable to start video decoder", error)
         }
     }
 
@@ -97,9 +109,14 @@ class LowLatencyVideoDecoder(
             } else {
                 MediaCodec.createDecoderByType(mime)
             }
-            mc.configure(format, surface, null, 0)
-            mc.start()
-            return mc
+            try {
+                mc.configure(format, surface, null, 0)
+                mc.start()
+                return mc
+            } catch (error: Throwable) {
+                runCatching { mc.release() }
+                throw error
+            }
         }
 
         val mc = if (forceSoftwareFallback) {
@@ -151,13 +168,7 @@ class LowLatencyVideoDecoder(
                     (frameWidth != curWidth || frameHeight != curHeight)
                 ) {
                     Log.i(TAG, "Reconfiguring MediaCodec for dynamic resolution ${frameWidth}x${frameHeight}")
-                    val reconfOk = runCatching { startLocked(frameWidth, frameHeight) }.isSuccess
-                    if (!reconfOk) {
-                        Log.w(TAG, "Dynamic reconfigure failed; falling back to software Codec2")
-                        forceSoftwareFallback = true
-                        runCatching { startLocked(frameWidth, frameHeight) }
-                            .onFailure { err -> Log.e(TAG, "Software fallback reconfigure failed: ${err.message}") }
-                    }
+                    tryStartLocked(frameWidth, frameHeight)
                 }
                 val mc = codec ?: return
                 try {
@@ -186,30 +197,15 @@ class LowLatencyVideoDecoder(
                         noInputCount += 1
                     }
 
-                    // Drain all ready output frames immediately (zero frame queue buildup)
-                    while (true) {
-                        val outIdx = mc.dequeueOutputBuffer(bufferInfo, 0)
-                        if (outIdx >= 0) {
-                            renderedCount += 1
-                            if (renderedCount == 1L) {
-                                Log.i(TAG, "First decoded video frame rendered via ${mc.codecInfo.name} (${curWidth}x${curHeight})")
-                            }
-                            mc.releaseOutputBuffer(outIdx, true)
-                        } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                            Log.i(TAG, "MediaCodec output format changed: ${mc.outputFormat}")
-                        } else {
-                            break
-                        }
-                    }
+                    drainOutputLocked(mc)
 
                     if (!forceSoftwareFallback && renderedCount == 0L &&
                         (queuedCount >= 15L || noInputCount >= 15L)
                     ) {
                         Log.w(TAG, "Primary MediaCodec produced 0 output frames (queued=$queuedCount noIn=$noInputCount); falling back to software Codec2")
                         forceSoftwareFallback = true
-                        runCatching { startLocked(curWidth, curHeight) }
-                            .onFailure { Log.e(TAG, "Software fallback init failed: ${it.message}") }
-                        idrReasonToRequest = "android-sw-codec-fallback"
+                        tryStartLocked(curWidth, curHeight)
+                        if (started) idrReasonToRequest = "android-sw-codec-fallback"
                     }
                 } catch (e: IllegalStateException) {
                     Log.w(TAG, "MediaCodec decode interrupted during state transition: ${e.message}")
@@ -218,6 +214,42 @@ class LowLatencyVideoDecoder(
         }
         if (idrReasonToRequest != null) {
             onRequestIdr?.invoke(idrReasonToRequest!!)
+        }
+    }
+
+    // MediaCodec may complete the last queued frame after the non-blocking drain.
+    // A static desktop may never send another packet to wake decodeAndRender.
+    fun drainPendingOutput() {
+        synchronized(lock) {
+            if (!started || queuedCount <= renderedCount) return
+            val mc = codec ?: return
+            try {
+                drainOutputLocked(mc)
+            } catch (error: IllegalStateException) {
+                Log.w(TAG, "MediaCodec output unavailable: ${error.message}")
+            }
+        }
+    }
+
+    private fun drainOutputLocked(mc: MediaCodec) {
+        while (true) {
+            val index = mc.dequeueOutputBuffer(bufferInfo, 0)
+            when {
+                index >= 0 -> {
+                    val render = bufferInfo.size > 0 &&
+                        bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0
+                    mc.releaseOutputBuffer(index, render)
+                    if (!render) continue
+                    renderedCount++
+                    if (renderedCount == 1L) {
+                        outputState.value = Output.RENDERED
+                        Log.i(TAG, "First decoded video frame submitted via ${mc.codecInfo.name} (${curWidth}x${curHeight})")
+                    }
+                }
+                index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED ->
+                    Log.i(TAG, "MediaCodec output format changed: ${mc.outputFormat}")
+                else -> return
+            }
         }
     }
 

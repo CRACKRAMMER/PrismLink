@@ -705,6 +705,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_destroy_virtual_display(
     ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_detach_gamepad(
+    ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_disconnect(
     ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_disconnect_reason(
@@ -722,6 +724,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_file_browser_mkdir(
     ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_is_disconnected(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_notify_network_changed(
     ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_pending_approval(
     ): Int
@@ -748,6 +752,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_push_mic_pcm(
     ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_reconfigure_stream(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_reconnect_with_config(
     ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_release_control(
     ): Int
@@ -794,6 +800,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_set_host_audio_mute(
     ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_set_privacy_mode(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_set_voice_tx_active(
     ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_switch_display(
     ): Int
@@ -865,6 +873,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_destroy_virtual_display(`ptr`: Long,`displayId`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_detach_gamepad(`ptr`: Long,`slot`: Byte,uniffi_out_err: UniffiRustCallStatus,
+    ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_disconnect(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_disconnect_reason(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -883,6 +893,8 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_is_disconnected(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_notify_network_changed(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_pending_approval(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_poll_annotation(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -909,6 +921,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_reconfigure_stream(`ptr`: Long,`width`: Int,`height`: Int,`fps`: Int,`bitrateKbps`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_reconnect_with_config(`ptr`: Long,`config`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_release_control(`ptr`: Long,`reason`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_request_control_handoff(`ptr`: Long,`reason`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -954,6 +968,8 @@ internal object UniffiLib {
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_set_host_audio_mute(`ptr`: Long,`muted`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_set_privacy_mode(`ptr`: Long,`blackScreen`: Byte,`lockPhysicalInput`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_set_voice_tx_active(`ptr`: Long,`active`: Byte,uniffi_out_err: UniffiRustCallStatus,
     ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_switch_display(`ptr`: Long,`displayId`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -1127,6 +1143,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_destroy_virtual_display() and 0xFFFF) != 56377) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_detach_gamepad() and 0xFFFF) != 11617) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_disconnect() and 0xFFFF) != 64908) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1152,6 +1171,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_is_disconnected() and 0xFFFF) != 40762) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_notify_network_changed() and 0xFFFF) != 47298) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_pending_approval() and 0xFFFF) != 57870) {
@@ -1191,6 +1213,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_reconfigure_stream() and 0xFFFF) != 20907) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_reconnect_with_config() and 0xFFFF) != 36762) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_release_control() and 0xFFFF) != 28067) {
@@ -1260,6 +1285,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_set_privacy_mode() and 0xFFFF) != 55592) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_set_voice_tx_active() and 0xFFFF) != 21307) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_switch_display() and 0xFFFF) != 44727) {
@@ -1847,6 +1875,8 @@ public interface PrismLinkAndroidClientInterface {
     
     fun `destroyVirtualDisplay`(`displayId`: kotlin.UInt)
     
+    fun `detachGamepad`(`slot`: kotlin.UByte)
+
     fun `disconnect`()
     
     fun `disconnectReason`(): AndroidDisconnectReason?
@@ -1868,6 +1898,8 @@ public interface PrismLinkAndroidClientInterface {
     
     fun `isDisconnected`(): kotlin.Boolean
     
+    fun `notifyNetworkChanged`()
+
     fun `pendingApproval`(): AndroidPendingApproval?
     
     fun `pollAnnotation`(): AndroidAnnotationEvent?
@@ -1897,6 +1929,12 @@ public interface PrismLinkAndroidClientInterface {
     
     fun `reconfigureStream`(`width`: kotlin.UInt, `height`: kotlin.UInt, `fps`: kotlin.UInt, `bitrateKbps`: kotlin.UInt)
     
+    /**
+     * Resume only a dropped session. Keep the credentials in Rust and use
+     * the verified HostID even when a different candidate address wins.
+     */
+    fun `reconnectWithConfig`(`config`: AndroidConnectConfig): kotlin.String
+
     fun `releaseControl`(`reason`: kotlin.String)
     
     fun `requestControlHandoff`(`reason`: kotlin.String)
@@ -1943,6 +1981,12 @@ public interface PrismLinkAndroidClientInterface {
     
     fun `setPrivacyMode`(`blackScreen`: kotlin.Boolean, `lockPhysicalInput`: kotlin.Boolean)
     
+    /**
+     * Activate the playback reference on open and discard incomplete near-end
+     * frames before a mute or route change. Serialized with push_mic_pcm.
+     */
+    fun `setVoiceTxActive`(`active`: kotlin.Boolean)
+
     fun `switchDisplay`(`displayId`: kotlin.UInt)
     
     fun `telemetrySnapshot`(): AndroidTelemetrySnapshot?
@@ -2302,6 +2346,19 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
     
     
 
+    override fun `detachGamepad`(`slot`: kotlin.UByte)
+        =
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_detach_gamepad(
+        it,
+
+        FfiConverterUByte.lower(`slot`),_status)
+}
+    }
+
+
+
     override fun `disconnect`()
         = 
     callWithHandle {
@@ -2425,6 +2482,18 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
     )
     }
     
+
+    override fun `notifyNetworkChanged`()
+        =
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_notify_network_changed(
+        it,
+        _status)
+}
+    }
+
+
 
     override fun `pendingApproval`(): AndroidPendingApproval? {
             return FfiConverterOptionalTypeAndroidPendingApproval.lift(
@@ -2601,6 +2670,25 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
     }
     
     
+
+
+    /**
+     * Resume only a dropped session. Keep the credentials in Rust and use
+     * the verified HostID even when a different candidate address wins.
+     */
+    @Throws(PrismLinkFfiException::class)override fun `reconnectWithConfig`(`config`: AndroidConnectConfig): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(PrismLinkFfiException) { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_reconnect_with_config(
+        it,
+
+        FfiConverterTypeAndroidConnectConfig.lower(`config`),_status)
+}
+    }
+    )
+    }
+
 
     override fun `releaseControl`(`reason`: kotlin.String)
         = 
@@ -2919,6 +3007,23 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
     }
     
     
+
+
+    /**
+     * Activate the playback reference on open and discard incomplete near-end
+     * frames before a mute or route change. Serialized with push_mic_pcm.
+     */override fun `setVoiceTxActive`(`active`: kotlin.Boolean)
+        =
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_set_voice_tx_active(
+        it,
+
+        FfiConverterBoolean.lower(`active`),_status)
+}
+    }
+
+
 
     override fun `switchDisplay`(`displayId`: kotlin.UInt)
         = 

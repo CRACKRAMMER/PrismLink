@@ -135,6 +135,16 @@ impl LinkProfile {
         }
     }
 
+    /// A Host ceiling can be below this path's usual minimum. Preserve a
+    /// nonempty range for ABR and presets, without exceeding the path limit.
+    pub fn limit_bitrate_kbps(&mut self, ceiling: u32) {
+        self.max_bitrate_kbps = self.max_bitrate_kbps.min(ceiling.max(1_000));
+        self.min_bitrate_kbps = self.min_bitrate_kbps.min(self.max_bitrate_kbps);
+        self.default_bitrate_kbps = self
+            .default_bitrate_kbps
+            .clamp(self.min_bitrate_kbps, self.max_bitrate_kbps);
+    }
+
     /// Update `max_udp_payload_bytes` (clamped >= 512) and recompute 32B-aligned
     /// `video_shard_bytes` so `video_shard_bytes + VIDEO_TOTAL_OVERHEAD <= max_udp_payload_bytes`
     /// always remains valid (prevents silent FEC `InvalidPayload` black screens).

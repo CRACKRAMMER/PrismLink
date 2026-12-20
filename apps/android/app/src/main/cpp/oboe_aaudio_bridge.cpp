@@ -102,7 +102,7 @@ struct AAudioBridgeState : public std::enable_shared_from_this<AAudioBridgeState
     float capture_prev_sample{0.0f};
     bool capture_has_prev{false};
     std::atomic<bool> mic_enabled{false};
-    std::atomic<bool> mic_opened{false};
+    std::atomic<bool> mic_failed{false};
     std::atomic<bool> shutting_down{false};
     std::atomic<uint64_t> playback_underruns{0};
     std::atomic<uint64_t> capture_overruns{0};
@@ -146,26 +146,11 @@ void playback_error_callback(AAudioStream* /*stream*/, void* user_data, aaudio_r
     }
 }
 
-void capture_error_callback(AAudioStream* /*stream*/, void* user_data, aaudio_result_t error) {
+// The single capture consumer handles route changes. A detached rebuild could
+// otherwise reopen an old input after mute or race a reset of the SPSC ring.
+void capture_error_callback(AAudioStream*, void* user_data, aaudio_result_t) {
     auto* state = static_cast<AAudioBridgeState*>(user_data);
-    if (state == nullptr || state->shutting_down.load(std::memory_order_acquire)) {
-        return;
-    }
-    if (error == AAUDIO_ERROR_DISCONNECTED) {
-        __android_log_print(
-            ANDROID_LOG_WARN, kLogTag, "AAudio mic disconnected; scheduling stream rebuild");
-        std::shared_ptr<AAudioBridgeState> self = state->shared_from_this();
-        std::thread([self = std::move(self)]() {
-            if (!self->shutting_down.load(std::memory_order_acquire)) {
-                std::lock_guard<std::mutex> lock(self->stream_mu);
-                if (!self->shutting_down.load(std::memory_order_acquire) &&
-                    self->mic_opened.load(std::memory_order_acquire)) {
-                    close_stream(self->in_stream);
-                    open_mic_stream_locked(self.get());
-                }
-            }
-        }).detach();
-    }
+    state->mic_failed.store(true, std::memory_order_release);
 }
 
 // REAL-TIME OUTPUT CALLBACK: NO locks, NO heap allocations, NO JNI!
@@ -320,8 +305,13 @@ bool open_mic_stream_locked(AAudioBridgeState* state) noexcept {
             state->in_sample_rate.store(actual_sr, std::memory_order_release);
             state->capture_resample_phase = 0.0;
             state->capture_has_prev = false;
-            state->mic_opened.store(true, std::memory_order_release);
-            AAudioStream_requestStart(state->in_stream);
+            res = AAudioStream_requestStart(state->in_stream);
+            if (res != AAUDIO_OK) {
+                close_stream(state->in_stream);
+                __android_log_print(ANDROID_LOG_WARN, kLogTag, "AAudio mic start failed: %d", res);
+                return false;
+            }
+            state->mic_enabled.store(true, std::memory_order_release);
             __android_log_print(
                 ANDROID_LOG_INFO,
                 kLogTag,
@@ -335,15 +325,13 @@ bool open_mic_stream_locked(AAudioBridgeState* state) noexcept {
     return false;
 }
 
-bool open_mic_stream_if_needed(AAudioBridgeState* state) noexcept {
-    if (state == nullptr) {
-        return false;
-    }
-    std::lock_guard<std::mutex> lock(state->stream_mu);
-    if (state->shutting_down.load(std::memory_order_acquire)) {
-        return false;
-    }
-    return open_mic_stream_locked(state);
+// Caller owns stream_mu and excludes JNI readers. Quiesce callbacks before
+// resetting the ring so a new capture never inherits pre-mute audio.
+void close_mic_locked(AAudioBridgeState* state) noexcept {
+    state->mic_enabled.store(false, std::memory_order_release);
+    close_stream(state->in_stream);
+    state->capture_ring.reset();
+    state->mic_failed.store(false, std::memory_order_release);
 }
 
 }  // namespace
@@ -352,8 +340,7 @@ extern "C" JNIEXPORT jlong JNICALL
 Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeStart(
     JNIEnv* /*env*/,
     jobject /*thiz*/,
-    jint out_channels,
-    jboolean open_mic) {
+    jint out_channels) {
     auto state = std::make_shared<AAudioBridgeState>();
     auto* holder = new (std::nothrow) BridgeHandle(std::move(state));
     if (holder == nullptr) {
@@ -367,32 +354,25 @@ Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeStart(
     {
         std::lock_guard<std::mutex> lock(raw->stream_mu);
         open_output_stream_locked(raw);
-        if (open_mic == JNI_TRUE) {
-            open_mic_stream_locked(raw);
-        }
     }
 
     return reinterpret_cast<jlong>(holder);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeOpenMicIfNeeded(
-    JNIEnv* /*env*/,
-    jobject /*thiz*/,
-    jlong handle) {
-    return open_mic_stream_if_needed(state_from_handle(handle)) ? JNI_TRUE : JNI_FALSE;
-}
-
-extern "C" JNIEXPORT void JNICALL
 Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeSetMicEnabled(
     JNIEnv* /*env*/,
     jobject /*thiz*/,
     jlong handle,
     jboolean enabled) {
     auto* state = state_from_handle(handle);
-    if (state != nullptr) {
-        state->mic_enabled.store(enabled == JNI_TRUE, std::memory_order_release);
+    if (state == nullptr) return JNI_FALSE;
+    std::lock_guard<std::mutex> lock(state->stream_mu);
+    if (state->shutting_down.load(std::memory_order_acquire)) return JNI_FALSE;
+    if (enabled != JNI_TRUE || state->mic_failed.load(std::memory_order_acquire)) {
+        close_mic_locked(state);
     }
+    return enabled == JNI_TRUE && open_mic_stream_locked(state) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -496,6 +476,7 @@ Java_com_crackrammer_prismlink_LowLatencyAudioBridge_nativeReadMicPcmBytes(
     if (state == nullptr || out_bytes == nullptr || max_bytes < 4) {
         return 0;
     }
+    if (state->mic_failed.load(std::memory_order_acquire)) return -1;
     const jsize arr_len = env->GetArrayLength(out_bytes);
     const size_t want_floats = static_cast<size_t>(std::min<jint>(max_bytes, arr_len)) / sizeof(float);
     if (want_floats == 0) {

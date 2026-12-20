@@ -8,19 +8,21 @@ PrismLink 在 Linux Wayland 桌面下按四级路由自动协商采集与相对�
 
 KWin 对受限 Wayland 协议与 EIS D-Bus 接口实施**二进制路径与系统 `.desktop` 文件精确校验**：
 
-1. 将编译好的 `prismlink-host` 安装至稳定路径（如 `/usr/bin/prismlink-host`）：
-   ```bash
-   cargo build --release --bin prismlink-host
-   sudo install -Dm755 target/release/prismlink-host /usr/bin/prismlink-host
-   ```
-2. 将随仓模板 [com.crackrammer.prismlink.desktop](../packaging/linux/com.crackrammer.prismlink.desktop) 安装到系统级目录 `/usr/share/applications/`（**注意：用户目录 `~/.local/share/applications/` 会被 KWin 安全策略忽略**）：
-   ```bash
-   sudo install -Dm644 packaging/linux/com.crackrammer.prismlink.desktop \
-     /usr/share/applications/com.crackrammer.prismlink.desktop
-   ```
-3. **关键要求——`Exec=` 路径精确匹配**：
-   - `.desktop` 中的 `Exec=` 必须指向当前实际运行的 `prismlink-host` 可执行文件真实路径（若开发期从 `target/release/prismlink-host` 直接启动，需同步修改 `Exec=` 为对应绝对路径）。
-   - KWin 要求**原生系统二进制部署**（严禁 Flatpak 沙箱，否则无法获得受限接口授权）。
+DEB、RPM 和 Arch 原生包已安装统一程序和[桌面入口](../packaging/linux/com.crackrammer.prismlink.desktop)。先检查系统级入口是否指向正在使用的程序。
+
+```bash
+command -v prismlink
+grep '^Exec=' /usr/share/applications/com.crackrammer.prismlink.desktop
+```
+
+默认应分别显示 `/usr/bin/prismlink` 和 `Exec=/usr/bin/prismlink`。被控端通过 `prismlink host` 运行，桌面入口只填写可执行文件路径。
+
+从源码手动安装时，先按 [README](../README.md) 编译统一程序，再在仓库根目录执行以下命令。若已通过包管理器安装，请保留软件包提供的入口，避免覆盖。
+
+```bash
+sudo install -Dm755 apps/desktop-launcher/src-tauri/target/release/prismlink /usr/bin/prismlink
+sudo ./packaging/linux/install-kde-host-desktop.sh /usr/bin/prismlink
+```
 
 ## 2. 开发期命令行后端切换
 
@@ -28,13 +30,13 @@ KWin 对受限 Wayland 协议与 EIS D-Bus 接口实施**二进制路径与系�
 
 ```bash
 # 默认：P1 KDE 原生优先，失败整组回退 P4 Portal
-prismlink-host --wayland-backend=auto
+prismlink host --wayland-backend=auto
 
 # 强制验证 KDE 原生受限接口（未装 .desktop 时会直接返回权限诊断）
-prismlink-host --wayland-backend=kde
+prismlink host --wayland-backend=kde
 
 # 强制走 XDG Desktop Portal 单会话 + restore_token 轮换路径
-prismlink-host --wayland-backend=portal
+prismlink host --wayland-backend=portal
 ```
 
 ## 3. 推荐系统调优（4K 120fps IDR 突发防丢包）

@@ -1,8 +1,9 @@
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use crate::virtual_mic::{VoiceBuffer, supported_interface};
 
 use crossbeam_channel::{Receiver, Sender};
 use prismlink_host_core::{AudioBackend, AudioStreamHandle, HostError, VirtualMicStatus};
@@ -10,10 +11,10 @@ use prismlink_media_common::{AudioCaptureConfig, AudioPcmFrame, VirtualMicConfig
 use tracing::{info, warn};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, IAudioCaptureClient,
-    IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eConsole, eRender,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE,
+    IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
+    MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eConsole, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PropVariantClear, PropVariantToStringAlloc,
@@ -31,6 +32,11 @@ const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
 const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
     pid: 14,
+};
+
+const PKEY_DEVICE_INTERFACE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x026e516e_b814_414b_83cd_856d6fef4822),
+    pid: 2,
 };
 
 struct ComInitGuard(bool);
@@ -327,146 +333,43 @@ impl AudioBackend for WindowsWasapiAudioBackend {
     ) -> Result<Box<dyn AudioStreamHandle>, HostError> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
-        let target_device = detect_windows_virtual_cable_endpoint().unwrap_or_else(|| {
-            "CABLE Input (VB-Audio Virtual Cable) / Steam Streaming Microphone".to_owned()
-        });
+        if config.sample_rate_hz != 48_000 || !matches!(config.channels, 1 | 2) {
+            return Err(HostError::Audio(
+                "WASAPI virtual mic expects 48 kHz mono or stereo".into(),
+            ));
+        }
+        let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
         let join = thread::Builder::new()
             .name("prismlink-wasapi-vmic".into())
-            .spawn(move || unsafe {
-                let _com = ComInitGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
-                let mut render_ctx: Option<(IAudioClient, IAudioRenderClient, u32)> = None;
-                let mut matched_name = None;
-                if let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(
-                    &MMDeviceEnumerator,
-                    None,
-                    CLSCTX_ALL,
-                ) && let Some((dev, friendly)) = find_virtual_cable_render_device(&enumerator)
-                    && let Ok(client) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None)
+            .spawn(move || {
+                let _com =
+                    ComInitGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok());
+                let stream = match start_render_device(&config) {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                let (client, render, capacity, name) = stream;
+                info!(endpoint = %name, "WASAPI virtual microphone started");
+                if ready_tx.send(Ok(())).is_ok()
+                    && let Err(error) =
+                        render_voice(&client, &render, capacity, &config, pcm_rx, &stop_bg)
                 {
-                    matched_name = Some(friendly);
-                    let fmt = WAVEFORMATEX {
-                        wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
-                        nChannels: config.channels.max(1),
-                        nSamplesPerSec: config.sample_rate_hz.max(48_000),
-                        nAvgBytesPerSec: config.sample_rate_hz.max(48_000)
-                            * u32::from(config.channels.max(1))
-                            * 4,
-                        nBlockAlign: config.channels.max(1) * 4,
-                        wBitsPerSample: 32,
-                        cbSize: 0,
-                    };
-                    if client
-                        .Initialize(
-                            AUDCLNT_SHAREMODE_SHARED,
-                            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                            400_000, // 40ms
-                            0,
-                            &fmt,
-                            None,
-                        )
-                        .is_ok()
-                        && let Ok(buf_frames) = client.GetBufferSize()
-                        && let Ok(render) = client.GetService::<IAudioRenderClient>()
-                        && client.Start().is_ok()
-                    {
-                        render_ctx = Some((client, render, buf_frames));
-                    }
+                    warn!(%error, "WASAPI virtual microphone stopped");
                 }
-                info!(
-                    endpoint = %matched_name.as_deref().unwrap_or(&target_device),
-                    active_wasapi_render = render_ctx.is_some(),
-                    sample_rate = config.sample_rate_hz,
-                    channels = config.channels,
-                    "WASAPI virtual microphone render thread active"
-                );
-                let out_ch = usize::from(config.channels.max(1));
-                let rate = config.sample_rate_hz.max(48_000) as usize;
-                let target_samples = (rate * 30 / 1000) * out_ch;
-                let high_water_samples = (rate * 80 / 1000) * out_ch;
-                let mut pending_pcm: VecDeque<f32> =
-                    VecDeque::with_capacity(high_water_samples * 2);
-                let mut primed = false;
-                while !stop_bg.load(Ordering::Acquire) {
-                    // Wait briefly for incoming PCM, then drain all queued packets into our ring
-                    // so we never truncate tail samples when WASAPI's buffer is momentarily full.
-                    if let Ok(frame) = pcm_rx.recv_timeout(Duration::from_millis(5)) {
-                        let in_ch = usize::from(frame.channels.max(1));
-                        let adapted = adapt_pcm_channels(&frame.samples, in_ch, out_ch);
-                        pending_pcm.extend(adapted);
-                        while let Ok(extra) = pcm_rx.try_recv() {
-                            let ech = usize::from(extra.channels.max(1));
-                            pending_pcm.extend(adapt_pcm_channels(&extra.samples, ech, out_ch));
-                        }
-                        if pending_pcm.len() > high_water_samples {
-                            let drop_samples =
-                                (pending_pcm.len() - target_samples) / out_ch * out_ch;
-                            pending_pcm.drain(..drop_samples);
-                        }
-                    }
-                    if let Some((ref client, ref render, buf_frames)) = render_ctx {
-                        let padding = client.GetCurrentPadding().unwrap_or(0);
-                        let avail = buf_frames.saturating_sub(padding);
-                        if avail == 0 {
-                            continue;
-                        }
-                        if !primed {
-                            if pending_pcm.len() >= target_samples {
-                                primed = true;
-                            } else {
-                                // Feed clean silence while idle so WASAPI shared engine stays glitch-free
-                                let sil_frames = avail.min(240);
-                                if sil_frames > 0
-                                    && let Ok(ptr) = render.GetBuffer(sil_frames)
-                                {
-                                    let dst = std::slice::from_raw_parts_mut(
-                                        ptr.cast::<f32>(),
-                                        (sil_frames as usize) * out_ch,
-                                    );
-                                    dst.fill(0.0);
-                                    let _ = render.ReleaseBuffer(sil_frames, 0);
-                                }
-                                continue;
-                            }
-                        }
-                        let queued_frames = (pending_pcm.len() / out_ch) as u32;
-                        if queued_frames == 0 {
-                            primed = false;
-                            let sil_frames = avail.min(240);
-                            if sil_frames > 0
-                                && let Ok(ptr) = render.GetBuffer(sil_frames)
-                            {
-                                let dst = std::slice::from_raw_parts_mut(
-                                    ptr.cast::<f32>(),
-                                    (sil_frames as usize) * out_ch,
-                                );
-                                dst.fill(0.0);
-                                let _ = render.ReleaseBuffer(sil_frames, 0);
-                            }
-                            continue;
-                        }
-                        let write_frames = queued_frames.min(avail);
-                        if write_frames > 0
-                            && let Ok(ptr) = render.GetBuffer(write_frames)
-                        {
-                            let count = (write_frames as usize) * out_ch;
-                            let dst = std::slice::from_raw_parts_mut(ptr.cast::<f32>(), count);
-                            for slot in dst {
-                                *slot = pending_pcm.pop_front().unwrap_or(0.0);
-                            }
-                            let _ = render.ReleaseBuffer(write_frames, 0);
-                        }
-                    }
-                }
-                if let Some((client, _, _)) = render_ctx {
-                    let _ = client.Stop();
-                }
+                let _ = unsafe { client.Stop() };
             })
             .map_err(HostError::Io)?;
-        Ok(Box::new(WasapiHandle {
+        let handle = WasapiHandle {
             stop,
             join: Some(join),
-        }))
+        };
+        ready_rx.recv().map_err(|_| {
+            HostError::Audio("WASAPI virtual mic thread exited during startup".into())
+        })??;
+        Ok(Box::new(handle))
     }
 
     fn check_virtual_mic_readiness(&self) -> VirtualMicStatus {
@@ -474,7 +377,7 @@ impl AudioBackend for WindowsWasapiAudioBackend {
             VirtualMicStatus::Ready { device_name: name }
         } else {
             VirtualMicStatus::MissingDriver {
-                guidance: "Install VB-CABLE (vb-audio.com) or Steam Streaming Microphone for Windows virtual mic uplink (avoids WHQL kernel driver signing)".into(),
+                guidance: "Install or enable the VB-CABLE or Steam Streaming Microphone playback endpoint in Windows Sound settings.".into(),
             }
         }
     }
@@ -488,9 +391,106 @@ impl AudioBackend for WindowsWasapiAudioBackend {
     }
 }
 
-unsafe fn endpoint_friendly_name(dev: &IMMDevice) -> Option<String> {
+fn start_render_device(
+    config: &VirtualMicConfig,
+) -> Result<(IAudioClient, IAudioRenderClient, u32, String), HostError> {
+    let audio_error =
+        |err: windows::core::Error| HostError::Audio(format!("WASAPI virtual mic: {err}"));
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(audio_error)?;
+        let (device, name) = find_virtual_cable_render_device(&enumerator).ok_or_else(|| {
+            HostError::Audio("No active virtual microphone render endpoint".into())
+        })?;
+        let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(audio_error)?;
+        let fmt = WAVEFORMATEX {
+            wFormatTag: 3,
+            nChannels: config.channels,
+            nSamplesPerSec: config.sample_rate_hz,
+            nAvgBytesPerSec: config.sample_rate_hz * u32::from(config.channels) * 4,
+            nBlockAlign: config.channels * 4,
+            wBitsPerSample: 32,
+            cbSize: 0,
+        };
+        client
+            .Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                400_000,
+                0,
+                &fmt,
+                None,
+            )
+            .map_err(audio_error)?;
+        let capacity = client.GetBufferSize().map_err(audio_error)?;
+        let render = client
+            .GetService::<IAudioRenderClient>()
+            .map_err(audio_error)?;
+        client.Start().map_err(audio_error)?;
+        Ok((client, render, capacity, name))
+    }
+}
+
+fn render_voice(
+    client: &IAudioClient,
+    render: &IAudioRenderClient,
+    capacity: u32,
+    config: &VirtualMicConfig,
+    pcm_rx: Receiver<AudioPcmFrame>,
+    stop: &AtomicBool,
+) -> windows::core::Result<()> {
+    let channels = usize::from(config.channels);
+    let mut pending = VoiceBuffer::new(config.sample_rate_hz, config.channels);
+    while !stop.load(Ordering::Acquire) {
+        match pcm_rx.recv_timeout(Duration::from_millis(5)) {
+            Ok(first) => {
+                for frame in std::iter::once(first).chain(pcm_rx.try_iter()) {
+                    if frame.channels == config.channels {
+                        pending.push(&frame.samples, Instant::now());
+                    } else {
+                        let adapted = adapt_pcm_channels(
+                            &frame.samples,
+                            usize::from(frame.channels.max(1)),
+                            channels,
+                        );
+                        pending.push(&adapted, Instant::now());
+                    }
+                }
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        }
+        // Any device error must end this receiver so the shared mixer can recover.
+        unsafe {
+            let padding = client.GetCurrentPadding()?;
+            let available = capacity.saturating_sub(padding);
+            if available == 0 {
+                continue;
+            }
+            let queued = pending.ready_frames(Instant::now());
+            // Do not insert silence between packets already buffered by the audio engine.
+            if queued == 0 && padding > 240 {
+                continue;
+            }
+            let frames = available.min(if queued == 0 { 240 } else { queued });
+            let ptr = render.GetBuffer(frames)?;
+            let flags = if queued == 0 {
+                AUDCLNT_BUFFERFLAGS_SILENT.0 as u32
+            } else {
+                let out =
+                    std::slice::from_raw_parts_mut(ptr.cast::<f32>(), frames as usize * channels);
+                pending.read(out);
+                0
+            };
+            render.ReleaseBuffer(frames, flags)?;
+        }
+    }
+    Ok(())
+}
+
+unsafe fn endpoint_property(dev: &IMMDevice, key: &PROPERTYKEY) -> Option<String> {
     let store: IPropertyStore = unsafe { dev.OpenPropertyStore(STGM_READ) }.ok()?;
-    let mut pv: PROPVARIANT = unsafe { store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) }.ok()?;
+    let mut pv: PROPVARIANT = unsafe { store.GetValue(key) }.ok()?;
     let name = unsafe { PropVariantToStringAlloc(&pv) }
         .ok()
         .and_then(|pwstr| {
@@ -502,13 +502,6 @@ unsafe fn endpoint_friendly_name(dev: &IMMDevice) -> Option<String> {
     name
 }
 
-fn is_virtual_cable_friendly_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.contains("cable input")
-        || lower.contains("vb-audio")
-        || lower.contains("steam streaming microphone")
-}
-
 unsafe fn find_virtual_cable_render_device(
     enumerator: &IMMDeviceEnumerator,
 ) -> Option<(IMMDevice, String)> {
@@ -516,10 +509,14 @@ unsafe fn find_virtual_cable_render_device(
     let count = unsafe { collection.GetCount() }.unwrap_or(0);
     for idx in 0..count {
         if let Ok(dev) = unsafe { collection.Item(idx) }
-            && let Some(friendly) = unsafe { endpoint_friendly_name(&dev) }
-            && is_virtual_cable_friendly_name(&friendly)
+            && let Some(interface) =
+                unsafe { endpoint_property(&dev, &PKEY_DEVICE_INTERFACE_FRIENDLY_NAME) }
+            && supported_interface(&interface)
         {
-            return Some((dev, friendly));
+            let label = unsafe { endpoint_property(&dev, &PKEY_DEVICE_FRIENDLY_NAME) }
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(interface);
+            return Some((dev, label));
         }
     }
     None
@@ -560,14 +557,6 @@ fn detect_windows_virtual_cable_endpoint() -> Option<String> {
         {
             return Some(friendly);
         }
-    }
-    if std::path::Path::new(r"C:\Windows\System32\drivers\vbaudio_cable64_win7.sys").exists()
-        || std::path::Path::new(r"C:\Windows\System32\drivers\vbaudio_cable64_win10.sys").exists()
-    {
-        return Some("CABLE Input (VB-Audio Virtual Cable)".into());
-    }
-    if std::path::Path::new(r"C:\Windows\System32\drivers\SteamStreamingMicrophone.sys").exists() {
-        return Some("Steam Streaming Microphone".into());
     }
     None
 }

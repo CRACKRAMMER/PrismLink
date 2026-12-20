@@ -15,6 +15,7 @@ use prismlink_protocol::{
 };
 
 use crate::fonts::build_system_cjk_font_definitions;
+use crate::recorder::{CaptureEvent, SavedRecording};
 use crate::theme::{HudDrawerTab, HudLocale, HudPosition, HudTheme, OsdDisplayMode};
 use crate::ui::{
     ChatUiState, ConnectedGamepadInfo, FileBrowserUiState, FileTransferUiItem, InStreamUiContext,
@@ -156,6 +157,7 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
         open_file_browser: bool,
         open_chat: bool,
         simulate_sw_encoder: bool,
+        capture: Option<CaptureEvent>,
     }
 
     let cases: &[HudSnapCase] = &[
@@ -170,6 +172,7 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
             open_voice: false,
             open_file_browser: false,
             open_chat: false,
+            capture: None,
             simulate_sw_encoder: false,
         },
         HudSnapCase {
@@ -183,6 +186,7 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
             open_voice: false,
             open_file_browser: false,
             open_chat: false,
+            capture: None,
             simulate_sw_encoder: false,
         },
         HudSnapCase {
@@ -196,6 +200,7 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
             open_voice: false,
             open_file_browser: false,
             open_chat: false,
+            capture: None,
             simulate_sw_encoder: false,
         },
         HudSnapCase {
@@ -209,6 +214,7 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
             open_voice: false,
             open_file_browser: false,
             open_chat: false,
+            capture: None,
             simulate_sw_encoder: false,
         },
         HudSnapCase {
@@ -222,6 +228,7 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
             open_voice: false,
             open_file_browser: false,
             open_chat: false,
+            capture: None,
             simulate_sw_encoder: true,
         },
         HudSnapCase {
@@ -235,6 +242,7 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
             open_voice: false,
             open_file_browser: false,
             open_chat: false,
+            capture: None,
             simulate_sw_encoder: false,
         },
         HudSnapCase {
@@ -248,6 +256,7 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
             open_voice: true,
             open_file_browser: false,
             open_chat: false,
+            capture: None,
             simulate_sw_encoder: false,
         },
         HudSnapCase {
@@ -261,6 +270,7 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
             open_voice: false,
             open_file_browser: true,
             open_chat: false,
+            capture: None,
             simulate_sw_encoder: false,
         },
         HudSnapCase {
@@ -274,7 +284,41 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
             open_voice: false,
             open_file_browser: false,
             open_chat: true,
+            capture: None,
             simulate_sw_encoder: false,
+        },
+        HudSnapCase {
+            filename: "hud_recording_empty_zh_dark.png",
+            theme: HudTheme::Dark,
+            locale: HudLocale::ZhCn,
+            osd_mode: OsdDisplayMode::MicroPill,
+            drawer_tab: HudDrawerTab::QuickControls,
+            position: HudPosition::TopLeft,
+            opacity_percent: 92,
+            open_voice: false,
+            open_file_browser: false,
+            open_chat: false,
+            simulate_sw_encoder: false,
+            capture: Some(CaptureEvent::Recording(Ok(None))),
+        },
+        HudSnapCase {
+            filename: "hud_recording_saved_en_light.png",
+            theme: HudTheme::Light,
+            locale: HudLocale::En,
+            osd_mode: OsdDisplayMode::MicroPill,
+            drawer_tab: HudDrawerTab::QuickControls,
+            position: HudPosition::TopLeft,
+            opacity_percent: 92,
+            open_voice: false,
+            open_file_browser: false,
+            open_chat: false,
+            simulate_sw_encoder: false,
+            capture: Some(CaptureEvent::Recording(Ok(Some(SavedRecording {
+                path: "/home/demo/Videos/PrismLink/prismlink-recording-1797740985000000000.mkv"
+                    .into(),
+                frames: 900,
+                bytes: 9_568_321,
+            })))),
         },
     ];
 
@@ -438,6 +482,7 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
                     clipboard_status: clipboard_lbl,
                     voice_typing_open: voice_typing.open,
                     file_browser_open: file_browser.open,
+                    files_allowed: true,
                     active_virtual_display_id: Some(1),
                     mouse_captured: false,
                     mouse_mode: prismlink_client_core::MouseMode::SmartHybrid,
@@ -476,6 +521,7 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
                     drawer_tab: &mut drawer_tab,
                     is_recording: false,
                     recording_elapsed_secs: 0,
+                    screenshot_busy: false,
                     capture_status: None,
                     chat_open: chat_state.open,
                     chat_unread: 0,
@@ -487,6 +533,12 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
                     },
                 };
                 let _ = draw_in_stream_osd(ctx, osd_mode, &mut case_telemetry, ui_ctx, now);
+                if let Some(result) = &case.capture {
+                    let (title, body) = result.message(locale.is_zh());
+                    let _ = crate::ui::draw_notification_toast(
+                        ctx, title, &body, false, "top_right", case.position.as_str(), false, theme, locale,
+                    );
+                }
                 if voice_typing.open {
                     let _ = draw_voice_typing_window(ctx, &mut voice_typing, theme, locale, false);
                 }

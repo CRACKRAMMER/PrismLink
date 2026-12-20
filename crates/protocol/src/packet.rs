@@ -483,7 +483,17 @@ impl ProbePacket {
 
     /// Encode a padded discovery `ProbePing` requesting `ProbeHostInfo` (strictly >= 192B to prevent amplification).
     pub fn encode_discovery_ping(probe_nonce: u64, sent_at_us: u64) -> Bytes {
-        let mut buf = BytesMut::with_capacity(PROBE_DISCOVERY_REQUEST_LEN);
+        Self::encode_discovery_ping_padded(
+            probe_nonce,
+            sent_at_us,
+            PROBE_DISCOVERY_REQUEST_LEN as u16,
+        )
+    }
+
+    /// Request identity on an MTU probe without reducing the test payload.
+    pub fn encode_discovery_ping_padded(probe_nonce: u64, sent_at_us: u64, size: u16) -> Bytes {
+        let size = size.max(PROBE_DISCOVERY_REQUEST_LEN as u16);
+        let mut buf = BytesMut::with_capacity(usize::from(size));
         let outer = OuterHeader::new(
             UdpPacketType::ProbePing,
             outer_flags::PROBE_REQUEST_HOST_INFO,
@@ -493,8 +503,8 @@ impl ProbePacket {
         buf.extend_from_slice(&outer.encode());
         buf.put_u64(probe_nonce);
         buf.put_u64(sent_at_us);
-        buf.put_u16(PROBE_DISCOVERY_REQUEST_LEN as u16);
-        buf.resize(PROBE_DISCOVERY_REQUEST_LEN, 0);
+        buf.put_u16(size);
+        buf.resize(usize::from(size), 0);
         buf.freeze()
     }
 

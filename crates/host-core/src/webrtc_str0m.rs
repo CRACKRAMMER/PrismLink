@@ -3,7 +3,7 @@ use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once, RwLock, Weak};
+use std::sync::{Arc, Mutex, Once, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -173,6 +173,7 @@ pub struct Str0mWebRtcGateway {
     idr_requested: AtomicBool,
     last_standalone_pli_at: Mutex<Option<Instant>>,
     standalone_media: Mutex<Option<StandaloneMediaGuard>>,
+    fallback_arbiter: OnceLock<Arc<crate::ControlArbiter>>,
     fallback_vmic_mixer: Arc<crate::SharedVirtualMicMixer>,
     argon2_sem: Arc<tokio::sync::Semaphore>,
 }
@@ -291,6 +292,7 @@ impl Str0mWebRtcGateway {
             idr_requested: AtomicBool::new(false),
             last_standalone_pli_at: Mutex::new(None),
             standalone_media: Mutex::new(None),
+            fallback_arbiter: OnceLock::new(),
             fallback_vmic_mixer: Arc::new(crate::SharedVirtualMicMixer::new()),
             argon2_sem: Arc::new(tokio::sync::Semaphore::new(4)),
         })
@@ -1051,7 +1053,6 @@ impl Str0mWebRtcGateway {
         let admin_session_id = 0x5745_4200_0000_0000u64 | (peer_id & 0x0000_FFFF_FFFF);
         let (peer_kick_tx, peer_kick_rx) = watch::channel(false);
         let (permissions_tx, permissions_rx) = watch::channel(approved_perms);
-        let (file_send_tx, _file_send_rx) = mpsc::unbounded_channel::<(PathBuf, u64, [u8; 32])>();
         let (admin_chat_tx, admin_chat_rx) = mpsc::unbounded_channel::<ChatLogEntry>();
         let chat_history = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
 
@@ -1133,7 +1134,7 @@ impl Str0mWebRtcGateway {
                     auth_source: trust_src,
                     kick_tx: peer_kick_tx,
                     permissions_tx,
-                    file_send_tx,
+                    file_send_tx: None,
                     chat_tx: admin_chat_tx,
                     chat_history: chat_history.clone(),
                 },
@@ -1531,6 +1532,7 @@ async fn run_str0m_peer_loop(
 
     let mut udp_buf = vec![0u8; 2048];
     let mut chunk_scratch = vec![0u8; 16 * 1024];
+    let mut pending_replies = VecDeque::new();
 
     loop {
         // 1. Drain all str0m outputs until Output::Timeout
@@ -1572,34 +1574,32 @@ async fn run_str0m_peer_loop(
                             || (control_cid.is_none() && label != "prismlink-input-fast")
                         {
                             control_cid = Some(cid);
-                            if let Some(mut ch) = rtc.channel(cid) {
-                                let mut displays =
-                                    gw.video_factory.probe_displays().unwrap_or_default();
-                                if let Some(admin) = gw
-                                    .admin_state
-                                    .read()
-                                    .unwrap()
-                                    .as_ref()
-                                    .and_then(Weak::upgrade)
-                                    && let Some(vd) =
-                                        admin.active_virtual_display.lock().unwrap().as_ref()
-                                    && !displays
-                                        .iter()
-                                        .any(|d| d.display_id == vd.display.display_id)
-                                {
-                                    displays.push(vd.display.clone());
-                                }
-                                let perms_msg = serde_json::json!({
-                                    "type": "permissions_update",
-                                    "permissions": peer_state.host_perms,
-                                    "displays": displays,
-                                })
-                                .to_string();
-                                let _ = ch.write(false, perms_msg.as_bytes());
-                                if let Some(snap) = initial_control_snap.take() {
-                                    let ctrl_msg = control_state_to_web_json(&snap);
-                                    let _ = ch.write(false, ctrl_msg.as_bytes());
-                                }
+                            let mut displays =
+                                gw.video_factory.probe_displays().unwrap_or_default();
+                            if let Some(admin) = gw
+                                .admin_state
+                                .read()
+                                .unwrap()
+                                .as_ref()
+                                .and_then(Weak::upgrade)
+                                && let Some(vd) =
+                                    admin.active_virtual_display.lock().unwrap().as_ref()
+                                && !displays
+                                    .iter()
+                                    .any(|d| d.display_id == vd.display.display_id)
+                            {
+                                displays.push(vd.display.clone());
+                            }
+                            let perms_msg = serde_json::json!({
+                                "type": "permissions_update",
+                                "permissions": peer_state.host_perms,
+                                "displays": displays,
+                            })
+                            .to_string();
+                            pending_replies.push_back(perms_msg);
+                            if let Some(snap) = initial_control_snap.take() {
+                                let ctrl_msg = control_state_to_web_json(&snap);
+                                pending_replies.push_back(ctrl_msg);
                             }
                         }
                     }
@@ -1607,14 +1607,13 @@ async fn run_str0m_peer_loop(
                         if let Ok(text) = std::str::from_utf8(&cd.data) {
                             let replies =
                                 handle_web_control_json_async(&gw, &mut peer_state, text).await;
-                            if !replies.is_empty()
-                                && let Some(cid) = control_cid
-                                && let Some(mut ch) = rtc.channel(cid)
-                            {
-                                for msg in replies {
-                                    let _ = ch.write(false, msg.as_bytes());
-                                }
+                            // Control responses must take priority over bulk download chunks.
+                            // Bound outstanding work if the peer stops consuming the channel.
+                            if pending_replies.len() + replies.len() > 128 {
+                                warn!("WebRTC control response queue stalled");
+                                return;
                             }
+                            pending_replies.extend(replies);
                         }
                     }
                     Event::MediaData(md) => {
@@ -1671,90 +1670,57 @@ async fn run_str0m_peer_loop(
             return;
         }
 
-        // Paced streaming download pump (up to 2x16 KiB per poll cycle -> eliminates SCTP overflow on multi-MB downloads!)
+        // str0m can return Ok(false) when SCTP is full. Retry the same data
+        // after poll_output drains the queue, without advancing any file offset.
         let mut pumped_download = false;
         if let Some(cid) = control_cid
-            && !peer_state.pending_downloads.is_empty()
             && let Some(mut ch) = rtc.channel(cid)
         {
-            let hset_dl = gw.current_settings();
-            if !hset_dl.file_transfer_enabled
-                || !hset_dl.file_browser_enabled
-                || !peer_state.host_perms.can_file_transfer()
+            if let Err(e) = flush_web_replies(&mut pending_replies, |bytes| ch.write(false, bytes))
             {
-                while let Some(dl) = peer_state.pending_downloads.pop_front() {
-                    let err_msg = serde_json::json!({
-                        "type": "file_browser_response",
-                        "op": "download",
-                        "request_id": dl.request_id,
-                        "ok": false,
-                        "error": "file transfer permission revoked by host during download",
-                    })
-                    .to_string();
-                    let _ = ch.write(false, err_msg.as_bytes());
-                }
-            } else {
-                for _ in 0..2 {
-                    let Some(dl) = peer_state.pending_downloads.front_mut() else {
-                        break;
-                    };
-                    if !dl.started {
-                        let start_msg = serde_json::json!({
-                            "type": "file_download_start",
-                            "request_id": dl.request_id,
-                            "filename": dl.filename,
-                            "total_bytes": dl.total_bytes,
-                            "sha256_hex": dl.sha256_hex,
-                        })
-                        .to_string();
-                        if ch.write(false, start_msg.as_bytes()).is_err() {
-                            break;
-                        }
-                        dl.started = true;
-                        pumped_download = true;
+                warn!(error = %e, "WebRTC control channel write failed");
+                return;
+            }
+            if pending_replies.is_empty() && !peer_state.pending_downloads.is_empty() {
+                let settings = gw.current_settings();
+                if !settings.file_transfer_enabled
+                    || !settings.file_browser_enabled
+                    || !peer_state.can_transfer()
+                {
+                    for dl in peer_state.pending_downloads.drain(..) {
+                        pending_replies.push_back(
+                            dl.error("file transfer permission revoked by host during download"),
+                        );
                     }
-                    let n = match dl.file.read(&mut chunk_scratch) {
-                        Ok(n) => n,
-                        Err(e) => {
-                            let err_msg = serde_json::json!({
-                                "type": "file_browser_response",
-                                "op": "download",
-                                "request_id": dl.request_id,
-                                "ok": false,
-                                "error": format!("read file failed: {e}"),
-                            })
-                            .to_string();
-                            let _ = ch.write(false, err_msg.as_bytes());
-                            peer_state.pending_downloads.pop_front();
+                } else {
+                    for _ in 0..2 {
+                        let Some(dl) = peer_state.pending_downloads.front_mut() else {
                             break;
+                        };
+                        match dl.pump(&mut chunk_scratch, |data| {
+                            ch.write(false, data).map_err(|e| e.to_string())
+                        }) {
+                            Ok(DownloadStep::Blocked) => break,
+                            Ok(DownloadStep::Sent) => pumped_download = true,
+                            Ok(DownloadStep::Done) => {
+                                pumped_download = true;
+                                peer_state.pending_downloads.pop_front();
+                            }
+                            Err(error) => {
+                                pending_replies.push_back(dl.error(&error));
+                                peer_state.pending_downloads.pop_front();
+                                break;
+                            }
                         }
-                    };
-                    let off = dl.offset;
-                    let next_off = off.saturating_add(n as u64);
-                    let is_last = n == 0 || next_off >= dl.total_bytes;
-                    let chunk_msg = serde_json::json!({
-                        "type": "file_download_chunk",
-                        "request_id": dl.request_id,
-                        "offset": off,
-                        "is_last": is_last,
-                        "data_b64": encode_base64(&chunk_scratch[..n]),
-                    })
-                    .to_string();
-                    if ch.write(false, chunk_msg.as_bytes()).is_err() {
-                        // Rewind offset on transient SCTP backpressure and retry next tick.
-                        let _ = std::io::Seek::seek(&mut dl.file, std::io::SeekFrom::Start(off));
-                        break;
-                    }
-                    dl.offset = next_off;
-                    pumped_download = true;
-                    if is_last {
-                        peer_state.pending_downloads.pop_front();
                     }
                 }
             }
         }
 
-        let max_sleep = if pumped_download || !peer_state.pending_downloads.is_empty() {
+        let max_sleep = if pumped_download
+            || !peer_state.pending_downloads.is_empty()
+            || !pending_replies.is_empty()
+        {
             Duration::from_millis(3)
         } else {
             Duration::from_millis(100)
@@ -1775,17 +1741,12 @@ async fn run_str0m_peer_loop(
                 }
             }
             Ok(()) = permissions_rx.changed() => {
-                let updated = *permissions_rx.borrow();
-                peer_state.host_perms = updated;
-                if let Some(cid) = control_cid
-                    && let Some(mut ch) = rtc.channel(cid)
-                {
-                    let msg = serde_json::json!({
-                        "type": "permissions_update",
-                        "permissions": updated,
-                    })
-                    .to_string();
-                    let _ = ch.write(false, msg.as_bytes());
+                let updated = *permissions_rx.borrow_and_update();
+                if control_cid.is_some() {
+                    peer_state.update_permissions(updated, &mut pending_replies);
+                } else {
+                    // ChannelOpen will advertise the latest snapshot.
+                    peer_state.host_perms = updated;
                 }
             }
             Some(arb_ev) = async {
@@ -1821,13 +1782,6 @@ async fn run_str0m_peer_loop(
                         if should_stop_vcam {
                             let vcam = gw.virtual_camera.read().unwrap().clone();
                             let _ = tokio::task::spawn_blocking(move || vcam.stop()).await;
-                        }
-                    }
-                    if !peer_state.attached_gamepad_slots.is_empty()
-                        && let Some(gp) = gw.gamepad.read().unwrap().clone()
-                    {
-                        for slot in peer_state.attached_gamepad_slots.drain(..) {
-                            let _ = gp.detach(slot);
                         }
                     }
                     let mixer = gw.active_vmic_mixer();
@@ -2041,7 +1995,70 @@ struct PendingWebDownload {
     sha256_hex: String,
     offset: u64,
     started: bool,
+    pending_chunk: Option<(String, u64)>,
     file: std::fs::File,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DownloadStep {
+    Blocked,
+    Sent,
+    Done,
+}
+
+impl PendingWebDownload {
+    fn error(&self, error: &str) -> String {
+        serde_json::json!({
+            "type": "file_browser_response", "op": "download", "request_id": self.request_id,
+            "ok": false, "error": error,
+        })
+        .to_string()
+    }
+
+    fn pump(
+        &mut self,
+        buf: &mut [u8],
+        mut send: impl FnMut(&[u8]) -> Result<bool, String>,
+    ) -> Result<DownloadStep, String> {
+        if !self.started {
+            let start = serde_json::json!({
+                "type": "file_download_start", "request_id": self.request_id,
+                "filename": self.filename, "total_bytes": self.total_bytes, "sha256_hex": self.sha256_hex,
+            }).to_string();
+            if !send(start.as_bytes())? {
+                return Ok(DownloadStep::Blocked);
+            }
+            self.started = true;
+        }
+        let (message, end) = if let Some(chunk) = self.pending_chunk.take() {
+            chunk
+        } else {
+            let n = self
+                .file
+                .read(buf)
+                .map_err(|e| format!("read file failed: {e}"))?;
+            let end = self.offset + n as u64;
+            if (n == 0 && end < self.total_bytes) || end > self.total_bytes {
+                return Err("source file size changed".into());
+            }
+            let message = serde_json::json!({
+                "type": "file_download_chunk", "request_id": self.request_id, "offset": self.offset,
+                "is_last": end == self.total_bytes, "data_b64": encode_base64(&buf[..n]),
+            })
+            .to_string();
+            (message, end)
+        };
+        if !send(message.as_bytes())? {
+            self.pending_chunk = Some((message, end));
+            return Ok(DownloadStep::Blocked);
+        }
+        self.offset = end;
+        Ok(if end == self.total_bytes {
+            DownloadStep::Done
+        } else {
+            DownloadStep::Sent
+        })
+    }
 }
 
 struct WebPeerState {
@@ -2050,9 +2067,10 @@ struct WebPeerState {
     peer_ip: Option<IpAddr>,
     client_name: String,
     admin_session_id: Option<u64>,
+    standalone_input: Option<(Arc<crate::ControlArbiter>, u64)>,
     active_display_id: u32,
     privacy_engaged: bool,
-    attached_gamepad_slots: Vec<u8>,
+    gamepad_seq: [u64; 4],
     camera_active: bool,
     camera_width: u32,
     camera_height: u32,
@@ -2062,7 +2080,93 @@ struct WebPeerState {
     on_drop_gw: Option<Arc<Str0mWebRtcGateway>>,
 }
 
+fn flush_web_replies<E>(
+    replies: &mut VecDeque<String>,
+    mut send: impl FnMut(&[u8]) -> Result<bool, E>,
+) -> Result<(), E> {
+    while let Some(msg) = replies.front() {
+        if !send(msg.as_bytes())? {
+            break;
+        }
+        replies.pop_front();
+    }
+    Ok(())
+}
+
 impl WebPeerState {
+    fn input_session(
+        &mut self,
+        gw: &Str0mWebRtcGateway,
+    ) -> Option<(Arc<crate::ControlArbiter>, u64)> {
+        if let Some(sid) = self.admin_session_id {
+            let admin = gw.admin_state.read().unwrap().as_ref()?.upgrade()?;
+            return Some((admin.control_arbiter.clone(), sid));
+        }
+        // Standalone gateways have no admin registry. Keep their existing
+        // simultaneous control semantics, with one hold table per gateway.
+        let session = self.standalone_input.get_or_insert_with(|| {
+            let arbiter = gw.fallback_arbiter.get_or_init(|| {
+                let arbiter = crate::ControlArbiter::new(gw.input.clone());
+                arbiter.set_shared_control_mode(true, false);
+                Arc::new(arbiter)
+            });
+            let id = gw.next_peer_id.fetch_add(1, Ordering::Relaxed);
+            let (tx, _) = watch::channel(self.host_perms);
+            arbiter.register(
+                id,
+                self.client_name.clone(),
+                self.host_perms,
+                true,
+                tx,
+                false,
+            );
+            (arbiter.clone(), id)
+        });
+        Some(session.clone())
+    }
+
+    fn update_permissions(
+        &mut self,
+        permissions: SessionPermissions,
+        replies: &mut VecDeque<String>,
+    ) {
+        if let Some((arbiter, id)) = &self.standalone_input {
+            arbiter.update_base_permissions(*id, permissions, false, false);
+        }
+        self.host_perms = permissions;
+        replies.push_back(
+            serde_json::json!({
+                "type": "permissions_update", "permissions": permissions,
+            })
+            .to_string(),
+        );
+        if !permissions.can_file_transfer() {
+            replies.extend(self.withdraw_transfers());
+        }
+    }
+
+    fn withdraw_transfers(&mut self) -> Vec<String> {
+        let mut replies = Vec::new();
+        for (id, receiver) in self.incoming_files.drain() {
+            receiver.lock().unwrap().discard_part();
+            replies.push(
+                serde_json::json!({
+                    "type": "file_complete", "transfer_id": id, "ok": false,
+                    "detail": "file transfer permission revoked by host during upload",
+                })
+                .to_string(),
+            );
+        }
+        for dl in self.pending_downloads.drain(..) {
+            replies.push(dl.error("file transfer permission revoked by host during download"));
+        }
+        replies
+    }
+
+    fn can_transfer(&self) -> bool {
+        !self.view_only && self.host_perms.can_file_transfer()
+    }
+
     fn effective_view_only(&self) -> bool {
         self.view_only || self.host_perms.view_only
     }
@@ -2096,9 +2200,10 @@ impl Default for WebPeerState {
             peer_ip: None,
             client_name: "Web Browser".to_owned(),
             admin_session_id: None,
+            standalone_input: None,
             active_display_id: 0,
             privacy_engaged: false,
-            attached_gamepad_slots: Vec::new(),
+            gamepad_seq: [0; 4],
             camera_active: false,
             camera_width: 1280,
             camera_height: 720,
@@ -2112,6 +2217,9 @@ impl Default for WebPeerState {
 
 impl Drop for WebPeerState {
     fn drop(&mut self) {
+        if let Some((arbiter, id)) = self.standalone_input.take() {
+            arbiter.unregister(id, false, false);
+        }
         if let Some(gw) = &self.on_drop_gw {
             if self.camera_active {
                 let owns_vcam = match (
@@ -2135,11 +2243,48 @@ impl Drop for WebPeerState {
             if self.privacy_engaged {
                 gw.privacy.read().unwrap().restore();
             }
-            if let Some(gp) = gw.gamepad.read().unwrap().as_ref() {
-                for &slot in &self.attached_gamepad_slots {
-                    let _ = gp.detach(slot);
-                }
+        }
+    }
+}
+
+// Each message must fit both the negotiated DataChannel and str0m's send buffer.
+// Only split responses for clients that explicitly reassemble them.
+const WEB_DIRECTORY_PAGE_BYTES: usize = 48 * 1024;
+
+fn web_directory_replies(
+    request_id: u64,
+    list: crate::FileBrowserListResult,
+    accept_pages: bool,
+) -> Vec<String> {
+    let mut pages = Vec::new();
+    let mut remaining = list.entries.as_slice();
+    loop {
+        let mut count = remaining.len();
+        loop {
+            let page = serde_json::json!({
+                "type": "file_browser_response", "op": "list", "request_id": request_id,
+                "ok": true, "current_path": list.current_path, "root_label": list.root_label,
+                "entries": &remaining[..count], "more": count < remaining.len(),
+            })
+            .to_string();
+            if page.len() <= WEB_DIRECTORY_PAGE_BYTES && pages.len() < 64 {
+                pages.push(page);
+                remaining = &remaining[count..];
+                break;
             }
+            if !accept_pages || count <= 1 || pages.len() >= 64 {
+                return vec![
+                    serde_json::json!({
+                        "type": "file_browser_response", "op": "list", "request_id": request_id,
+                        "ok": false, "error": "directory listing too large for browser",
+                    })
+                    .to_string(),
+                ];
+            }
+            count /= 2;
+        }
+        if remaining.is_empty() {
+            return pages;
         }
     }
 }
@@ -2317,10 +2462,7 @@ async fn handle_web_control_json_async(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_owned();
-            if !hset.file_transfer_enabled
-                || !hset.file_browser_enabled
-                || !state.host_perms.can_file_transfer()
-            {
+            if !hset.file_transfer_enabled || !hset.file_browser_enabled || !state.can_transfer() {
                 replies.push(
                     serde_json::json!({
                         "type": "file_browser_response",
@@ -2353,18 +2495,13 @@ async fn handle_web_control_json_async(
                         .await
                         .unwrap_or_else(|e| Err(format!("task failed: {e}")));
                     match res {
-                        Ok(list) => replies.push(
-                            serde_json::json!({
-                                "type": "file_browser_response",
-                                "op": op_name,
-                                "request_id": req_id,
-                                "ok": true,
-                                "current_path": list.current_path,
-                                "root_label": list.root_label,
-                                "entries": list.entries,
-                            })
-                            .to_string(),
-                        ),
+                        Ok(list) => {
+                            replies = web_directory_replies(
+                                req_id,
+                                list,
+                                val["accept_pages"].as_bool() == Some(true),
+                            )
+                        }
                         Err(err) => replies.push(
                             serde_json::json!({
                                 "type": "file_browser_response",
@@ -2530,6 +2667,7 @@ async fn handle_web_control_json_async(
                                 sha256_hex: sha_hex,
                                 offset: 0,
                                 started: false,
+                                pending_chunk: None,
                                 file,
                             });
                         }
@@ -2556,7 +2694,7 @@ async fn handle_web_control_json_async(
         }
         "file_chunk" => {
             let tid = val.get("transfer_id").and_then(|v| v.as_u64()).unwrap_or(0);
-            if !hset.file_transfer_enabled || !state.host_perms.can_file_transfer() {
+            if !hset.file_transfer_enabled || !state.can_transfer() {
                 if let Some(recv_arc) = state.incoming_files.remove(&tid) {
                     recv_arc.lock().unwrap().discard_part();
                     replies.push(
@@ -2716,6 +2854,15 @@ fn handle_web_control_json(
                 .get("enabled")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            if state.view_only {
+                if (state.admin_session_id.is_some() || state.standalone_input.is_some())
+                    && let Some((arbiter, id)) = state.input_session(gw)
+                {
+                    arbiter.release_held_inputs(id);
+                    arbiter.release_pads(id);
+                }
+                replies.extend(state.withdraw_transfers());
+            }
         }
         "mouse_rel" if input_allowed => {
             let dx = val.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
@@ -2744,19 +2891,9 @@ fn handle_web_control_json(
                 .get("pressed")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if let Some(sid) = state.admin_session_id
-                && let Some(admin) = gw
-                    .admin_state
-                    .read()
-                    .unwrap()
-                    .as_ref()
-                    .and_then(|w| w.upgrade())
-            {
-                admin
-                    .control_arbiter
-                    .record_mouse_button_state(sid, btn, pressed);
+            if let Some((arbiter, id)) = state.input_session(gw) {
+                arbiter.inject_mouse_button(id, btn, pressed);
             }
-            let _ = gw.input.mouse_button(btn, pressed);
         }
         "mouse_scroll" if input_allowed => {
             let dx = val.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
@@ -2771,32 +2908,21 @@ fn handle_web_control_json(
                     .get("pressed")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                if let Some(sid) = state.admin_session_id
-                    && let Some(admin) = gw
-                        .admin_state
-                        .read()
-                        .unwrap()
-                        .as_ref()
-                        .and_then(|w| w.upgrade())
-                {
-                    admin.control_arbiter.record_key_state(sid, hid, pressed);
+                if let Some((arbiter, id)) = state.input_session(gw) {
+                    arbiter.inject_key(id, hid, pressed);
                 }
-                let _ = gw.input.key_event(hid, pressed);
             }
         }
         "special_key" if input_allowed => {
-            let seq: &[u16] = match val.get("action").and_then(|v| v.as_str()).unwrap_or("") {
-                "ctrl_alt_del" => &[0xE0, 0xE2, 0x4C],
-                "alt_f4" => &[0xE2, 0x3D],
-                "win_key" => &[0xE3],
-                "esc" => &[0x29],
-                _ => &[],
+            let action = match val.get("action").and_then(|v| v.as_str()) {
+                Some("ctrl_alt_del") => proto::SpecialKeyAction::CtrlAltDel,
+                Some("alt_f4") => proto::SpecialKeyAction::AltF4,
+                Some("win_key") => proto::SpecialKeyAction::WinSuper,
+                Some("esc") => proto::SpecialKeyAction::Esc,
+                _ => return replies,
             };
-            for &hid in seq {
-                let _ = gw.input.key_event(hid, true);
-            }
-            for &hid in seq.iter().rev() {
-                let _ = gw.input.key_event(hid, false);
+            if let Some((arbiter, id)) = state.input_session(gw) {
+                arbiter.inject_special_key(id, action);
             }
         }
         "asr_text" if input_allowed => {
@@ -2834,24 +2960,40 @@ fn handle_web_control_json(
                 .to_string(),
             );
         }
-        "gamepad_state"
-            if !state.effective_view_only()
+        "gamepad_state" | "gamepad_detach" => {
+            let Some(slot) = val.get("slot").and_then(|v| v.as_u64()).filter(|v| *v < 4) else {
+                return replies;
+            };
+            let slot = slot as u8;
+            // Reliable unplug and fast snapshots can arrive in either order.
+            // Older peers without sequence numbers retain legacy ordering.
+            let last = &mut state.gamepad_seq[slot as usize];
+            if let Some(seq) = val.get("seq").and_then(|v| v.as_u64()) {
+                if seq <= *last {
+                    return replies;
+                }
+                *last = seq;
+            } else if *last != 0 {
+                return replies;
+            }
+            if kind == "gamepad_detach" {
+                if let Some((arbiter, id)) = state.input_session(gw) {
+                    arbiter.detach_pad(id, slot);
+                }
+            } else if !state.effective_view_only()
                 && hset.allow_gamepad
-                && state.host_perms.allow_gamepad =>
-        {
-            if let Some(gp) = gw.gamepad.read().unwrap().as_ref()
+                && state.host_perms.allow_gamepad
+                && let Some(gp) = gw.gamepad.read().unwrap().clone()
                 && gp.is_supported()
+                && let Some((arbiter, id)) = state.input_session(gw)
             {
-                let slot = val.get("slot").and_then(|v| v.as_u64()).unwrap_or(0).min(3) as u8;
-                if !state.attached_gamepad_slots.contains(&slot) {
-                    let kind = if hset.gamepad_emulation == "dualsense" {
-                        GamepadKind::DualSense
-                    } else {
-                        GamepadKind::Xbox360
-                    };
-                    if gp.attach(slot, kind).is_ok() {
-                        state.attached_gamepad_slots.push(slot);
-                    }
+                let kind = if hset.gamepad_emulation == "dualsense" {
+                    GamepadKind::DualSense
+                } else {
+                    GamepadKind::Xbox360
+                };
+                if arbiter.attach_pad(id, slot, kind, &gp).is_err() {
+                    return replies;
                 }
                 let gp_state = GamepadState {
                     buttons: val.get("buttons").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
@@ -2887,7 +3029,7 @@ fn handle_web_control_json(
                         .clamp(-32768, 32767) as i16,
                     ..GamepadState::default()
                 };
-                let _ = gp.update_state(slot, &gp_state);
+                arbiter.update_pad(id, slot, |s| *s = gp_state);
             }
         }
         "privacy_mode" => {
@@ -3896,6 +4038,8 @@ mod tests {
     use prismlink_protocol::IdentityKeypair;
 
     struct RecordingInput {
+        keys: Mutex<Vec<(u16, bool)>>,
+        buttons: Mutex<Vec<(MouseButton, bool)>>,
         injected_texts: Mutex<Vec<String>>,
         rel_moves: Mutex<Vec<(f32, f32)>>,
     }
@@ -3903,6 +4047,8 @@ mod tests {
     impl RecordingInput {
         fn new() -> Self {
             Self {
+                keys: Mutex::default(),
+                buttons: Mutex::default(),
                 injected_texts: Mutex::new(Vec::new()),
                 rel_moves: Mutex::new(Vec::new()),
             }
@@ -3917,13 +4063,15 @@ mod tests {
         fn move_mouse_absolute(&self, _x: f32, _y: f32, _d: u32) -> Result<(), HostError> {
             Ok(())
         }
-        fn mouse_button(&self, _b: MouseButton, _p: bool) -> Result<(), HostError> {
+        fn mouse_button(&self, b: MouseButton, p: bool) -> Result<(), HostError> {
+            self.buttons.lock().unwrap().push((b, p));
             Ok(())
         }
         fn mouse_scroll(&self, _dx: f32, _dy: f32) -> Result<(), HostError> {
             Ok(())
         }
-        fn key_event(&self, _hid: u16, _p: bool) -> Result<(), HostError> {
+        fn key_event(&self, hid: u16, p: bool) -> Result<(), HostError> {
+            self.keys.lock().unwrap().push((hid, p));
             Ok(())
         }
         fn inject_utf8_text(&self, text: &str) -> Result<(), HostError> {
@@ -3949,6 +4097,155 @@ mod tests {
             .map(|(_, b)| b.to_owned())
             .unwrap_or_default();
         (status, body)
+    }
+
+    #[test]
+    fn web_permissions_survive_backpressure_and_release_paused_transfers() {
+        let dir = std::env::temp_dir().join(format!("web-permissions-{}", std::process::id()));
+        let mut peer = WebPeerState::default();
+        let permissions = peer.host_perms;
+        let receiver = IncomingFileReceiver::create_resumable(
+            17,
+            &dir,
+            None,
+            "incoming.bin",
+            20,
+            [0; 32],
+            100,
+            0,
+        )
+        .unwrap()
+        .0;
+        peer.incoming_files
+            .insert(17, Arc::new(Mutex::new(receiver)));
+        let send_path = dir.join("outgoing.bin");
+        std::fs::write(&send_path, b"abcd").unwrap();
+        peer.pending_downloads.push_back(PendingWebDownload {
+            request_id: 7,
+            filename: "outgoing.bin".into(),
+            total_bytes: 4,
+            sha256_hex: String::new(),
+            started: true,
+            offset: 0,
+            pending_chunk: None,
+            file: std::fs::File::open(&send_path).unwrap(),
+        });
+        let mut replies = VecDeque::new();
+        peer.update_permissions(
+            SessionPermissions {
+                allow_file_transfer: false,
+                ..permissions
+            },
+            &mut replies,
+        );
+        assert!(peer.incoming_files.is_empty() && peer.pending_downloads.is_empty());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        flush_web_replies(&mut replies, |_| Ok::<_, ()>(false)).unwrap();
+        assert_eq!(replies.len(), 3);
+        peer.update_permissions(permissions, &mut replies);
+        let mut sent = Vec::new();
+        flush_web_replies(&mut replies, |bytes| {
+            sent.push(serde_json::from_slice::<serde_json::Value>(bytes).unwrap());
+            Ok::<_, ()>(true)
+        })
+        .unwrap();
+        assert!(replies.is_empty());
+        assert_eq!(sent[0]["permissions"]["allow_file_transfer"], false);
+        assert_eq!(sent[1]["transfer_id"], 17);
+        assert_eq!(sent[2]["request_id"], 7);
+        assert_eq!(sent[3]["permissions"]["allow_file_transfer"], true);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn web_directory_pages_preserve_order_and_legacy_clients_get_one_response() {
+        let list = crate::FileBrowserListResult {
+            current_path: "work".into(),
+            root_label: "Host".into(),
+            entries: (0..1500)
+                .map(|i| crate::FileBrowserEntryDto {
+                    name: format!("文档-{i}"),
+                    rel_path: format!("work/文档-{i}"),
+                    is_dir: false,
+                    size_bytes: i,
+                    modified_unix_secs: 123,
+                })
+                .collect(),
+        };
+        let legacy = web_directory_replies(7, list.clone(), false);
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&legacy[0]).unwrap()["ok"],
+            false
+        );
+        let pages = web_directory_replies(8, list, true);
+        assert!(pages.len() > 1);
+        let mut n = 0;
+        for (i, page) in pages.iter().enumerate() {
+            assert!(page.len() <= WEB_DIRECTORY_PAGE_BYTES);
+            let msg: serde_json::Value = serde_json::from_str(page).unwrap();
+            assert_eq!(msg["request_id"], 8);
+            assert_eq!(msg["more"], i + 1 < pages.len());
+            for entry in msg["entries"].as_array().unwrap() {
+                assert_eq!(entry["size_bytes"], n);
+                n += 1;
+            }
+        }
+        assert_eq!(n, 1500);
+    }
+
+    #[test]
+    fn web_download_retries_unaccepted_start_and_chunks_without_skipping_bytes() {
+        let path = std::env::temp_dir().join(format!("web-pump-{}", std::process::id()));
+        std::fs::write(&path, b"abcdefg").unwrap();
+        let mut dl = PendingWebDownload {
+            request_id: 1,
+            filename: "demo".into(),
+            total_bytes: 7,
+            sha256_hex: String::new(),
+            started: false,
+            file: std::fs::File::open(&path).unwrap(),
+            offset: 0,
+            pending_chunk: None,
+        };
+        let mut buf = [0; 3];
+        assert_eq!(
+            dl.pump(&mut buf, |_| Ok(false)).unwrap(),
+            DownloadStep::Blocked
+        );
+        assert!(!dl.started);
+        let mut delivered = Vec::new();
+        for expected in [0, 3, 6] {
+            assert_eq!(
+                dl.pump(&mut buf, |bytes| {
+                    let msg: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                    Ok(msg["type"] == "file_download_start")
+                })
+                .unwrap(),
+                DownloadStep::Blocked
+            );
+            assert_eq!(dl.offset, expected);
+            let step = dl
+                .pump(&mut buf, |bytes| {
+                    let msg: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                    assert_eq!(msg["offset"], expected);
+                    assert_eq!(msg["is_last"], expected == 6);
+                    delivered.extend(decode_base64(msg["data_b64"].as_str().unwrap()).unwrap());
+                    Ok(true)
+                })
+                .unwrap();
+            assert_eq!(
+                step,
+                if expected == 6 {
+                    DownloadStep::Done
+                } else {
+                    DownloadStep::Sent
+                }
+            );
+        }
+        assert_eq!(delivered, b"abcdefg");
+        drop(dl);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
@@ -4140,6 +4437,273 @@ mod tests {
         assert_eq!(input.rel_moves.lock().unwrap().as_slice(), &[(42.0, -18.0)]);
 
         running.stop();
+    }
+
+    #[derive(Default)]
+    struct RecordingPads {
+        attached: Mutex<Vec<u8>>,
+        detached: Mutex<Vec<u8>>,
+        states: Mutex<Vec<(u8, u32)>>,
+        feedback: Mutex<Vec<prismlink_media_common::GamepadHapticsEvent>>,
+    }
+
+    impl GamepadInjector for RecordingPads {
+        fn is_supported(&self) -> bool {
+            true
+        }
+        fn max_slots(&self) -> u8 {
+            2
+        }
+        fn attach(&self, slot: u8, _: GamepadKind) -> Result<(), HostError> {
+            self.attached.lock().unwrap().push(slot);
+            Ok(())
+        }
+        fn detach(&self, slot: u8) -> Result<(), HostError> {
+            self.detached.lock().unwrap().push(slot);
+            Ok(())
+        }
+        fn update_state(&self, slot: u8, state: &GamepadState) -> Result<(), HostError> {
+            self.states.lock().unwrap().push((slot, state.buttons));
+            Ok(())
+        }
+        fn poll_haptics(&self) -> Vec<prismlink_media_common::GamepadHapticsEvent> {
+            std::mem::take(&mut *self.feedback.lock().unwrap())
+        }
+    }
+
+    #[test]
+    fn shared_gamepad_routes_feedback_and_reclaims_slots_on_revocation() {
+        use prismlink_media_common::GamepadHapticsEvent;
+        let arbiter = crate::ControlArbiter::new(Arc::new(RecordingInput::new()));
+        arbiter.set_shared_control_mode(true, false);
+        let pads = Arc::new(RecordingPads::default());
+        let device: Arc<dyn GamepadInjector> = pads.clone();
+        let attach = |id, slot| arbiter.attach_pad(id, slot, GamepadKind::Xbox360, &device);
+        for id in 1..=3 {
+            let (tx, _) = watch::channel(SessionPermissions::default());
+            arbiter.register(
+                id,
+                id.to_string(),
+                SessionPermissions::default(),
+                id == 2,
+                tx,
+                false,
+            );
+        }
+        assert!(attach(1, 4).is_err());
+        attach(1, 0).unwrap();
+        attach(2, 0).unwrap();
+        attach(2, 0).unwrap();
+        assert!(attach(3, 0).is_err());
+        arbiter.detach_pad(3, 0);
+        arbiter.update_pad(3, 0, |s| s.buttons = 16);
+        assert!(attach(3, 0).is_err());
+        arbiter.update_pad(3, 0, |s| s.buttons |= 8);
+        assert!(pads.states.lock().unwrap().is_empty());
+        assert_eq!(*pads.attached.lock().unwrap(), [0, 1]);
+        let event = |slot| GamepadHapticsEvent {
+            slot,
+            low_freq_motor: 123,
+            high_freq_motor: 456,
+            left_trigger_motor: 0,
+            right_trigger_motor: 0,
+        };
+        pads.feedback.lock().unwrap().push(event(1));
+        assert!(arbiter.pad_feedback(1, &device).is_empty());
+        assert_eq!(arbiter.pad_feedback(2, &device), [event(0)]);
+        let restricted = SessionPermissions {
+            allow_gamepad: false,
+            ..Default::default()
+        };
+        arbiter.update_base_permissions(2, restricted, false, false);
+        assert_eq!(*pads.detached.lock().unwrap(), [1]);
+        assert!(attach(2, 0).is_err());
+        pads.feedback.lock().unwrap().push(event(1));
+        attach(3, 0).unwrap();
+        assert_eq!(pads.states.lock().unwrap().last(), Some(&(1, 8)));
+        assert!(arbiter.pad_feedback(3, &device).is_empty());
+        arbiter.set_shared_control_mode(false, false);
+        assert!(attach(3, 0).is_err());
+        assert_eq!(*pads.detached.lock().unwrap(), [1, 1]);
+        arbiter.enable_gamepads(false);
+        assert!(attach(1, 0).is_err());
+        arbiter.enable_gamepads(true);
+        attach(1, 0).unwrap();
+        arbiter.unregister(1, false, false);
+        assert_eq!(*pads.detached.lock().unwrap(), [1, 1, 0, 0]);
+        assert_eq!(
+            *pads.states.lock().unwrap(),
+            [(1, 0), (1, 8), (1, 0), (0, 0), (0, 0)]
+        );
+    }
+
+    #[test]
+    fn native_pad_drops_stale_buttons_on_global_pause_and_unplug() {
+        let arbiter = crate::ControlArbiter::new(Arc::new(RecordingInput::new()));
+        let pads = Arc::new(RecordingPads::default());
+        let device: Arc<dyn GamepadInjector> = pads.clone();
+        let (tx, _) = watch::channel(SessionPermissions::default());
+        arbiter.register(
+            1,
+            "native".into(),
+            SessionPermissions::default(),
+            false,
+            tx,
+            false,
+        );
+        for unplug in [false, true] {
+            arbiter
+                .attach_pad(1, 0, GamepadKind::Xbox360, &device)
+                .unwrap();
+            arbiter.update_pad(1, 0, |s| s.buttons = 2);
+            if unplug {
+                arbiter.detach_pad(1, 0);
+                arbiter.update_pad(1, 0, |s| s.buttons = 2);
+            } else {
+                arbiter.enable_gamepads(false);
+                arbiter.update_pad(1, 0, |s| s.buttons = 4);
+                arbiter.enable_gamepads(true);
+            }
+            arbiter
+                .attach_pad(1, 0, GamepadKind::Xbox360, &device)
+                .unwrap();
+            arbiter.update_pad(1, 0, |s| s.left_stick_x = 512);
+            assert_eq!(pads.states.lock().unwrap().last(), Some(&(0, 0)));
+        }
+    }
+
+    #[test]
+    fn web_gamepad_unplug_pause_and_reordered_frames() {
+        let pairing = Arc::new(Mutex::new(PairingManager::new(
+            IdentityKeypair::generate().node_id(),
+            false,
+            TrustStore::new(),
+        )));
+        let pads = Arc::new(RecordingPads::default());
+        let gw = Str0mWebRtcGateway::new(
+            "Pads".into(),
+            "linux",
+            Arc::new(TestPatternPipelineFactory::default()),
+            Arc::new(RecordingInput::new()),
+            None,
+            None,
+            pairing,
+        )
+        .with_gamepad(pads.clone());
+        let mut a = WebPeerState::default();
+        let mut b = WebPeerState::default();
+        let down = r#"{"type":"gamepad_state","slot":0,"buttons":1,"seq":1}"#;
+        let pause = r#"{"type":"view_only","enabled":true}"#;
+        handle_web_control_json(&gw, &mut a, down);
+        handle_web_control_json(
+            &gw,
+            &mut b,
+            r#"{"type":"gamepad_state","slot":0,"buttons":2}"#,
+        );
+        assert_eq!(*pads.states.lock().unwrap(), [(0, 1), (1, 2)]);
+        handle_web_control_json(&gw, &mut a, r#"{"type":"gamepad_detach","slot":0,"seq":3}"#);
+        handle_web_control_json(
+            &gw,
+            &mut a,
+            r#"{"type":"gamepad_state","slot":0,"buttons":3,"seq":2}"#,
+        );
+        assert_eq!(*pads.attached.lock().unwrap(), [0, 1]);
+        assert_eq!(*pads.detached.lock().unwrap(), [0]);
+        handle_web_control_json(
+            &gw,
+            &mut a,
+            r#"{"type":"gamepad_state","slot":0,"buttons":1,"seq":4}"#,
+        );
+        handle_web_control_json(&gw, &mut b, pause);
+        handle_web_control_json(&gw, &mut b, down);
+        assert_eq!(*pads.detached.lock().unwrap(), [0, 1]);
+        assert_eq!(
+            *pads.states.lock().unwrap(),
+            [(0, 1), (1, 2), (0, 0), (0, 1), (1, 0)]
+        );
+        drop(a);
+        drop(b);
+        assert_eq!(*pads.detached.lock().unwrap(), [0, 1, 0]);
+    }
+
+    #[test]
+    fn web_shared_holds_survive_chords_and_view_only() {
+        let host_id = IdentityKeypair::generate().node_id();
+        let pairing = Arc::new(Mutex::new(PairingManager::new(
+            host_id,
+            false,
+            TrustStore::new(),
+        )));
+        let input = Arc::new(RecordingInput::new());
+        let gw = Str0mWebRtcGateway::new(
+            "WebCtrlHost".to_owned(),
+            "linux",
+            Arc::new(TestPatternPipelineFactory::default()),
+            input.clone(),
+            None,
+            None,
+            pairing,
+        );
+        let mut a = WebPeerState::default();
+        let mut b = WebPeerState::default();
+        for peer in [&mut a, &mut b] {
+            handle_web_control_json(
+                &gw,
+                peer,
+                r#"{"type":"key","code":"ControlLeft","pressed":true}"#,
+            );
+            handle_web_control_json(
+                &gw,
+                peer,
+                r#"{"type":"mouse_btn","button":3,"pressed":true}"#,
+            );
+        }
+        handle_web_control_json(
+            &gw,
+            &mut a,
+            r#"{"type":"key","code":"AltLeft","pressed":true}"#,
+        );
+        input.keys.lock().unwrap().clear();
+        input.buttons.lock().unwrap().clear();
+        handle_web_control_json(
+            &gw,
+            &mut b,
+            r#"{"type":"special_key","action":"ctrl_alt_del"}"#,
+        );
+        assert_eq!(*input.keys.lock().unwrap(), [(0x4c, true), (0x4c, false)]);
+        input.keys.lock().unwrap().clear();
+        // Older browsers may send the mode change before any key-up.
+        for _ in 0..2 {
+            handle_web_control_json(&gw, &mut a, r#"{"type":"view_only","enabled":true}"#);
+        }
+        handle_web_control_json(
+            &gw,
+            &mut a,
+            r#"{"type":"key","code":"AltLeft","pressed":false}"#,
+        );
+        handle_web_control_json(&gw, &mut a, r#"{"type":"special_key","action":"esc"}"#);
+        assert_eq!(*input.keys.lock().unwrap(), [(0xe2, false)]);
+        assert!(input.buttons.lock().unwrap().is_empty());
+        handle_web_control_json(&gw, &mut b, r#"{"type":"view_only","enabled":true}"#);
+        assert_eq!(*input.keys.lock().unwrap(), [(0xe2, false), (0xe0, false)]);
+        assert_eq!(
+            *input.buttons.lock().unwrap(),
+            [(MouseButton::Right, false)]
+        );
+        handle_web_control_json(&gw, &mut b, r#"{"type":"view_only","enabled":false}"#);
+        handle_web_control_json(
+            &gw,
+            &mut b,
+            r#"{"type":"key","code":"AltLeft","pressed":true}"#,
+        );
+        drop(b);
+        assert!(
+            input
+                .keys
+                .lock()
+                .unwrap()
+                .ends_with(&[(0xe2, true), (0xe2, false)])
+        );
     }
 
     #[tokio::test]
@@ -4642,6 +5206,7 @@ mod tests {
         )));
         let pin = pairing.lock().unwrap().issue_pin(Instant::now()).pin;
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let input = Arc::new(RecordingInput::new());
         let admin_state = crate::admin_http::build_admin_state(
             host_id,
             "linux",
@@ -4654,7 +5219,7 @@ mod tests {
             PersistedHostSettings::default(),
             pairing.clone(),
             Arc::new(TestPatternPipelineFactory::default()),
-            Arc::new(RecordingInput::new()),
+            input.clone(),
             Arc::new(TestAudio),
             false,
             None,
@@ -4671,7 +5236,7 @@ mod tests {
             "AdminWebHost".to_owned(),
             "linux",
             Arc::new(TestPatternPipelineFactory::default()),
-            Arc::new(RecordingInput::new()),
+            input.clone(),
             None,
             None,
             pairing,
@@ -4715,6 +5280,53 @@ mod tests {
             "expected 1 active WebRTC session in /admin"
         );
         assert_eq!(sessions[0].transport, "webrtc-str0m");
+        // Use the live admin registration with a stale browser permissions snapshot.
+        let sid = sessions[0].session_id.parse().unwrap();
+        let mut peer = WebPeerState::default();
+        peer.admin_session_id = Some(sid);
+        let key_down = r#"{"type":"key","code":"AltLeft","pressed":true}"#;
+        let right_down = r#"{"type":"mouse_btn","button":3,"pressed":true}"#;
+        let chord = r#"{"type":"special_key","action":"alt_f4"}"#;
+        for msg in [
+            key_down,
+            right_down,
+            chord,
+            r#"{"type":"view_only","enabled":true}"#,
+            r#"{"type":"view_only","enabled":false}"#,
+        ] {
+            handle_web_control_json(&gw, &mut peer, msg);
+        }
+        assert_eq!(
+            *input.keys.lock().unwrap(),
+            [(0xe2, true), (0x3d, true), (0x3d, false), (0xe2, false)]
+        );
+        assert_eq!(
+            *input.buttons.lock().unwrap(),
+            [(MouseButton::Right, true), (MouseButton::Right, false)]
+        );
+        assert!(admin_state.control_arbiter.is_controller(sid));
+        assert!(
+            admin_handle
+                .patch_session_permissions(
+                    &sessions[0].session_id,
+                    &serde_json::json!({"allow_keyboard_mouse":false})
+                )
+                .is_some()
+        );
+        input.keys.lock().unwrap().clear();
+        input.buttons.lock().unwrap().clear();
+        for msg in [key_down, right_down, chord] {
+            handle_web_control_json(&gw, &mut peer, msg);
+        }
+        assert!(input.keys.lock().unwrap().is_empty());
+        assert!(input.buttons.lock().unwrap().is_empty());
+        assert!(gw.fallback_arbiter.get().is_none());
+        // An unsupported receiver is rejected before the host touches the path.
+        let error = admin_handle
+            .send_file_to_active_session(dir.join("does-not-exist"), Some(&sessions[0].session_id))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Web clients must download"));
 
         // Kicking the WebRTC peer from /admin terminates its session cleanly
         assert!(admin_handle.disconnect_session(&sessions[0].session_id));

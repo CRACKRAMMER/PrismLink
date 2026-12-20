@@ -28,6 +28,7 @@ prismlink-protocol.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile = "3.27"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -39,10 +40,12 @@ libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = "0.38"
-sdl3 = { version = "0.22", features = ["hidapi", "raw-window-handle", "use-pkg-config"] }
 wgpu-hal = "27"
 
-[target.'cfg(not(target_os = "linux"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+sdl3 = { version = "0.22", features = ["hidapi", "raw-window-handle", "use-pkg-config"] }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "macos")))'.dependencies]
 sdl3 = { version = "0.22", features = ["hidapi", "raw-window-handle"] }
 
 [build-dependencies]

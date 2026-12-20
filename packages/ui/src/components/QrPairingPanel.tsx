@@ -16,7 +16,7 @@ export const QrPairingPanel: React.FC<QrPairingPanelProps> = ({
   busy = false,
   onGenerate,
 }) => {
-  const { t } = usePrismUi();
+  const { t, locale } = usePrismUi();
   const [qrMode, setQrMode] = useState<"native" | "web">("native");
   const [qrSvg, setQrSvg] = useState<string>("");
   const [copied, setCopied] = useState(false);
@@ -83,8 +83,10 @@ export const QrPairingPanel: React.FC<QrPairingPanelProps> = ({
 
   return (
     <section
+      className="pl-pairing"
       style={{
         display: "grid",
+        gridTemplateColumns: "minmax(0, 1fr)",
         gap: "16px",
         padding: "20px",
         borderRadius: "12px",
@@ -93,7 +95,7 @@ export const QrPairingPanel: React.FC<QrPairingPanelProps> = ({
         boxShadow: "var(--shadow-card)",
       }}
     >
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
         <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
           <QrCode size={16} style={{ color: "var(--accent-primary)" }} aria-hidden="true" />
           <h3 style={{ margin: 0, fontSize: "14.5px", fontWeight: 600 }}>
@@ -128,7 +130,8 @@ export const QrPairingPanel: React.FC<QrPairingPanelProps> = ({
           <div
             className="font-mono"
             style={{
-              fontSize: "30px",
+              fontSize: "clamp(19px, 11cqi, 30px)",
+              whiteSpace: "nowrap",
               fontWeight: 700,
               letterSpacing: "0.14em",
               color: status?.active ? "var(--text-primary)" : "var(--text-muted)",
@@ -193,9 +196,11 @@ export const QrPairingPanel: React.FC<QrPairingPanelProps> = ({
           {hasWebQr && (
             <div
               role="group"
-              aria-label="QR payload mode"
+              aria-label={locale === "zh-CN" ? "二维码类型" : "QR code type"}
               style={{
                 display: "inline-flex",
+                flexWrap: "wrap",
+                justifyContent: "center",
                 gap: "4px",
                 padding: "3px",
                 borderRadius: "9px",

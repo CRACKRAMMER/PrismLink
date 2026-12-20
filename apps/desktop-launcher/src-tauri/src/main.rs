@@ -145,7 +145,35 @@ fn acquire_linux_gui_tray_lock() -> Option<std::fs::File> {
     Some(file)
 }
 
+#[cfg(target_os = "linux")]
+fn load_linux_indicator<T>(open: impl FnMut(&'static str) -> Option<T>) -> std::io::Result<T> {
+    // Match libappindicator-sys 0.9 with its backcompat feature. Its lazy
+    // loader panics instead of returning a TrayIconBuilder error if all fail.
+    [
+        "libayatana-appindicator3.so.1",
+        "libappindicator3.so.1",
+        "libayatana-appindicator3.so",
+        "libappindicator3.so",
+    ]
+    .into_iter()
+    .find_map(open)
+    .ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "Install Ayatana AppIndicator or AppIndicator for GTK 3 to enable the tray icon",
+        )
+    })
+}
+
 fn setup_unified_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    // Keep the handle alive until the tray backend has acquired its own.
+    #[cfg(target_os = "linux")]
+    let _indicator = load_linux_indicator(|name| {
+        // SAFETY: Only load the fixed GTK 3 libraries used by the tray backend,
+        // on the same GTK main thread on which it would initialize them.
+        unsafe { libloading::Library::new(name) }.ok()
+    })?;
+
     let open_item = MenuItemBuilder::with_id("open", "Open PrismLink").build(app)?;
     let toggle_host_item =
         MenuItemBuilder::with_id("toggle_host", "Toggle Remote Control").build(app)?;
@@ -456,6 +484,27 @@ fn configure_linux_webkit_compat_before_threads() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_indicator_returns_an_error_before_creating_a_tray() {
+        let err = load_linux_indicator(|_| None::<()>).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn indicator_prefers_versioned_libraries_and_supports_legacy_names() {
+        let first = load_linux_indicator(Some).unwrap();
+        assert_eq!(first, "libayatana-appindicator3.so.1");
+        let alternative = load_linux_indicator(|name| {
+            (name == "libappindicator3.so.1" || name == "libayatana-appindicator3.so")
+                .then_some(name)
+        })
+        .unwrap();
+        assert_eq!(alternative, "libappindicator3.so.1");
+        assert!(load_linux_indicator(|name| (name == "libappindicator3.so").then_some(())).is_ok());
+    }
 
     fn os_args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()

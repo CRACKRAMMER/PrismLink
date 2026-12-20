@@ -29,7 +29,12 @@ pub fn bind_tuned_udp_socket(
         SocketAddr::V6(_) => Domain::IPV6,
     };
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-    sock.set_reuse_address(true)?;
+    // Fixed-port host listeners support live rebinding. Clients and WebRTC
+    // peers request port zero and each need an independent receive queue.
+    // On Linux, SO_REUSEADDR can allocate the same port to both peers.
+    if bind_addr.port() != 0 {
+        sock.set_reuse_address(true)?;
+    }
     sock.set_nonblocking(true)?;
 
     // Stepped descending socket buffer negotiation: macOS XNU `sb_max_adj` (~7.11 MiB or ~3.55 MiB)
@@ -222,6 +227,26 @@ pub async fn send_wol_magic_packet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ephemeral_udp_ports_are_exclusive() {
+        // Verify the socket option directly so this is deterministic even when
+        // the OS happens to pick distinct ephemeral ports.
+        let mut sockets = Vec::new();
+        for address in ["127.0.0.1:0", "0.0.0.0:0"] {
+            let (udp, report) =
+                bind_tuned_udp_socket(address.parse().unwrap(), RECOMMENDED_UDP_BUF_BYTES).unwrap();
+            assert_eq!(report.requested_bytes, RECOMMENDED_UDP_BUF_BYTES);
+            let port = udp.local_addr().unwrap().port();
+            let socket = Socket::from(udp.into_std().unwrap());
+            assert!(
+                !socket.reuse_address().unwrap(),
+                "ephemeral UDP must not opt into port sharing"
+            );
+            sockets.push((port, socket));
+        }
+        assert_ne!(sockets[0].0, sockets[1].0);
+    }
 
     #[test]
     fn set_buf_stepped_selects_highest_kernel_allowed_size() {

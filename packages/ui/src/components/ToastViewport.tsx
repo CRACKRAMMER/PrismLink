@@ -267,6 +267,47 @@ export const ToastProvider: React.FC<ToastProviderProps> = ({
   );
 };
 
+function toastCopy(toast: ToastItem) {
+  return {
+    title: toast.title ?? toast.guide?.title,
+    body: toast.message ?? toast.guide?.summary,
+  };
+}
+
+// Screen readers can miss a live region inserted together with its message.
+// Keep the regions mounted, separate from the visual stack and its buttons.
+const ToastAnnouncements: React.FC<{ toasts: ToastItem[] }> = ({ toasts }) => {
+  const previous = useRef<ToastItem[]>([]);
+  const polite = useRef<HTMLDivElement>(null);
+  const urgent = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const changed = toasts.filter(item => !previous.current.includes(item));
+    const removed = previous.current.filter(item => !toasts.includes(item));
+    previous.current = toasts;
+    for (const [region, isError] of [[polite, false], [urgent, true]] as const) {
+      const matches = (item: ToastItem) => (item.tone === "error") === isError;
+      const messages = changed
+        .filter(matches)
+        .map(item => {
+          const { title, body } = toastCopy(item);
+          return [title, body].filter(Boolean).join(" — ");
+        })
+        .filter(Boolean);
+      // A fresh text node also announces consecutive, identical failures.
+      if (messages.length) region.current?.replaceChildren(messages.join("\n"));
+      else if (removed.some(matches)) region.current?.replaceChildren();
+    }
+  }, [toasts]);
+
+  return (
+    <div className="pl-toast-announcements">
+      <div ref={polite} role="status" aria-live="polite" aria-atomic="true" />
+      <div ref={urgent} role="alert" aria-live="assertive" aria-atomic="true" />
+    </div>
+  );
+};
+
 interface ToastCardProps {
   toast: ToastItem;
   defaultDurationSecs: number;
@@ -317,8 +358,7 @@ const ToastCard: React.FC<ToastCardProps> = ({ toast, defaultDurationSecs, onDis
   }, [onDismiss, timerActive, toast.createdAt, toast.id, totalMs]);
 
   const guide = toast.guide;
-  const title = toast.title ?? guide?.title;
-  const body = toast.message ?? guide?.summary;
+  const { title, body } = toastCopy(toast);
   const hasGuideDetails = Boolean(
     guide && (guide.fixSteps.length > 0 || (guide.fixCommand && guide.fixCommand.trim().length > 0)),
   );
@@ -348,7 +388,6 @@ const ToastCard: React.FC<ToastCardProps> = ({ toast, defaultDurationSecs, onDis
   return (
     <article
       className={`pl-toast pl-toast-${toast.tone}`}
-      role={toast.tone === "error" ? "alert" : "status"}
       data-toast-id={toast.id}
       data-paused={paused || detailsOpen ? "true" : "false"}
       onMouseEnter={() => setHovered(true)}
@@ -461,22 +500,24 @@ const ToastCard: React.FC<ToastCardProps> = ({ toast, defaultDurationSecs, onDis
 export const ToastViewport: React.FC = () => {
   const { dismissToast } = useToast();
   const { toasts, position, durationSecs } = useContext(ToastStateContext);
-  if (toasts.length === 0) return null;
 
   const ordered = position === "bottom_right" ? toasts : [...toasts].reverse();
 
   return (
-    <Toast.Viewport position={position === "bottom_right" ? "bottom-end" : "top-end"}>
-      <div aria-live="polite" aria-relevant="additions text" style={{ display: "contents" }}>
-        {ordered.map((item) => (
-          <ToastCard
-            key={item.id}
-            toast={item}
-            defaultDurationSecs={durationSecs}
-            onDismiss={dismissToast}
-          />
-        ))}
-      </div>
-    </Toast.Viewport>
+    <>
+      <ToastAnnouncements toasts={toasts} />
+      {ordered.length > 0 && (
+        <Toast.Viewport position={position === "bottom_right" ? "bottom-end" : "top-end"}>
+          {ordered.map((item) => (
+            <ToastCard
+              key={item.id}
+              toast={item}
+              defaultDurationSecs={durationSecs}
+              onDismiss={dismissToast}
+            />
+          ))}
+        </Toast.Viewport>
+      )}
+    </>
   );
 };

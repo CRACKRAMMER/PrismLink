@@ -10,3 +10,7 @@ minimumReleaseAgeExclude:
   - '@crackrammer/prism-design-headless@1.0.0'
   - '@crackrammer/prism-design-react@1.0.0'
   - '@crackrammer/prism-design-tokens@1.0.0'
+
+overrides:
+  '@crackrammer/prism-design-headless@1.1.0': 'file:vendor/prism-design/crackrammer-prism-design-headless-1.1.0.tgz'
+  '@crackrammer/prism-design-tokens@1.1.0': 'file:vendor/prism-design/crackrammer-prism-design-tokens-1.1.0.tgz'

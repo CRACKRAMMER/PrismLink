@@ -21,6 +21,9 @@ $Parts = $CleanNumeric.Split('.')
 while ($Parts.Count -lt 4) { $Parts += '0' }
 $MsiVersion = ($Parts[0..3] -join '.')
 
+. (Join-Path $PSScriptRoot "runtime.ps1")
+$Launcher = Join-Path $Root "apps\desktop-launcher\src-tauri\target\release\prismlink.exe"
+$Relay = Join-Path $Root "target\x86_64-pc-windows-msvc\release\prismlink-relay.exe"
 $TempPfxPath = $null
 Push-Location $Root
 try {
@@ -34,22 +37,24 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "[2/4] Building unified Windows binary (prismlink.exe) + standalone relay (prismlink-relay.exe)..."
-    & cargo build --release --locked --bin prismlink-relay
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    & cargo build --release --locked --manifest-path apps\desktop-launcher\src-tauri\Cargo.toml --bin prismlink
+    Build-PrismWindowsRelay
+    & cargo build --release --locked --manifest-path apps\desktop-launcher\src-tauri\Cargo.toml --bin prismlink --target-dir apps\desktop-launcher\src-tauri\target
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   } else {
+    if (-not (Test-Path -LiteralPath $Relay)) {
+      $Relay = Join-Path $Root "target\release\prismlink-relay.exe"
+    }
     Write-Host "[1/4..2/4] Reusing prebuilt Windows release binaries (-SkipBuild)..."
   }
 
-  foreach ($ReqBin in @("apps\desktop-launcher\src-tauri\target\release\prismlink.exe", "target\release\prismlink-relay.exe")) {
+  foreach ($ReqBin in @($Launcher, $Relay)) {
     if (-not (Test-Path $ReqBin)) {
       throw "Missing expected Windows release binary: $ReqBin"
     }
   }
 
   $DllStage = Join-Path $Root "target\windows-runtime-dlls"
-  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $DllStage
+  if (Test-Path -LiteralPath $DllStage) { Remove-Item -Recurse -Force -LiteralPath $DllStage }
   New-Item -ItemType Directory -Force -Path $DllStage | Out-Null
   $RuntimeDlls = @()
   if (-not [string]::IsNullOrWhiteSpace($env:FFMPEG_DIR)) {
@@ -70,6 +75,7 @@ try {
       $RuntimeDlls += (Join-Path $DllStage "SDL3.dll")
     }
   }
+  Test-PrismRuntime -Launcher $Launcher -Relay $Relay -Libraries $RuntimeDlls
   Write-Host ("Bundling {0} runtime DLL(s): {1}" -f $RuntimeDlls.Count, (($RuntimeDlls | ForEach-Object { Split-Path $_ -Leaf }) -join ", "))
 
   $DllWxs = Join-Path $DllStage "runtime-dlls.wxs"
@@ -111,13 +117,13 @@ try {
   $SignTool = Get-Command signtool.exe -ErrorAction SilentlyContinue
   if (-not $SignTool) {
     $KitSign = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
-    if ($KitSign) { $SignTool = $KitSign }
+    if ($KitSign) { $SignTool = Get-Command $KitSign.FullName }
   }
 
   $UseSigning = (-not [string]::IsNullOrWhiteSpace($SignPfx)) -and (Test-Path $SignPfx) -and (-not [string]::IsNullOrWhiteSpace($SignPw)) -and ($null -ne $SignTool)
   if ($UseSigning) {
     Write-Host "Signing Windows executables with Authenticode certificate..."
-    foreach ($Bin in @("apps\desktop-launcher\src-tauri\target\release\prismlink.exe", "target\release\prismlink-relay.exe")) {
+    foreach ($Bin in @($Launcher, $Relay)) {
       if (Test-Path $Bin) {
         & $SignTool.Source sign /f $SignPfx /p $SignPw /fd SHA256 /tr $TimestampUrl /td SHA256 $Bin
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -127,7 +133,7 @@ try {
     Write-Host "WINDOWS_CERTIFICATE / WINDOWS_CERT_PFX_PATH not configured or signtool unavailable; falling back to unsigned MSI/ZIP."
   }
 
-  $WixArgs = @("build", "-arch", "x64", "packaging\windows\prismlink.wxs", $DllWxs, "-d", "ProductVersion=$MsiVersion", "-d", "RepoRoot=$Root")
+  $WixArgs = @("build", "-arch", "x64", "packaging\windows\prismlink.wxs", $DllWxs, "-d", "ProductVersion=$MsiVersion", "-d", "RepoRoot=$Root", "-d", "RelayExePath=$Relay")
 
   if ($CanonicalNames) {
     $MsiOut = Join-Path $OutDir "prismlink-windows-x64.msi"
@@ -148,9 +154,9 @@ try {
 
   Write-Host "[4/4] Packaging portable ZIP bundle -> $ZipOut..."
   $ZipStage = Join-Path $Root "target\windows-zip-stage"
-  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $ZipStage
+  if (Test-Path -LiteralPath $ZipStage) { Remove-Item -Recurse -Force -LiteralPath $ZipStage }
   New-Item -ItemType Directory -Force -Path $ZipStage | Out-Null
-  foreach ($Bin in @("apps\desktop-launcher\src-tauri\target\release\prismlink.exe", "target\release\prismlink-relay.exe")) {
+  foreach ($Bin in @($Launcher, $Relay)) {
     Copy-Item $Bin -Destination $ZipStage
   }
   foreach ($DllPath in $RuntimeDlls) {

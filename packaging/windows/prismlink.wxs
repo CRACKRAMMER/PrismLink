@@ -1,7 +1,4 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <?ifndef ProductVersion?>
-  <?define ProductVersion = "0.1.7.0" ?>
-  <?endif?>
   <?ifndef RepoRoot?>
   <?define RepoRoot = "." ?>
   <?endif?>
@@ -37,7 +34,7 @@
             Wait="yes" />
         </Component>
         <Component Id="RelayBinary" Guid="A93F6F41-E46E-498D-9D1C-41008568E003">
-          <File Id="PrismLinkRelayExe" Source="$(var.RepoRoot)\target\release\prismlink-relay.exe" KeyPath="yes" />
+          <File Id="PrismLinkRelayExe" Source="$(var.RelayExePath)" KeyPath="yes" />
         </Component>
       </Directory>
     </StandardDirectory>

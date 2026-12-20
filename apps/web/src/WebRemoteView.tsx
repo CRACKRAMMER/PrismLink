@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ArrowUp,
   Camera,
@@ -77,6 +77,49 @@ import {
   type WebHandoffRequest,
   type WebSessionPermissions,
 } from "./webrtc";
+import { isChatSubmitKey, onGroupKeyDown, setToolbarTabStop, useBarHeight } from "./webControls";
+
+const transferMessages: Record<string, string> = {
+  "Computing SHA-256…": "正在计算 SHA-256…",
+  "Waiting for Host…": "等待被控端响应…",
+  "Verifying…": "校验中…",
+  "Sent to browser": "已交给浏览器下载",
+  "No server digest": "被控端未提供校验值",
+  "Disconnected": "连接已断开",
+  "directory listing too large for browser": "文件列表过大，请使用原生客户端",
+  "source file size changed": "源文件大小已改变，请重试",
+  "file transfer disabled by host policy": "被控端已停用文件传输",
+  "file upload blocked in view-only mode": "仅观看模式无法上传文件",
+  "File request failed": "文件请求失败",
+  "Host confirmation timed out": "等待被控端确认超时",
+  "Host did not accept in time": "等待被控端接收超时",
+  "Download timed out": "下载超时",
+  "Download failed": "下载失败",
+  "Upload failed": "上传失败",
+  "Upload stalled": "上传超时",
+  "Upload interrupted": "上传中断",
+  "Cannot prepare upload": "无法读取或发送文件",
+  "Cannot request download": "无法请求下载",
+  "Invalid resume offset": "续传位置无效",
+  "Invalid download chunk": "下载分块异常",
+  "Download size mismatch": "下载文件大小不符",
+  "Invalid download size (max 128 MiB)": "下载大小无效，单个文件上限为 128 MiB",
+  "SHA-256 mismatch on download": "下载文件校验失败",
+  "File transfer disabled": "文件传输已停用",
+  "Rejected by Host": "被控端已拒绝",
+  "file transfer permission revoked by host during upload": "被控端已撤销上传权限",
+  "file transfer permission revoked by host during download": "被控端已撤销下载权限",
+  "remote file browser disabled by host policy": "被控端已关闭文件浏览",
+  "Timed out waiting for remote file browser response": "远端文件浏览超时",
+  "Not connected to Host": "未连接到被控端",
+};
+
+function fileMessage(message: string, zh: boolean) {
+  if (!zh) return message;
+  if (message.startsWith("Saved: ")) return `已保存至 ${message.slice(7)}`;
+  if (message.includes("exceeds WebRTC browser download cap")) return "浏览器单个文件下载上限为 128 MiB，请使用原生客户端";
+  return transferMessages[message] ?? message;
+}
 
 interface RenderedStroke {
   strokeId: number;
@@ -209,7 +252,7 @@ const WebTelemetryPill: React.FC<WebTelemetryPillProps> = React.memo(
 
     return (
       <div
-        className="font-mono"
+        className="font-mono pl-web-telemetry"
         aria-live="off"
         style={{
           position: "fixed",
@@ -249,7 +292,7 @@ const WebTelemetryPill: React.FC<WebTelemetryPillProps> = React.memo(
           }}
         />
         {sample.rttMs !== undefined && sample.fps !== undefined ? (
-          <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+          <span className="pl-web-stats">
             <span style={{ color: rttColor, fontWeight: 600 }}>{sample.rttMs.toFixed(1)}ms</span>
             <span style={{ color: "var(--text-muted)" }}>·</span>
             <span style={{ color: fpsColor, fontWeight: 600 }}>{sample.fps.toFixed(0)} FPS</span>
@@ -358,6 +401,7 @@ const WebRemoteView: React.FC = () => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const toolsPopoverRef = useRef<HTMLDialogElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const restoreToggleFocus = useRef(false);
   const sessionRef = useRef<PrismLinkWebRtcSession | null>(null);
   const connectingRef = useRef(false);
   const telemetryListenersRef = useRef<Set<(sample: WebTelemetrySample) => void>>(new Set());
@@ -392,6 +436,7 @@ const WebRemoteView: React.FC = () => {
   const [hostInfo, setHostInfo] = useState<HostStatusInfo | null>(null);
   const [pin, setPin] = useState("");
   const [authMode, setAuthMode] = useState<"pin" | "password">("pin");
+  const [pinAutoFocus, setPinAutoFocus] = useState(true);
   const [unattendedPassword, setUnattendedPassword] = useState("");
   const [preset, setPreset] = useState<ScenePresetId>("fps_competitive");
   const [connecting, setConnecting] = useState(false);
@@ -434,7 +479,48 @@ const WebRemoteView: React.FC = () => {
     remotePathRef.current = remotePath;
     remoteBrowserOpenedRef.current = remoteBrowserOpened;
   }, [remotePath, remoteBrowserOpened]);
+  const browserRevision = useRef(0);
+  const listing = useRef<"idle" | "loading" | "refresh">("idle");
+  const listFiles = useCallback(async (path: string) => {
+    const revision = ++browserRevision.current;
+    setRemoteBrowserLoading(true);
+    setConfirmDeletePath(null);
+    // A listing requested before an upload finished may not contain the file.
+    // Fold overlapping completions into a single follow-up for the same directory.
+    const refreshNeeded = () => listing.current === "refresh";
+    let result;
+    do {
+      listing.current = "loading";
+      result = await sessionRef.current?.listRemoteDir(path);
+      if (revision !== browserRevision.current) return;
+    } while (result?.ok && refreshNeeded());
+    listing.current = "idle";
+    setRemoteBrowserLoading(false);
+    if (result?.ok) {
+      setRemoteBrowserOpened(true);
+      setRemotePath(result.currentPath);
+      setRemoteRootLabel(result.rootLabel);
+      setRemoteEntries(result.entries);
+      setRemoteBrowserError(null);
+    } else {
+      setRemoteBrowserError(result?.error || "Not connected to Host");
+    }
+  }, []);
   const [newRemoteFolder, setNewRemoteFolder] = useState("");
+  const resetBrowser = useCallback(() => {
+    ++browserRevision.current;
+    listing.current = "idle";
+    setRemoteBrowserLoading(false);
+    setRemoteBrowserOpened(false);
+    setRemoteRootLabel("Host");
+    setRemoteEntries([]);
+    setRemotePath("");
+    setRemoteBrowserError(null);
+    setNewRemoteFolder("");
+    setConfirmDeletePath(null);
+    remoteBrowserOpenedRef.current = false;
+    remotePathRef.current = "";
+  }, []);
   const [manualText, setManualText] = useState("");
   const [remoteClip, setRemoteClip] = useState("");
   const [remoteClipImgUrl, setRemoteClipImgUrl] = useState<string | null>(null);
@@ -444,6 +530,12 @@ const WebRemoteView: React.FC = () => {
   const [chatMessages, setChatMessages] = useState<WebChatMessage[]>([]);
   const [chatDraft, setChatDraft] = useState("");
   const [chatUnread, setChatUnread] = useState(0);
+  const canSubmitChat = connState === "connected" && Boolean(chatDraft.trim());
+  const submitChat = () => {
+    if (!canSubmitChat || !sessionRef.current) return;
+    sessionRef.current.sendChat(chatDraft);
+    setChatDraft("");
+  };
 
   // Whiteboard & Laser Pointer state
   const [whiteboardActive, setWhiteboardActive] = useState(false);
@@ -488,7 +580,15 @@ const WebRemoteView: React.FC = () => {
   const pressedKeysRef = useRef<Set<string>>(new Set());
   const pressedButtonsRef = useRef<Set<number>>(new Set());
 
+  const cancelTouchGesture = useCallback(() => {
+    const ts = touchStateRef.current;
+    if (ts.longPressTimer !== null) window.clearTimeout(ts.longPressTimer);
+    ts.longPressTimer = null;
+    ts.moved = true;
+  }, []);
+
   const releaseAllHeldWebInputs = useCallback(() => {
+    cancelTouchGesture();
     const sess = sessionRef.current;
     if (sess) {
       for (const code of pressedKeysRef.current) {
@@ -500,9 +600,11 @@ const WebRemoteView: React.FC = () => {
     }
     pressedKeysRef.current.clear();
     pressedButtonsRef.current.clear();
-  }, []);
+  }, [cancelTouchGesture]);
 
-  const effectiveViewOnly = viewOnly || hostPerms.view_only || !hostPerms.allow_keyboard_mouse;
+  const hostViewOnly = hostPerms.view_only || controlState?.your_role === "observer";
+  const effectiveViewOnly = viewOnly || hostViewOnly || !hostPerms.allow_keyboard_mouse;
+  const filesEnabled = !viewOnly && !hostViewOnly && hostPerms.allow_file_transfer && connState === "connected";
   const insecure = typeof window !== "undefined" && !window.isSecureContext;
 
   const announce = useCallback(
@@ -653,6 +755,7 @@ const WebRemoteView: React.FC = () => {
       },
       onPermissionsUpdate(perms) {
         setHostPerms(perms);
+        if (perms.view_only || !perms.allow_file_transfer) resetBrowser();
         if (perms.view_only) {
           announce(zhRef.current ? "被控端已切换为仅观看权限" : "Host enforced View-Only permissions");
         }
@@ -689,6 +792,7 @@ const WebRemoteView: React.FC = () => {
       onControlState(st) {
         setControlState(st);
         if (st.your_role === "observer") {
+          resetBrowser();
           setPendingHandoff(null);
         }
       },
@@ -771,74 +875,52 @@ const WebRemoteView: React.FC = () => {
             bytesTransferred: u.bytesTransferred,
             totalBytes: u.totalBytes,
             status: u.status,
+            canCancel: u.canCancel,
             sha256Verified: u.sha256Verified,
             detail: u.detail,
           };
           const idx = prev.findIndex((x) => x.id === id);
-          if (idx >= 0) {
-            const copy = [...prev];
-            copy[idx] = nextItem;
-            return copy;
-          }
-          return [nextItem, ...prev];
+          const copy = [...prev];
+          if (idx >= 0) copy[idx] = nextItem;
+          else copy.unshift(nextItem);
+          // Keep every unfinished item. Retire old results on long sessions.
+          const active = copy.filter(item => item.status === "active");
+          const queued = copy.filter(item => item.status === "queued");
+          const history = copy.filter(item => item.status !== "active" && item.status !== "queued");
+          return [...active, ...queued, ...history.slice(0, 64)];
         });
-        if (u.direction === "upload" && u.status === "completed" && remoteBrowserOpenedRef.current) {
-          void sessionRef.current?.listRemoteDir(remotePathRef.current).then((res) => {
-            if (res?.ok) {
-              setRemotePath(res.currentPath);
-              setRemoteRootLabel(res.rootLabel);
-              setRemoteEntries(res.entries);
-            }
-          });
+        if (u.status === "failed" && u.detail) {
+          announce(`${u.filename} · ${fileMessage(u.detail, zhRef.current)}`);
         }
-      },
-      onFileBrowserResponse(resp) {
-        if (!resp.ok && resp.error) {
-          setRemoteBrowserError(resp.error);
-          announce(resp.error);
+        if (u.direction === "upload" && u.status === "completed") {
+          if (listing.current !== "idle") listing.current = "refresh";
+          else if (remoteBrowserOpenedRef.current) void listFiles(remotePathRef.current);
         }
       },
     });
     sessionRef.current = session;
     return () => {
+      releaseAllHeldWebInputs();
       session.disconnect();
     };
-  }, [announce, publishTelemetry]);
+  }, [announce, publishTelemetry, listFiles, resetBrowser, releaseAllHeldWebInputs]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const bar = toolbarRef.current;
-    if (!bar || "focusGroup" in HTMLElement.prototype) return;
-    const items = Array.from(bar.querySelectorAll<HTMLButtonElement>("button"));
-    items.forEach((b, idx) => {
-      b.tabIndex = idx === 0 ? 0 : -1;
-    });
-    const onFocusIn = (ev: FocusEvent) => {
-      const target = ev.target as HTMLButtonElement;
-      if (items.includes(target)) {
-        items.forEach((b) => {
-          b.tabIndex = b === target ? 0 : -1;
-        });
-      }
-    };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      const idx = items.indexOf(document.activeElement as HTMLButtonElement);
-      if (idx < 0) return;
-      let next = idx;
-      if (ev.key === "ArrowRight") next = (idx + 1) % items.length;
-      else if (ev.key === "ArrowLeft") next = (idx - 1 + items.length) % items.length;
-      else if (ev.key === "Home") next = 0;
-      else if (ev.key === "End") next = items.length - 1;
-      else return;
-      ev.preventDefault();
-      items[next]?.focus();
-    };
-    bar.addEventListener("focusin", onFocusIn);
-    bar.addEventListener("keydown", onKeyDown);
-    return () => {
-      bar.removeEventListener("focusin", onFocusIn);
-      bar.removeEventListener("keydown", onKeyDown);
-    };
-  }, []);
+    if (!bar) return;
+    if (restoreToggleFocus.current) {
+      restoreToggleFocus.current = false;
+      bar.querySelector<HTMLButtonElement>("[data-dock-toggle]")?.focus();
+    }
+    setToolbarTabStop(bar, document.activeElement);
+  }, [connState, previewTools, dockCollapsed, effectiveViewOnly, hostPerms.allow_clipboard]);
+
+  useBarHeight(toolbarRef, toolsPopoverRef, connState === "connected" || previewTools);
+
+  const toggleDock = (event: React.MouseEvent<HTMLButtonElement>) => {
+    restoreToggleFocus.current = event.detail === 0;
+    setDockCollapsed(value => !value);
+  };
 
   useEffect(() => {
     if (effectiveViewOnly || whiteboardActive || connState !== "connected") {
@@ -867,11 +949,19 @@ const WebRemoteView: React.FC = () => {
     };
     const onFullscreen = () => setFullscreen(Boolean(document.fullscreenElement));
     const onWindowBlur = () => releaseAllHeldWebInputs();
+    // A drag can finish over the toolbar or a popover outside the video.
+    const onMouseUp = (ev: MouseEvent) => {
+      const button = ev.button + 1;
+      if (pressedButtonsRef.current.delete(button)) {
+        sessionRef.current?.sendControl({ type: "mouse_btn", button, pressed: false });
+      }
+    };
     const onVisibilityChange = () => {
       if (document.hidden) releaseAllHeldWebInputs();
     };
     const isTypingInUi = (target: EventTarget | null) => {
       if (!(target instanceof HTMLElement)) return false;
+      if (toolbarRef.current?.contains(target)) return true;
       const tag = target.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable) {
         return true;
@@ -901,6 +991,7 @@ const WebRemoteView: React.FC = () => {
     document.addEventListener("fullscreenchange", onFullscreen);
     document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("blur", onWindowBlur);
+    window.addEventListener("mouseup", onMouseUp, true);
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
     return () => {
@@ -908,50 +999,64 @@ const WebRemoteView: React.FC = () => {
       document.removeEventListener("fullscreenchange", onFullscreen);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener("mouseup", onMouseUp, true);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
   }, [announce, connState, effectiveViewOnly, inputMode, releaseAllHeldWebInputs]);
 
-  // 60Hz browser Gamepad API polling -> `prismlink-input-fast`
+  // Keep stable local slots when a lower-index browser gamepad disappears.
+  const padsEnabled = connState === "connected" && !viewOnly && !hostViewOnly && hostPerms.allow_gamepad;
+  const padSlots = useRef(new Map<number, { slot: number; key: string; buttons: number; sentAt: number }>());
+  const releasePads = useCallback(() => {
+    for (const { slot } of padSlots.current.values()) sessionRef.current?.detachGamepad(slot);
+    padSlots.current.clear();
+  }, []);
   useEffect(() => {
-    const syncCount = () => {
+    const slots = padSlots.current;
+    const poll = () => {
       const pads = typeof navigator.getGamepads === "function" ? navigator.getGamepads() : [];
       let count = 0;
-      for (const p of pads) {
-        if (p && p.connected) count++;
-      }
+      for (const pad of pads) if (pad?.connected) count++;
       setGamepadCount(count);
-    };
-    window.addEventListener("gamepadconnected", syncCount);
-    window.addEventListener("gamepaddisconnected", syncCount);
-    syncCount();
-
-    const prevKeys = new Map<number, string>();
-    const timer = window.setInterval(() => {
-      if (connState !== "connected" || effectiveViewOnly || !hostPerms.allow_gamepad) return;
-      const pads = typeof navigator.getGamepads === "function" ? navigator.getGamepads() : [];
-      let active = 0;
-      for (let i = 0; i < pads.length && active < 4; i++) {
-        const p = pads[i];
-        if (!p || !p.connected) continue;
-        const wire = mapBrowserGamepadToWire(p, active);
-        const key = `${wire.buttons}:${wire.lx}:${wire.ly}:${wire.rx}:${wire.ry}:${wire.lt}:${wire.rt}`;
-        if (prevKeys.get(active) !== key) {
-          prevKeys.set(active, key);
-          sessionRef.current?.sendGamepadState(wire);
+      if (!padsEnabled || document.hidden) return;
+      for (const [index, { slot }] of slots) {
+        if (!pads[index]?.connected) {
+          sessionRef.current?.detachGamepad(slot);
+          slots.delete(index);
         }
-        active++;
       }
-      setGamepadCount(active);
-    }, 16);
-
-    return () => {
-      window.removeEventListener("gamepadconnected", syncCount);
-      window.removeEventListener("gamepaddisconnected", syncCount);
-      window.clearInterval(timer);
+      const now = performance.now();
+      for (let i = 0; i < pads.length; i++) {
+        const p = pads[i];
+        if (!p?.connected) continue;
+        const prev = slots.get(i);
+        if (!prev && slots.size >= 4) continue;
+        const slot = prev?.slot ?? [0, 1, 2, 3].find(s => !Array.from(slots.values()).some(v => v.slot === s));
+        if (slot === undefined) continue;
+        const wire = mapBrowserGamepadToWire(p, slot);
+        const key = `${wire.buttons}:${wire.lx}:${wire.ly}:${wire.rx}:${wire.ry}:${wire.lt}:${wire.rt}`;
+        // Reassert unchanged state after packet loss or a late channel open.
+        if (!prev || prev.key !== key || now - prev.sentAt >= 250) {
+          slots.set(i, { slot, key, buttons: wire.buttons, sentAt: now });
+          sessionRef.current?.sendGamepadState(wire, prev?.buttons !== wire.buttons);
+        }
+      }
     };
-  }, [connState, effectiveViewOnly, hostPerms.allow_gamepad]);
+    const visibility = () => document.hidden ? releasePads() : poll();
+    window.addEventListener("gamepadconnected", poll);
+    window.addEventListener("gamepaddisconnected", poll);
+    document.addEventListener("visibilitychange", visibility);
+    poll();
+    const timer = padsEnabled ? window.setInterval(poll, 16) : undefined;
+    return () => {
+      window.removeEventListener("gamepadconnected", poll);
+      window.removeEventListener("gamepaddisconnected", poll);
+      document.removeEventListener("visibilitychange", visibility);
+      window.clearInterval(timer);
+      releasePads();
+    };
+  }, [padsEnabled, releasePads]);
 
   // Whiteboard & Laser Pointer continuous render loop (2.5s laser decay)
   useEffect(() => {
@@ -1044,6 +1149,8 @@ const WebRemoteView: React.FC = () => {
     connectingRef.current = true;
     setConnecting(true);
     setErrorGuide(null);
+    resetBrowser();
+    setFileItems([]);
     setConnState("connecting");
     publishTelemetry(
       hostInfo?.require_session_approval
@@ -1089,21 +1196,21 @@ const WebRemoteView: React.FC = () => {
   return (
     <main
       onDragOver={(ev) => {
-        if (connState !== "connected" || effectiveViewOnly || !hostPerms.allow_file_transfer) return;
         if (ev.dataTransfer?.types?.includes("Files")) {
           ev.preventDefault();
+          if (!filesEnabled) return;
           setDragHovering(true);
         }
       }}
       onDragLeave={(ev) => {
-        if (ev.currentTarget === ev.target) setDragHovering(false);
+        if (!(ev.relatedTarget instanceof Node) || !ev.currentTarget.contains(ev.relatedTarget)) setDragHovering(false);
       }}
+      onDropCapture={() => setDragHovering(false)}
       onDrop={(ev) => {
-        setDragHovering(false);
-        if (connState !== "connected" || effectiveViewOnly || !hostPerms.allow_file_transfer) return;
         const files = ev.dataTransfer?.files;
         if (!files || files.length === 0) return;
         ev.preventDefault();
+        if (!filesEnabled) return;
         const targetDir = remoteBrowserOpenedRef.current ? `@browse:${remotePathRef.current}` : "";
         for (let i = 0; i < files.length; i++) {
           const f = files.item(i);
@@ -1130,6 +1237,11 @@ const WebRemoteView: React.FC = () => {
         playsInline
         muted={!audioEnabled}
         aria-label={zh ? "远端桌面视频流" : "Remote desktop video stream"}
+        onPointerDown={(ev) => {
+          // Touch gestures already synthesize the remote click on touchend.
+          // Cancel browser compatibility mouse events without suppressing a real mouse.
+          if (ev.pointerType === "touch") ev.preventDefault();
+        }}
         onContextMenu={(ev) => {
           if (connState === "connected") ev.preventDefault();
         }}
@@ -1175,16 +1287,6 @@ const WebRemoteView: React.FC = () => {
             type: "mouse_btn",
             button: btn,
             pressed: true,
-          });
-        }}
-        onMouseUp={(ev) => {
-          const btn = ev.button + 1;
-          const wasHeld = pressedButtonsRef.current.delete(btn);
-          if ((effectiveViewOnly || whiteboardActive) && !wasHeld) return;
-          sessionRef.current?.sendControl({
-            type: "mouse_btn",
-            button: btn,
-            pressed: false,
           });
         }}
         onWheel={(ev) => {
@@ -1297,6 +1399,7 @@ const WebRemoteView: React.FC = () => {
             }
           }
         }}
+        onTouchCancel={cancelTouchGesture}
         onTouchEnd={(ev) => {
           const ts = touchStateRef.current;
           if (ts.longPressTimer !== null) {
@@ -1508,6 +1611,7 @@ const WebRemoteView: React.FC = () => {
             type="button"
             className="pl-btn pl-btn-ghost"
             style={{ padding: "3px 7px", fontSize: "11.5px" }}
+            aria-label={zh ? "关闭白板" : "Close whiteboard"}
             onClick={() => setWhiteboardActive(false)}
           >
             <X size={13} aria-hidden="true" />
@@ -1550,13 +1654,12 @@ const WebRemoteView: React.FC = () => {
       {connState !== "connected" && !previewTools && (
         <section
           aria-label={zh ? "Web 远控准备就绪" : "PrismLink Web landing"}
-          className="pl-view-enter"
+          className="pl-view-enter pl-web-landing"
           style={{
             position: "fixed",
             inset: 0,
             display: "grid",
             placeItems: "center",
-            padding: "24px",
             background: "var(--hero-glow), var(--bg-canvas)",
             overflowY: "auto",
             zIndex: 19,
@@ -1568,7 +1671,6 @@ const WebRemoteView: React.FC = () => {
               maxInlineSize: "540px",
               inlineSize: "100%",
               gap: "20px",
-              padding: "28px 30px",
               boxShadow: "var(--shadow-card), var(--surface-highlight)",
               borderColor: "var(--border-strong)",
             }}
@@ -1578,7 +1680,7 @@ const WebRemoteView: React.FC = () => {
               <div style={{ display: "inline-flex", alignItems: "center", gap: "12px" }}>
                 <PrismLinkLogo size={38} />
                 <div>
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                  <div style={{ display: "inline-flex", alignItems: "center", flexWrap: "wrap", gap: "8px" }}>
                     <h1 style={{ margin: 0, fontSize: "18px", fontWeight: 700, letterSpacing: "-0.02em" }}>
                       PrismLink Web
                     </h1>
@@ -1697,23 +1799,30 @@ const WebRemoteView: React.FC = () => {
 
             {/* Inline Authentication Panel */}
             <div
+              className="pl-web-auth"
               style={{
                 display: "grid",
                 gap: "12px",
-                padding: "16px",
                 borderRadius: "var(--radius-lg)",
                 background: "var(--bg-elevated)",
                 border: "1px solid var(--border-subtle)",
               }}
             >
               {hostInfo?.unattended_password_accepted && (
-                <div className="pl-segmented" role="tablist" aria-label={zh ? "认证方式" : "Authentication mode"} style={{ display: "grid", gridTemplateColumns: "1fr 1fr" }}>
+                <div className="pl-segmented" role="tablist" onKeyDown={onGroupKeyDown} aria-label={zh ? "认证方式" : "Authentication mode"} style={{ display: "grid", gridTemplateColumns: "1fr 1fr" }}>
                   <Button
                     type="button"
                     role="tab"
                     className="pl-segmented-btn"
+                    id="web-auth-pin"
+                    aria-controls="web-auth-fields"
                     aria-selected={authMode === "pin"}
-                    onClick={() => setAuthMode("pin")}
+                    tabIndex={authMode === "pin" ? 0 : -1}
+                    onClick={event => {
+                      // Keep focus in the tab list during keyboard navigation.
+                      setPinAutoFocus(event.detail > 0);
+                      setAuthMode("pin");
+                    }}
                   >
                     {zh ? "6 位一次性配对码" : "6-Digit PIN"}
                   </Button>
@@ -1721,7 +1830,10 @@ const WebRemoteView: React.FC = () => {
                     type="button"
                     role="tab"
                     className="pl-segmented-btn"
+                    id="web-auth-password"
+                    aria-controls="web-auth-fields"
                     aria-selected={authMode === "password"}
+                    tabIndex={authMode === "password" ? 0 : -1}
                     onClick={() => setAuthMode("password")}
                   >
                     {zh ? "无人值守密码" : "Unattended Password"}
@@ -1729,47 +1841,55 @@ const WebRemoteView: React.FC = () => {
                 </div>
               )}
 
-              <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12.5px", color: "var(--text-secondary)" }}>
-                <Lock size={13} aria-hidden="true" style={{ color: "var(--accent-primary)", flexShrink: 0 }} />
-                <span>
-                  {authMode === "password"
-                    ? zh
-                      ? "输入被控端配置的固定无人值守访问密码"
-                      : "Enter the host's unattended access password"
-                    : t("pin.subtitle")}
-                </span>
-              </div>
-
-              {authMode === "pin" ? (
-                <div style={{ display: "flex", justifyContent: "center", paddingBlock: "4px" }}>
-                  <PinSixBox
-                    value={pin}
-                    onChange={(nextPin) => {
-                      setPin(nextPin);
-                      if (pinHasError) setPinHasError(false);
-                    }}
-                    onComplete={(six) => void handleConnect(six)}
-                    disabled={connecting}
-                    error={pinHasError}
-                  />
+              <div
+                id="web-auth-fields"
+                role={hostInfo?.unattended_password_accepted ? "tabpanel" : undefined}
+                aria-labelledby={hostInfo?.unattended_password_accepted ? `web-auth-${authMode}` : undefined}
+                style={{ display: "grid", gap: "12px" }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12.5px", color: "var(--text-secondary)" }}>
+                  <Lock size={13} aria-hidden="true" style={{ color: "var(--accent-primary)", flexShrink: 0 }} />
+                  <span>
+                    {authMode === "password"
+                      ? zh
+                        ? "输入被控端配置的固定无人值守访问密码"
+                        : "Enter the host's unattended access password"
+                      : t("pin.subtitle")}
+                  </span>
                 </div>
-              ) : (
-                <Input
-                  type="password"
-                  visibilityToggle={false}
-                  nativeAppearance
-                  className="pl-input"
-                  value={unattendedPassword}
-                  disabled={connecting}
-                  placeholder={zh ? "输入无人值守访问密码…" : "Enter unattended password…"}
-                  onChange={(ev) => setUnattendedPassword(ev.target.value)}
-                  onKeyDown={(ev) => {
-                    if (ev.key === "Enter" && unattendedPassword.length > 0 && !connecting) {
-                      void handleConnect();
-                    }
-                  }}
-                />
-              )}
+
+                {authMode === "pin" ? (
+                  <div style={{ display: "flex", justifyContent: "center", paddingBlock: "4px" }}>
+                    <PinSixBox
+                      autoFocus={pinAutoFocus}
+                      value={pin}
+                      onChange={(nextPin) => {
+                        setPin(nextPin);
+                        if (pinHasError) setPinHasError(false);
+                      }}
+                      onComplete={(six) => void handleConnect(six)}
+                      disabled={connecting}
+                      error={pinHasError}
+                    />
+                  </div>
+                ) : (
+                  <Input
+                    type="password"
+                    visibilityToggle={false}
+                    nativeAppearance
+                    className="pl-input"
+                    value={unattendedPassword}
+                    disabled={connecting}
+                    placeholder={zh ? "输入无人值守访问密码…" : "Enter unattended password…"}
+                    onChange={(ev) => setUnattendedPassword(ev.target.value)}
+                    onKeyDown={(ev) => {
+                      if (ev.key === "Enter" && unattendedPassword.length > 0 && !connecting) {
+                        void handleConnect();
+                      }
+                    }}
+                  />
+                )}
+              </div>
 
               {connecting && hostInfo?.require_session_approval && (
                 <div
@@ -1791,7 +1911,7 @@ const WebRemoteView: React.FC = () => {
 
             {/* Stream Profile & Primary Connect CTA */}
             <div style={{ display: "grid", gap: "12px" }}>
-              <div style={{ display: "flex", justifyContent: "center" }}>
+              <div className="pl-web-presets" style={{ display: "flex", justifyContent: "center" }}>
                 <PresetSelector value={preset} onChange={setPreset} compact />
               </div>
               <Button
@@ -1819,7 +1939,7 @@ const WebRemoteView: React.FC = () => {
           pointerLocked={pointerLocked}
           cameraEnabled={cameraEnabled}
           viewOnly={viewOnly}
-          hostForcedViewOnly={hostPerms.view_only || controlState?.your_role === "observer"}
+          hostForcedViewOnly={hostViewOnly}
           gamepadCount={gamepadCount}
           zoomScale={zoomScale}
           zh={zh}
@@ -1966,7 +2086,8 @@ const WebRemoteView: React.FC = () => {
         <div
           ref={toolbarRef}
           role="toolbar"
-          {...({ focusgroup: "toolbar wrap" } as Record<string, string>)}
+          onFocus={event => setToolbarTabStop(event.currentTarget, event.target)}
+          onKeyDown={onGroupKeyDown}
           aria-label={zh ? "PrismLink Web 远控工具栏" : "PrismLink Web stream controls"}
           aria-controls="remote-video"
           onPointerEnter={() => setDockHovered(true)}
@@ -2002,7 +2123,9 @@ const WebRemoteView: React.FC = () => {
               <Button
                 type="button"
                 className="pl-btn"
-                onClick={() => setDockCollapsed(false)}
+                data-dock-toggle=""
+                aria-expanded={false}
+                onClick={toggleDock}
                 aria-label={zh ? "展开工具栏" : "Expand controls"}
               >
                 <ChevronUp size={14} aria-hidden="true" />
@@ -2155,10 +2278,9 @@ const WebRemoteView: React.FC = () => {
               <Button
                 type="button"
                 className="pl-btn"
-                onClick={() => {
-                  setToolTab("files");
-                  toolsPopoverRef.current?.showPopover?.();
-                }}
+                popoverTarget="web-tools-popover"
+                popoverTargetAction="show"
+                onClick={() => setToolTab("files")}
               >
                 <FileUp size={14} aria-hidden="true" />
                 <span>{zh ? "文件" : "Files"}</span>
@@ -2167,7 +2289,7 @@ const WebRemoteView: React.FC = () => {
               <Button
                 type="button"
                 className="pl-btn"
-                {...({ popovertarget: "web-tools-popover" } as Record<string, string>)}
+                popoverTarget="web-tools-popover"
                 onClick={() => {
                   if (toolTab === "chat") setChatUnread(0);
                 }}
@@ -2206,7 +2328,9 @@ const WebRemoteView: React.FC = () => {
                 type="button"
                 className="pl-btn pl-btn-ghost"
                 aria-label={zh ? "折叠工具栏" : "Collapse toolbar"}
-                onClick={() => setDockCollapsed(true)}
+                data-dock-toggle=""
+                aria-expanded={true}
+                onClick={toggleDock}
                 style={{ padding: "4px", minInlineSize: "26px" }}
               >
                 <ChevronDown size={14} aria-hidden="true" />
@@ -2221,15 +2345,15 @@ const WebRemoteView: React.FC = () => {
         ref={toolsPopoverRef}
         id="web-tools-popover"
         className="pl-dialog pl-popover"
-        {...({ popover: "auto" } as Record<string, string>)}
+        popover="auto"
+        onToggle={event => {
+          if (event.newState !== "open") return;
+          event.currentTarget.scrollTop = 0;
+          event.currentTarget.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus();
+        }}
         aria-labelledby="web-tools-title"
         style={{
-          padding: "16px 18px",
-          maxInlineSize: "min(520px, calc(100vw - 2rem))",
-          inlineSize: "100%",
-          maxBlockSize: "min(80dvh, 660px)",
           overflowY: "auto",
-          inset: "auto 1rem 4.75rem auto",
           boxShadow: "var(--shadow-card), var(--surface-highlight)",
         }}
       >
@@ -2267,7 +2391,8 @@ const WebRemoteView: React.FC = () => {
             <Button
               type="button"
               className="pl-btn pl-btn-ghost"
-              {...({ popovertarget: "web-tools-popover", popovertargetaction: "hide" } as Record<string, string>)}
+              popoverTarget="web-tools-popover"
+              popoverTargetAction="hide"
               aria-label={t("common.close")}
               style={{ padding: "4px", minInlineSize: "28px", minBlockSize: "28px" }}
             >
@@ -2276,12 +2401,15 @@ const WebRemoteView: React.FC = () => {
           </div>
         </div>
 
-        <div className="pl-tablist" role="tablist" aria-label={zh ? "远控工具标签" : "Stream tool tabs"}>
+        <div className="pl-tablist" role="tablist" onKeyDown={onGroupKeyDown} aria-label={zh ? "远控工具标签" : "Stream tool tabs"}>
           <Button
             type="button"
             role="tab"
             className="pl-tab"
+            id="web-tab-controls"
+            aria-controls="web-tool-panel"
             aria-selected={toolTab === "controls"}
+            tabIndex={toolTab === "controls" ? 0 : -1}
             onClick={() => setToolTab("controls")}
           >
             <SlidersHorizontal size={12} aria-hidden="true" />
@@ -2291,7 +2419,10 @@ const WebRemoteView: React.FC = () => {
             type="button"
             role="tab"
             className="pl-tab"
+            id="web-tab-files"
+            aria-controls="web-tool-panel"
             aria-selected={toolTab === "files"}
+            tabIndex={toolTab === "files" ? 0 : -1}
             onClick={() => setToolTab("files")}
           >
             <FileUp size={12} aria-hidden="true" />
@@ -2301,7 +2432,10 @@ const WebRemoteView: React.FC = () => {
             type="button"
             role="tab"
             className="pl-tab"
+            id="web-tab-text"
+            aria-controls="web-tool-panel"
             aria-selected={toolTab === "text"}
+            tabIndex={toolTab === "text" ? 0 : -1}
             onClick={() => setToolTab("text")}
           >
             <Type size={12} aria-hidden="true" />
@@ -2311,7 +2445,10 @@ const WebRemoteView: React.FC = () => {
             type="button"
             role="tab"
             className="pl-tab"
+            id="web-tab-chat"
+            aria-controls="web-tool-panel"
             aria-selected={toolTab === "chat"}
+            tabIndex={toolTab === "chat" ? 0 : -1}
             onClick={() => {
               setToolTab("chat");
               setChatUnread(0);
@@ -2323,16 +2460,22 @@ const WebRemoteView: React.FC = () => {
         </div>
 
         {toolTab === "controls" && (
-          <div style={{ display: "grid", gap: "12px" }}>
+          <div id="web-tool-panel" role="tabpanel" aria-labelledby="web-tab-controls" style={{ display: "grid", gap: "12px" }}>
             <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
               <Button
                 type="button"
                 className="pl-btn"
-                aria-pressed={effectiveViewOnly}
-                disabled={hostPerms.view_only}
+                aria-pressed={viewOnly || hostViewOnly}
+                disabled={hostViewOnly}
                 onClick={() => {
                   const next = !viewOnly;
+                  // Once view_only arrives, older hosts ignore input releases.
+                  if (next) {
+                    releaseAllHeldWebInputs();
+                    releasePads();
+                  }
                   setViewOnly(next);
+                  if (next) resetBrowser();
                   sessionRef.current?.sendControl({ type: "view_only", enabled: next });
                   announce(
                     next
@@ -2340,8 +2483,8 @@ const WebRemoteView: React.FC = () => {
                         ? "已开启仅观看模式"
                         : "View-Only enabled"
                       : zh
-                        ? "已恢复远端控制"
-                        : "Input control restored",
+                        ? "已关闭仅观看模式"
+                        : "View-Only disabled",
                   );
                 }}
               >
@@ -2553,7 +2696,7 @@ const WebRemoteView: React.FC = () => {
         )}
 
         {toolTab === "files" && (
-          <div style={{ display: "grid", gap: "10px" }}>
+          <div id="web-tool-panel" role="tabpanel" aria-labelledby="web-tab-files" style={{ display: "grid", gap: "10px" }}>
             <div
               style={{
                 display: "grid",
@@ -2565,7 +2708,7 @@ const WebRemoteView: React.FC = () => {
               }}
             >
               <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px", justifyContent: "space-between" }}>
-                <div className="font-mono" style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                <div className="font-mono" style={{ fontSize: "12px", color: "var(--text-secondary)", overflowWrap: "anywhere" }}>
                   {remotePath ? `/${remotePath}` : `/ (${remoteRootLabel})`}
                 </div>
                 <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
@@ -2574,19 +2717,10 @@ const WebRemoteView: React.FC = () => {
                       type="button"
                       className="pl-btn"
                       style={{ padding: "3px 8px", fontSize: "11.5px" }}
-                      onClick={async () => {
+                      disabled={!filesEnabled}
+                      onClick={() => {
                         const parent = remotePath.includes("/") ? remotePath.slice(0, remotePath.lastIndexOf("/")) : "";
-                        setRemoteBrowserLoading(true);
-                        const res = await sessionRef.current?.listRemoteDir(parent);
-                        setRemoteBrowserLoading(false);
-                        if (res?.ok) {
-                          setRemotePath(res.currentPath);
-                          setRemoteRootLabel(res.rootLabel);
-                          setRemoteEntries(res.entries);
-                          setRemoteBrowserError(null);
-                        } else if (res) {
-                          setRemoteBrowserError(res.error ?? (zh ? "列出目录失败" : "Failed to list directory"));
-                        }
+                        void listFiles(parent);
                       }}
                     >
                       <ArrowUp size={12} aria-hidden="true" />
@@ -2597,21 +2731,8 @@ const WebRemoteView: React.FC = () => {
                     type="button"
                     className="pl-btn"
                     style={{ padding: "3px 8px", fontSize: "11.5px" }}
-                    onClick={async () => {
-                      setRemoteBrowserLoading(true);
-                      const res = await sessionRef.current?.listRemoteDir(remotePath);
-                      setRemoteBrowserLoading(false);
-                      if (res?.ok) {
-                        setRemoteBrowserOpened(true);
-                        setRemotePath(res.currentPath);
-                        setRemoteRootLabel(res.rootLabel);
-                        setRemoteEntries(res.entries);
-                        setConfirmDeletePath(null);
-                        setRemoteBrowserError(null);
-                      } else if (res) {
-                        setRemoteBrowserError(res.error ?? (zh ? "列出目录失败" : "Failed to list directory"));
-                      }
-                    }}
+                    disabled={!filesEnabled}
+                    onClick={() => void listFiles(remotePath)}
                   >
                     <RefreshCw size={12} aria-hidden="true" />
                     <span>{remoteBrowserLoading ? (zh ? "加载中…" : "Loading…") : zh ? "刷新" : "Refresh"}</span>
@@ -2623,8 +2744,10 @@ const WebRemoteView: React.FC = () => {
                 <Input
                   type="text"
                   className="pl-input"
+                  disabled={!filesEnabled}
                   value={newRemoteFolder}
                   onChange={(ev) => setNewRemoteFolder(ev.target.value)}
+                  aria-label={zh ? "新建远端文件夹名称" : "New remote folder name"}
                   placeholder={zh ? "在当前远端目录新建文件夹…" : "New remote folder name…"}
                   style={{ flex: 1, padding: "4px 8px", fontSize: "12px" }}
                 />
@@ -2632,17 +2755,18 @@ const WebRemoteView: React.FC = () => {
                   type="button"
                   className="pl-btn"
                   style={{ padding: "4px 10px", fontSize: "12px" }}
-                  disabled={!newRemoteFolder.trim()}
+                  disabled={!filesEnabled || !newRemoteFolder.trim() || remoteBrowserLoading}
                   onClick={async () => {
                     const name = newRemoteFolder.trim().replace(/^\/+|\/+$/g, "");
                     if (!name) return;
                     const target = remotePath ? `${remotePath}/${name}` : name;
+                    const revision = browserRevision.current;
                     const res = await sessionRef.current?.remoteMkdir(target);
+                    if (revision !== browserRevision.current) return;
                     if (res?.ok) {
-                      setNewRemoteFolder("");
+                      setNewRemoteFolder(value => value === newRemoteFolder ? "" : value);
                       setRemoteBrowserError(null);
-                      const listed = await sessionRef.current?.listRemoteDir(remotePath);
-                      if (listed?.ok) setRemoteEntries(listed.entries);
+                      void listFiles(remotePath);
                     } else if (res) {
                       setRemoteBrowserError(res.error ?? (zh ? "新建文件夹失败" : "Mkdir failed"));
                     }
@@ -2654,7 +2778,9 @@ const WebRemoteView: React.FC = () => {
               </div>
 
               {remoteBrowserError && (
-                <div style={{ fontSize: "11.5px", color: "var(--status-danger)" }}>{remoteBrowserError}</div>
+                <div role="alert" style={{ fontSize: "11.5px", color: "var(--status-danger)", overflowWrap: "anywhere" }}>
+                  {fileMessage(remoteBrowserError, zh)}
+                </div>
               )}
 
               {remoteEntries.length > 0 && (
@@ -2662,6 +2788,7 @@ const WebRemoteView: React.FC = () => {
                   {remoteEntries.map((ent) => (
                     <div
                       key={ent.rel_path}
+                      className="pl-web-file-row"
                       style={{
                         display: "flex",
                         alignItems: "center",
@@ -2678,22 +2805,11 @@ const WebRemoteView: React.FC = () => {
                           type="button"
                           className="pl-btn pl-btn-ghost"
                           style={{ padding: "2px 4px", fontSize: "12px", fontWeight: 600 }}
-                          onClick={async () => {
-                            setRemoteBrowserLoading(true);
-                            const res = await sessionRef.current?.listRemoteDir(ent.rel_path);
-                            setRemoteBrowserLoading(false);
-                            if (res?.ok) {
-                              setRemotePath(res.currentPath);
-                              setRemoteRootLabel(res.rootLabel);
-                              setRemoteEntries(res.entries);
-                              setRemoteBrowserError(null);
-                            } else if (res) {
-                              setRemoteBrowserError(res.error ?? (zh ? "打开目录失败" : "Open folder failed"));
-                            }
-                          }}
+                          disabled={!filesEnabled}
+                          onClick={() => void listFiles(ent.rel_path)}
                         >
                           <Folder size={13} style={{ color: "var(--accent-primary)" }} aria-hidden="true" />
-                          <span>{ent.name}</span>
+                          <span title={ent.name} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{ent.name}</span>
                         </Button>
                       ) : (
                         <span
@@ -2719,7 +2835,7 @@ const WebRemoteView: React.FC = () => {
                           <Button
                             type="button"
                             className="pl-btn"
-                            disabled={!hostPerms.allow_file_transfer}
+                            disabled={!filesEnabled}
                             style={{ padding: "2px 7px", fontSize: "11px" }}
                             onClick={() => {
                               sessionRef.current?.downloadRemoteFile(ent.rel_path);
@@ -2732,6 +2848,7 @@ const WebRemoteView: React.FC = () => {
                         )}
                         <Button
                           type="button"
+                          disabled={!filesEnabled || remoteBrowserLoading}
                           className={confirmDeletePath === ent.rel_path ? "pl-btn pl-btn-danger" : "pl-btn pl-btn-ghost"}
                           style={{
                             padding: "2px 7px",
@@ -2744,11 +2861,12 @@ const WebRemoteView: React.FC = () => {
                               return;
                             }
                             setConfirmDeletePath(null);
+                            const revision = browserRevision.current;
                             const res = await sessionRef.current?.remoteDelete(ent.rel_path);
+                            if (revision !== browserRevision.current) return;
                             if (res?.ok) {
                               setRemoteBrowserError(null);
-                              const listed = await sessionRef.current?.listRemoteDir(remotePath);
-                              if (listed?.ok) setRemoteEntries(listed.entries);
+                              void listFiles(remotePath);
                             } else if (res) {
                               setRemoteBrowserError(res.error ?? (zh ? "删除被拒绝" : "Delete denied"));
                             }
@@ -2773,7 +2891,8 @@ const WebRemoteView: React.FC = () => {
             </div>
 
             <FileTransferPanel
-              items={fileItems}
+              disabled={!filesEnabled}
+              items={fileItems.map(item => item.detail ? { ...item, detail: fileMessage(item.detail, zh) } : item)}
               compact
               onSelectFiles={(files) => {
                 const targetDir = remoteBrowserOpened ? `@browse:${remotePath}` : "";
@@ -2787,11 +2906,12 @@ const WebRemoteView: React.FC = () => {
         )}
 
         {toolTab === "text" && (
-          <div style={{ display: "grid", gap: "10px" }}>
+          <div id="web-tool-panel" role="tabpanel" aria-labelledby="web-tab-text" style={{ display: "grid", gap: "10px" }}>
             <Textarea
               rows={4}
               value={manualText}
               onChange={(ev) => setManualText(ev.target.value)}
+              aria-label={zh ? "剪贴板文本" : "Clipboard text"}
               placeholder={zh ? "输入 UTF-8 文本…" : "Enter UTF-8 text…"}
               style={{
                 width: "100%",
@@ -2827,7 +2947,7 @@ const WebRemoteView: React.FC = () => {
                   }}
                 />
               </label>
-              <div style={{ display: "flex", gap: "8px" }}>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
                 <Button
                   type="button"
                   className="pl-btn"
@@ -2892,7 +3012,7 @@ const WebRemoteView: React.FC = () => {
         )}
 
         {toolTab === "chat" && (
-          <div style={{ display: "grid", gap: "10px" }}>
+          <div id="web-tool-panel" role="tabpanel" aria-labelledby="web-tab-chat" style={{ display: "grid", gap: "10px" }}>
             <div
               style={{
                 display: "grid",
@@ -2946,24 +3066,18 @@ const WebRemoteView: React.FC = () => {
                 className="pl-input"
                 value={chatDraft}
                 onChange={(ev) => setChatDraft(ev.target.value)}
-                placeholder={zh ? "输入消息并回车发送…" : "Type a message and press Enter…"}
+                aria-label={zh ? "聊天消息" : "Chat message"}
+                placeholder={zh ? "输入消息并回车发送…" : "Message (Enter to send)"}
                 style={{ flex: 1, fontSize: "12.5px" }}
                 onKeyDown={(ev) => {
-                  if (ev.key === "Enter" && chatDraft.trim()) {
-                    sessionRef.current?.sendChat(chatDraft);
-                    setChatDraft("");
-                  }
+                  if (isChatSubmitKey(ev.nativeEvent)) submitChat();
                 }}
               />
               <Button
                 type="button"
                 className="pl-btn pl-btn-primary"
-                disabled={!chatDraft.trim() || connState !== "connected"}
-                onClick={() => {
-                  if (!chatDraft.trim()) return;
-                  sessionRef.current?.sendChat(chatDraft);
-                  setChatDraft("");
-                }}
+                disabled={!canSubmitChat}
+                onClick={submitChat}
               >
                 <Send size={13} aria-hidden="true" />
                 <span>{zh ? "发送" : "Send"}</span>

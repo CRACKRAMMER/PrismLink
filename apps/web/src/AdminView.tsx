@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { useMemo, useRef } from "react";
 import { Globe, Moon, ShieldCheck, Sun, SunMoon } from "lucide-react";
 import {
   Button,
@@ -17,6 +17,7 @@ import {
   type ThemeMode,
   usePrismUi,
 } from "@prismlink/ui";
+import { useBarHeight } from "./webControls";
 
 async function adminFetch<T>(path: string, init?: RequestInit, zh = false): Promise<T> {
   const res = await fetch(path, {
@@ -52,6 +53,9 @@ async function adminFetch<T>(path: string, init?: RequestInit, zh = false): Prom
 const AdminView: React.FC = () => {
   const { locale, setLocale, themeMode, setThemeMode, t } = usePrismUi();
   const zh = locale === "zh-CN";
+  const barRef = useRef<HTMLElement>(null);
+  const contentRef = useRef<HTMLElement>(null);
+  useBarHeight(barRef, contentRef);
 
   const adapter = useMemo<HostAdminAdapter>(
     () => ({
@@ -198,6 +202,8 @@ const AdminView: React.FC = () => {
   return (
     <div style={{ minBlockSize: "100dvh", background: "var(--bg-canvas)" }}>
       <nav
+        ref={barRef}
+        className="pl-web-admin-bar"
         aria-label={zh ? "管理台顶部导航" : "Admin top bar"}
         style={{
           position: "sticky",
@@ -206,7 +212,8 @@ const AdminView: React.FC = () => {
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          padding: "12px 24px",
+          flexWrap: "wrap",
+          gap: "8px",
           borderBlockEnd: "1px solid var(--border-subtle)",
           background: "var(--bg-hud-glass)",
           backdropFilter: "blur(12px)",
@@ -235,10 +242,11 @@ const AdminView: React.FC = () => {
           </span>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "8px", marginInlineStart: "auto" }}>
           <Button
             type="button"
             className="pl-btn pl-btn-ghost"
+            aria-label={t("lang.label")}
             onClick={() => setLocale(locale === "zh-CN" ? "en" : "zh-CN")}
           >
             <Globe size={14} aria-hidden="true" />
@@ -268,7 +276,7 @@ const AdminView: React.FC = () => {
         </div>
       </nav>
 
-      <main style={{ padding: "24px", maxInlineSize: "1200px", marginInline: "auto" }}>
+      <main ref={contentRef} className="pl-web-admin-content" style={{ maxInlineSize: "1200px", marginInline: "auto" }}>
         <HostAdminConsole
           adapter={adapter}
           onAdminPortRebound={(_port, bootstrapUrl) => {

@@ -160,6 +160,11 @@ async fn live_relay_tunnel_end_to_end_path_migration_and_30s_session_resume() {
     host_cfg.require_pin_always = true;
 
     let mut persisted = prismlink_host_core::PersistedHostSettings::from_host_config(&host_cfg);
+    // A valid admin ceiling below the ordinary LAN minimum must also work
+    // across a profile switch. Use a non-default parity floor on both paths.
+    persisted.max_bitrate_kbps = 10_000;
+    persisted.fec_mode = "manual".into();
+    persisted.fec_min_parity_percent = 13;
     persisted.relay_server = Some(relay.tcp_addr.to_string());
     persisted.relay_key = Some(relay_key.clone());
     persisted.save_atomic(&tmp.join("host.toml")).unwrap();
@@ -223,6 +228,58 @@ async fn live_relay_tunnel_end_to_end_path_migration_and_30s_session_resume() {
         .expect("must receive relayed AES-128-GCM video frame over prismlink-relay");
     assert_eq!(frame1.payload.len(), 2400);
 
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while sess.active_link_profile.read().unwrap().max_bitrate_kbps != 10_000 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("initial relay link must reflect the configured ceiling");
+    assert_eq!(
+        sess.active_link_profile
+            .read()
+            .unwrap()
+            .base_fec_ratio_permille,
+        130
+    );
+
+    // Let the direct candidate complete its challenge, then lose its downlink.
+    // Egress must return to this session's existing relay before we retry.
+    let proxy = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sess.migrate_udp_path(proxy.local_addr().unwrap(), LinkProfile::lan_direct());
+    let mut buf = [0; 2048];
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let (len, client) = proxy.recv_from(&mut buf).await.unwrap();
+        proxy.send_to(&buf[..len], server.udp_addr).await.unwrap();
+        let mut saw_challenge = false;
+        loop {
+            let (len, src) = proxy.recv_from(&mut buf).await.unwrap();
+            if src == client {
+                proxy.send_to(&buf[..len], server.udp_addr).await.unwrap();
+            } else {
+                assert_eq!(src, server.udp_addr);
+                if saw_challenge {
+                    break;
+                }
+                proxy.send_to(&buf[..len], client).await.unwrap();
+                saw_challenge = true;
+            }
+        }
+    })
+    .await
+    .expect("direct candidate should receive Host traffic after validation");
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    while sess.video_rx.try_recv().is_ok() {}
+    let restored = sess
+        .video_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("relay must deliver fresh frames after direct downlink loss");
+    assert!(restored.frame_id > frame1.frame_id);
+    assert_eq!(
+        sess.telemetry.read().unwrap().link_kind,
+        LinkProfileKind::RelayTunnel
+    );
+
     // 3. Seamless mid-session roaming: migrate UDP path live from RelayTunnel (1150B) -> LanDirect (1420B)!
     sess.migrate_udp_path(server.udp_addr, LinkProfile::lan_direct());
     let mut migrated = false;
@@ -240,7 +297,23 @@ async fn live_relay_tunnel_end_to_end_path_migration_and_30s_session_resume() {
         "client must apply live LinkProfileUpdate to LanDirect (1420B)"
     );
 
+    let profile = sess.active_link_profile.read().unwrap().clone();
+    assert_eq!(profile.min_bitrate_kbps, 10_000);
+    assert_eq!(profile.max_bitrate_kbps, 10_000);
+    assert_eq!(profile.base_fec_ratio_permille, 130);
+    sess.reconfigure_preset(ScenePreset::FpsEsports);
+    assert_eq!(
+        sess.active_video_config.read().unwrap().target_bitrate_kbps,
+        10_000
+    );
+    sess.reconfigure_bitrate_kbps(80_000);
+    assert_eq!(
+        sess.active_video_config.read().unwrap().target_bitrate_kbps,
+        10_000
+    );
+
     // Confirm post-migration frames still flow directly!
+    while sess.video_rx.try_recv().is_ok() {}
     let _frame_after_roam = sess
         .video_rx
         .recv_timeout(Duration::from_secs(3))

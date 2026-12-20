@@ -69,7 +69,7 @@ use crate::ui::{
     WhiteboardUiState, apply_hud_theme_style,
 };
 
-type AudioTapRxSlot = Arc<Mutex<Option<crossbeam_channel::Receiver<(bytes::Bytes, u64)>>>>;
+use crate::recorder::{CaptureEvent, LocalStreamRecorder, RecordingSlot};
 
 /// Dedicated OS video decode worker (`prismlink-video-decode`) decoupling libavcodec decoding from
 /// the SDL3 input/event and wgpu presentation loop with a 1-slot latest-frame-wins mailbox,
@@ -80,11 +80,8 @@ struct DecodeWorker {
     latest_frame: Arc<Mutex<Option<(DecodedVideoFrame, VideoCodec)>>>,
     frame_dirty: Arc<AtomicBool>,
     backend_name: Arc<RwLock<String>>,
-    recorder: Arc<Mutex<Option<crate::recorder::LocalStreamRecorder>>>,
-    recording_active: Arc<AtomicBool>,
-    audio_tap_rx: AudioTapRxSlot,
-    screenshot_req: Arc<Mutex<Option<PathBuf>>>,
-    screenshot_result: Arc<Mutex<Option<String>>>,
+    recorder: Arc<RecordingSlot>,
+    screenshot_req: Arc<Mutex<Option<mpsc::Sender<CaptureEvent>>>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -122,12 +119,8 @@ impl DecodeWorker {
             Arc::new(Mutex::new(None));
         let frame_dirty = Arc::new(AtomicBool::new(false));
         let backend_name = Arc::new(RwLock::new(init_backend));
-        let recorder: Arc<Mutex<Option<crate::recorder::LocalStreamRecorder>>> =
-            Arc::new(Mutex::new(None));
-        let recording_active = Arc::new(AtomicBool::new(false));
-        let audio_tap_rx: AudioTapRxSlot = Arc::new(Mutex::new(None));
-        let screenshot_req: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
-        let screenshot_result: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let recorder = Arc::new(RecordingSlot::default());
+        let screenshot_req = Arc::new(Mutex::new(None::<mpsc::Sender<CaptureEvent>>));
 
         let stop_bg = stop.clone();
         let drm_bg = want_drm_prime.clone();
@@ -135,10 +128,7 @@ impl DecodeWorker {
         let dirty_bg = frame_dirty.clone();
         let backend_bg = backend_name.clone();
         let rec_bg = recorder.clone();
-        let rec_active_bg = recording_active.clone();
-        let audio_tap_bg = audio_tap_rx.clone();
         let shot_req_bg = screenshot_req.clone();
-        let shot_res_bg = screenshot_result.clone();
 
         let join = std::thread::Builder::new()
             .name("prismlink-video-decode".into())
@@ -152,16 +142,7 @@ impl DecodeWorker {
                         Ok(vf) => vf,
                         Err(e) if e.is_timeout() => {
                             // Still drain queued Opus audio frames during static-frame downclock pauses
-                            if rec_active_bg.load(Ordering::Acquire)
-                                && let Some(rx) = audio_tap_bg.lock().unwrap().as_ref()
-                            {
-                                let mut rec_guard = rec_bg.lock().unwrap();
-                                if let Some(rec) = rec_guard.as_mut() {
-                                    while let Ok((opus, pts_us)) = rx.try_recv() {
-                                        let _ = rec.write_audio_packet(&opus, pts_us);
-                                    }
-                                }
-                            }
+                            rec_bg.write(None);
                             continue;
                         }
                         Err(_) => break,
@@ -183,25 +164,10 @@ impl DecodeWorker {
                     if awaiting_idr && vf.is_idr {
                         decoder.flush_buffers();
                     }
-                    // Zero-reencode bitstream recording tap (starts cleanly on first IDR + muxes Opus audio)
-                    {
-                        let mut rec_guard = rec_bg.lock().unwrap();
-                        if let Some(rec) = rec_guard.as_mut() {
-                            if let Err(e) =
-                                rec.write_video_packet(&vf.payload, vf.timestamp_us, vf.is_idr)
-                            {
-                                warn!(error = %e, "Zero-reencode recorder packet write failed");
-                            }
-                            if let Some(rx) = audio_tap_bg.lock().unwrap().as_ref() {
-                                while let Ok((opus, pts_us)) = rx.try_recv() {
-                                    let _ = rec.write_audio_packet(&opus, pts_us);
-                                }
-                            }
-                        }
-                    }
-                    let pending_shot = shot_req_bg.lock().unwrap().take();
+                    rec_bg.write(Some((&vf.payload, vf.timestamp_us, vf.is_idr)));
+                    let pending_shot = shot_req_bg.lock().unwrap().is_some();
                     // Force CPU-mappable output for this single frame if a PNG screenshot was requested.
-                    let use_drm = if pending_shot.is_some() {
+                    let use_drm = if pending_shot {
                         false
                     } else {
                         drm_bg.load(Ordering::Acquire)
@@ -218,32 +184,30 @@ impl DecodeWorker {
                             if !use_drm && let Err(e) = decoded.map_planes() {
                                 warn!(error = %e, "background hwframe transfer failed");
                             }
-                            if let Some(shot_path) = pending_shot {
+                            if pending_shot && let Some(events) = shot_req_bg.lock().unwrap().take()
+                            {
                                 match crate::recorder::snapshot_decoded_frame(&mut decoded) {
                                     Ok(snap) => {
-                                        let shot_res_async = shot_res_bg.clone();
+                                        let send = events.clone();
                                         let spawn_res = std::thread::Builder::new()
                                             .name("prismlink-png-save".into())
                                             .spawn(move || {
-                                                let msg =
-                                                    match crate::recorder::save_owned_planes_png(
-                                                        snap, &shot_path,
-                                                    ) {
-                                                        Ok(p) => {
-                                                            format!("PNG saved: {}", p.display())
-                                                        }
-                                                        Err(e) => format!("Screenshot failed: {e}"),
-                                                    };
-                                                *shot_res_async.lock().unwrap() = Some(msg);
+                                                let path = crate::recorder::default_capture_path(
+                                                    "screenshot",
+                                                    "png",
+                                                );
+                                                let result = crate::recorder::save_owned_planes_png(
+                                                    snap, &path,
+                                                );
+                                                let _ = send.send(CaptureEvent::Screenshot(result));
                                             });
                                         if let Err(e) = spawn_res {
-                                            *shot_res_bg.lock().unwrap() =
-                                                Some(format!("Screenshot thread failed: {e}"));
+                                            let _ = events
+                                                .send(CaptureEvent::Screenshot(Err(e.to_string())));
                                         }
                                     }
                                     Err(e) => {
-                                        *shot_res_bg.lock().unwrap() =
-                                            Some(format!("Screenshot failed: {e}"));
+                                        let _ = events.send(CaptureEvent::Screenshot(Err(e)));
                                     }
                                 }
                             }
@@ -281,9 +245,6 @@ impl DecodeWorker {
                                 t.hw_decoder_recoveries =
                                     t.hw_decoder_recoveries.saturating_add(hw_recovs);
                             }
-                            if let Some(shot_path) = pending_shot {
-                                *shot_req_bg.lock().unwrap() = Some(shot_path);
-                            }
                         }
                         Err(e) => {
                             awaiting_idr = true;
@@ -296,17 +257,16 @@ impl DecodeWorker {
                                 t.hw_decoder_recoveries =
                                     t.hw_decoder_recoveries.saturating_add(hw_recovs);
                             }
-                            if let Some(shot_path) = pending_shot {
-                                *shot_req_bg.lock().unwrap() = Some(shot_path);
-                            }
                             warn!(error = %e, "decode error; flushing DPB and waiting for PLI IDR");
                             pli_tx("decoder-error");
                         }
                     }
                 }
-                // Flush & close any active recording trailer cleanly on exit
-                rec_active_bg.store(false, Ordering::Release);
-                rec_bg.lock().unwrap().take();
+                stop_bg.store(true, Ordering::Release);
+                rec_bg.shutdown();
+                if let Some(events) = shot_req_bg.lock().unwrap().take() {
+                    let _ = events.send(CaptureEvent::ScreenshotCancelled);
+                }
             })
             .map_err(|e| format!("failed to spawn decode worker thread: {e}"))?;
 
@@ -317,10 +277,7 @@ impl DecodeWorker {
             frame_dirty,
             backend_name,
             recorder,
-            recording_active,
-            audio_tap_rx,
             screenshot_req,
-            screenshot_result,
             join: Some(join),
         })
     }
@@ -329,51 +286,17 @@ impl DecodeWorker {
         self.want_drm_prime.store(want, Ordering::Release);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn start_recording(
-        &self,
-        output_path: PathBuf,
-        codec: VideoCodec,
-        width: u32,
-        height: u32,
-        fps: u32,
-        audio_channels: u16,
-        audio_rx: Option<crossbeam_channel::Receiver<(bytes::Bytes, u64)>>,
-    ) -> Result<(), String> {
-        let rec = crate::recorder::LocalStreamRecorder::start(
-            output_path,
-            codec,
-            width,
-            height,
-            fps,
-            audio_channels,
-        )?;
-        *self.audio_tap_rx.lock().unwrap() = audio_rx;
-        *self.recorder.lock().unwrap() = Some(rec);
-        self.recording_active.store(true, Ordering::Release);
-        Ok(())
-    }
-
-    fn stop_recording(&self) -> Option<(PathBuf, u64, u64)> {
-        self.recording_active.store(false, Ordering::Release);
-        *self.audio_tap_rx.lock().unwrap() = None;
-        self.recorder
-            .lock()
-            .unwrap()
-            .take()
-            .map(|r| (r.output_path.clone(), r.frames_written(), r.bytes_written()))
-    }
-
     fn is_recording(&self) -> bool {
-        self.recording_active.load(Ordering::Acquire)
+        self.recorder.active()
     }
 
-    fn request_screenshot(&self, output_path: PathBuf) {
-        *self.screenshot_req.lock().unwrap() = Some(output_path);
-    }
-
-    fn take_screenshot_result(&self) -> Option<String> {
-        self.screenshot_result.lock().unwrap().take()
+    fn request_screenshot(&self, events: mpsc::Sender<CaptureEvent>) {
+        let mut pending = self.screenshot_req.lock().unwrap();
+        if self.stop.load(Ordering::Acquire) {
+            let _ = events.send(CaptureEvent::ScreenshotCancelled);
+        } else {
+            *pending = Some(events);
+        }
     }
 
     fn take_latest_frame(&self) -> Option<(DecodedVideoFrame, VideoCodec)> {
@@ -2516,6 +2439,79 @@ struct OpenGamepadSlot {
     mouse_rem_y: f32,
 }
 
+impl OpenGamepadSlot {
+    fn neutralize(&mut self, sess: &ActiveClientSession, slot: u8) {
+        if self.last_buttons != 0 {
+            sess.send_gamepad_buttons(slot, 0);
+        }
+        if self.last_analog != Default::default() {
+            sess.send_gamepad_analog(slot, 0, 0, 0, 0, 0, 0);
+        }
+        if self.has_imu {
+            sess.send_gamepad_imu(slot, [0; 3], [0; 3]);
+        }
+        self.clear_history();
+    }
+
+    fn clear_history(&mut self) {
+        self.last_buttons = 0;
+        self.last_analog = Default::default();
+        self.last_mouse_step = None;
+        self.mouse_rem_x = 0.0;
+        self.mouse_rem_y = 0.0;
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct InputAccess {
+    keyboard_mouse: bool,
+    gamepad: bool,
+}
+
+impl InputAccess {
+    fn for_session(p: ClientSessionPermissions, role: ClientControlRole) -> Self {
+        let controller = !p.view_only && role == ClientControlRole::Controller;
+        Self {
+            keyboard_mouse: controller && p.allow_keyboard_mouse,
+            gamepad: controller && p.allow_gamepad,
+        }
+    }
+}
+
+#[derive(Default)]
+enum StartHold {
+    #[default]
+    Released,
+    Pressed(Instant),
+    Triggered,
+}
+
+impl StartHold {
+    fn suspend(&mut self, pressed: bool) {
+        *self = if pressed {
+            Self::Triggered
+        } else {
+            Self::Released
+        };
+    }
+
+    fn toggle(&mut self, pressed: bool, enabled: bool, now: Instant) -> bool {
+        if !pressed || !enabled {
+            self.suspend(pressed);
+        } else {
+            match *self {
+                Self::Released => *self = Self::Pressed(now),
+                Self::Pressed(t) if now.duration_since(t) >= Duration::from_millis(700) => {
+                    *self = Self::Triggered;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
 /// Manages up to 4 hot-pluggable SDL3 gamepads with 6-axis IMU + dual-motor & trigger rumble.
 struct SdlGamepadManager {
     subsystem: sdl3::GamepadSubsystem,
@@ -2602,6 +2598,14 @@ impl SdlGamepadManager {
         None
     }
 
+    fn suspend_start(&self, hold: &mut StartHold) {
+        hold.suspend(
+            self.slots[0]
+                .as_ref()
+                .is_some_and(|p| p.pad.button(GpButton::Start)),
+        );
+    }
+
     fn attach_all_to_session(&self, sess: &ActiveClientSession) {
         for (idx, slot) in self.slots.iter().enumerate() {
             if let Some(s) = slot {
@@ -2634,7 +2638,7 @@ impl SdlGamepadManager {
         gyro_enabled: bool,
         start_hold_mouse_enabled: bool,
         mouse_mode_active: &mut bool,
-        start_hold_since: &mut Option<Instant>,
+        start_hold: &mut StartHold,
     ) {
         let now = Instant::now();
         let dz_thresh = ((f32::from(deadzone_pct.min(40)) / 100.0) * 32767.0) as i32;
@@ -2645,23 +2649,22 @@ impl SdlGamepadManager {
             };
             let s_u8 = idx as u8;
 
-            // Hold Start for 700ms to toggle gamepad-mouse control!
-            if start_hold_mouse_enabled && idx == 0 {
-                if gp.pad.button(GpButton::Start) {
-                    let since = start_hold_since.get_or_insert(now);
-                    if now.duration_since(*since) >= Duration::from_millis(700) {
-                        *mouse_mode_active = !*mouse_mode_active;
-                        *start_hold_since = None;
-                        info!(
-                            active = *mouse_mode_active,
-                            "Gamepad Start-hold mouse control toggled"
-                        );
-                    }
-                } else {
-                    *start_hold_since = None;
-                }
+            // One toggle per hold. Switching to mouse mode must release the
+            // Start button and any stick deflection already sent to the host.
+            if idx == 0
+                && start_hold.toggle(
+                    gp.pad.button(GpButton::Start),
+                    start_hold_mouse_enabled,
+                    now,
+                )
+            {
+                *mouse_mode_active = !*mouse_mode_active;
+                gp.neutralize(sess, s_u8);
+                info!(
+                    active = *mouse_mode_active,
+                    "Gamepad Start-hold mouse control toggled"
+                );
             }
-
             if *mouse_mode_active && idx == 0 {
                 let dt_s = gp.last_mouse_step.map_or(1.0 / 120.0, |prev| {
                     now.saturating_duration_since(prev)
@@ -3069,7 +3072,8 @@ where
                         clipboard_enabled: client_settings.clipboard.enabled,
                         clipboard_direction: client_settings.clipboard.direction,
                         clipboard_max_mb: client_settings.clipboard.max_item_mb,
-                        file_transfer_enabled: client_settings.file_transfer.enabled,
+                        file_transfer_enabled: client_settings.file_transfer.enabled
+                            && !client_settings.session.view_only,
                         file_receive_mode: client_settings.file_transfer.receive_mode,
                         file_save_dir: PathBuf::from(
                             &client_settings.file_transfer.default_save_dir,
@@ -3542,7 +3546,9 @@ where
         DisplayWindowMode::Borderless | DisplayWindowMode::Fullscreen
     );
     let mut gamepad_mouse_mode = false;
-    let mut gamepad_start_hold_since: Option<Instant> = None;
+    let mut gamepad_start_hold = StartHold::default();
+    let mut gamepad_forwarding = false;
+    let mut gamepad_session = None;
     let mut active_file_transfers: Vec<FileTransferUiItem> = Vec::new();
     let mut pending_file_offers: Vec<PendingFileOfferUi> = Vec::new();
     let mut file_browser = FileBrowserUiState::default();
@@ -3550,6 +3556,8 @@ where
     let mut whiteboard_ui = WhiteboardUiState::default();
     let mut recording_started_at: Option<Instant> = None;
     let mut capture_status: Option<String> = None;
+    let (mut capture_tx, mut capture_rx) = mpsc::channel::<CaptureEvent>();
+    let mut screenshot_requested_at: Option<Instant> = None;
     let mut pending_power_confirm: Option<RemotePowerAction> = None;
     let mut power_status: Option<String> = None;
     let mut pending_handoff: Option<PendingHandoffUi> = None;
@@ -3666,6 +3674,11 @@ where
         }
     }
     let mut active_toast: Option<ClientHudToast> = None;
+    struct ReconnectAttempt {
+        handle: tokio::task::JoinHandle<Result<ConnectOutcome, ClientError>>,
+        progress: tokio::sync::mpsc::UnboundedReceiver<ConnectProgressEvent>,
+        awaiting_approval: bool,
+    }
     struct ReconnectController {
         opts: ConnectOptions,
         host_name: String,
@@ -3675,7 +3688,7 @@ where
         next_retry_at: Instant,
         last_error: Option<String>,
         last_tick_secs: u32,
-        inflight: Option<tokio::task::JoinHandle<Result<ConnectOutcome, ClientError>>>,
+        inflight: Option<ReconnectAttempt>,
     }
     let mut reconnect_state: Option<ReconnectController> = None;
     let mut inflight_connect: Option<InflightConnectJob> = None;
@@ -3823,7 +3836,7 @@ where
                 opts.mute_host_speakers =
                     cli.mute_host_speakers || client_settings.audio.mute_host_speakers;
                 opts.request_auto_unlock = client_settings.session.auto_unlock_on_connect;
-                opts.file_transfer_enabled = client_settings.file_transfer.enabled;
+                opts.file_transfer_enabled = client_settings.file_transfer.enabled && !view_only;
                 opts.file_receive_mode = client_settings.file_transfer.receive_mode;
                 opts.app_id = cli.app_id.clone();
                 opts.quit_app_on_disconnect = client_settings.session.quit_app_on_disconnect;
@@ -3868,6 +3881,7 @@ where
     let mut last_render_at: Option<Instant> = None;
     let mut last_kb_grab: Option<bool> = None;
     let mut ui_dirty = true;
+    let mut session_ui_active = active_session.is_some();
 
     'main_loop: loop {
         let loop_iter_start = Instant::now();
@@ -3877,16 +3891,36 @@ where
         let (frame_ppp, frame_rect_w, frame_rect_h, egui_scale_x, egui_scale_y) =
             compute_egui_hidpi_geometry(frame_win_w, frame_win_h, frame_pix_w, frame_pix_h);
 
-        let host_forces_view_only = active_session.as_ref().is_some_and(|s| {
-            let p = s.session_permissions.read().unwrap();
-            let role = s.control_state.read().unwrap().your_role;
-            p.view_only || !p.allow_keyboard_mouse || role == ClientControlRole::Observer
-        });
-        // Enforce strict input mutual exclusion:
-        // Control Center, PIN modal, Voice Typing dialog, pending file confirmation, or View-Only/Observer => release SDL3 relative mouse & NEVER forward to Host!
-        let ui_blocks_host_input = active_session.is_none()
+        let files_allowed = !view_only
+            && client_settings.file_transfer.enabled
+            && active_session.as_ref().is_some_and(|session| {
+                session
+                    .session_permissions
+                    .read()
+                    .unwrap()
+                    .can_transfer_files()
+                    && session.control_state.read().unwrap().your_role
+                        == ClientControlRole::Controller
+            });
+        if !files_allowed && file_browser.open {
+            file_browser.open = false;
+            file_browser.remote_entries.clear();
+            file_browser.confirm_delete_path = None;
+            file_browser.loading_remote = false;
+            ui_dirty = true;
+        }
+
+        let access = active_session
+            .as_ref()
+            .map(|s| {
+                let perms = *s.session_permissions.read().unwrap();
+                let role = s.control_state.read().unwrap().your_role;
+                InputAccess::for_session(perms, role)
+            })
+            .unwrap_or_default();
+        let host_forces_view_only = active_session.is_some() && !access.keyboard_mouse;
+        let local_input_paused = active_session.is_none()
             || view_only
-            || host_forces_view_only
             || dashboard.pin_prompt.is_some()
             || voice_typing.open
             || file_browser.open
@@ -3894,6 +3928,7 @@ where
             || whiteboard_ui.active
             || !pending_file_offers.is_empty()
             || osd_mode == OsdDisplayMode::ExpandedControlCenter;
+        let ui_blocks_host_input = local_input_paused || host_forces_view_only;
         // Both locked Game mode (`mouse_captured == true`, relative deltas) and unlocked Office
         // mode (`mouse_captured == false`, absolute coordinates) actively control the Host
         // whenever no HUD/modal/view-only/observer gate blocks input.
@@ -4187,9 +4222,14 @@ where
                 Event::GamepadRemoved { which, .. } => {
                     if let Some(mgr) = &mut gamepad_mgr
                         && let Some(slot) = mgr.on_removed(which)
-                        && let Some(sess) = &active_session
                     {
-                        sess.detach_gamepad(slot);
+                        if slot == 0 {
+                            gamepad_start_hold = StartHold::default();
+                            gamepad_mouse_mode = false;
+                        }
+                        if let Some(sess) = &active_session {
+                            sess.detach_gamepad(slot);
+                        }
                     }
                 }
                 Event::KeyDown {
@@ -4477,32 +4517,36 @@ where
                     }
                 }
                 Event::DropFile { filename, .. } => {
-                    if let Some(sess) = &active_session {
+                    if active_session.is_some() && !files_allowed {
+                        capture_status = Some(ui::files_unavailable(hud_locale.is_zh()).into());
+                        ui_dirty = true;
+                    } else if let Some(sess) = &active_session {
                         let path = PathBuf::from(&filename);
                         let rate = client_settings.file_transfer.rate_limit_mbps;
                         if path.is_dir() {
                             match sess.send_folder_recursive(path.clone(), String::new(), rate) {
                                 Ok(ids) => {
-                                    capture_status = Some(format!(
-                                        "Uploaded dropped folder ({} files): {}",
-                                        ids.len(),
-                                        path.file_name()
-                                            .and_then(|s| s.to_str())
-                                            .unwrap_or(&filename)
-                                    ));
+                                    capture_status =
+                                        Some(ui::queued_folder(ids.len(), hud_locale.is_zh()));
                                 }
                                 Err(e) => {
-                                    capture_status = Some(format!("Drop upload failed: {e}"));
+                                    capture_status = Some(
+                                        ui::transfer_reason(&e.to_string(), hud_locale.is_zh())
+                                            .to_owned(),
+                                    );
                                 }
                             }
                         } else if path.is_file() {
                             sess.send_file(path.clone(), rate);
-                            capture_status = Some(format!(
-                                "Uploading dropped file: {}",
-                                path.file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or(&filename)
-                            ));
+                            let name = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(&filename);
+                            capture_status = Some(if hud_locale.is_zh() {
+                                format!("已加入上传队列 · {name}")
+                            } else {
+                                format!("Upload queued · {name}")
+                            });
                         }
                         ui_dirty = true;
                     }
@@ -4864,21 +4908,45 @@ where
                 ui_dirty = true;
             }
             if let Some(mgr) = &mut gamepad_mgr {
-                let allow_gp = !ui_blocks_host_input
+                if gamepad_session != Some(sess.session_id) {
+                    gamepad_session = Some(sess.session_id);
+                    mgr.suspend_start(&mut gamepad_start_hold);
+                    gamepad_mouse_mode = false;
+                    gamepad_forwarding = false;
+                    for pad in mgr.slots.iter_mut().flatten() {
+                        pad.clear_history();
+                    }
+                }
+                let allow_gp = !local_input_paused
+                    && access.gamepad
                     && (window_focused || client_settings.input.gamepad_background_input);
+                if !access.keyboard_mouse || !client_settings.input.gamepad_start_mouse_mode {
+                    gamepad_mouse_mode = false;
+                }
                 if allow_gp {
                     mgr.poll_and_send(
                         sess,
                         client_settings.input.gamepad_swap_ab_xy,
                         client_settings.input.gamepad_deadzone_percent.min(40) as u8,
                         client_settings.input.gamepad_gyro,
-                        client_settings.input.gamepad_start_mouse_mode,
+                        access.keyboard_mouse && client_settings.input.gamepad_start_mouse_mode,
                         &mut gamepad_mouse_mode,
-                        &mut gamepad_start_hold_since,
+                        &mut gamepad_start_hold,
                     );
+                } else if gamepad_forwarding {
+                    for (idx, slot) in mgr.slots.iter_mut().enumerate() {
+                        if let Some(gp) = slot {
+                            gp.neutralize(sess, idx as u8);
+                        }
+                    }
                 }
+                if !allow_gp {
+                    // A modal or focus change is not a physical Start release.
+                    mgr.suspend_start(&mut gamepad_start_hold);
+                }
+                gamepad_forwarding = allow_gp;
                 while let Ok(hap) = sess.haptics_rx.try_recv() {
-                    if client_settings.input.gamepad_rumble {
+                    if allow_gp && client_settings.input.gamepad_rumble {
                         mgr.apply_haptics(
                             hap.slot,
                             hap.low_freq_motor,
@@ -5031,8 +5099,8 @@ where
                         filename,
                         total_bytes,
                     } => {
-                        active_file_transfers.insert(
-                            0,
+                        ui::add_file_transfer(
+                            &mut active_file_transfers,
                             FileTransferUiItem {
                                 transfer_id,
                                 direction,
@@ -5044,7 +5112,6 @@ where
                                 failed: false,
                             },
                         );
-                        active_file_transfers.truncate(12);
                     }
                     ClientFileTransferEvent::Progress {
                         transfer_id,
@@ -5139,12 +5206,35 @@ where
                         filename,
                         reason,
                     } => {
-                        if let Some(it) = active_file_transfers
-                            .iter_mut()
-                            .find(|i| i.transfer_id == transfer_id)
+                        ui::fail_file_transfer(
+                            &mut active_file_transfers,
+                            &mut pending_file_offers,
+                            transfer_id,
+                            &direction,
+                            &filename,
+                            &reason,
+                        );
+                        let zh = hud_locale.is_zh();
+                        let body = format!("{filename} · {}", ui::transfer_reason(&reason, zh));
+                        file_browser.status = Some(body.clone());
+                        if client_settings.notifications.enabled
+                            && client_settings.notifications.notify_file_transfer
+                            && !matches!(
+                                reason.as_str(),
+                                "cancelled by client" | "declined by user"
+                            )
                         {
-                            it.status = reason.clone();
-                            it.failed = true;
+                            active_toast = Some(ClientHudToast::new(
+                                if zh {
+                                    "文件传输未完成"
+                                } else {
+                                    "File transfer interrupted"
+                                }
+                                .into(),
+                                body,
+                                false,
+                                &client_settings.notifications,
+                            ));
                         }
                         if ipc_bridge.is_some() {
                             IpcBridge::emit(&IpcEvent::FileFailed {
@@ -5174,15 +5264,19 @@ where
                             file_browser.status = None;
                         }
                         ClientFileBrowserOp::Download => {
-                            file_browser.status = Some(if resp.current_path.is_empty() {
-                                "Download queued".to_owned()
-                            } else {
-                                resp.current_path
-                            });
+                            file_browser.status =
+                                Some(ui::queued_download(&resp.current_path, hud_locale.is_zh()));
                         }
                         ClientFileBrowserOp::Mkdir | ClientFileBrowserOp::Delete => {
                             file_browser.confirm_delete_path = None;
-                            file_browser.status = Some("Remote operation succeeded".to_owned());
+                            file_browser.status = Some(
+                                if hud_locale.is_zh() {
+                                    "操作成功"
+                                } else {
+                                    "Remote operation succeeded"
+                                }
+                                .to_owned(),
+                            );
                             let cur = file_browser.remote_path.clone();
                             sess.list_remote_dir(cur);
                             file_browser.loading_remote = true;
@@ -5201,7 +5295,11 @@ where
                     }
                 } else {
                     file_browser.confirm_delete_path = None;
-                    file_browser.status = Some(format!("Remote error: {}", resp.error));
+                    file_browser.status = Some(if hud_locale.is_zh() {
+                        format!("远端操作失败 · {}", ui::transfer_reason(&resp.error, true))
+                    } else {
+                        format!("Remote error: {}", resp.error)
+                    });
                 }
             }
 
@@ -5524,11 +5622,38 @@ where
                 ui_dirty = true;
             }
 
-            // Poll one-shot PNG screenshot completion from DecodeWorker
-            if let Some(dec) = &active_decoder
-                && let Some(msg) = dec.take_screenshot_result()
+            // Only expire requests still waiting for a frame. PNG compression may take longer.
+            if screenshot_requested_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(4))
+                && let Some(dec) = &active_decoder
+                && let Ok(mut pending) = dec.screenshot_req.try_lock()
+                && let Some(events) = pending.take()
             {
-                capture_status = Some(msg);
+                let _ = events.send(CaptureEvent::ScreenshotCancelled);
+            }
+            // The result channel outlives a decoder replacement within this session.
+            let captures: Vec<_> = capture_rx.try_iter().collect();
+            for result in &captures {
+                match result {
+                    CaptureEvent::Recording(_) => {
+                        if !active_decoder
+                            .as_ref()
+                            .is_some_and(DecodeWorker::is_recording)
+                        {
+                            sess.set_audio_recorder_tap(None);
+                            recording_started_at = None;
+                        }
+                    }
+                    _ => screenshot_requested_at = None,
+                }
+            }
+            if let Some((title, body)) = CaptureEvent::notification(&captures, hud_locale.is_zh()) {
+                capture_status = Some(format!("{title} · {body}"));
+                active_toast = Some(ClientHudToast::new(
+                    title,
+                    body,
+                    false,
+                    &client_settings.notifications,
+                ));
                 ui_dirty = true;
             }
 
@@ -5972,7 +6097,8 @@ where
             let rem_secs = rc
                 .next_retry_at
                 .saturating_duration_since(Instant::now())
-                .as_secs() as u32;
+                .as_secs_f64()
+                .ceil() as u32;
             if rem_secs != rc.last_tick_secs {
                 rc.last_tick_secs = rem_secs;
                 ui_dirty = true;
@@ -5986,13 +6112,30 @@ where
                 );
                 let id_clone = client_identity.clone();
                 let opts_clone = rc.opts.clone();
-                rc.inflight =
-                    Some(rt.spawn(async move { connect_to_host(&id_clone, opts_clone).await }));
+                let (progress_tx, progress) = tokio::sync::mpsc::unbounded_channel();
+                rc.inflight = Some(ReconnectAttempt {
+                    handle: rt.spawn(async move {
+                        connect_to_host_with_progress(&id_clone, opts_clone, Some(progress_tx))
+                            .await
+                    }),
+                    progress,
+                    awaiting_approval: false,
+                });
                 ui_dirty = true;
             }
-            let finished = rc.inflight.as_ref().is_some_and(|h| h.is_finished());
-            if finished && let Some(handle) = rc.inflight.take() {
-                let join_res = rt.block_on(handle).unwrap_or_else(|e| {
+            if let Some(attempt) = &mut rc.inflight
+                && let Ok(ConnectProgressEvent::PendingApproval { .. }) =
+                    attempt.progress.try_recv()
+            {
+                attempt.awaiting_approval = true;
+                ui_dirty = true;
+            }
+            let finished = rc
+                .inflight
+                .as_ref()
+                .is_some_and(|job| job.handle.is_finished());
+            if finished && let Some(job) = rc.inflight.take() {
+                let join_res = rt.block_on(job.handle).unwrap_or_else(|e| {
                     Err(ClientError::Config(format!("reconnect task failed: {e}")))
                 });
                 match join_res {
@@ -6097,6 +6240,20 @@ where
                             });
                             break 'main_loop;
                         }
+                        ui_dirty = true;
+                    }
+                    Err(ClientError::ApprovalDenied(reason)) => {
+                        // A host decision ends this reconnect, including future retries.
+                        reconnect_state = None;
+                        if ipc_bridge.is_some() {
+                            IpcBridge::emit(&IpcEvent::ApprovalDenied { reason });
+                            break 'main_loop;
+                        }
+                        dashboard.status_banner = Some(if hud_locale.is_zh() {
+                            format!("主机拒绝了重连：{reason}")
+                        } else {
+                            format!("Host declined reconnection: {reason}")
+                        });
                         ui_dirty = true;
                     }
                     Err(e) => {
@@ -6208,6 +6365,24 @@ where
             });
             ui_dirty = true;
         }
+
+        // A standalone player can return to the dashboard and open a different Host.
+        // A pending reconnect still belongs to the same session, including its chat draft.
+        let showing_session = active_session.is_some() || reconnect_state.is_some();
+        if session_ui_active && !showing_session {
+            ui::clear_session_panels(
+                &mut chat_ui,
+                &mut file_browser,
+                &mut active_file_transfers,
+                &mut pending_file_offers,
+            );
+            active_toast = None;
+            capture_status = None;
+            (capture_tx, capture_rx) = mpsc::channel();
+            screenshot_requested_at = None;
+            ui_dirty = true;
+        }
+        session_ui_active = showing_session;
 
         // Zero performance regression & Event-Driven Render Gate:
         // - When streaming with `OsdDisplayMode::Hidden`, Voice Typing closed, and no pending file prompt,
@@ -6392,6 +6567,7 @@ where
                             clipboard_status: &clipboard_bridge.status,
                             voice_typing_open: voice_typing.open,
                             file_browser_open: file_browser.open,
+                            files_allowed,
                             active_virtual_display_id,
                             mouse_captured: if osd_mode == OsdDisplayMode::ExpandedControlCenter {
                                 sdl_mouse.desired_relative
@@ -6446,6 +6622,7 @@ where
                             } else {
                                 0
                             },
+                            screenshot_busy: screenshot_requested_at.is_some(),
                             capture_status: capture_status.as_deref(),
                             chat_open: chat_ui.open,
                             chat_unread: chat_ui.unread_count,
@@ -6532,16 +6709,17 @@ where
                             hud_locale,
                         ));
                     } else if let Some(rc) = &reconnect_state {
-                        let rem_secs = rc
-                            .next_retry_at
-                            .saturating_duration_since(Instant::now())
-                            .as_secs() as u32;
+                        let phase = match &rc.inflight {
+                            Some(job) if job.awaiting_approval => ui::ReconnectPhase::AwaitingApproval,
+                            Some(_) => ui::ReconnectPhase::Connecting,
+                            None => ui::ReconnectPhase::Countdown(rc.last_tick_secs.max(1)),
+                        };
                         let ui_state = ReconnectUiState {
                             host_name: rc.host_name.clone(),
                             attempt: rc.attempt,
                             max_attempts: rc.max_attempts,
-                            seconds_remaining: rem_secs,
-                            last_error: rc.last_error.clone(),
+                            phase,
+                            last_error: rc.last_error.clone().filter(|_| rc.inflight.is_none()),
                         };
                         pending_actions =
                             ui::draw_reconnect_banner(ctx, &ui_state, hud_theme, hud_locale);
@@ -6642,7 +6820,8 @@ where
                         opts.target_height = res_h;
                         opts.target_fps = target_fps;
                         opts.constant_fps = constant_fps;
-                        opts.file_transfer_enabled = client_settings.file_transfer.enabled;
+                        opts.file_transfer_enabled =
+                            client_settings.file_transfer.enabled && !view_only;
                         opts.file_receive_mode = client_settings.file_transfer.receive_mode;
                         opts.app_id = cli.app_id.clone();
                         opts.quit_app_on_disconnect =
@@ -6714,7 +6893,7 @@ where
                         clipboard_enabled: client_settings.clipboard.enabled,
                         clipboard_direction: client_settings.clipboard.direction,
                         clipboard_max_mb: client_settings.clipboard.max_item_mb,
-                        file_transfer_enabled: client_settings.file_transfer.enabled,
+                        file_transfer_enabled: client_settings.file_transfer.enabled && !view_only,
                         file_receive_mode: client_settings.file_transfer.receive_mode,
                         file_save_dir: PathBuf::from(
                             &client_settings.file_transfer.default_save_dir,
@@ -6917,6 +7096,13 @@ where
                 }
                 UiAction::ToggleViewOnly(vo) => {
                     view_only = vo;
+                    let enabled = !vo && client_settings.file_transfer.enabled;
+                    if let Some(sess) = &active_session {
+                        sess.set_file_transfer_enabled(enabled);
+                    }
+                    if let Some(opts) = &mut last_connected_opts {
+                        opts.file_transfer_enabled = enabled;
+                    }
                     if view_only {
                         sdl_mouse.set_desired(false);
                     }
@@ -6981,7 +7167,7 @@ where
                     ui_dirty = true;
                 }
                 UiAction::ToggleFileBrowserWindow => {
-                    file_browser.open = !file_browser.open;
+                    file_browser.open = !file_browser.open && files_allowed;
                     if file_browser.open {
                         file_browser.local_entries = scan_local_dir(&file_browser.local_dir);
                         if let Some(sess) = &active_session {
@@ -7023,7 +7209,11 @@ where
                         // Save directly into the user's currently open local pane directory!
                         sess.set_file_save_dir(file_browser.local_dir.clone());
                         sess.download_remote_path(path.clone());
-                        file_browser.status = Some(format!("Requested download: {path}"));
+                        file_browser.status = Some(if hud_locale.is_zh() {
+                            format!("已请求下载 · {path}")
+                        } else {
+                            format!("Requested download: {path}")
+                        });
                         ui_dirty = true;
                     }
                 }
@@ -7039,24 +7229,27 @@ where
                             match sess.send_folder_recursive(local_path.clone(), target_spec, rate)
                             {
                                 Ok(ids) => {
-                                    file_browser.status = Some(format!(
-                                        "Queued {} files from folder upload",
-                                        ids.len()
-                                    ));
+                                    file_browser.status =
+                                        Some(ui::queued_folder(ids.len(), hud_locale.is_zh()));
                                 }
                                 Err(e) => {
-                                    file_browser.status = Some(format!("Folder upload error: {e}"));
+                                    file_browser.status = Some(
+                                        ui::transfer_reason(&e.to_string(), hud_locale.is_zh())
+                                            .to_owned(),
+                                    );
                                 }
                             }
                         } else {
                             sess.send_file_to_dir(local_path.clone(), target_spec, rate);
-                            file_browser.status = Some(format!(
-                                "Queued upload: {}",
-                                local_path
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("file")
-                            ));
+                            let name = local_path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("file");
+                            file_browser.status = Some(if hud_locale.is_zh() {
+                                format!("已加入上传队列 · {name}")
+                            } else {
+                                format!("Upload queued · {name}")
+                            });
                         }
                         ui_dirty = true;
                     }
@@ -7475,10 +7668,19 @@ where
                     let _ = persisted.save_atomic(&settings_path);
                 }
                 UiAction::TakeScreenshot => {
-                    if let Some(dec) = &active_decoder {
-                        let out = crate::recorder::default_capture_path("screenshot", "png");
-                        dec.request_screenshot(out);
-                        capture_status = Some("Capturing PNG screenshot...".to_owned());
+                    if screenshot_requested_at.is_none()
+                        && let Some(dec) = &active_decoder
+                    {
+                        dec.request_screenshot(capture_tx.clone());
+                        screenshot_requested_at = Some(Instant::now());
+                        capture_status = Some(
+                            if hud_locale.is_zh() {
+                                "正在保存 PNG 截图…"
+                            } else {
+                                "Saving PNG screenshot…"
+                            }
+                            .into(),
+                        );
                         ui_dirty = true;
                     }
                 }
@@ -7486,51 +7688,55 @@ where
                     if let (Some(sess), Some(dec)) = (&active_session, &active_decoder) {
                         if dec.is_recording() {
                             sess.set_audio_recorder_tap(None);
-                            if let Some((path, frames, bytes)) = dec.stop_recording() {
-                                let kb = bytes / 1024;
-                                capture_status = Some(format!(
-                                    "Saved {} ({frames} frames, {kb} KB)",
-                                    path.display()
-                                ));
-                            }
+                            dec.recorder.stop();
                             recording_started_at = None;
-                        } else {
+                        } else if !dec.stop.load(Ordering::Acquire) {
                             let vcfg = sess.active_video_config.read().unwrap().clone();
                             let audio_ch = sess.active_audio_layout.read().unwrap().channels();
                             let out = crate::recorder::default_capture_path("recording", "mkv");
-                            let (audio_tap_tx, audio_tap_rx) =
-                                crossbeam_channel::bounded::<(bytes::Bytes, u64)>(256);
-                            match dec.start_recording(
+                            match LocalStreamRecorder::start(
                                 out.clone(),
                                 vcfg.codec,
                                 vcfg.width,
                                 vcfg.height,
                                 vcfg.fps,
                                 audio_ch,
-                                Some(audio_tap_rx),
                             ) {
-                                Ok(()) => {
-                                    sess.set_audio_recorder_tap(Some(audio_tap_tx));
+                                Ok(writer) => {
+                                    let (audio_tx, audio_rx) = crossbeam_channel::bounded(256);
+                                    if !dec.recorder.start(
+                                        writer,
+                                        audio_rx,
+                                        sess.elapsed_since_start(),
+                                        capture_tx.clone(),
+                                    ) {
+                                        continue;
+                                    }
+                                    sess.set_audio_recorder_tap(Some(audio_tx));
                                     recording_started_at = Some(Instant::now());
                                     sess.request_idr("recording-start-idr");
-                                    capture_status = Some(format!(
-                                        "Recording zero-reencode MKV (+Opus {audio_ch}ch): {}",
-                                        out.display()
-                                    ));
+                                    capture_status = Some(if hud_locale.is_zh() {
+                                        format!(
+                                            "正在录制 MKV（Opus {audio_ch} 声道）· {}",
+                                            out.display()
+                                        )
+                                    } else {
+                                        format!(
+                                            "Recording MKV (Opus {audio_ch} ch) · {}",
+                                            out.display()
+                                        )
+                                    });
                                 }
                                 Err(e) => {
-                                    capture_status = Some(format!("Record failed: {e}"));
+                                    let _ = capture_tx.send(CaptureEvent::Recording(Err(e)));
                                 }
                             }
                         }
                         ui_dirty = true;
                     }
                 }
-                UiAction::ToggleChatDrawer => {
-                    chat_ui.open = !chat_ui.open;
-                    if chat_ui.open {
-                        chat_ui.unread_count = 0;
-                    }
+                UiAction::SetChatDrawerOpen(open) => {
+                    chat_ui.set_open(open);
                     ui_dirty = true;
                 }
                 UiAction::SendChatMessage(text) => {
@@ -7555,7 +7761,7 @@ where
                     if let Some(mut rc) = reconnect_state.take()
                         && let Some(h) = rc.inflight.take()
                     {
-                        h.abort();
+                        h.handle.abort();
                     }
                     ui_dirty = true;
                     if ipc_bridge.is_some() {
@@ -7615,7 +7821,7 @@ where
                     if let Some(mut rc) = reconnect_state.take()
                         && let Some(h) = rc.inflight.take()
                     {
-                        h.abort();
+                        h.handle.abort();
                     }
                     secondary_windows.clear();
                     privacy_black_screen = false;
@@ -7687,7 +7893,7 @@ where
     secondary_windows.clear();
     let was_reconnecting = if let Some(mut rc) = reconnect_state.take() {
         if let Some(h) = rc.inflight.take() {
-            h.abort();
+            h.handle.abort();
         }
         true
     } else {
@@ -8907,6 +9113,76 @@ mod tests {
             true,
             false
         ));
+    }
+
+    #[test]
+    fn gamepad_permission_is_independent_and_observer_cannot_inject() {
+        for (keyboard_mouse, gamepad) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let p = ClientSessionPermissions {
+                allow_keyboard_mouse: keyboard_mouse,
+                allow_gamepad: gamepad,
+                ..Default::default()
+            };
+            assert_eq!(
+                InputAccess::for_session(p, ClientControlRole::Controller),
+                InputAccess {
+                    keyboard_mouse,
+                    gamepad
+                }
+            );
+            assert_eq!(
+                InputAccess::for_session(p, ClientControlRole::Observer),
+                InputAccess::default()
+            );
+            assert_eq!(
+                InputAccess::for_session(
+                    ClientSessionPermissions {
+                        view_only: true,
+                        ..p
+                    },
+                    ClientControlRole::Controller
+                ),
+                InputAccess::default()
+            );
+        }
+    }
+
+    #[test]
+    fn start_hold_only_toggles_once_until_release() {
+        let mut hold = StartHold::default();
+        let now = Instant::now();
+        for (ms, pressed, expected) in [
+            (0, true, false),
+            (699, true, false),
+            (700, true, true),
+            (2800, true, false),
+            (2900, false, false),
+            (3000, true, false),
+            (3700, true, true),
+        ] {
+            assert_eq!(
+                hold.toggle(pressed, true, now + Duration::from_millis(ms)),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn start_hold_needs_a_fresh_press_after_a_pause_or_permission_change() {
+        let mut hold = StartHold::default();
+        let now = Instant::now();
+        assert!(!hold.toggle(true, true, now));
+        assert!(hold.toggle(true, true, now + Duration::from_secs(1)));
+        hold.suspend(true);
+        assert!(!hold.toggle(true, true, now + Duration::from_secs(2)));
+        assert!(!hold.toggle(true, false, now + Duration::from_secs(3)));
+        assert!(!hold.toggle(true, true, now + Duration::from_secs(4)));
+        assert!(!hold.toggle(true, true, now + Duration::from_secs(5)));
+        hold.suspend(false);
+        assert!(!hold.toggle(true, true, now + Duration::from_secs(6)));
+        assert!(hold.toggle(true, true, now + Duration::from_secs(7)));
     }
 
     #[test]

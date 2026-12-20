@@ -761,6 +761,7 @@ export interface FileTransferItemDto {
   totalBytes: number;
   status: "queued" | "active" | "completed" | "failed" | "cancelled";
   sha256Verified?: boolean;
+  canCancel?: boolean;
   detail?: string;
 }
 

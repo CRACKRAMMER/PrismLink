@@ -239,7 +239,7 @@ jobs:
           node-version: 22
           cache: pnpm
       - name: Install macOS dependencies
-        run: brew install opus ffmpeg pkg-config protobuf sdl3
+        run: brew install pkg-config protobuf cmake ninja meson nasm
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Configure macOS code signing (Developer ID > persistent self-signed > ad-hoc)

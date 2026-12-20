@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 pkgname=prismlink
-pkgver=0.1.7
+pkgver=0.2.0
+_sourcever=0.2.0
 pkgrel=1
 pkgdesc='Unified cross-platform competitive low-latency remote desktop & game streaming'
 arch=('x86_64' 'aarch64')
@@ -36,11 +37,11 @@ optdepends=(
 )
 conflicts=('prismlink-git' 'prismlink-bin')
 options=('!lto' '!debug')
-source=("PrismLink-${pkgver}.tar.gz::https://github.com/CRACKRAMMER/PrismLink/archive/refs/tags/v${pkgver}.tar.gz")
+source=("PrismLink-${pkgver}.tar.gz::https://github.com/CRACKRAMMER/PrismLink/archive/refs/tags/v${_sourcever}.tar.gz")
 sha256sums=('SKIP')
 
 prepare() {
-  cd "$srcdir/PrismLink-${pkgver}"
+  cd "$srcdir/PrismLink-${_sourcever}"
   if [ -f pnpm-workspace.yaml ]; then
     pnpm install --frozen-lockfile
   fi
@@ -50,7 +51,7 @@ prepare() {
 }
 
 build() {
-  cd "$srcdir/PrismLink-${pkgver}"
+  cd "$srcdir/PrismLink-${_sourcever}"
   export CARGO_TARGET_DIR="$srcdir/target"
   if [ -f pnpm-workspace.yaml ]; then
     pnpm --filter @prismlink/web build
@@ -60,7 +61,7 @@ build() {
 }
 
 package() {
-  cd "$srcdir/PrismLink-${pkgver}"
+  cd "$srcdir/PrismLink-${_sourcever}"
   if [ -f "$srcdir/target/release/prismlink" ]; then
     install -Dm755 "$srcdir/target/release/prismlink" "$pkgdir/usr/bin/prismlink"
   else

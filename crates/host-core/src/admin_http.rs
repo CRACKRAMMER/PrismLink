@@ -61,15 +61,17 @@ pub struct ChatLogEntry {
     pub timestamp_unix: u64,
 }
 
+type NativeFileSender = mpsc::UnboundedSender<(PathBuf, u64, [u8; 32])>;
+
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveNativeSessionEntry {
     pub info: ActiveSessionInfo,
     pub client_node_id: NodeId,
     pub auth_source: crate::pairing::TrustSource,
     pub kick_tx: watch::Sender<bool>,
-    #[allow(dead_code)]
     pub permissions_tx: watch::Sender<SessionPermissions>,
-    pub file_send_tx: mpsc::UnboundedSender<(PathBuf, u64, [u8; 32])>,
+    // Web clients initiate their own downloads through the remote browser.
+    pub file_send_tx: Option<NativeFileSender>,
     pub chat_tx: mpsc::UnboundedSender<ChatLogEntry>,
     pub chat_history: Arc<Mutex<VecDeque<ChatLogEntry>>>,
 }
@@ -1831,6 +1833,9 @@ impl HostAdminHandle {
         }
 
         *self.state.settings.write().unwrap() = settings.clone();
+        self.state
+            .control_arbiter
+            .enable_gamepads(settings.allow_gamepad);
         if let Err(e) = settings.save_atomic(&self.state.settings_path) {
             warn!(error = %e, path = %self.state.settings_path.display(), "Failed to persist host.toml");
         }
@@ -2251,6 +2256,39 @@ impl HostAdminHandle {
                 "file transfer disabled by host policy".into(),
             ));
         }
+        // Pin the recipient before hashing. A reconnect or a second session
+        // during a large read must never redirect the operator's selection.
+        let (target_sid, sender) = {
+            let sessions = self.state.active_sessions.read().unwrap();
+            let target = match session_id {
+                Some(raw) => raw
+                    .parse::<u64>()
+                    .map_err(|_| HostError::Config("invalid session_id".into()))?,
+                None if sessions.len() > 1 => {
+                    return Err(HostError::Config(
+                        "select a recipient when multiple sessions are active".into(),
+                    ));
+                }
+                None => *sessions.keys().next().ok_or_else(|| {
+                    HostError::Config("no active connected client session to receive file".into())
+                })?,
+            };
+            let entry = sessions
+                .get(&target)
+                .ok_or_else(|| HostError::Config("selected file recipient disconnected".into()))?;
+            if !entry.permissions_tx.borrow().can_file_transfer() {
+                return Err(HostError::Config(
+                    "file transfer disabled for this session".into(),
+                ));
+            }
+            let sender = entry.file_send_tx.as_ref().ok_or_else(|| {
+                HostError::Config("Web clients must download files from the remote browser".into())
+            })?;
+            if sender.is_closed() {
+                return Err(HostError::Config("session file channel closed".into()));
+            }
+            (target, sender.clone())
+        };
         let path_for_hash = path.clone();
         let (total_bytes, digest) = tokio::task::spawn_blocking(move || {
             let meta = std::fs::metadata(&path_for_hash).map_err(|_| {
@@ -2276,26 +2314,34 @@ impl HostAdminHandle {
         .map_err(|e| HostError::Config(format!("file hash task failed: {e}")))??;
 
         let hex_sha: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        let sessions = self.state.active_sessions.read().unwrap();
-        let entry = if let Some(sid_str) = session_id {
-            let sid = sid_str
-                .parse::<u64>()
-                .map_err(|_| HostError::Config("invalid session_id".into()))?;
-            sessions.get(&sid)
-        } else {
-            sessions.values().next()
-        };
-        let Some(entry) = entry else {
+        let settings = self.state.settings.read().unwrap();
+        if !settings.file_transfer_enabled
+            || total_bytes > u64::from(settings.file_max_mb.clamp(1, 16_384)) * 1024 * 1024
+        {
             return Err(HostError::Config(
-                "no active connected client session to receive file".into(),
+                "file transfer blocked by host policy".into(),
             ));
-        };
-        let target_sid = entry.info.session_id.clone();
-        entry
-            .file_send_tx
+        }
+        drop(settings);
+        let sessions = self.state.active_sessions.read().unwrap();
+        let entry = sessions
+            .get(&target_sid)
+            .filter(|entry| {
+                entry
+                    .file_send_tx
+                    .as_ref()
+                    .is_some_and(|current| current.same_channel(&sender))
+            })
+            .ok_or_else(|| HostError::Config("selected file recipient disconnected".into()))?;
+        if !entry.permissions_tx.borrow().can_file_transfer() {
+            return Err(HostError::Config(
+                "file transfer disabled for this session".into(),
+            ));
+        }
+        sender
             .send((path, total_bytes, digest))
             .map_err(|_| HostError::Config("session file channel closed".into()))?;
-        Ok((target_sid, hex_sha))
+        Ok((target_sid.to_string(), hex_sha))
     }
 
     pub async fn set_webrtc_gateway_enabled(
@@ -3664,6 +3710,7 @@ pub(crate) fn build_admin_state(
     shutdown_tx: watch::Sender<bool>,
 ) -> Arc<HostAdminState> {
     let (bearer_token, cookie_token) = new_admin_tokens();
+    let gamepads_enabled = settings.allow_gamepad;
     let settings_shared_mode_init = (
         settings.control_mode.eq_ignore_ascii_case("shared"),
         settings.allow_control_handoff,
@@ -3716,6 +3763,7 @@ pub(crate) fn build_admin_state(
         sessions_drained_notify: Notify::new(),
         control_arbiter: {
             let arbiter = Arc::new(crate::ControlArbiter::new(input));
+            arbiter.enable_gamepads(gamepads_enabled);
             let s = settings_shared_mode_init;
             if s.0 {
                 arbiter.set_shared_control_mode(true, s.1);
@@ -4335,7 +4383,7 @@ mod tests {
                     auth_source: crate::pairing::TrustSource::UnattendedPassword,
                     kick_tx: kick_tx_pw,
                     permissions_tx: perm_tx1,
-                    file_send_tx: f_tx1,
+                    file_send_tx: Some(f_tx1),
                     chat_tx: c_tx1,
                     chat_history: Arc::new(Mutex::new(VecDeque::new())),
                 },
@@ -4357,7 +4405,7 @@ mod tests {
                     auth_source: crate::pairing::TrustSource::PairingPin,
                     kick_tx: kick_tx_pin,
                     permissions_tx: perm_tx2,
-                    file_send_tx: f_tx2,
+                    file_send_tx: Some(f_tx2),
                     chat_tx: c_tx2,
                     chat_history: Arc::new(Mutex::new(VecDeque::new())),
                 },

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 pkgname=prismlink-relay
-pkgver=0.1.7
+pkgver=0.2.0
+_sourcever=0.2.0
 pkgrel=1
 pkgdesc='Zero-knowledge rendezvous and encrypted UDP/TCP relay server for PrismLink'
 arch=('x86_64' 'aarch64')
@@ -11,24 +12,24 @@ makedepends=('cargo' 'protobuf' 'rust')
 optdepends=('systemd: system service unit')
 conflicts=('prismlink-relay-git' 'prismlink-relay-bin')
 options=('!lto' '!debug')
-source=("PrismLink-${pkgver}.tar.gz::https://github.com/CRACKRAMMER/PrismLink/archive/refs/tags/v${pkgver}.tar.gz")
+source=("PrismLink-${pkgver}.tar.gz::https://github.com/CRACKRAMMER/PrismLink/archive/refs/tags/v${_sourcever}.tar.gz")
 sha256sums=('SKIP')
 
 prepare() {
-  cd "$srcdir/PrismLink-${pkgver}"
+  cd "$srcdir/PrismLink-${_sourcever}"
   local target
   target="$(rustc -vV | sed -n 's/^host: //p')"
   cargo fetch --locked --target "$target"
 }
 
 build() {
-  cd "$srcdir/PrismLink-${pkgver}"
+  cd "$srcdir/PrismLink-${_sourcever}"
   export CARGO_TARGET_DIR="$srcdir/target"
   cargo build --release --locked --frozen --bin prismlink-relay
 }
 
 package() {
-  cd "$srcdir/PrismLink-${pkgver}"
+  cd "$srcdir/PrismLink-${_sourcever}"
   install -Dm755 "$srcdir/target/release/prismlink-relay" "$pkgdir/usr/bin/prismlink-relay"
   install -Dm644 packaging/relay/prismlink-relay.service \
     "$pkgdir/usr/lib/systemd/system/prismlink-relay.service"

@@ -2,6 +2,7 @@ param(
   [string]$Version = "",
   [string]$OutDir = "",
   [switch]$SkipBuild,
+  # Retained for callers of the former split launcher. Both packages use the unified executable.
   [switch]$SkipLauncher,
   [switch]$CanonicalNames
 )
@@ -19,21 +20,27 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 }
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
   $OutDir = Join-Path $Root "releases"
+} else {
+  $OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
 }
 
 & (Join-Path $Root "packaging\windows\build-msi.ps1") `
   -Version $Version `
   -OutDir $OutDir `
   -SkipBuild:$SkipBuild `
-  -SkipLauncher:$SkipLauncher `
   -CanonicalNames:$CanonicalNames
 
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
 $SumFile = Join-Path $OutDir "SHA256SUMS.txt"
-Remove-Item -Force -ErrorAction SilentlyContinue $SumFile
-$Files = Get-ChildItem -Path $OutDir -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" -and -not $_.Name.StartsWith(".") } | Sort-Object Name
+$Base = if ($CanonicalNames) { "prismlink" } else { "prismlink-v" + $Version.Trim().TrimStart('v', 'V') }
+$Files = foreach ($Suffix in @("msi", "zip")) {
+  Get-Item -LiteralPath (Join-Path $OutDir "$Base-windows-x64.$Suffix") -ErrorAction Stop
+}
 $Lines = foreach ($F in $Files) {
-  $Hash = (Get-FileHash -Path $F.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+  $Hash = (Get-FileHash -LiteralPath $F.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
   "$Hash  $($F.Name)"
 }
-Set-Content -Path $SumFile -Value $Lines -Encoding UTF8
+# Windows PowerShell 5.1's Set-Content -Encoding UTF8 prefixes the first hash with a BOM.
+[IO.File]::WriteAllLines($SumFile, [string[]]$Lines, [Text.UTF8Encoding]::new($false))
 Write-Host "Wrote $SumFile"

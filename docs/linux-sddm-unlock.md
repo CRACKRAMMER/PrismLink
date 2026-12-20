@@ -7,7 +7,7 @@
 | **开机停留在哪** | 自动进入桌面并在 1 秒内立即锁屏 | 停留在标准 SDDM 登录界面 |
 | **视频与输入链路** | 用户级 Wayland PipeWire + KWin EIS（完整性能/音频/剪贴板） | `libdrm` KMS `DMA-BUF`（含 `MAP_DUMB` 虚拟机回退）+ `/dev/uinput` |
 | **权限要求** | 仅安装最小权限 Polkit 规则 `50-prismlink-unlock.rules` | 系统级 systemd unit（仅 `CAP_SYS_ADMIN` + `video/render/input` 组） |
-| **解锁/登录方式** | 已配对受信任设备连入时自动调用 `loginctl unlock-session` | 客户端直接看到 SDDM 画面并输入系统密码登录，登录后自动移交端口给用户级 `prismlink-host` |
+| **解锁/登录方式** | 已配对受信任设备连入时自动调用 `loginctl unlock-session` | 客户端直接看到 SDDM 画面并输入系统密码登录，登录后自动移交端口给用户级 `prismlink host` |
 | **适用场景** | 个人主力工作站、无人值守开发机、开箱即用 | 多用户主机、严禁自动登录的企业/公用终端 |
 
 ---

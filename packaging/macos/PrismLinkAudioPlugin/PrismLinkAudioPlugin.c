@@ -30,17 +30,22 @@
 #define PL_VMIC_MAGIC 0x504C564DU
 
 typedef struct PlVmicShmLayout {
-    uint32_t magic;
-    uint32_t sample_rate;
+    _Atomic uint32_t magic;
+    _Atomic uint32_t sample_rate;
     _Atomic uint32_t write_idx;
-    _Atomic uint32_t read_idx;
-    float samples[PL_VMIC_RING_FRAMES];
+    _Atomic uint32_t idle_idx; /* Last write cursor before idle, at the old read_idx offset. */
+    _Atomic float samples[PL_VMIC_RING_FRAMES];
 } PlVmicShmLayout;
 
 static _Atomic(PlVmicShmLayout *) g_shm = NULL;
 static _Atomic uint32_t g_local_read_idx = 0;
 static _Atomic int g_primed = 0;
+static _Atomic int g_reset_reader = 0;
 static float g_last_sample = 0.0f;
+static uint32_t g_wait_frames = 0;
+
+_Static_assert(sizeof(PlVmicShmLayout) == 16U + PL_VMIC_RING_FRAMES * sizeof(float), "virtual mic shared ABI");
+_Static_assert(__atomic_always_lock_free(sizeof(float), 0), "virtual mic samples must be lock-free");
 
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((unused))
@@ -80,104 +85,78 @@ static void pl_vmic_map_shm(void) {
     }
 }
 
-/* Lock-free real-time CoreAudio IO callback reader: zero syscalls, zero allocations, zero locks.
- * Uses adaptive pre-buffering (>= 2 * IO quantum or 25ms) + smooth micro fade-out/in so 480-sample
- * network packets vs 512-frame CoreAudio IO quanta never produce periodic zero-fill clicks. */
+/* 48 kHz mono. Count callback frames instead of reading the system clock on the IO thread.
+ * A short utterance must drain even if it never fills the usual pre-roll buffer. */
 void pl_vmic_read_io_frames(float *out_mono, uint32_t frame_count) {
-    PlVmicShmLayout *shm = atomic_load_explicit(&g_shm, memory_order_acquire);
-    if (!shm || shm->magic != PL_VMIC_MAGIC) {
-        memset(out_mono, 0, (size_t)frame_count * sizeof(float));
+    if (!out_mono || frame_count == 0U) {
+        return;
+    }
+    if (atomic_load_explicit(&g_reset_reader, memory_order_acquire)) {
+        atomic_store_explicit(&g_reset_reader, 0, memory_order_relaxed);
         g_last_sample = 0.0f;
+        g_wait_frames = 0;
+        atomic_store_explicit(&g_primed, 0, memory_order_relaxed);
+    }
+    PlVmicShmLayout *shm = atomic_load_explicit(&g_shm, memory_order_acquire);
+    if (!shm || atomic_load_explicit(&shm->magic, memory_order_acquire) != PL_VMIC_MAGIC) {
+        memset(out_mono, 0, (size_t)frame_count * sizeof(float));
+        if (shm) {
+            /* write_idx may already include the first packet of the next burst. */
+            uint32_t end = atomic_load_explicit(&shm->idle_idx, memory_order_acquire);
+            atomic_store_explicit(&g_local_read_idx, end, memory_order_relaxed);
+        }
+        g_last_sample = 0.0f;
+        g_wait_frames = 0;
         atomic_store_explicit(&g_primed, 0, memory_order_relaxed);
         return;
     }
-    uint32_t w = atomic_load_explicit(&shm->write_idx, memory_order_acquire);
+    const uint32_t w = atomic_load_explicit(&shm->write_idx, memory_order_acquire);
     uint32_t r = atomic_load_explicit(&g_local_read_idx, memory_order_relaxed);
     uint32_t avail = w - r;
-
-    uint32_t target_buf = (frame_count * 2U > 1200U) ? (frame_count * 2U) : 1200U; /* >= 25ms @ 48k */
-    uint32_t high_water = (frame_count * 4U > 3840U) ? (frame_count * 4U) : 3840U; /* >= 80ms @ 48k */
-    if (high_water > PL_VMIC_RING_FRAMES - 512U) {
-        high_water = PL_VMIC_RING_FRAMES - 512U;
-    }
-    if (target_buf >= high_water) {
-        target_buf = high_water / 2U;
-    }
-
-    int primed = atomic_load_explicit(&g_primed, memory_order_relaxed);
-    if (!primed) {
-        if (avail > high_water) {
-            r = w - target_buf;
-            avail = target_buf;
-        }
-        if (avail < target_buf) {
-            memset(out_mono, 0, (size_t)frame_count * sizeof(float));
-            atomic_store_explicit(&g_local_read_idx, r, memory_order_release);
-            return;
-        }
-        atomic_store_explicit(&g_primed, 1, memory_order_relaxed);
-        /* 2ms fade-in from silence to avoid click on talkspurt start */
-        uint32_t fade_in = (frame_count < 96U) ? frame_count : 96U;
-        for (uint32_t i = 0; i < frame_count; i++) {
-            float s = shm->samples[r % PL_VMIC_RING_FRAMES];
-            r++;
-            if (i < fade_in) {
-                s *= (float)(i + 1U) / (float)fade_in;
-            }
-            out_mono[i] = s;
-            g_last_sample = s;
-        }
-        atomic_store_explicit(&g_local_read_idx, r, memory_order_release);
+    const uint32_t quantum = frame_count < 1920U ? frame_count : 1920U;
+    const uint32_t target = quantum > 600U ? quantum * 2U : 1200U;
+    const uint32_t high_water = quantum > 960U ? quantum * 4U : 3840U;
+    const int starting = !atomic_load_explicit(&g_primed, memory_order_relaxed);
+    if (starting && avail < target && (avail == 0U || g_wait_frames < 1200U)) {
+        g_wait_frames = avail == 0U ? 0U : g_wait_frames + quantum;
+        memset(out_mono, 0, (size_t)frame_count * sizeof(float));
         return;
     }
-
-    /* Smooth crossfaded trim when buffer drifts past high_water (always keeping >= target_buf > frame_count). */
-    if (avail > high_water) {
-        uint32_t new_r = w - target_buf;
-        uint32_t xfade = (frame_count < 128U) ? frame_count : 128U;
-        for (uint32_t i = 0; i < frame_count; i++) {
-            float s_new = shm->samples[(new_r + i) % PL_VMIC_RING_FRAMES];
-            if (i < xfade) {
-                float s_old = shm->samples[(r + i) % PL_VMIC_RING_FRAMES];
-                float t = (float)(i + 1U) / (float)xfade;
-                s_new = s_old * (1.0f - t) + s_new * t;
-            }
-            out_mono[i] = s_new;
-            g_last_sample = s_new;
-        }
-        r = new_r + frame_count;
-        atomic_store_explicit(&g_local_read_idx, r, memory_order_release);
-        return;
+    g_wait_frames = 0;
+    const uint32_t previous = r;
+    const int trim = avail > high_water;
+    const int can_crossfade = trim && !starting && avail <= PL_VMIC_RING_FRAMES;
+    if (trim) {
+        r = w - target;
+        avail = target;
     }
 
-    uint32_t underrun_idx = 0;
-    int hit_underrun = 0;
-    for (uint32_t i = 0; i < frame_count; i++) {
-        if (r != w) {
-            float s = shm->samples[r % PL_VMIC_RING_FRAMES];
-            r++;
-            out_mono[i] = s;
-            g_last_sample = s;
-        } else {
-            if (!hit_underrun) {
-                hit_underrun = 1;
-                underrun_idx = 0;
-            }
-            /* Exponential/linear 2ms fade-out from last_sample to 0.0f on underrun (no sharp pop) */
-            if (underrun_idx < 96U) {
-                float gain = 1.0f - ((float)(underrun_idx + 1U) / 96.0f);
-                out_mono[i] = g_last_sample * gain;
-                underrun_idx++;
-            } else {
-                out_mono[i] = 0.0f;
-                g_last_sample = 0.0f;
-            }
+    /* A large IO quantum can exceed the readable window. Never advance past w. */
+    const uint32_t count = frame_count < avail ? frame_count : avail;
+    const uint32_t fade_in = count < 96U ? count : 96U;
+    const uint32_t xfade = count < 128U ? count : 128U;
+    for (uint32_t i = 0; i < count; ++i) {
+        float s = atomic_load_explicit(&shm->samples[(r + i) % PL_VMIC_RING_FRAMES], memory_order_relaxed);
+        if ((starting || (trim && !can_crossfade)) && i < fade_in) {
+            s *= (float)(i + 1U) / (float)fade_in;
+        } else if (can_crossfade && i < xfade) {
+            const float old = atomic_load_explicit(&shm->samples[(previous + i) % PL_VMIC_RING_FRAMES], memory_order_relaxed);
+            const float t = (float)(i + 1U) / (float)xfade;
+            s = old * (1.0f - t) + s * t;
         }
+        out_mono[i] = s;
+        g_last_sample = s;
     }
-    if (hit_underrun) {
-        atomic_store_explicit(&g_primed, 0, memory_order_relaxed);
+    for (uint32_t i = count; i < frame_count; ++i) {
+        const uint32_t elapsed = i - count;
+        const float gain = elapsed < 96U ? 1.0f - (float)(elapsed + 1U) / 96.0f : 0.0f;
+        out_mono[i] = g_last_sample * gain;
     }
-    atomic_store_explicit(&g_local_read_idx, r, memory_order_release);
+    if (count < frame_count) {
+        g_last_sample = 0.0f;
+    }
+    atomic_store_explicit(&g_primed, count == frame_count, memory_order_relaxed);
+    atomic_store_explicit(&g_local_read_idx, r + count, memory_order_release);
 }
 
 #if defined(__APPLE__)
@@ -506,10 +485,16 @@ static void pl_shm_poll_tick(void *ctx) {
     }
 }
 
+static void pl_ensure_shm_poller(void);
+
 static void pl_shm_poll_cancel(void *ctx) {
     dispatch_source_t timer = (dispatch_source_t)ctx;
     atomic_store_explicit(&g_shm_poller_active, 0, memory_order_release);
     dispatch_release(timer);
+    /* A new client can start after cancellation but before this handler runs. */
+    if (atomic_load_explicit(&g_io_clients, memory_order_acquire) != 0U) {
+        pl_ensure_shm_poller();
+    }
 }
 
 static void pl_ensure_shm_poller(void) {
@@ -541,6 +526,14 @@ static OSStatus pl_start_io(AudioServerPlugInDriverRef d, AudioObjectID id, UInt
     (void)d; (void)id; (void)client_id;
     pl_vmic_map_shm();
     if (atomic_fetch_add_explicit(&g_io_clients, 1, memory_order_acq_rel) == 0U) {
+        /* Do not play audio published while no recording client was listening.
+         * If the file is still absent, lazy attachment retains the first incoming packet. */
+        PlVmicShmLayout *shm = atomic_load_explicit(&g_shm, memory_order_acquire);
+        if (shm) {
+            uint32_t cursor = atomic_load_explicit(&shm->write_idx, memory_order_acquire);
+            atomic_store_explicit(&g_local_read_idx, cursor, memory_order_release);
+        }
+        atomic_store_explicit(&g_reset_reader, 1, memory_order_release);
         atomic_store_explicit(&g_anchor_host_time, mach_absolute_time(), memory_order_release);
         atomic_store_explicit(&g_io_running, 1, memory_order_release);
     }

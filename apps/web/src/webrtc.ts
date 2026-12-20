@@ -1,3 +1,7 @@
+import { WebFileTransfers } from "./webFileTransfers";
+import { base64ToUint8, uint8ToBase64 } from "./webFileBytes";
+export { base64ToUint8, uint8ToBase64, IncrementalSha256, sha256FallbackHex } from "./webFileBytes";
+
 export interface WebRtcConnectConfig {
   pin?: string;
   unattendedPassword?: string;
@@ -63,6 +67,7 @@ export interface WebFileTransferUpdate {
   totalBytes: number;
   status: "queued" | "active" | "completed" | "failed" | "cancelled";
   sha256Verified?: boolean;
+  canCancel?: boolean;
   detail?: string;
 }
 
@@ -157,26 +162,6 @@ export interface WebRtcCallbacks {
   onAnnotationEvent?: (ev: WebAnnotationEvent) => void;
 }
 
-const FILE_CHUNK_BYTES = 24 * 1024; // Guardrail #2: strictly 24 KB chunks
-
-export function uint8ToBase64(bytes: Uint8Array): string {
-  let bin = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(bin);
-}
-
-export function base64ToUint8(b64: string): Uint8Array {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) {
-    out[i] = bin.charCodeAt(i);
-  }
-  return out;
-}
-
 /** Map a W3C standard Gamepad snapshot to PrismLink wire gamepad bitmask & axes. */
 export function mapBrowserGamepadToWire(
   pad: {
@@ -224,114 +209,6 @@ export function mapBrowserGamepadToWire(
   };
 }
 
-const SHA256_K = new Uint32Array([
-  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-]);
-
-/** Browser-safe memory ceiling for in-memory WebRTC file downloads (512 MiB). */
-const MAX_WEB_DOWNLOAD_BYTES = 512 * 1024 * 1024;
-
-/** Streaming FIPS 180-4 SHA-256 hasher (constant ~320B working memory, zero full-file copies). */
-export class IncrementalSha256 {
-  private readonly h = new Uint32Array([
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-  ]);
-  private readonly block = new Uint8Array(64);
-  private readonly blockView = new DataView(this.block.buffer);
-  private readonly w = new Uint32Array(64);
-  private blockLen = 0;
-  private totalBytes = 0;
-
-  private compress(): void {
-    const { w, h, blockView } = this;
-    for (let i = 0; i < 16; i++) w[i] = blockView.getUint32(i * 4, false);
-    for (let i = 16; i < 64; i++) {
-      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
-      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
-      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
-    }
-    let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
-    for (let i = 0; i < 64; i++) {
-      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
-      const ch = (e & f) ^ (~e & g);
-      const t1 = (hh + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
-      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const t2 = (S0 + maj) >>> 0;
-      hh = g; g = f; f = e; e = (d + t1) >>> 0;
-      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
-    }
-    h[0] = (h[0] + a) >>> 0; h[1] = (h[1] + b) >>> 0; h[2] = (h[2] + c) >>> 0; h[3] = (h[3] + d) >>> 0;
-    h[4] = (h[4] + e) >>> 0; h[5] = (h[5] + f) >>> 0; h[6] = (h[6] + g) >>> 0; h[7] = (h[7] + hh) >>> 0;
-  }
-
-  update(data: Uint8Array): void {
-    let offset = 0;
-    this.totalBytes += data.length;
-    if (this.blockLen > 0) {
-      const take = Math.min(64 - this.blockLen, data.length);
-      this.block.set(data.subarray(0, take), this.blockLen);
-      this.blockLen += take;
-      offset += take;
-      if (this.blockLen === 64) {
-        this.compress();
-        this.blockLen = 0;
-      }
-    }
-    while (offset + 64 <= data.length) {
-      this.block.set(data.subarray(offset, offset + 64), 0);
-      this.compress();
-      offset += 64;
-    }
-    if (offset < data.length) {
-      this.block.set(data.subarray(offset), 0);
-      this.blockLen = data.length - offset;
-    }
-  }
-
-  digestHex(): string {
-    const bitLen = this.totalBytes * 8;
-    this.block[this.blockLen++] = 0x80;
-    if (this.blockLen > 56) {
-      this.block.fill(0, this.blockLen, 64);
-      this.compress();
-      this.blockLen = 0;
-    }
-    this.block.fill(0, this.blockLen, 56);
-    this.blockView.setUint32(56, Math.floor(bitLen / 0x100000000), false);
-    this.blockView.setUint32(60, bitLen >>> 0, false);
-    this.compress();
-    return Array.from(this.h)
-      .map((x) => x.toString(16).padStart(8, "0"))
-      .join("");
-  }
-}
-
-/** Pure-JS FIPS 180-4 SHA-256 fallback for non-HTTPS LAN origins where `crypto.subtle` is absent. */
-export function sha256FallbackHex(data: Uint8Array): string {
-  const hasher = new IncrementalSha256();
-  hasher.update(data);
-  return hasher.digestHex();
-}
-
-async function computeSha256Hex(buf: ArrayBuffer): Promise<string> {
-  if (typeof crypto !== "undefined" && crypto.subtle) {
-    const hash = await crypto.subtle.digest("SHA-256", buf);
-    return Array.from(new Uint8Array(hash))
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("");
-  }
-  return sha256FallbackHex(new Uint8Array(buf));
-}
-
 /** Generate compact 160×120 animated SMPTE color-bar I420 frame for synthetic camera verification. */
 function makeSyntheticI420(width: number, height: number, frameIdx: number): Uint8Array {
   const yLen = width * height;
@@ -376,6 +253,7 @@ function makeSyntheticI420(width: number, height: number, frameIdx: number): Uin
 export class PrismLinkWebRtcSession {
   private pc: RTCPeerConnection | null = null;
   private controlDc: RTCDataChannel | null = null;
+  private gamepadSeq = 0;
   private fastInputDc: RTCDataChannel | null = null;
   private pendingMouseDx = 0;
   private pendingMouseDy = 0;
@@ -389,28 +267,16 @@ export class PrismLinkWebRtcSession {
   private prevBytes = 0;
   private prevTs = 0;
   private connectGen = 0;
-  private nextTransferId = 1;
   private nextBrowserReqId = 1;
-  private cancelledTransfers = new Set<number>();
-  private acceptResolvers = new Map<
-    number,
-    (res: { accepted: boolean; reason?: string; acceptedResumeOffset?: number }) => void
-  >();
-  private completeResolvers = new Map<number, (res: { ok: boolean; detail?: string; savedPath?: string }) => void>();
-  private browserResolvers = new Map<number, (res: WebFileBrowserResponse) => void>();
-  private activeDownloads = new Map<
-    number,
-    {
-      filename: string;
-      totalBytes: number;
-      expectedShaHex: string;
-      chunks: Uint8Array[];
-      received: number;
-      hasher: IncrementalSha256;
-    }
-  >();
+  private browserResolvers = new Map<number, (res: WebFileBrowserResponse, more?: boolean) => void>();
+  private readonly transfers: WebFileTransfers;
 
-  constructor(private readonly callbacks: WebRtcCallbacks) {}
+  constructor(private readonly callbacks: WebRtcCallbacks) {
+    this.transfers = new WebFileTransfers(
+      () => this.controlDc,
+      update => callbacks.onFileTransferUpdate?.(update),
+    );
+  }
 
   static async fetchStatus(): Promise<HostStatusInfo | null> {
     try {
@@ -462,6 +328,7 @@ export class PrismLinkWebRtcSession {
 
     pc.onconnectionstatechange = () => {
       if (isStale()) return;
+      if (pc.connectionState === "closed" || pc.connectionState === "failed") this.endFileRequests();
       this.callbacks.onStateChange(pc.connectionState);
     };
 
@@ -496,6 +363,9 @@ export class PrismLinkWebRtcSession {
       ordered: true,
     });
     this.controlDc = dc;
+    dc.onclose = () => {
+      if (!isStale()) this.endFileRequests();
+    };
     // Secondary unordered/unreliable DataChannel for high-frequency mouse movement & scroll
     // so pointer events never suffer SCTP head-of-line blocking behind file chunks or clipboard.
     this.fastInputDc = pc.createDataChannel("prismlink-input-fast", {
@@ -520,6 +390,7 @@ export class PrismLinkWebRtcSession {
           }
         } else if (kind === "permissions_update" && msg.permissions && typeof msg.permissions === "object") {
           const p = msg.permissions as Record<string, unknown>;
+          if (p.view_only || p.allow_file_transfer === false) this.endFileRequests(true);
           this.callbacks.onPermissionsUpdate?.({
             view_only: Boolean(p.view_only),
             allow_keyboard_mouse: p.allow_keyboard_mouse !== false,
@@ -546,6 +417,7 @@ export class PrismLinkWebRtcSession {
             message: typeof msg.message === "string" ? msg.message : "",
           });
         } else if (kind === "control_state") {
+          if (msg.your_role !== "controller") this.endFileRequests(true);
           this.callbacks.onControlState?.({
             controller_session_id: String(msg.controller_session_id ?? "0"),
             controller_name: typeof msg.controller_name === "string" ? msg.controller_name : "",
@@ -609,29 +481,6 @@ export class PrismLinkWebRtcSession {
             Boolean(msg.active),
             typeof msg.error === "string" ? msg.error : undefined,
           );
-        } else if (kind === "file_accept") {
-          const tid = Number(msg.transfer_id ?? 0);
-          const resolver = this.acceptResolvers.get(tid);
-          if (resolver) {
-            this.acceptResolvers.delete(tid);
-            resolver({
-              accepted: Boolean(msg.accepted),
-              reason: typeof msg.reason === "string" ? msg.reason : undefined,
-              acceptedResumeOffset:
-                typeof msg.accepted_resume_offset === "number" ? msg.accepted_resume_offset : 0,
-            });
-          }
-        } else if (kind === "file_complete") {
-          const tid = Number(msg.transfer_id ?? 0);
-          const resolver = this.completeResolvers.get(tid);
-          if (resolver) {
-            this.completeResolvers.delete(tid);
-            resolver({
-              ok: Boolean(msg.ok),
-              detail: typeof msg.detail === "string" ? msg.detail : undefined,
-              savedPath: typeof msg.saved_path === "string" ? msg.saved_path : undefined,
-            });
-          }
         } else if (kind === "file_browser_response") {
           const reqId = Number(msg.request_id ?? 0);
           const resp: WebFileBrowserResponse = {
@@ -643,123 +492,10 @@ export class PrismLinkWebRtcSession {
             entries: Array.isArray(msg.entries) ? (msg.entries as WebFileBrowserEntry[]) : [],
           };
           const resolver = this.browserResolvers.get(reqId);
-          if (resolver) {
-            this.browserResolvers.delete(reqId);
-            resolver(resp);
-          }
-          this.callbacks.onFileBrowserResponse?.(resp);
-        } else if (kind === "file_download_start") {
-          const reqId = Number(msg.request_id ?? 0);
-          const filename = typeof msg.filename === "string" ? msg.filename : "download.bin";
-          const totalBytes = Number(msg.total_bytes ?? 0);
-          const expectedShaHex = typeof msg.sha256_hex === "string" ? msg.sha256_hex : "";
-          if (totalBytes > MAX_WEB_DOWNLOAD_BYTES) {
-            this.sendControl({ type: "file_download_cancel", request_id: reqId });
-            this.callbacks.onFileTransferUpdate?.({
-              transferId: 100_000 + reqId,
-              filename,
-              direction: "download",
-              bytesTransferred: 0,
-              totalBytes,
-              status: "failed",
-              detail: "File exceeds browser 512 MiB download limit; use native desktop client",
-            });
-            return;
-          }
-          this.activeDownloads.set(reqId, {
-            filename,
-            totalBytes,
-            expectedShaHex,
-            chunks: [],
-            received: 0,
-            hasher: new IncrementalSha256(),
-          });
-          this.callbacks.onFileTransferUpdate?.({
-            transferId: 100_000 + reqId,
-            filename,
-            direction: "download",
-            bytesTransferred: 0,
-            totalBytes,
-            status: "active",
-            detail: "Downloading from Host…",
-          });
-        } else if (kind === "file_download_chunk") {
-          const reqId = Number(msg.request_id ?? 0);
-          const dl = this.activeDownloads.get(reqId);
-          if (dl && typeof msg.data_b64 === "string") {
-            const bytes = base64ToUint8(msg.data_b64);
-            if (dl.received + bytes.length > MAX_WEB_DOWNLOAD_BYTES) {
-              this.activeDownloads.delete(reqId);
-              this.sendControl({ type: "file_download_cancel", request_id: reqId });
-              this.callbacks.onFileTransferUpdate?.({
-                transferId: 100_000 + reqId,
-                filename: dl.filename,
-                direction: "download",
-                bytesTransferred: dl.received,
-                totalBytes: dl.totalBytes,
-                status: "failed",
-                detail: "Download exceeded browser 512 MiB safety limit",
-              });
-              return;
-            }
-            dl.chunks.push(bytes);
-            dl.hasher.update(bytes);
-            dl.received += bytes.length;
-            const isLast = Boolean(msg.is_last);
-            this.callbacks.onFileTransferUpdate?.({
-              transferId: 100_000 + reqId,
-              filename: dl.filename,
-              direction: "download",
-              bytesTransferred: dl.received,
-              totalBytes: dl.totalBytes,
-              status: "active",
-            });
-            if (isLast) {
-              this.activeDownloads.delete(reqId);
-              const actualHex = dl.hasher.digestHex();
-              const hasExpectedHash = Boolean(
-                dl.expectedShaHex && /^[0-9a-f]{64}$/i.test(dl.expectedShaHex),
-              );
-              const ok =
-                !hasExpectedHash ||
-                actualHex.toLowerCase() === dl.expectedShaHex.toLowerCase();
-              if (ok) {
-                const blob = new Blob(dl.chunks as BlobPart[]);
-                dl.chunks.length = 0;
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement("a");
-                a.href = url;
-                a.download = dl.filename;
-                document.body.appendChild(a);
-                a.click();
-                a.remove();
-                window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-                this.callbacks.onFileTransferUpdate?.({
-                  transferId: 100_000 + reqId,
-                  filename: dl.filename,
-                  direction: "download",
-                  bytesTransferred: dl.totalBytes,
-                  totalBytes: dl.totalBytes,
-                  status: "completed",
-                  sha256Verified: hasExpectedHash,
-                  detail: hasExpectedHash
-                    ? "SHA-256 Verified · Downloaded"
-                    : "Downloaded (no server digest)",
-                });
-              } else {
-                dl.chunks.length = 0;
-                this.callbacks.onFileTransferUpdate?.({
-                  transferId: 100_000 + reqId,
-                  filename: dl.filename,
-                  direction: "download",
-                  bytesTransferred: dl.received,
-                  totalBytes: dl.totalBytes,
-                  status: "failed",
-                  detail: "SHA-256 mismatch on download",
-                });
-              }
-            }
-          }
+          if (resolver) resolver(resp, msg.more === true);
+          else this.transfers.browserError(resp);
+        } else if (typeof kind === "string" && kind.startsWith("file_")) {
+          this.transfers.receive(msg);
         }
       } catch {
         // Ignore malformed control messages
@@ -1035,26 +771,7 @@ export class PrismLinkWebRtcSession {
   }
 
   cancelFileTransfer(transferId: number): void {
-    this.cancelledTransfers.add(transferId);
-    if (transferId >= 100_000) {
-      const reqId = transferId - 100_000;
-      const dl = this.activeDownloads.get(reqId);
-      this.activeDownloads.delete(reqId);
-      this.sendControl({ type: "file_download_cancel", request_id: reqId });
-      if (dl) {
-        this.callbacks.onFileTransferUpdate?.({
-          transferId,
-          filename: dl.filename,
-          direction: "download",
-          bytesTransferred: dl.received,
-          totalBytes: dl.totalBytes,
-          status: "cancelled",
-          detail: "Cancelled",
-        });
-      }
-      return;
-    }
-    this.sendControl({ type: "file_cancel", transfer_id: transferId });
+    this.transfers.cancel(transferId);
   }
 
   private sendBrowserRequest(
@@ -1084,11 +801,25 @@ export class PrismLinkWebRtcSession {
           entries: [],
         });
       }, 6000);
-      this.browserResolvers.set(requestId, (res) => {
+      const entries: WebFileBrowserEntry[] = [];
+      this.browserResolvers.set(requestId, (res, more) => {
+        if (type === "file_browser_list" && res.ok) {
+          entries.push(...res.entries);
+          if (more) return;
+          res.entries = entries;
+        }
+        this.browserResolvers.delete(requestId);
         window.clearTimeout(t);
         resolve(res);
+        this.callbacks.onFileBrowserResponse?.(res);
       });
-      this.sendControl({ type, request_id: requestId, path });
+      try {
+        this.sendControl({ type, request_id: requestId, path, accept_pages: type === "file_browser_list" });
+      } catch {
+        this.browserResolvers.delete(requestId);
+        window.clearTimeout(t);
+        resolve({ requestId, ok: false, currentPath: "", rootLabel: "Host", error: "File request failed", entries: [] });
+      }
     });
   }
 
@@ -1105,143 +836,11 @@ export class PrismLinkWebRtcSession {
   }
 
   downloadRemoteFile(path: string): void {
-    const requestId = this.nextBrowserReqId++;
-    this.sendControl({ type: "file_browser_download", request_id: requestId, path });
+    this.transfers.download(this.nextBrowserReqId++, path);
   }
 
-  async sendFile(file: File, relativeDir = ""): Promise<number> {
-    const transferId = this.nextTransferId++;
-    const emit = (partial: Partial<WebFileTransferUpdate>) => {
-      this.callbacks.onFileTransferUpdate?.({
-        transferId,
-        filename: file.name,
-        direction: "upload",
-        bytesTransferred: 0,
-        totalBytes: file.size,
-        status: "queued",
-        ...partial,
-      });
-    };
-
-    if (this.controlDc?.readyState !== "open") {
-      emit({ status: "failed", detail: "Not connected to Host" });
-      return transferId;
-    }
-
-    emit({ status: "active", detail: "Computing SHA-256…" });
-    const buf = await file.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    const sha256Hex = await computeSha256Hex(buf);
-
-    const acceptPromise = new Promise<{
-      accepted: boolean;
-      reason?: string;
-      acceptedResumeOffset?: number;
-    }>((resolve) => {
-      const t = window.setTimeout(() => {
-        this.acceptResolvers.delete(transferId);
-        resolve({ accepted: false, reason: "Timed out waiting for Host accept" });
-      }, 6000);
-      this.acceptResolvers.set(transferId, (res) => {
-        window.clearTimeout(t);
-        resolve(res);
-      });
-    });
-
-    this.sendControl({
-      type: "file_offer",
-      transfer_id: transferId,
-      filename: file.name,
-      total_bytes: file.size,
-      sha256_hex: sha256Hex,
-      relative_dir: relativeDir,
-      resume_offset: 0,
-    });
-
-    const acc = await acceptPromise;
-    if (!acc.accepted) {
-      emit({ status: "failed", detail: acc.reason ?? "Rejected by Host" });
-      return transferId;
-    }
-
-    let completeTimer: number | null = null;
-    const completePromise = new Promise<{ ok: boolean; detail?: string; savedPath?: string }>((resolve) => {
-      this.completeResolvers.set(transferId, (res) => {
-        if (completeTimer !== null) {
-          window.clearTimeout(completeTimer);
-          completeTimer = null;
-        }
-        resolve(res);
-      });
-    });
-
-    let offset = Math.min(bytes.length, Math.max(0, acc.acceptedResumeOffset ?? 0));
-    if (offset > 0) {
-      emit({ status: "active", bytesTransferred: offset, detail: `Resuming from ${offset}B…` });
-    }
-    while (offset < bytes.length || (bytes.length === 0 && offset === 0)) {
-      if (this.cancelledTransfers.has(transferId) || this.controlDc?.readyState !== "open") {
-        this.cancelledTransfers.delete(transferId);
-        this.completeResolvers.delete(transferId);
-        emit({
-          status: this.controlDc?.readyState !== "open" ? "failed" : "cancelled",
-          bytesTransferred: offset,
-          detail: this.controlDc?.readyState !== "open" ? "Disconnected during upload" : "Cancelled",
-        });
-        return transferId;
-      }
-      const stallStart = performance.now();
-      while (this.controlDc && this.controlDc.bufferedAmount > 256 * 1024) {
-        if (performance.now() - stallStart > 30_000) {
-          this.completeResolvers.delete(transferId);
-          emit({ status: "failed", bytesTransferred: offset, detail: "Upload stalled (DataChannel backpressure timeout)" });
-          return transferId;
-        }
-        await new Promise((r) => window.setTimeout(r, 10));
-      }
-      const end = Math.min(bytes.length, offset + FILE_CHUNK_BYTES);
-      const slice = bytes.subarray(offset, end);
-      const isLast = end >= bytes.length;
-      this.sendControl({
-        type: "file_chunk",
-        transfer_id: transferId,
-        offset,
-        is_last: isLast,
-        data_b64: uint8ToBase64(slice),
-      });
-      offset = end;
-      emit({ status: "active", bytesTransferred: offset });
-      if (isLast) break;
-      await new Promise((r) => window.setTimeout(r, 4));
-    }
-
-    // Start verification timeout ONLY after the final chunk is transmitted so multi-GB files never time out mid-stream!
-    if (this.completeResolvers.has(transferId)) {
-      completeTimer = window.setTimeout(() => {
-        const res = this.completeResolvers.get(transferId);
-        if (res) {
-          this.completeResolvers.delete(transferId);
-          res({ ok: false, detail: "Timed out waiting for SHA-256 verification" });
-        }
-      }, 30_000);
-    }
-
-    const done = await completePromise;
-    if (done.ok) {
-      emit({
-        status: "completed",
-        bytesTransferred: file.size,
-        sha256Verified: true,
-        detail: done.savedPath ? `Saved: ${done.savedPath}` : "SHA-256 Verified",
-      });
-    } else {
-      emit({
-        status: "failed",
-        bytesTransferred: offset,
-        detail: done.detail ?? "Integrity check failed",
-      });
-    }
-    return transferId;
+  sendFile(file: File, relativeDir = ""): Promise<number> {
+    return this.transfers.upload(file, relativeDir);
   }
 
   private sendFastPayload(payload: Record<string, unknown>): void {
@@ -1334,12 +933,24 @@ export class PrismLinkWebRtcSession {
     this.sendControl({ type: "control_release" });
   }
 
-  sendGamepadState(state: WebGamepadWireState): void {
-    this.sendFastPayload({ type: "gamepad_state", ...state });
+  sendGamepadState(state: WebGamepadWireState, reliable = false): void {
+    const payload = { type: "gamepad_state", ...state, seq: ++this.gamepadSeq };
+    if (reliable && this.controlDc?.readyState === "open") {
+      this.controlDc.send(JSON.stringify(payload));
+    } else {
+      this.sendFastPayload(payload);
+    }
+  }
+
+  detachGamepad(slot: number): void {
+    // Neutralize older hosts that do not understand the detach message.
+    this.sendGamepadState({ slot, buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0 }, true);
+    this.sendControl({ type: "gamepad_detach", slot, seq: ++this.gamepadSeq });
   }
 
   sendControl(payload: Record<string, unknown>): void {
     const kind = payload.type;
+    if (kind === "view_only" && payload.enabled === true) this.endFileRequests(true);
     if (kind === "mouse_btn" || kind === "key") {
       this.flushPendingMouse();
     }
@@ -1379,20 +990,16 @@ export class PrismLinkWebRtcSession {
     this.controlDc = null;
     this.pc?.close();
     this.pc = null;
-    // Resolve all pending transfer/browser promises cleanly so callers never leak dangling awaits.
-    for (const [, res] of this.acceptResolvers) {
-      res({ accepted: false, reason: "Disconnected" });
-    }
-    this.acceptResolvers.clear();
-    for (const [, res] of this.completeResolvers) {
-      res({ ok: false, detail: "Disconnected" });
-    }
-    this.completeResolvers.clear();
+    this.endFileRequests();
+  }
+
+  private endFileRequests(revoked = false): void {
+    if (revoked) this.transfers.revoke();
+    else this.transfers.disconnect();
+    const error = revoked ? "File transfer disabled" : "Disconnected";
     for (const [reqId, res] of this.browserResolvers) {
-      res({ requestId: reqId, ok: false, currentPath: "", rootLabel: "Host", error: "Disconnected", entries: [] });
+      res({ requestId: reqId, ok: false, currentPath: "", rootLabel: "Host", error, entries: [] });
     }
     this.browserResolvers.clear();
-    this.activeDownloads.clear();
-    this.cancelledTransfers.clear();
   }
 }

@@ -66,13 +66,58 @@ if [ -f "$ROOT_DIR/apps/desktop-launcher/public/favicon.svg" ]; then
     "$STAGE/usr/share/icons/hicolor/scalable/apps/com.crackrammer.prismlink.svg"
 fi
 
+# Use both binaries' actual runtime dependencies, including the FFmpeg ABI
+# installed on the builder. A different FFmpeg major cannot satisfy the loader.
+if [ -s "${DPKG_ADMINDIR:-/var/lib/dpkg}/status" ]; then
+  if ! command -v dpkg-shlibdeps >/dev/null; then
+    echo "Error: install dpkg-dev to resolve the package's shared libraries." >&2
+    exit 1
+  fi
+  DEPS_DIR="$(mktemp -d)"
+  trap 'rm -rf "$DEPS_DIR"' EXIT
+  mkdir "$DEPS_DIR/debian"
+  cat >"$DEPS_DIR/debian/control" <<'EOF'
+Source: prismlink
+
+Package: prismlink
+Architecture: any
+EOF
+  DEPS="$(cd "$DEPS_DIR" && dpkg-shlibdeps -O "$STAGE/usr/bin/prismlink" "$STAGE/usr/bin/prismlink-relay" |
+    sed -n 's/^shlibs:Depends=//p')"
+  if [ -z "$DEPS" ]; then
+    echo "Error: dpkg-shlibdeps returned no runtime dependencies." >&2
+    exit 1
+  fi
+else
+  # Other distributions can stage local packages without a dpkg database.
+  # This path only infers package names, never minimum Debian package versions.
+  echo "Warning: no dpkg database. Verify the inferred dependencies on the target distribution." >&2
+  NEEDED="$(LC_ALL=C readelf -d "$STAGE/usr/bin/prismlink" "$STAGE/usr/bin/prismlink-relay" |
+    sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p' | sort -u)"
+  DEPS="libpipewire-0.3-0t64 | libpipewire-0.3-0, libopus0, libva2, libva-drm2, libdrm2, libwebkit2gtk-4.1-0, libstdc++6"
+  while read -r lib; do
+    if [[ "$lib" =~ ^(libavcodec|libavformat|libavutil|libswscale|libswresample)\.so\.([0-9]+)$ ]]; then
+      DEPS+=", ${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+    elif [[ "$lib" =~ ^libSDL3\.so\.([0-9]+)$ ]]; then
+      DEPS+=", libsdl3-${BASH_REMATCH[1]}"
+    elif [[ "$lib" =~ ^libwebrtc-audio-processing-1\.so\.([0-9]+)$ ]]; then
+      DEPS+=", libwebrtc-audio-processing-1-${BASH_REMATCH[1]}"
+    fi
+  done <<< "$NEEDED"
+fi
+# Vulkan is loaded dynamically and may be absent from the ELF dependency list.
+if [[ ! "$DEPS" =~ (^|[[:space:]])libvulkan1([,[:space:]]|$) ]]; then
+  DEPS+=", libvulkan1"
+fi
+
 cat >"$STAGE/DEBIAN/control" <<EOF
 Package: prismlink
 Version: ${VERSION}
 Section: net
 Priority: optional
 Architecture: ${ARCH}
-Depends: libpipewire-0.3-0t64 | libpipewire-0.3-0, libopus0, libva2, libavcodec-extra | libavcodec61 | libavcodec60, libavformat61 | libavformat60, libvulkan1
+Depends: ${DEPS}
+Recommends: libayatana-appindicator3-1 | libappindicator3-1
 Maintainer: PrismLink Contributors <dev@prismlink.org>
 Description: Unified cross-platform competitive low-latency remote desktop & game streaming
  PrismLink provides GPU zero-copy Wayland streaming, multi-channel Opus audio,

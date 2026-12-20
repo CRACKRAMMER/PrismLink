@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -147,7 +147,8 @@ impl VirtualDisplayBackend for DisabledVirtualDisplayBackend {
     }
 }
 
-type SessionRegistry = Arc<RwLock<HashMap<u64, mpsc::Sender<(Bytes, SocketAddr)>>>>;
+type SessionDatagram = (Bytes, SocketAddr, Option<u64>);
+type SessionRegistry = Arc<RwLock<HashMap<u64, mpsc::Sender<SessionDatagram>>>>;
 
 /// Handle to a running `HostServer` exposing bound addresses, NodeId, Admin control plane, PIN issuance, and clean shutdown.
 pub struct RunningHostServer {
@@ -491,7 +492,7 @@ impl HostServer {
                                 continue;
                             }
                             // Unwrap zero-knowledge relayed UDP packet (`PLRY`) only from active Relay & ticket
-                            let pkt = if raw.len() >= 4
+                            let (pkt, relay_id) = if raw.len() >= 4
                                 && &raw[..4] == prismlink_net::relay_client::MAGIC_RELAY_UDP
                             {
                                 let Some((tid, dir_h2c, _tok, inner)) =
@@ -509,9 +510,9 @@ impl HostServer {
                                 {
                                     continue;
                                 }
-                                inner
+                                (inner, Some(tid))
                             } else {
-                                raw
+                                (raw, None)
                             };
                             let Ok(outer) = OuterHeader::decode(pkt) else { continue };
                             match outer.pkt_type {
@@ -533,7 +534,7 @@ impl HostServer {
                                         udp_sessions.read().unwrap().get(&outer.session_id).cloned()
                                     };
                                     if let Some(tx) = tx {
-                                        let _ = tx.try_send((Bytes::copy_from_slice(pkt), from));
+                                        let _ = tx.try_send((Bytes::copy_from_slice(pkt), from, relay_id));
                                     }
                                 }
                                 UdpPacketType::ProbePong => {}
@@ -713,6 +714,8 @@ impl HostServer {
             admin_state,
             udp_sock: udp_sock_slot,
             sessions,
+            live_resumes: Mutex::default(),
+            consumed_resumes: Mutex::default(),
             active_relay_addr,
             active_relay_tickets,
             active_session_sem: Arc::new(Semaphore::new(16)),
@@ -930,6 +933,9 @@ struct ServerShared {
     admin_state: Arc<HostAdminState>,
     udp_sock: Arc<RwLock<Arc<UdpSocket>>>,
     sessions: SessionRegistry,
+    live_resumes: Mutex<HashMap<u64, LiveResume>>,
+    // Only session IDs and deadlines survive consumption, never credentials.
+    consumed_resumes: Mutex<HashMap<u64, Instant>>,
     active_relay_addr: Arc<RwLock<Option<SocketAddr>>>,
     active_relay_tickets: RelayTicketMap,
     active_session_sem: Arc<Semaphore>,
@@ -1188,7 +1194,51 @@ fn spawn_host_relay_registrar(
     })
 }
 
+// Keep credentials out of the admin session list and its debug output.
+struct LiveResume {
+    client: NodeId,
+    token: [u8; 32],
+    retire: watch::Sender<()>,
+}
+
+fn matches_resume_token(expected: &[u8; 32], supplied: &[u8]) -> bool {
+    supplied.len() == expected.len()
+        && expected
+            .iter()
+            .zip(supplied)
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
 impl ServerShared {
+    // The client can lose TCP before the Host sees EOF. Only the authenticated
+    // owner can ask the old task to retire. Wait for normal teardown, including
+    // permission capture and input release, before consuming its resume entry.
+    async fn retire_live_session(
+        &self,
+        id: u64,
+        client: NodeId,
+        token: &[u8],
+    ) -> Result<bool, HostError> {
+        let retire = {
+            let live = self.live_resumes.lock().unwrap();
+            let Some(previous) = live.get(&id) else {
+                return Ok(false);
+            };
+            if previous.client != client || !matches_resume_token(&previous.token, token) {
+                return Err(HostError::PermissionDenied(
+                    "session resume rejected".into(),
+                ));
+            }
+            previous.retire.clone()
+        };
+        let _ = retire.send(());
+        tokio::time::timeout(Duration::from_secs(3), retire.closed())
+            .await
+            .map_err(|_| HostError::Io(std::io::ErrorKind::TimedOut.into()))?;
+        Ok(true)
+    }
+
     fn current_udp_port(&self) -> u16 {
         *self.admin_state.udp_port.read().unwrap()
     }
@@ -1301,6 +1351,15 @@ async fn handle_client_connection(
         _ => AuthClaim::AlreadyPaired,
     };
 
+    let replacing_live = client_hello.resume_session_id != 0
+        && shared
+            .retire_live_session(
+                client_hello.resume_session_id,
+                client_node_id,
+                &client_hello.resume_token,
+            )
+            .await?;
+
     let (persist_ts_whois, stored_pw_hash, require_approval, skip_approval_for_paired) = {
         let s = shared.admin_state.settings.read().unwrap();
         (
@@ -1311,29 +1370,27 @@ async fn handle_client_connection(
         )
     };
     // Optional seamless 30-second session resume token verification preserving original trust & permissions (C-1)
-    let resumed_entry = if client_hello.resume_session_id != 0
-        && client_hello.resume_token.len() == 32
-    {
+    let mut resume_only = replacing_live;
+    let resumed_entry = if client_hello.resume_session_id != 0 {
         let matched = {
             let mut reg = shared.admin_state.resumable_sessions.lock().unwrap();
             let now = Instant::now();
             reg.retain(|_, e| e.expires_at > now);
-            if let Some(entry) = reg.get(&client_hello.resume_session_id)
+            // Serialize lookup, consumption and the retry marker under the
+            // resume registry lock. A second hello can arrive just after the
+            // old task has disappeared, even before the first HostHello.
+            let id = client_hello.resume_session_id;
+            let mut used = shared.consumed_resumes.lock().unwrap();
+            used.retain(|_, expires| *expires > now);
+            resume_only |= used.contains_key(&id) || reg.contains_key(&id);
+            if let Some(entry) = reg.get(&id)
                 && entry.client_node_id == client_node_id
+                && matches_resume_token(&entry.resume_token, &client_hello.resume_token)
+                && !used.contains_key(&id)
+                && used.len() < 1024
             {
-                let mut diff = 0u8;
-                for (a, b) in entry
-                    .resume_token
-                    .iter()
-                    .zip(client_hello.resume_token.iter())
-                {
-                    diff |= a ^ b;
-                }
-                if diff == 0 {
-                    reg.remove(&client_hello.resume_session_id)
-                } else {
-                    None
-                }
+                used.insert(id, now + Duration::from_secs(30));
+                reg.remove(&id)
             } else {
                 None
             }
@@ -1401,6 +1458,11 @@ async fn handle_client_connection(
             already_paired,
             via: entry.via,
         }
+    } else if resume_only {
+        // An admin kick, trust revocation or a concurrent reconnect can
+        // invalidate the entry while retiring the previous connection.
+        // Return the usual pairing prompt without accepting a fresh login.
+        AuthDecision::PinRequired
     } else {
         let mut mgr = shared.pairing.lock().unwrap();
         let decision = mgr.evaluate_client_with_policy_and_secondary_ip(
@@ -1433,7 +1495,8 @@ async fn handle_client_connection(
     // Optional Argon2id fixed unattended password verification with anti-TOCTOU pre-reservation,
     // bounded Argon2id concurrency semaphore (H-6), single-strike timeout rollback (H-1), and
     // dual-bucket (Ed25519 + relay client_ip) + host-wide password rate limiting (H-4).
-    if !matches!(auth_decision, AuthDecision::Accepted { .. })
+    if !resume_only
+        && !matches!(auth_decision, AuthDecision::Accepted { .. })
         && let AuthClaim::UnattendedPassword(submitted_pw) = &claim
     {
         let reserved = {
@@ -1622,7 +1685,28 @@ async fn handle_client_connection(
                 &format!("{via:?}"),
                 Duration::from_secs(30),
             );
+            // The client waits for the final HostHello before sending any
+            // application data. EOF, transport failure or premature input
+            // ends this request, even if a decision arrives in the same poll.
+            let mut early_input = [0u8; 1];
             let outcome = tokio::select! {
+                biased;
+                read = tokio::io::AsyncReadExt::read(&mut tcp_rx, &mut early_input) => {
+                    admin_helper.remove_pending_approval(&req_id);
+                    let detail = match read {
+                        Ok(0) | Err(_) => "client disconnected during approval",
+                        Ok(_) => "unexpected input during approval",
+                    };
+                    shared.admin_state.audit_log.record(
+                        "session_approval",
+                        &client_display_name,
+                        client_node_id.to_string(),
+                        peer_addr.to_string(),
+                        "TLS",
+                        detail.to_owned(),
+                    );
+                    return Ok(());
+                }
                 _ = shutdown_rx.changed() => {
                     admin_helper.remove_pending_approval(&req_id);
                     Err("host shutting down".to_owned())
@@ -1862,20 +1946,38 @@ async fn handle_client_connection(
     };
 
     struct SessionRegistryGuard {
-        sessions: SessionRegistry,
+        shared: Arc<ServerShared>,
         session_id: u64,
     }
     impl Drop for SessionRegistryGuard {
         fn drop(&mut self) {
-            self.sessions.write().unwrap().remove(&self.session_id);
+            self.shared
+                .sessions
+                .write()
+                .unwrap()
+                .remove(&self.session_id);
+            self.shared
+                .live_resumes
+                .lock()
+                .unwrap()
+                .remove(&self.session_id);
         }
     }
 
     // Register SessionID in the UDP router BEFORE sending HostHello so the client's immediate
     // post-handshake EncryptedKeepalive NAT punch can NEVER race ahead of session registration!
     let session_id = secrets.session_id;
+    let (retire, mut retire_rx) = watch::channel(());
     let udp_in_rx_opt = if active_profile.is_some() {
-        let (udp_in_tx, udp_in_rx) = mpsc::channel::<(Bytes, SocketAddr)>(512);
+        shared.live_resumes.lock().unwrap().insert(
+            session_id,
+            LiveResume {
+                client: client_node_id,
+                token: session_resume_token,
+                retire,
+            },
+        );
+        let (udp_in_tx, udp_in_rx) = mpsc::channel::<SessionDatagram>(512);
         shared
             .sessions
             .write()
@@ -1886,7 +1988,7 @@ async fn handle_client_connection(
         None
     };
     let _session_registry_guard = active_profile.is_some().then(|| SessionRegistryGuard {
-        sessions: shared.sessions.clone(),
+        shared: shared.clone(),
         session_id,
     });
 
@@ -1982,7 +2084,7 @@ async fn handle_client_connection(
                 auth_source: auth_trust_source.unwrap_or(TrustSource::PreProvisioned),
                 kick_tx,
                 permissions_tx,
-                file_send_tx,
+                file_send_tx: Some(file_send_tx),
                 chat_tx,
                 chat_history: chat_history.clone(),
             },
@@ -2030,6 +2132,22 @@ async fn handle_client_connection(
             ),
         )
         .await;
+        // NegotiatedSession carries the path kind and MTU only. Use the same
+        // control message as roaming for custom initial bitrate and FEC limits.
+        let defaults = profile_from_proto(proto_from_link_kind(initial_profile.kind), None);
+        if initial_profile.max_bitrate_kbps != defaults.max_bitrate_kbps
+            || initial_profile.base_fec_ratio_permille != defaults.base_fec_ratio_permille
+        {
+            let update = link_profile_update(&initial_profile);
+            let _ = write_tcp_mux_frame(
+                &mut *w,
+                &TcpMuxFrame::new(
+                    ChannelId::ControlSignaling,
+                    Bytes::from(update.encode_to_vec()),
+                ),
+            )
+            .await;
+        }
     }
 
     let (tx_cipher_raw, mut rx_cipher) =
@@ -2065,7 +2183,6 @@ async fn handle_client_connection(
     let input_tx_cipher = tx_cipher.clone();
     let input_peer = peer_udp_addr.clone();
     let input_injector = shared.input.clone();
-    let input_gamepad = shared.gamepad.clone();
     let input_audio = shared.audio.clone();
     let input_audio_enabled = shared.audio_enabled;
     let input_vcam = shared.virtual_camera.clone();
@@ -2076,8 +2193,6 @@ async fn handle_client_connection(
     let mut input_perms_rx = permissions_rx.clone();
     let input_udp_sock_slot = shared.udp_sock.clone();
     let peer_tcp_ip = peer_addr.ip().to_canonical();
-    let gamepad_states = Arc::new(Mutex::new([GamepadState::default(); 4]));
-    let gp_states_in = gamepad_states.clone();
     let client_wants_voice_uplink = Arc::new(AtomicBool::new(false));
     let client_wants_voice_in = client_wants_voice_uplink.clone();
     let input_activity_epoch = Instant::now();
@@ -2090,13 +2205,30 @@ async fn handle_client_connection(
         let mut voice_jitter: Option<AudioJitterDecoder> = None;
         let mut cam_reasm = CameraUplinkReassembler::default();
         let mut plaintext = Vec::with_capacity(1500);
-        let mut pending_migration: Option<(SocketAddr, [u8; 8], Instant)> = None;
+        let mut pending_migration: Option<(PeerUdpDest, [u8; 8], Instant)> = None;
         let mut last_challenge_sent: Option<Instant> = None;
         let mut cached_policy = (true, true, true, true);
         let mut last_policy_refresh: Option<Instant> = None;
         let mut logged_first_key = false;
 
-        while let Some((wire, from)) = udp_in_rx.recv().await {
+        while let Some((wire, from, relay_id)) = udp_in_rx.recv().await {
+            // A failed direct handoff can return via the original tunnel.
+            // Only this session's registered relay and ticket can use that route.
+            let source = if let Some(id) = relay_id {
+                let Some(peer) = initial_peer_dest.filter(|p| {
+                    p.addr.port() == from.port()
+                        && p.addr.ip().to_canonical() == from.ip().to_canonical()
+                        && p.relay_ticket.is_some_and(|t| t.ticket_id == id)
+                }) else {
+                    continue;
+                };
+                peer
+            } else {
+                PeerUdpDest {
+                    addr: from,
+                    relay_ticket: None,
+                }
+            };
             let Ok(outer) = rx_cipher.open_packet_into(&wire, &mut plaintext) else {
                 continue;
             };
@@ -2106,10 +2238,7 @@ async fn handle_client_connection(
             match current_peer {
                 None if from.ip().to_canonical() == peer_tcp_ip => {
                     // Initial post-TLS NAT punch from the authenticated TCP peer IP registers directly.
-                    *input_peer.write().unwrap() = Some(PeerUdpDest {
-                        addr: from,
-                        relay_ticket: None,
-                    });
+                    *input_peer.write().unwrap() = Some(source);
                     // Immediately trigger a fresh IDR keyframe on initial UDP bind so Frame 1
                     // is never permanently lost to TCP/UDP startup ordering races (Issue 1).
                     input_media_hub.request_video_idr_immediate_for_session(input_session_id, 0);
@@ -2123,14 +2252,11 @@ async fn handle_client_connection(
                     // Initial UDP source IP differs from TCP peer IP -> require PathChallenge/PathResponse (R2-M6).
                     if outer.pkt_type == UdpPacketType::PathResponse && plaintext.len() == 8 {
                         if let Some((cand_addr, expected_tok, issued_at)) = pending_migration
-                            && cand_addr == from
+                            && cand_addr == source
                             && issued_at.elapsed() <= Duration::from_secs(2)
                             && plaintext.as_slice() == expected_tok.as_slice()
                         {
-                            *input_peer.write().unwrap() = Some(PeerUdpDest {
-                                addr: from,
-                                relay_ticket: None,
-                            });
+                            *input_peer.write().unwrap() = Some(source);
                             pending_migration = None;
                             input_media_hub
                                 .request_video_idr_immediate_for_session(input_session_id, 0);
@@ -2147,7 +2273,7 @@ async fn handle_client_connection(
                         let mut token = [0u8; 8];
                         rand::rngs::OsRng.fill_bytes(&mut token);
                         let now = Instant::now();
-                        pending_migration = Some((from, token, now));
+                        pending_migration = Some((source, token, now));
                         last_challenge_sent = Some(now);
                         let challenge_wire = {
                             let mut c = input_tx_cipher.lock().unwrap();
@@ -2164,18 +2290,15 @@ async fn handle_client_connection(
                     }
                     continue;
                 }
-                Some(existing) if existing.addr != from => {
+                Some(existing) if existing != source => {
                     // Validated QUIC-style PATH_CHALLENGE / PATH_RESPONSE before switching high-bitrate video egress (M-2).
                     if outer.pkt_type == UdpPacketType::PathResponse && plaintext.len() == 8 {
                         if let Some((cand_addr, expected_tok, issued_at)) = pending_migration
-                            && cand_addr == from
+                            && cand_addr == source
                             && issued_at.elapsed() <= Duration::from_secs(2)
                             && plaintext.as_slice() == expected_tok.as_slice()
                         {
-                            *input_peer.write().unwrap() = Some(PeerUdpDest {
-                                addr: from,
-                                relay_ticket: None,
-                            });
+                            *input_peer.write().unwrap() = Some(source);
                             pending_migration = None;
                             info!(
                                 session_id = format_args!("0x{:016x}", outer.session_id),
@@ -2192,7 +2315,7 @@ async fn handle_client_connection(
                         let mut token = [0u8; 8];
                         rand::rngs::OsRng.fill_bytes(&mut token);
                         let now = Instant::now();
-                        pending_migration = Some((from, token, now));
+                        pending_migration = Some((source, token, now));
                         last_challenge_sent = Some(now);
                         let challenge_wire = {
                             let mut c = input_tx_cipher.lock().unwrap();
@@ -2204,7 +2327,13 @@ async fn handle_client_connection(
                         };
                         if let Ok((_, wire_ch)) = challenge_wire {
                             let sock = input_udp_sock_slot.read().unwrap().clone();
-                            let _ = sock.send_to(&wire_ch, from).await;
+                            let challenge = match source.relay_ticket {
+                                Some(ticket) => {
+                                    Bytes::from(wrap_relay_udp_packet(ticket, true, &wire_ch))
+                                }
+                                None => wire_ch,
+                            };
+                            let _ = sock.send_to(&challenge, source.addr).await;
                         }
                     }
                     // Do not switch egress or process unvalidated migration path yet.
@@ -2327,30 +2456,22 @@ async fn handle_client_connection(
                                     rt,
                                 } => {
                                     if allow_gp && (slot as usize) < 4 {
-                                        let snap = {
-                                            let mut states = gp_states_in.lock().unwrap();
-                                            let st = &mut states[slot as usize];
+                                        input_arbiter.update_pad(input_session_id, slot, |st| {
                                             st.left_stick_x = lx;
                                             st.left_stick_y = ly;
                                             st.right_stick_x = rx;
                                             st.right_stick_y = ry;
                                             st.left_trigger = lt;
                                             st.right_trigger = rt;
-                                            *st
-                                        };
-                                        let _ = input_gamepad.update_state(slot, &snap);
+                                        });
                                     }
                                 }
                                 HighFreqInputRecord::GamepadImu { slot, gyro, accel } => {
                                     if allow_gp && (slot as usize) < 4 {
-                                        let snap = {
-                                            let mut states = gp_states_in.lock().unwrap();
-                                            let st = &mut states[slot as usize];
+                                        input_arbiter.update_pad(input_session_id, slot, |st| {
                                             st.gyro_xyz = Some(gyro);
                                             st.accel_xyz = Some(accel);
-                                            *st
-                                        };
-                                        let _ = input_gamepad.update_state(slot, &snap);
+                                        });
                                     }
                                 }
                             }
@@ -2380,36 +2501,7 @@ async fn handle_client_connection(
                                         "Received first client DiscreteInput key event"
                                     );
                                 }
-                                match ev.event {
-                                    DiscreteEventKind::Key { hid_usage, pressed } => {
-                                        input_arbiter.record_key_state(
-                                            input_session_id,
-                                            hid_usage,
-                                            pressed,
-                                        );
-                                    }
-                                    DiscreteEventKind::MouseButton { button, pressed } => {
-                                        let btn = match button {
-                                            1 => MouseButton::Left,
-                                            2 => MouseButton::Middle,
-                                            3 => MouseButton::Right,
-                                            4 => MouseButton::SideBack,
-                                            _ => MouseButton::SideForward,
-                                        };
-                                        input_arbiter.record_mouse_button_state(
-                                            input_session_id,
-                                            btn,
-                                            pressed,
-                                        );
-                                    }
-                                    DiscreteEventKind::GamepadButtons { .. } => {}
-                                }
-                                apply_discrete_event(
-                                    &*input_injector,
-                                    &*input_gamepad,
-                                    &gp_states_in,
-                                    ev.event,
-                                );
+                                apply_discrete_event(&input_arbiter, input_session_id, ev.event);
                             }
                         }
                         // Send compact 8-byte SACK back on DiscreteInput channel
@@ -2503,6 +2595,7 @@ async fn handle_client_connection(
     });
 
     // Spawn gamepad haptics downlink feedback loop (polls uinput/uhid/ViGEm rumble -> UDP HapticsDown)
+    let haptics_arbiter = shared.admin_state.control_arbiter.clone();
     let haptics_gamepad = shared.gamepad.clone();
     let haptics_cipher = tx_cipher.clone();
     let haptics_peer = peer_udp_addr.clone();
@@ -2515,7 +2608,7 @@ async fn handle_client_connection(
         let mut tick = tokio::time::interval(Duration::from_millis(8));
         loop {
             tick.tick().await;
-            let events = haptics_gamepad.poll_haptics();
+            let events = haptics_arbiter.pad_feedback(session_id, &haptics_gamepad);
             if events.is_empty() {
                 continue;
             }
@@ -2616,14 +2709,19 @@ async fn handle_client_connection(
     // backed by Host-wide `SharedMediaHub` (zero duplicate GPU capture/encode!),
     // downlink audio task, virtual displays, privacy mode, speaker mute guard, hooks & file transfers
     let mut active_media_streams: HashMap<u8, VideoPacerHandle> = HashMap::new();
+    // A session keeps its receive window when a display, profile or pacer changes.
+    let wire_frames: [Arc<AtomicU32>; MAX_CONCURRENT_VIDEO_STREAMS] =
+        std::array::from_fn(|_| Arc::default());
     let mut active_video_cfg: Option<StreamVideoConfig> = None;
     let mut active_override_factory: Option<Arc<dyn VideoPipelineFactory>> = None;
     let mut active_virtual_display_ids: Vec<u32> = Vec::new();
     let mut privacy_engaged = false;
     let mut active_audio: Option<tokio::task::JoinHandle<()>> = None;
-    let mut attached_gamepad_slots: Vec<u8> = Vec::new();
     let mut speaker_mute_guard: Option<HostSpeakerMuteGuard> = None;
     let mut media_cfg_rx = shared.media_hub.subscribe_config_events();
+    let mut requested_pads = [None; 4];
+    let mut pad_retry = tokio::time::interval(Duration::from_secs(1));
+    pad_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     type ActiveHookState = (HookContext, Option<String>, Option<String>, Option<String>);
     let mut active_hook_ctx: Option<ActiveHookState> = None;
     let mut launched_app_pgid: Option<u32> = None;
@@ -2632,8 +2730,8 @@ async fn handle_client_connection(
     type HostFileOfferMap =
         Arc<Mutex<HashMap<u64, (PathBuf, tokio::sync::oneshot::Sender<(bool, u32, u64)>)>>>;
     let pending_host_file_offers: HostFileOfferMap = Arc::new(Mutex::new(HashMap::new()));
-    let active_host_file_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    type PushReceipts = Arc<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<bool>>>>;
+    let push_receipts: PushReceipts = Arc::new(Mutex::new(HashMap::new()));
     let browser_hash_sem = Arc::new(Semaphore::new(2));
     let session_abort_flag = Arc::new(AtomicBool::new(false));
     let next_host_transfer_id = Arc::new(AtomicU64::new(100_000));
@@ -2692,6 +2790,28 @@ async fn handle_client_connection(
                     ));
                     disconnect_reason = "kicked_by_admin".to_owned();
                     break;
+                }
+            }
+            Ok(()) = retire_rx.changed() => {
+                termination_notice = Some((
+                    proto::DisconnectReason::SessionReplaced,
+                    "session resumed on another connection".to_owned(),
+                ));
+                break;
+            }
+            // A grant or a freed host slot may arrive without another physical plug event.
+            _ = pad_retry.tick(), if requested_pads.iter().any(Option::is_some) => {
+                if permissions_rx.borrow().can_gamepad()
+                    && shared.admin_state.settings.read().unwrap().allow_gamepad
+                    && shared.gamepad.is_supported()
+                {
+                    for (slot, kind) in requested_pads.iter().enumerate() {
+                        if let Some(kind) = kind {
+                            let _ = shared.admin_state.control_arbiter.attach_pad(
+                                session_id, slot as u8, *kind, &shared.gamepad,
+                            );
+                        }
+                    }
                 }
             }
             Ok(()) = permissions_rx.changed() => {
@@ -2774,10 +2894,7 @@ async fn handle_client_connection(
                         .await;
                     }
                     crate::ControlArbiterEvent::BecameObserver => {
-                        // Detach virtual gamepads & remove this session from the shared virtual mic mixer.
-                        for slot in attached_gamepad_slots.drain(..) {
-                            let _ = shared.gamepad.detach(slot);
-                        }
+                        // The arbiter already released this session's virtual gamepads.
                         let mixer = shared.admin_state.vmic_mixer.clone();
                         let _ =
                             tokio::task::spawn_blocking(move || mixer.remove_session(session_id))
@@ -2881,9 +2998,6 @@ async fn handle_client_connection(
                     }
                 }
             }
-            Some((file_path, total_bytes, digest)) = file_send_rx.recv() => {
-                let _ = browser_download_tx.try_send((file_path, String::new(), total_bytes, digest));
-            }
             Some(admin_chat) = chat_rx.recv() => {
                 let env = ControlEnvelope {
                     payload: Some(control_envelope::Payload::ChatMessage(proto::ChatMessage {
@@ -2904,14 +3018,20 @@ async fn handle_client_connection(
                 )
                 .await;
             }
-            Some((file_path, relative_dir, total_bytes, digest)) = browser_download_rx.recv() => {
+            // Consume both sources directly. A full folder queue must not drop an admin push.
+            Some((file_path, relative_dir, total_bytes, digest)) = async {
+                tokio::select! {
+                    Some((path, size, digest)) = file_send_rx.recv() => Some((path, String::new(), size, digest)),
+                    item = browser_download_rx.recv() => item,
+                }
+            } => {
                 // Host -> Client bidirectional rate-limited file push capped by `host_file_send_sem` (H-4 & L-5)
                 let hset = shared.admin_state.settings.read().unwrap().clone();
                 let perms = *permissions_rx.borrow();
                 if hset.file_transfer_enabled && perms.can_file_transfer() {
                     let tx_clone = tcp_tx.clone();
                     let pending_clone = pending_host_file_offers.clone();
-                    let cancels_clone = active_host_file_cancels.clone();
+                    let receipts = push_receipts.clone();
                     let dl_perms_rx = permissions_rx.clone();
                     let dl_admin_state = shared.admin_state.clone();
                     let dl_session_abort = session_abort_flag.clone();
@@ -2928,18 +3048,27 @@ async fn handle_client_connection(
                             return;
                         };
                         let tid = next_tid.fetch_add(1, Ordering::Relaxed);
-                        let cancel_flag = Arc::new(AtomicBool::new(false));
-                        cancels_clone
-                            .lock()
-                            .unwrap()
-                            .insert(tid, cancel_flag.clone());
-                        struct ActiveCancelCleanup(Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>, u64);
-                        impl Drop for ActiveCancelCleanup {
+                        if dl_session_abort.load(Ordering::Acquire) { return; }
+                        let (receipt_tx, mut receipt_rx) = tokio::sync::oneshot::channel();
+                        receipts.lock().unwrap().insert(tid, receipt_tx);
+                        struct Cleanup(PushReceipts, u64);
+                        impl Drop for Cleanup {
                             fn drop(&mut self) {
                                 self.0.lock().unwrap().remove(&self.1);
                             }
                         }
-                        let _cancel_cleanup = ActiveCancelCleanup(cancels_clone, tid);
+                        let _cleanup = Cleanup(receipts, tid);
+                        let cancel = |reason: &'static str| async {
+                            let env = ControlEnvelope {
+                                payload: Some(control_envelope::Payload::FileCancel(
+                                    proto::FileTransferCancel { transfer_id: tid, reason: reason.into() },
+                                )),
+                            };
+                            let mut w = tx_clone.lock().await;
+                            let _ = write_tcp_mux_frame(
+                                &mut *w, &TcpMuxFrame::new(ChannelId::FileTransfer, Bytes::from(env.encode_to_vec())),
+                            ).await;
+                        };
                         let fname = file_path
                             .file_name()
                             .and_then(|s| s.to_str())
@@ -2982,11 +3111,16 @@ async fn handle_client_connection(
                             }
                         }
 
-                        let Ok(Ok((accepted, client_rate, resume_off))) =
-                            tokio::time::timeout(Duration::from_secs(15), accept_rx).await
-                        else {
-                            pending_clone.lock().unwrap().remove(&tid);
-                            return;
+                        let (accepted, client_rate, resume_off) = match tokio::time::timeout(
+                            prismlink_media_common::file_transfer::FILE_OFFER_TIMEOUT, accept_rx,
+                        ).await {
+                            Ok(Ok(reply)) => reply,
+                            Ok(Err(_)) => return, // cancelled or disconnected
+                            Err(_) => {
+                                pending_clone.lock().unwrap().remove(&tid);
+                                cancel("file offer expired").await;
+                                return;
+                            }
                         };
                         if !accepted {
                             return;
@@ -2998,71 +3132,39 @@ async fn handle_client_connection(
                         };
                         let mut pacer = FileRatePacer::new_mb_per_sec(eff_rate);
                         let Ok(mut f) = tokio::fs::File::open(&file_path).await else {
+                            cancel("source file unavailable").await;
                             return;
                         };
-                        let mut offset = resume_off.min(total_bytes);
-                        if offset > 0
-                            && tokio::io::AsyncSeekExt::seek(
-                                &mut f,
-                                std::io::SeekFrom::Start(offset),
-                            )
-                            .await
-                            .is_err()
-                        {
-                            offset = 0;
+                        let mut offset = resume_off;
+                        if offset > total_bytes || (offset > 0 && tokio::io::AsyncSeekExt::seek(
+                            &mut f, std::io::SeekFrom::Start(offset),
+                        ).await.is_err()) {
+                            cancel("source file cannot resume").await;
+                            return;
                         }
                         let mut buf = vec![0u8; FILE_TRANSFER_CHUNK_BYTES];
-                        let mut aborted = false;
                         loop {
-                            let policy_ok = dl_perms_rx.borrow().can_file_transfer()
-                                && dl_admin_state
-                                    .settings
-                                    .read()
-                                    .unwrap()
-                                    .file_transfer_enabled;
-                            if cancel_flag.load(Ordering::Acquire)
-                                || dl_session_abort.load(Ordering::Acquire)
-                                || !policy_ok
-                            {
-                                aborted = true;
-                                if !dl_session_abort.load(Ordering::Acquire) && !policy_ok {
-                                    let cancel_env = ControlEnvelope {
-                                        payload: Some(control_envelope::Payload::FileCancel(
-                                            proto::FileTransferCancel {
-                                                transfer_id: tid,
-                                                reason: "file transfer revoked by host policy"
-                                                    .into(),
-                                            },
-                                        )),
-                                    };
-                                    let mut w = tx_clone.lock().await;
-                                    let _ = write_tcp_mux_frame(
-                                        &mut *w,
-                                        &TcpMuxFrame::new(
-                                            ChannelId::FileTransfer,
-                                            Bytes::from(cancel_env.encode_to_vec()),
-                                        ),
-                                    )
-                                    .await;
-                                }
-                                break;
+                            if dl_session_abort.load(Ordering::Acquire) || !matches!(
+                                receipt_rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                            ) {
+                                return;
                             }
                             let n = match tokio::io::AsyncReadExt::read(&mut f, &mut buf).await {
-                                Ok(0) if offset < total_bytes => {
-                                    aborted = true;
-                                    break;
-                                }
                                 Ok(n) => n,
                                 Err(_) => {
-                                    aborted = true;
-                                    break;
+                                    cancel("source file read failed").await;
+                                    return;
                                 }
                             };
+                            if (n == 0 && offset < total_bytes) || offset + n as u64 > total_bytes {
+                                cancel("source file size changed").await;
+                                return;
+                            }
                             let wait = pacer.reserve(n, Instant::now());
                             if !wait.is_zero() {
                                 tokio::time::sleep(wait).await;
                             }
-                            let is_last = n == 0 || offset + (n as u64) >= total_bytes;
+                            let is_last = offset + n as u64 == total_bytes;
                             let env = ControlEnvelope {
                                 payload: Some(control_envelope::Payload::FileChunk(
                                     proto::FileTransferChunk {
@@ -3075,18 +3177,19 @@ async fn handle_client_connection(
                             };
                             {
                                 let mut w = tx_clone.lock().await;
+                                if dl_session_abort.load(Ordering::Acquire) || !matches!(
+                                    receipt_rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                                ) { return; }
+                                if !dl_perms_rx.borrow().can_file_transfer() ||
+                                    !dl_admin_state.settings.read().unwrap().file_transfer_enabled {
+                                    drop(w);
+                                    cancel("file transfer revoked by host policy").await;
+                                    return;
+                                }
                                 if write_tcp_mux_frame(
-                                    &mut *w,
-                                    &TcpMuxFrame::new(
-                                        ChannelId::FileTransfer,
-                                        Bytes::from(env.encode_to_vec()),
-                                    ),
-                                )
-                                .await
-                                .is_err()
-                                {
-                                    aborted = true;
-                                    break;
+                                    &mut *w, &TcpMuxFrame::new(ChannelId::FileTransfer, Bytes::from(env.encode_to_vec())),
+                                ).await.is_err() {
+                                    return;
                                 }
                             }
                             offset += n as u64;
@@ -3094,7 +3197,8 @@ async fn handle_client_connection(
                                 break;
                             }
                         }
-                        if !aborted {
+                        // Only the receiver can confirm the final digest and disk write.
+                        if matches!(tokio::time::timeout(Duration::from_secs(30), receipt_rx).await, Ok(Ok(true))) {
                             audit_clone.record(
                                 "file_transfer",
                                 cname,
@@ -3460,6 +3564,7 @@ async fn handle_client_connection(
                                 active_video_proto = Some(video_cfg_to_proto(&actual_vcfg));
                                 let pacer = spawn_udp_video_pacer(
                                     pkt_rx,
+                                    wire_frames[0].clone(),
                                     shared.udp_sock.clone(),
                                     peer_udp_addr.clone(),
                                     tx_cipher.clone(),
@@ -3645,6 +3750,7 @@ async fn handle_client_connection(
                                         send_video_sync = Some(video_cfg_to_proto(&actual_vcfg));
                                         let pacer = spawn_udp_video_pacer(
                                             new_pkt_rx,
+                                            wire_frames[0].clone(),
                                             shared.udp_sock.clone(),
                                             peer_udp_addr.clone(),
                                             tx_cipher.clone(),
@@ -3679,6 +3785,7 @@ async fn handle_client_connection(
                             send_video_sync = Some(video_cfg_to_proto(&actual_vcfg));
                             let pacer = spawn_udp_video_pacer(
                                 pkt_rx,
+                                wire_frames[0].clone(),
                                 shared.udp_sock.clone(),
                                 peer_udp_addr.clone(),
                                 tx_cipher.clone(),
@@ -3789,6 +3896,7 @@ async fn handle_client_connection(
                                     }
                                     let pacer = spawn_udp_video_pacer(
                                         new_pkt_rx,
+                                        wire_frames[0].clone(),
                                         shared.udp_sock.clone(),
                                         peer_udp_addr.clone(),
                                         tx_cipher.clone(),
@@ -3864,6 +3972,7 @@ async fn handle_client_connection(
                                         .request_video_idr_for_session(session_id, sid, true);
                                     let pacer = spawn_udp_video_pacer(
                                         pkt_rx,
+                                        wire_frames[usize::from(sid)].clone(),
                                         shared.udp_sock.clone(),
                                         peer_udp_addr.clone(),
                                         tx_cipher.clone(),
@@ -4046,7 +4155,7 @@ async fn handle_client_connection(
                             && perms.allow_keyboard_mouse
                             && !perms.view_only
                         {
-                            inject_special_key(&*shared.input, SpecialKeyAction::try_from(sk.key).unwrap_or(SpecialKeyAction::Unspecified));
+                            shared.admin_state.control_arbiter.inject_special_key(session_id, SpecialKeyAction::try_from(sk.key).unwrap_or(SpecialKeyAction::Unspecified));
                         }
                     }
                     Some(control_envelope::Payload::RemotePower(pwr)) => {
@@ -4358,17 +4467,16 @@ async fn handle_client_connection(
                             .await;
                         }
                     }
+                    Some(control_envelope::Payload::FileComplete(done)) => {
+                        if let Some(tx) = push_receipts.lock().unwrap().remove(&done.transfer_id) {
+                            let _ = tx.send(done.verified);
+                        }
+                    }
                     Some(control_envelope::Payload::FileCancel(cancel)) => {
                         if let Some(recv_arc) = incoming_files.remove(&cancel.transfer_id) {
                             recv_arc.lock().unwrap().discard_part();
                         }
-                        if let Some(flag) = active_host_file_cancels
-                            .lock()
-                            .unwrap()
-                            .get(&cancel.transfer_id)
-                        {
-                            flag.store(true, Ordering::Release);
-                        }
+                        push_receipts.lock().unwrap().remove(&cancel.transfer_id);
                         pending_host_file_offers
                             .lock()
                             .unwrap()
@@ -4553,6 +4661,7 @@ async fn handle_client_connection(
                                         Ok(items) => {
                                             let queued = items.len();
                                             let hash_sem = browser_hash_sem.clone();
+                                            let error_tx = tcp_tx.clone();
                                             let abort_flag = session_abort_flag.clone();
                                             let dl_perms_rx = permissions_rx.clone();
                                             let dl_admin_state = shared.admin_state.clone();
@@ -4577,7 +4686,26 @@ async fn handle_client_connection(
                                                     )
                                                     .await
                                                     else {
-                                                        break;
+                                                        // The source can disappear after directory enumeration.
+                                                        // Report it without abandoning the rest of the folder.
+                                                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                                                        let env = ControlEnvelope {
+                                                            payload: Some(control_envelope::Payload::FileBrowserResponse(
+                                                                proto::FileBrowserResponse {
+                                                                    request_id: req_id,
+                                                                    op: proto::FileBrowserOp::Download as i32,
+                                                                    error: format!("source file unavailable: {name}"),
+                                                                    ..Default::default()
+                                                                },
+                                                            )),
+                                                        };
+                                                        let mut w = error_tx.lock().await;
+                                                        if write_tcp_mux_frame(
+                                                            &mut *w, &TcpMuxFrame::new(ChannelId::FileTransfer, Bytes::from(env.encode_to_vec())),
+                                                        ).await.is_err() {
+                                                            break;
+                                                        }
+                                                        continue;
                                                     };
                                                     if abort_flag.load(Ordering::Acquire)
                                                         || dl_tx
@@ -4642,12 +4770,9 @@ async fn handle_client_connection(
                             (s.allow_gamepad, s.gamepad_emulation.clone())
                         };
                         let allow_gp = allow_gp_setting && perms.allow_gamepad && !perms.view_only;
+                        if gp.slot >= 4 { continue; }
                         let slot = gp.slot as u8;
                         if gp.attached {
-                            if !allow_gp {
-                                debug!(slot, "Gamepad attach rejected by host policy");
-                                continue;
-                            }
                             let kind = match emu_pref.as_str() {
                                 "xbox360" => GamepadKind::Xbox360,
                                 "dualsense" => match proto::GamepadKindProto::try_from(gp.kind) {
@@ -4666,11 +4791,13 @@ async fn handle_client_connection(
                                     _ => GamepadKind::Xbox360,
                                 },
                             };
-                            match shared.gamepad.attach(slot, kind) {
+                            requested_pads[slot as usize] = Some(kind);
+                            if !allow_gp {
+                                continue;
+                            }
+                            let arbiter = &shared.admin_state.control_arbiter;
+                            match arbiter.attach_pad(session_id, slot, kind, &shared.gamepad) {
                                 Ok(()) => {
-                                    if !attached_gamepad_slots.contains(&slot) {
-                                        attached_gamepad_slots.push(slot);
-                                    }
                                     info!(slot, ?kind, "Virtual gamepad attached");
                                 }
                                 Err(e) => {
@@ -4678,18 +4805,8 @@ async fn handle_client_connection(
                                 }
                             }
                         } else {
-                            // Require gamepad permission AND slot ownership so view-only/observer
-                            // sessions cannot detach the active controller's virtual gamepads (H-3).
-                            if !allow_gp || !attached_gamepad_slots.contains(&slot) {
-                                debug!(slot, "Gamepad detach rejected (not owner or blocked by policy)");
-                                continue;
-                            }
-                            let _ = shared.gamepad.detach(slot);
-                            attached_gamepad_slots.retain(|&s| s != slot);
-                            if (slot as usize) < 4 {
-                                gamepad_states.lock().unwrap()[slot as usize] =
-                                    GamepadState::default();
-                            }
+                            requested_pads[slot as usize] = None;
+                            shared.admin_state.control_arbiter.detach_pad(session_id, slot);
                             info!(slot, "Virtual gamepad detached");
                         }
                     }
@@ -5261,20 +5378,7 @@ async fn handle_client_connection(
                                 },
                             )),
                         };
-                        let upd_env = ControlEnvelope {
-                            payload: Some(control_envelope::Payload::LinkProfileUpdate(
-                                proto::LinkProfileUpdate {
-                                    profile: proto_from_link_kind(new_prof.kind) as i32,
-                                    max_udp_payload_bytes: new_prof.max_udp_payload_bytes as u32,
-                                    recommended_bitrate_kbps: new_prof.max_bitrate_kbps,
-                                    fec_ratio_permille: u32::from(
-                                        new_prof.base_fec_ratio_permille,
-                                    ),
-                                    mouse_coalesce_us: new_prof.mouse_coalesce_us,
-                                    derp_region: new_prof.derp_region.clone().unwrap_or_default(),
-                                },
-                            )),
-                        };
+                        let upd_env = link_profile_update(&new_prof);
                         let mut w = tcp_tx.lock().await;
                         let _ = write_tcp_mux_frame(
                             &mut *w,
@@ -5512,9 +5616,8 @@ async fn handle_client_connection(
     )
     .await;
     session_abort_flag.store(true, Ordering::Release);
-    for flag in active_host_file_cancels.lock().unwrap().values() {
-        flag.store(true, Ordering::Release);
-    }
+    push_receipts.lock().unwrap().clear();
+    pending_host_file_offers.lock().unwrap().clear();
     // Capture live admin-adjusted base permissions BEFORE unregistering so 30s session resume
     // can NEVER bypass mid-session permission restrictions (H-1).
     let live_resume_permissions = shared
@@ -5542,6 +5645,8 @@ async fn handle_client_connection(
     // Retain a 30s resumable session token ONLY for unexpected drops (never clean StopStream/kick/shutdown),
     // recording live base permissions + original auth trust source (C-1, H-1).
     if !clean_stop_requested
+        && !*kick_rx.borrow()
+        && !*shutdown_rx.borrow()
         && disconnect_reason == "client_disconnected"
         && let Some(via) = auth_trust_source
     {
@@ -5644,9 +5749,6 @@ async fn handle_client_connection(
             client_name: client_display_name.clone(),
             reason: disconnect_reason,
         });
-    for slot in attached_gamepad_slots {
-        let _ = shared.gamepad.detach(slot);
-    }
     if !active_virtual_display_ids.is_empty() {
         let vd_be = shared.virtual_display.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -5885,6 +5987,16 @@ fn spawn_audio_sender_task(
     })
 }
 
+/// Encoder-local counters restart at a display switch. Keep wire IDs increasing
+/// across those resets while retaining forward gaps so the client can request
+/// an IDR after a dropped reference frame. Each pacer starts with a fresh source.
+fn next_wire_frame(last: &AtomicU32, source: &mut Option<u32>, current: u32) -> u32 {
+    let step = source
+        .replace(current)
+        .map_or(1, |prev| current.saturating_sub(prev).max(1));
+    last.fetch_add(step, Ordering::Relaxed).wrapping_add(step)
+}
+
 /// Dedicated OS sub-millisecond token-bucket FEC-then-Encrypt video pacer.
 ///
 /// Directly consumes the 2-slot `crossbeam::Receiver<EncodedPacket>` (eliminating the second
@@ -5894,6 +6006,7 @@ fn spawn_audio_sender_task(
 #[allow(clippy::too_many_arguments)]
 fn spawn_udp_video_pacer(
     pkt_rx: LatestFrameQueue,
+    wire_frame: Arc<AtomicU32>,
     udp_sock_slot: Arc<RwLock<Arc<UdpSocket>>>,
     peer_udp_addr: Arc<RwLock<Option<PeerUdpDest>>>,
     cipher: Arc<Mutex<UdpTxCipher>>,
@@ -5911,6 +6024,7 @@ fn spawn_udp_video_pacer(
             let mut active_udp_sock = udp_sock_slot.read().unwrap().clone();
             let mut std_udp_opt = clone_std_udp_socket(&active_udp_sock).ok();
             let mut fec_encoder = StatefulFecEncoder::new();
+            let mut source_frame = None;
             // Reusable wire packet ring for zero-alloc encryption + `sendmmsg` batching (up to 8/burst).
             const BURST_CAP: usize = 8;
             let mut burst_bufs: Vec<Vec<u8>> =
@@ -6136,8 +6250,9 @@ fn spawn_udp_video_pacer(
                     }
                 };
 
+                let frame_id = next_wire_frame(&wire_frame, &mut source_frame, pkt.frame_id);
                 if let Err(e) = fec_encoder.encode_frame_with_sink(
-                    pkt.frame_id,
+                    frame_id,
                     pkt.capture_ts_us,
                     pkt.stream_id,
                     pkt.is_idr,
@@ -6196,7 +6311,7 @@ fn spawn_udp_video_pacer(
                     tracing::warn!(
                         error = %e,
                         stream_id = pkt.stream_id,
-                        frame_id = pkt.frame_id,
+                        frame_id,
                         max_udp = profile.max_udp_payload_bytes,
                         shard_bytes = profile.video_shard_bytes,
                         "FEC frame encoding failed"
@@ -6214,14 +6329,13 @@ fn spawn_udp_video_pacer(
 }
 
 fn apply_discrete_event(
-    injector: &dyn InputInjector,
-    gamepad: &dyn GamepadInjector,
-    gp_states: &Mutex<[GamepadState; 4]>,
+    arbiter: &crate::control_arbiter::ControlArbiter,
+    session_id: u64,
     event: DiscreteEventKind,
 ) {
     match event {
         DiscreteEventKind::Key { hid_usage, pressed } => {
-            let _ = injector.key_event(hid_usage, pressed);
+            arbiter.inject_key(session_id, hid_usage, pressed);
         }
         DiscreteEventKind::MouseButton { button, pressed } => {
             let btn = match button {
@@ -6231,17 +6345,10 @@ fn apply_discrete_event(
                 4 => MouseButton::SideBack,
                 _ => MouseButton::SideForward,
             };
-            let _ = injector.mouse_button(btn, pressed);
+            arbiter.inject_mouse_button(session_id, btn, pressed);
         }
         DiscreteEventKind::GamepadButtons { slot, button_mask } => {
-            if (slot as usize) < 4 {
-                let snap = {
-                    let mut states = gp_states.lock().unwrap();
-                    states[slot as usize].buttons = button_mask;
-                    states[slot as usize]
-                };
-                let _ = gamepad.update_state(slot, &snap);
-            }
+            arbiter.update_pad(session_id, slot, |st| st.buttons = button_mask);
         }
     }
 }
@@ -6344,46 +6451,11 @@ pub(crate) fn apply_host_link_policy(profile: &mut LinkProfile, hset: &Persisted
         let clamped = usize::from(mtu).min(profile.max_udp_payload_bytes);
         profile.set_max_udp_payload_bytes(clamped);
     }
-    if profile.kind == LinkProfileKind::LanDirect {
-        profile.max_bitrate_kbps = hset.max_bitrate_kbps.clamp(1_000, 200_000);
-    } else {
-        profile.max_bitrate_kbps = profile
-            .max_bitrate_kbps
-            .min(hset.max_bitrate_kbps.clamp(1_000, 200_000));
-    }
+    profile.limit_bitrate_kbps(hset.max_bitrate_kbps);
     if hset.fec_mode == "manual" {
         let min_permille = (hset.fec_min_parity_percent.clamp(0, 50) * 10) as u16;
         profile.base_fec_ratio_permille = min_permille;
         profile.max_fec_ratio_permille = profile.max_fec_ratio_permille.max(min_permille);
-    }
-}
-
-fn inject_special_key(input: &dyn InputInjector, action: SpecialKeyAction) {
-    // USB HID Usage Page 0x07 keycodes: LCtrl=0xE0, LAlt=0xE2, LGui/Super=0xE3, Esc=0x29, F4=0x3D, Del=0x4C
-    match action {
-        SpecialKeyAction::CtrlAltDel => {
-            let _ = input.key_event(0xE0, true);
-            let _ = input.key_event(0xE2, true);
-            let _ = input.key_event(0x4C, true);
-            let _ = input.key_event(0x4C, false);
-            let _ = input.key_event(0xE2, false);
-            let _ = input.key_event(0xE0, false);
-        }
-        SpecialKeyAction::AltF4 => {
-            let _ = input.key_event(0xE2, true);
-            let _ = input.key_event(0x3D, true);
-            let _ = input.key_event(0x3D, false);
-            let _ = input.key_event(0xE2, false);
-        }
-        SpecialKeyAction::WinSuper => {
-            let _ = input.key_event(0xE3, true);
-            let _ = input.key_event(0xE3, false);
-        }
-        SpecialKeyAction::Esc => {
-            let _ = input.key_event(0x29, true);
-            let _ = input.key_event(0x29, false);
-        }
-        SpecialKeyAction::Unspecified => {}
     }
 }
 
@@ -6508,6 +6580,21 @@ fn display_to_proto(d: &DisplayInfo) -> proto::DisplayInfo {
         primary: d.primary,
         hdr_capable: d.hdr_capable,
         virtual_display: d.virtual_display,
+    }
+}
+
+fn link_profile_update(profile: &LinkProfile) -> ControlEnvelope {
+    ControlEnvelope {
+        payload: Some(control_envelope::Payload::LinkProfileUpdate(
+            proto::LinkProfileUpdate {
+                profile: proto_from_link_kind(profile.kind) as i32,
+                max_udp_payload_bytes: profile.max_udp_payload_bytes as u32,
+                recommended_bitrate_kbps: profile.max_bitrate_kbps,
+                fec_ratio_permille: u32::from(profile.base_fec_ratio_permille),
+                mouse_coalesce_us: profile.mouse_coalesce_us,
+                derp_region: profile.derp_region.clone().unwrap_or_default(),
+            },
+        )),
     }
 }
 
@@ -6662,6 +6749,22 @@ impl CursorCaptureHysteresis {
     }
 }
 
+#[test]
+fn video_frame_ids_survive_encoder_and_pacer_replacement_without_hiding_drops() {
+    let wire = AtomicU32::default();
+    let mut source = None;
+    // Joining an existing shared encoder, then skipping two stale frames.
+    assert_eq!(next_wire_frame(&wire, &mut source, 517), 1);
+    assert_eq!(next_wire_frame(&wire, &mut source, 520), 4);
+    // New display on the existing pacer, then another reset at the same ID.
+    assert_eq!(next_wire_frame(&wire, &mut source, 1), 5);
+    assert_eq!(next_wire_frame(&wire, &mut source, 1), 6);
+    // Moving to a different encoder replaces the pacer, not the receive window.
+    let mut replacement = None;
+    assert_eq!(next_wire_frame(&wire, &mut replacement, 640), 7);
+    assert_eq!(next_wire_frame(&wire, &mut replacement, 641), 8);
+}
+
 #[cfg(test)]
 mod auto_unlock_tests {
     use super::*;
@@ -6700,6 +6803,29 @@ mod auto_unlock_tests {
         let unlocker = CountingUnlocker(AtomicUsize::new(0));
         assert!(unlocker.unlock_active_session().unwrap());
         assert_eq!(unlocker.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn low_host_bitrate_ceiling_preserves_abr_and_preset_ranges_on_every_path() {
+        for mut profile in [
+            LinkProfile::lan_direct(),
+            LinkProfile::tailscale_p2p(),
+            LinkProfile::tailscale_derp(None),
+            LinkProfile::relay_p2p(),
+            LinkProfile::relay_tunnel(None),
+        ] {
+            let mut abr = AbrController::new_with_initial_bitrate(profile.clone(), 80_000);
+            let settings = PersistedHostSettings {
+                max_bitrate_kbps: 1_000,
+                ..Default::default()
+            };
+            apply_host_link_policy(&mut profile, &settings);
+            assert_eq!(profile.min_bitrate_kbps, 1_000);
+            assert_eq!(profile.default_bitrate_kbps, 1_000);
+            assert_eq!(profile.max_bitrate_kbps, 1_000);
+            abr.set_link_profile(profile);
+            assert_eq!(abr.current_bitrate_kbps(), 1_000);
+        }
     }
 
     #[test]

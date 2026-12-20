@@ -40,6 +40,7 @@ import {
   ProfileDropdown,
   QrPairingPanel,
   APP_UPDATE_BADGE_EVENT,
+  TRIGGER_UPDATE_CHECK_EVENT,
   UnifiedSettingsCenter,
   defaultClientSettings,
   formatShortVideoBadge,
@@ -71,7 +72,10 @@ import {
   type UnifiedHostCardDto,
   type UnifiedSettingsCategory,
 } from "@prismlink/ui";
+import { collectHostTags, filterAddressBook, type HostFilter, type HostSortMode } from "./addressBook";
+import { createSettingsQueue } from "./settingsQueue";
 import {
+  LAUNCHER_VERSION,
   type LauncherActiveSessionInfo,
   type LocalHostServiceStatus,
   cancelNativeSession,
@@ -108,7 +112,6 @@ import {
 } from "./tauriBridge";
 
 type NavPage = "hosts" | "this_device" | "settings";
-type HostSortMode = "smart" | "name" | "rtt" | "recent";
 type HostViewMode = "grid" | "list";
 
 function mapLegacySettingsCategory(raw: string): UnifiedSettingsCategory {
@@ -204,6 +207,7 @@ export const App: React.FC = () => {
   const [settingsCategory, setSettingsCategory] = useState<UnifiedSettingsCategory>(
     initialNav.settingsCategory,
   );
+  const [updateRequest, setUpdateRequest] = useState<"show" | "check" | null>(null);
   const [adminInitialTab] = useState<AdminTab | undefined>(initialNav.adminTab);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
@@ -219,14 +223,12 @@ export const App: React.FC = () => {
   const [hosts, setHosts] = useState<UnifiedHostCardDto[]>([]);
   const [refreshingHosts, setRefreshingHosts] = useState(false);
   const [search, setSearch] = useState("");
-  const [hostFilter, setHostFilter] = useState<"all" | "favorites" | "recent" | string>("all");
+  const [hostFilter, setHostFilter] = useState<HostFilter>("all");
   const [clientSettings, setClientSettings] = useState<ClientSettings>(defaultClientSettings);
   const [audioDevices, setAudioDevices] = useState<LocalAudioDevicesDto>({ outputs: [], inputs: [] });
   const [cameras, setCameras] = useState<LocalCameraDto[]>([]);
   const [localMonitors, setLocalMonitors] = useState<LocalMonitorDto[]>([]);
-  const [appVersion, setAppVersion] = useState<string>(
-    typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.7",
-  );
+  const [appVersion, setAppVersion] = useState(LAUNCHER_VERSION);
   const [macosAccessibility, setMacosAccessibility] = useState<MacosAccessibilityDto | null>(null);
   const [editingHost, setEditingHost] = useState<UnifiedHostCardDto | null>(null);
 
@@ -251,6 +253,7 @@ export const App: React.FC = () => {
   const [quickPairOpen, setQuickPairOpen] = useState(false);
   const [hostQrOpen, setHostQrOpen] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const focusSearchOnOpen = useRef(false);
   const mainScrollRef = useRef<HTMLElement | null>(null);
   const pageRef = useRef<NavPage>(page);
   const lastHostsJsonRef = useRef("");
@@ -327,11 +330,44 @@ export const App: React.FC = () => {
 
   const adminAdapter = useMemo(() => createLocalHostAdminAdapter(), []);
 
+  const [settingsQueue] = useState(() => createSettingsQueue(saveClientSettings));
+  const [failedSave, setFailedSave] = useState<{ settings: ClientSettings } | null>(null);
   const persistClientSettings = useCallback((next: ClientSettings) => {
     setClientSettings(next);
     setDismissedConfigWarn(false);
-    void saveClientSettings(next).catch(() => {});
-  }, []);
+    setFailedSave(null);
+    void settingsQueue.save(next).catch(() => setFailedSave({ settings: next }));
+  }, [settingsQueue]);
+
+  useEffect(() => {
+    if (!failedSave || failedSave.settings !== clientSettings) return;
+    const zh = locale === "zh-CN";
+    const id = toast.pushToast({
+      id: "launcher-settings-save-error",
+      tone: "error",
+      title: zh ? "主控配置保存失败" : "Could not save controller settings",
+      message: zh ? "更改仍保留在当前窗口中，关闭前请重试保存。" : "Your changes are still in this window. Retry before closing it.",
+      sticky: true,
+      action: {
+        label: zh ? "重试保存" : "Retry save",
+        onClick: () => persistClientSettings(clientSettings),
+      },
+    });
+    return () => toast.dismissToast(id);
+  }, [clientSettings, failedSave, locale, persistClientSettings, toast]);
+
+  const applyClientSettings = useCallback((loaded: ClientSettings) => {
+    setClientSettings(loaded);
+    setFailedSave(null);
+    setDismissedConfigWarn(false);
+    const { theme, locale } = loaded.ui;
+    if (!hasUrlThemeOverride() && (theme === "system" || theme === "dark" || theme === "light")) {
+      setThemeMode(theme);
+    }
+    if (!hasUrlLocaleOverride() && (locale === "system" || locale === "zh-CN" || locale === "en")) {
+      setLocaleMode(locale);
+    }
+  }, [setThemeMode, setLocaleMode]);
 
   const toggleSidebar = () => {
     setSidebarCollapsed((prev) => {
@@ -391,9 +427,17 @@ export const App: React.FC = () => {
     [locale],
   );
 
+  // Reset the page before child effects scroll to a requested settings card.
+  React.useLayoutEffect(() => {
+    mainScrollRef.current?.scrollTo({ top: 0 });
+  }, [page]);
+
   useEffect(() => {
     pageRef.current = page;
-    mainScrollRef.current?.scrollTo({ top: 0 });
+    if (page === "hosts" && focusSearchOnOpen.current) {
+      focusSearchOnOpen.current = false;
+      searchInputRef.current?.focus();
+    }
     if (page === "settings") {
       void checkMacosAccessibility().then(setMacosAccessibility).catch(() => {});
     } else if (page === "hosts") {
@@ -403,7 +447,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     void refreshHosts(undefined, clientSettings.ui.show_self_in_host_list ?? false);
-  }, [clientSettings.ui.show_self_in_host_list, refreshHosts]);
+  }, [clientSettings.ui.auto_discover_lan, clientSettings.ui.show_self_in_host_list, refreshHosts]);
 
   const refreshLocalHostSnapshot = useCallback(async () => {
     try {
@@ -473,27 +517,26 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    void getClientSettings()
+    let active = true;
+    void settingsQueue.load(getClientSettings)
       .then((loaded) => {
-        setClientSettings(loaded);
-        autoDiscoverLanRef.current = loaded.ui.auto_discover_lan;
-        if (!hasUrlThemeOverride()) {
-          const tVal = loaded.ui.theme;
-          if (tVal === "system" || tVal === "dark" || tVal === "light") {
-            setThemeMode(tVal as ThemeMode);
-          }
-        }
-        if (!hasUrlLocaleOverride()) {
-          const lVal = loaded.ui.locale;
-          if (lVal === "system" || lVal === "zh-CN" || lVal === "en") {
-            setLocaleMode(lVal as LocaleMode);
-          }
-        }
-        void refreshHosts(loaded.ui.auto_discover_lan);
+        if (!active || !loaded) return;
+        applyClientSettings(loaded);
       })
       .catch(() => {
-        void refreshHosts();
+        if (!active) return;
+        toast.pushToast({
+          id: "launcher-settings-load-error",
+          tone: "warn",
+          title: document.documentElement.lang === "zh-CN"
+            ? "无法加载主控配置，当前使用默认设置"
+            : "Could not load controller settings. Using defaults.",
+        });
       });
+    return () => { active = false; };
+  }, [applyClientSettings, settingsQueue, toast]);
+
+  useEffect(() => {
     void listLocalAudioDevices().then(setAudioDevices).catch(() => {});
     void listLocalCameras().then(setCameras).catch(() => {});
     void listLocalMonitors().then(setLocalMonitors).catch(() => {});
@@ -556,20 +599,29 @@ export const App: React.FC = () => {
       window.clearInterval(localTimer);
       window.clearInterval(hostsTimer);
     };
-  }, [refreshHosts, refreshLocalHost, setThemeMode, setLocaleMode]);
+  }, [refreshHosts, refreshLocalHost]);
 
-  // Global Cmd/Ctrl+K shortcut for search / pasting pair links
+  const openSearch = useCallback(() => {
+    if (searchInputRef.current) {
+      searchInputRef.current.focus();
+      return;
+    }
+    focusSearchOnOpen.current = true;
+    setPage("hosts");
+  }, []);
+
+  // Let dialogs, menus, shortcut recorders and IMEs keep their own keyboard input.
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
-      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
-        ev.preventDefault();
-        setPage("hosts");
-        window.setTimeout(() => searchInputRef.current?.focus(), 20);
-      }
+      if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return;
+      if (ev.ctrlKey === ev.metaKey || ev.altKey || ev.shiftKey || ev.key.toLowerCase() !== "k") return;
+      if (document.querySelector('dialog[open], [role="dialog"]:not(dialog), [role="menu"]')) return;
+      ev.preventDefault();
+      openSearch();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [openSearch]);
 
   // Preview hash hooks for automated visual testing
   useEffect(() => {
@@ -962,54 +1014,13 @@ export const App: React.FC = () => {
     }
   };
 
-  const allTags = useMemo(() => {
-    const s = new Set<string>();
-    for (const h of hosts) {
-      for (const tg of h.tags ?? []) {
-        s.add(tg);
-      }
-    }
-    return Array.from(s).sort();
-  }, [hosts]);
-
-  const filteredHosts = useMemo(() => {
-    let list = hosts;
-    if (hostFilter === "favorites") {
-      list = list.filter((h) => Boolean(h.favorite));
-    } else if (hostFilter === "recent") {
-      list = list.filter((h) => (h.lastConnectedUnix ?? 0) > 0);
-    } else if (hostFilter.startsWith("tag:")) {
-      const wantTag = hostFilter.slice(4).toLowerCase();
-      list = list.filter((h) => (h.tags ?? []).some((tg) => tg.toLowerCase() === wantTag));
-    }
-    const q = search.trim().toLowerCase();
-    if (q) {
-      list = list.filter(
-        (h) =>
-          h.displayName.toLowerCase().includes(q) ||
-          (h.customAlias ?? "").toLowerCase().includes(q) ||
-          (h.notes ?? "").toLowerCase().includes(q) ||
-          (h.tags ?? []).some((tg) => tg.toLowerCase().includes(q)) ||
-          h.shortFingerprint.toLowerCase().includes(q) ||
-          (h.primaryTcpAddr ?? "").toLowerCase().includes(q),
-      );
-    }
-    const sorted = [...list];
-    if (sortMode === "name") {
-      sorted.sort((a, b) =>
-        (a.customAlias?.trim() || a.displayName).localeCompare(b.customAlias?.trim() || b.displayName),
-      );
-    } else if (sortMode === "rtt") {
-      sorted.sort((a, b) => {
-        const ra = a.online && typeof a.rttMs === "number" ? a.rttMs : Number.POSITIVE_INFINITY;
-        const rb = b.online && typeof b.rttMs === "number" ? b.rttMs : Number.POSITIVE_INFINITY;
-        return ra - rb;
-      });
-    } else if (sortMode === "recent" || hostFilter === "recent") {
-      sorted.sort((a, b) => (b.lastConnectedUnix ?? 0) - (a.lastConnectedUnix ?? 0));
-    }
-    return sorted;
-  }, [hosts, search, hostFilter, sortMode]);
+  const allTags = useMemo(() => collectHostTags(hosts), [hosts]);
+  const filteredHosts = useMemo(
+    () => filterAddressBook(hosts, hostFilter, search, sortMode),
+    [hosts, search, hostFilter, sortMode],
+  );
+  const hasFilters = Boolean(search.trim()) || hostFilter !== "all";
+  const noMatches = hosts.length > 0 && filteredHosts.length === 0;
 
   const onlineCount = hosts.filter((h) => h.online).length;
   const offlineCount = hosts.length - onlineCount;
@@ -1296,10 +1307,8 @@ export const App: React.FC = () => {
                     }
                     onClick={() => {
                       setSettingsCategory("general");
+                      setUpdateRequest(updateAvailableVer ? "show" : "check");
                       setPage("settings");
-                      window.setTimeout(() => {
-                        document.getElementById("prismlink-updates-card")?.scrollIntoView({ behavior: "smooth" });
-                      }, 80);
                     }}
                     style={{
                       display: "inline-flex",
@@ -1365,10 +1374,8 @@ export const App: React.FC = () => {
             <Button
               type="button"
               className="pl-sidebar-quicksearch"
-              onClick={() => {
-                setPage("hosts");
-                window.setTimeout(() => searchInputRef.current?.focus(), 20);
-              }}
+              onClick={openSearch}
+              aria-keyshortcuts="Control+k Meta+k"
               style={{
                 display: "flex",
                 alignItems: "center",
@@ -1388,7 +1395,7 @@ export const App: React.FC = () => {
                 <Search size={13} aria-hidden="true" />
                 <span>{zh ? "搜索或配对…" : "Search or pair…"}</span>
               </span>
-              <kbd className="pl-kbd">⌘K</kbd>
+              <kbd className="pl-kbd">{/Mac/.test(navigator.platform) ? "⌘K" : "Ctrl+K"}</kbd>
             </Button>
           )}
 
@@ -1494,48 +1501,52 @@ export const App: React.FC = () => {
 
           {/* Local Host Dock Card */}
           <div
-            role="button"
-            tabIndex={0}
-            onClick={() => setPage("this_device")}
-            onKeyDown={(ev) => {
-              if (ev.key === "Enter" || ev.key === " ") {
-                ev.preventDefault();
-                setPage("this_device");
-              }
-            }}
-            title={
-              localHost.running
-                ? zh
-                  ? "本机被控运行中 — 点击管理"
-                  : "Local Host Running — Click to manage"
-                : zh
-                  ? "本机被控未启动 — 点击管理"
-                  : "Local Host Stopped — Click to manage"
-            }
             style={{
               display: "flex",
               alignItems: "center",
-              justifyContent: sidebarCollapsed ? "center" : "space-between",
-              gap: "8px",
-              inlineSize: "100%",
-              padding: sidebarCollapsed ? "9px 6px" : "10px 11px",
               borderRadius: "var(--radius-md)",
               border: `1px solid ${localHost.running ? "rgb(16 185 129 / 0.25)" : "var(--border-subtle)"}`,
               background: "var(--bg-surface)",
-              cursor: "pointer",
             }}
           >
-            {sidebarCollapsed ? (
-              <span
-                className="pl-status-radar"
-                data-live={localHost.running ? "true" : "false"}
-                style={{ color: localHost.running ? "var(--status-lan)" : "var(--status-offline)" }}
-                aria-hidden="true"
-              />
-            ) : (
-              <>
-                <div style={{ display: "grid", gap: "2px", minInlineSize: 0 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: "7px", fontSize: "12px", fontWeight: 600 }}>
+            <Button
+              type="button"
+              onClick={() => setPage("this_device")}
+              title={
+                localHost.running
+                  ? zh
+                    ? "本机被控运行中 — 点击管理"
+                    : "Local Host Running — Click to manage"
+                  : zh
+                    ? "本机被控未启动 — 点击管理"
+                    : "Local Host Stopped — Click to manage"
+              }
+              style={{
+                display: "grid",
+                justifyItems: sidebarCollapsed ? "center" : "stretch",
+                gap: "2px",
+                flex: 1,
+                minInlineSize: 0,
+                padding: sidebarCollapsed ? "9px 6px" : "10px 11px",
+                borderRadius: "inherit",
+                border: 0,
+                background: "transparent",
+                cursor: "pointer",
+                font: "inherit",
+                color: "inherit",
+                textAlign: "start",
+              }}
+            >
+              {sidebarCollapsed ? (
+                <span
+                  className="pl-status-radar"
+                  data-live={localHost.running ? "true" : "false"}
+                  style={{ color: localHost.running ? "var(--status-lan)" : "var(--status-offline)" }}
+                  aria-hidden="true"
+                />
+              ) : (
+                <>
+                  <span style={{ display: "flex", alignItems: "center", gap: "7px", fontSize: "12px", fontWeight: 600 }}>
                     <span
                       className="pl-status-radar"
                       data-live={localHost.running ? "true" : "false"}
@@ -1558,31 +1569,33 @@ export const App: React.FC = () => {
                           ? "本机被控未启动"
                           : "Host Stopped"}
                     </span>
-                  </div>
-                  <div className="font-mono" style={{ fontSize: "10.5px", color: "var(--text-muted)" }}>
+                  </span>
+                  <span className="font-mono" style={{ fontSize: "10.5px", color: "var(--text-muted)" }}>
                     {localHost.running && localHost.adminPort
                       ? `127.0.0.1:${localHost.adminPort}`
                       : zh
                         ? "点击进入管理"
                         : "Click to manage"}
-                  </div>
-                </div>
-                <Button
-                  type="button"
-                  className={localHost.running ? "pl-btn pl-btn-danger" : "pl-btn pl-btn-ghost"}
-                  disabled={hostActionBusy}
-                  aria-label={localHost.running ? (zh ? "停止本机服务" : "Stop Local Host") : zh ? "启动本机服务" : "Start Local Host"}
-                  title={localHost.running ? (zh ? "停止本机服务" : "Stop Local Host") : zh ? "启动本机服务" : "Start Local Host"}
-                  onClick={(ev) => void handleToggleLocalHost(ev)}
-                  style={{ padding: "4px", minInlineSize: "26px", minBlockSize: "26px", flexShrink: 0 }}
-                >
-                  {localHost.running ? (
-                    <Square size={11} fill="currentColor" aria-hidden="true" />
-                  ) : (
-                    <Play size={12} fill="currentColor" aria-hidden="true" />
-                  )}
-                </Button>
-              </>
+                  </span>
+                </>
+              )}
+            </Button>
+            {!sidebarCollapsed && (
+              <Button
+                type="button"
+                className={localHost.running ? "pl-btn pl-btn-danger" : "pl-btn pl-btn-ghost"}
+                disabled={hostActionBusy}
+                aria-label={localHost.running ? (zh ? "停止本机服务" : "Stop Local Host") : zh ? "启动本机服务" : "Start Local Host"}
+                title={localHost.running ? (zh ? "停止本机服务" : "Stop Local Host") : zh ? "启动本机服务" : "Start Local Host"}
+                onClick={(ev) => void handleToggleLocalHost(ev)}
+                style={{ marginInlineEnd: "11px", padding: "4px", minInlineSize: "26px", minBlockSize: "26px", flexShrink: 0 }}
+              >
+                {localHost.running ? (
+                  <Square size={11} fill="currentColor" aria-hidden="true" />
+                ) : (
+                  <Play size={12} fill="currentColor" aria-hidden="true" />
+                )}
+              </Button>
             )}
           </div>
         </div>
@@ -2111,6 +2124,7 @@ export const App: React.FC = () => {
                   />
                   <Input
                     ref={searchInputRef}
+                    aria-label={zh ? "搜索设备" : "Search devices"}
                     type="search"
                     className="pl-input"
                     value={search}
@@ -2174,7 +2188,7 @@ export const App: React.FC = () => {
                 {allTags.length > 0 && (
                   <div style={{ display: "flex", flexWrap: "wrap", gap: "5px", alignItems: "center" }}>
                     {allTags.map((tg) => {
-                      const key = `tag:${tg}`;
+                      const key: HostFilter = `tag:${tg.toLowerCase()}`;
                       const active = hostFilter === key;
                       return (
                         <Button
@@ -2265,33 +2279,44 @@ export const App: React.FC = () => {
                 >
                   <Monitor size={24} aria-hidden="true" />
                 </span>
-                <div style={{ display: "grid", gap: "4px" }}>
-                  <div style={{ fontWeight: 600, fontSize: "15.5px" }}>{t("hosts.empty_title")}</div>
+                <div role="status" style={{ display: "grid", gap: "4px" }}>
+                  <div style={{ fontWeight: 600, fontSize: "15.5px" }}>
+                    {noMatches ? (zh ? "没有符合条件的设备" : "No devices match your filters") : t("hosts.empty_title")}
+                  </div>
                   <div style={{ fontSize: "13px", color: "var(--text-secondary)", maxInlineSize: "430px" }}>
-                    {t("hosts.empty_desc")}
+                    {noMatches
+                      ? zh
+                        ? "试试其他关键词，或清除筛选条件以查看全部设备。"
+                        : "Try another search or clear the filters to see all devices."
+                      : t("hosts.empty_desc")}
                   </div>
                 </div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", justifyContent: "center", marginTop: "4px" }}>
-                  {(search.trim() || hostFilter !== "all") && (
+                  {hasFilters && (
                     <Button
                       type="button"
                       className="pl-btn"
                       onClick={() => {
                         setSearch("");
                         setHostFilter("all");
+                        searchInputRef.current?.focus();
                       }}
                     >
                       {zh ? "清除筛选条件" : "Clear Filters"}
                     </Button>
                   )}
-                  <Button type="button" className="pl-btn" onClick={() => void refreshHosts()}>
-                    <RefreshCw size={14} aria-hidden="true" />
-                    <span>{zh ? "重新扫描发现" : "Rescan Network"}</span>
-                  </Button>
-                  <Button type="button" className="pl-btn pl-btn-primary" onClick={openQuickPair}>
-                    <Plus size={14} aria-hidden="true" />
-                    <span>{t("hosts.add_pair")}</span>
-                  </Button>
+                  {!noMatches && (
+                    <>
+                      <Button type="button" className="pl-btn" disabled={refreshingHosts} onClick={() => void refreshHosts()}>
+                        <RefreshCw size={14} aria-hidden="true" />
+                        <span>{zh ? "重新扫描发现" : "Rescan Network"}</span>
+                      </Button>
+                      <Button type="button" className="pl-btn pl-btn-primary" onClick={openQuickPair}>
+                        <Plus size={14} aria-hidden="true" />
+                        <span>{t("hosts.add_pair")}</span>
+                      </Button>
+                    </>
+                  )}
                 </div>
               </div>
             ) : (
@@ -2551,6 +2576,12 @@ export const App: React.FC = () => {
                   .catch(() => {});
               }}
               initialCategory={settingsCategory}
+              onUpdatesReady={updateRequest ? () => {
+                setUpdateRequest(null);
+                window.dispatchEvent(new CustomEvent(TRIGGER_UPDATE_CHECK_EVENT, {
+                  detail: { showStable: updateRequest === "show" },
+                }));
+              } : undefined}
               localHostRunning={localHost.running}
               localHostBusy={hostActionBusy}
               onEnableLocalHost={() => void toggleLocalHostCore(true)}
@@ -2562,14 +2593,14 @@ export const App: React.FC = () => {
               onAdminPortRebound={() => {
                 window.setTimeout(() => void refreshLocalHost(), 250);
               }}
-              onExportClientJson={exportClientSettings}
+              onExportClientJson={() => settingsQueue.run(exportClientSettings)}
               onImportClientJson={async (raw) => {
-                const updated = await importClientSettings(raw);
-                setClientSettings(updated);
+                const updated = await settingsQueue.load(() => importClientSettings(raw));
+                if (updated) applyClientSettings(updated);
               }}
               onResetClientDefault={async () => {
-                const updated = await resetClientSettings();
-                setClientSettings(updated);
+                const updated = await settingsQueue.load(resetClientSettings);
+                if (updated) applyClientSettings(updated);
               }}
               appVersion={appVersion}
               onCheckAppUpdate={(includePre) => checkAppUpdate(includePre, "desktop")}

@@ -20,6 +20,11 @@ OUT_DIR="${PRISMLINK_OUT_DIR:-$ROOT_DIR/releases}"
 STAGE_BUILD="$ROOT_DIR/target/macos"
 APP_DIR="$STAGE_BUILD/PrismLink.app"
 HAL_DIR="$STAGE_BUILD/PrismLinkVirtualMic.driver"
+RUNTIME="$STAGE_BUILD/runtime"
+LAUNCHER_TARGET="$ROOT_DIR/apps/desktop-launcher/src-tauri/target"
+RELAY_TARGET="$ROOT_DIR/target"
+MACOSX_DEPLOYMENT_TARGET="$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1], "rb"))["LSMinimumSystemVersion"])' "$ROOT_DIR/packaging/macos/Info.plist")"
+export MACOSX_DEPLOYMENT_TARGET
 if [ -n "${PRISMLINK_DMG_OUT:-}" ]; then
   OUT_DMG="$PRISMLINK_DMG_OUT"
 elif [ "${PRISMLINK_CANONICAL_NAMES:-0}" = "1" ]; then
@@ -31,16 +36,33 @@ fi
 if [ "${PRISMLINK_SKIP_BUILD:-0}" != "1" ]; then
   echo "[1/4] Building Web + Desktop UI assets & unified macOS binary..."
   (cd "$ROOT_DIR" && pnpm install --frozen-lockfile && pnpm --filter @prismlink/web build && pnpm --filter @prismlink/desktop-launcher build)
-  (cd "$ROOT_DIR" && cargo build --release --locked --bin prismlink-relay)
-  (cd "$ROOT_DIR" && cargo build --release --locked --manifest-path apps/desktop-launcher/src-tauri/Cargo.toml --bin prismlink)
+  bash "$ROOT_DIR/packaging/macos/build-runtime.sh" "$STAGE_BUILD"
+  export PKG_CONFIG_PATH="$RUNTIME/lib/pkgconfig" OPUS_DIR="$RUNTIME" FFMPEG_DIR="$RUNTIME"
+  for package in sdl3 opus libavutil libavcodec libavformat dav1d; do
+    if [ "$(pkg-config --variable=prefix "$package")" != "$RUNTIME" ]; then
+      echo "Missing private runtime package: $package" >&2
+      exit 1
+    fi
+  done
+  (cd "$ROOT_DIR" && cargo build --release --locked --target-dir "$RELAY_TARGET" --bin prismlink-relay)
+  (cd "$ROOT_DIR" && cargo build --release --locked --target-dir "$LAUNCHER_TARGET" --manifest-path apps/desktop-launcher/src-tauri/Cargo.toml --bin prismlink)
 else
   echo "[1/4] Reusing prebuilt macOS release binaries (PRISMLINK_SKIP_BUILD=1)..."
 fi
 
-UNIFIED_BIN="$ROOT_DIR/apps/desktop-launcher/src-tauri/target/release/prismlink"
-if [ ! -f "$UNIFIED_BIN" ] && [ -f "$ROOT_DIR/target/release/prismlink" ]; then
-  UNIFIED_BIN="$ROOT_DIR/target/release/prismlink"
+if [ ! -d "$RUNTIME/ThirdParty/Notices" ]; then
+  echo "Missing macOS runtime. Run build-dmg.sh without PRISMLINK_SKIP_BUILD first." >&2
+  exit 1
 fi
+
+UNIFIED_BIN="$LAUNCHER_TARGET/release/prismlink"
+RELAY_BIN="$RELAY_TARGET/release/prismlink-relay"
+for binary in "$UNIFIED_BIN" "$RELAY_BIN"; do
+  if [ ! -x "$binary" ]; then
+    echo "Missing macOS binary: $binary" >&2
+    exit 1
+  fi
+done
 
 echo "[2/4] Assembling PrismLink.app bundle..."
 rm -rf "$APP_DIR" "$HAL_DIR"
@@ -52,8 +74,9 @@ if [ ! -f "$ICON_ICNS" ]; then
   exit 1
 fi
 cp "$ICON_ICNS" "$APP_DIR/Contents/Resources/PrismLink.icns"
+cp -R "$RUNTIME/ThirdParty/Notices" "$APP_DIR/Contents/Resources/"
 cp "$UNIFIED_BIN" "$APP_DIR/Contents/MacOS/prismlink"
-cp "$ROOT_DIR/target/release/prismlink-relay" "$APP_DIR/Contents/MacOS/prismlink-relay"
+cp "$RELAY_BIN" "$APP_DIR/Contents/MacOS/prismlink-relay"
 if command -v /usr/libexec/PlistBuddy >/dev/null 2>&1; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$APP_DIR/Contents/Info.plist" || true
   /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable prismlink" "$APP_DIR/Contents/Info.plist" || true
@@ -62,9 +85,12 @@ fi
 echo "[3/4] Building CoreAudio user-space AudioServerPlugIn virtual mic driver..."
 mkdir -p "$HAL_DIR/Contents/MacOS"
 cp "$ROOT_DIR/packaging/macos/PrismLinkAudioPlugin/Info.plist" "$HAL_DIR/Contents/Info.plist"
-clang -bundle -O3 -Wall -Wextra -Werror -framework CoreAudio -framework CoreFoundation \
+clang -bundle -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" -O3 -Wall -Wextra -Werror -framework CoreAudio -framework CoreFoundation \
   "$ROOT_DIR/packaging/macos/PrismLinkAudioPlugin/PrismLinkAudioPlugin.c" \
   -o "$HAL_DIR/Contents/MacOS/PrismLinkVirtualMic"
+
+python3 "$ROOT_DIR/scripts/bundle_macos.py" "$APP_DIR" "$HAL_DIR/Contents/MacOS/PrismLinkVirtualMic" \
+  "$RUNTIME/lib" "$ARCH" "$MACOSX_DEPLOYMENT_TARGET"
 
 ENTITLEMENTS="$ROOT_DIR/packaging/macos/entitlements.plist"
 SIGN_MODE="${APPLE_SIGNING_MODE:-auto}"
@@ -86,6 +112,9 @@ fi
 
 if [ "$SIGN_MODE" = "developer-id" ]; then
   echo "Signing macOS bundles with Developer ID: ${SIGN_ID}..."
+  for lib in "$APP_DIR"/Contents/Frameworks/*.dylib; do
+    codesign --force ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} --options runtime --timestamp --sign "$SIGN_ID" "$lib"
+  done
   codesign --force ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} --options runtime --timestamp --identifier com.crackrammer.prismlink.virtualmic --sign "$SIGN_ID" "$HAL_DIR/Contents/MacOS/PrismLinkVirtualMic"
   codesign --force ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} --options runtime --timestamp --identifier com.crackrammer.prismlink.virtualmic --sign "$SIGN_ID" "$HAL_DIR"
   codesign --force ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} --options runtime --timestamp --identifier com.crackrammer.prismlink.relay --sign "$SIGN_ID" "$APP_DIR/Contents/MacOS/prismlink-relay"
@@ -120,6 +149,9 @@ elif [ "$SIGN_MODE" = "self-signed" ]; then
       codesign --force ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} --timestamp=none --identifier "$ident" -r="$dr" --sign "$SIGN_ID" "$target"
     fi
   }
+  for lib in "$APP_DIR"/Contents/Frameworks/*.dylib; do
+    sign_self "com.crackrammer.prismlink.lib.$(basename "$lib")" "$lib"
+  done
   sign_self "com.crackrammer.prismlink.virtualmic" "$HAL_DIR/Contents/MacOS/PrismLinkVirtualMic" 0
   sign_self "com.crackrammer.prismlink.virtualmic" "$HAL_DIR" 0
   sign_self "com.crackrammer.prismlink.relay" "$APP_DIR/Contents/MacOS/prismlink-relay" 0
@@ -127,6 +159,9 @@ elif [ "$SIGN_MODE" = "self-signed" ]; then
   sign_self "com.crackrammer.prismlink" "$APP_DIR" 1
 else
   echo "No signing certificate configured; falling back to ad-hoc codesign..."
+  for lib in "$APP_DIR"/Contents/Frameworks/*.dylib; do
+    codesign --force --sign - "$lib"
+  done
   codesign --force --identifier com.crackrammer.prismlink.virtualmic --sign - "$HAL_DIR/Contents/MacOS/PrismLinkVirtualMic"
   codesign --force --identifier com.crackrammer.prismlink.virtualmic --sign - "$HAL_DIR"
   codesign --force --identifier com.crackrammer.prismlink.relay --sign - "$APP_DIR/Contents/MacOS/prismlink-relay"
@@ -134,9 +169,10 @@ else
   codesign --force --identifier com.crackrammer.prismlink --sign - "$APP_DIR"
 fi
 
+codesign --verify --deep --strict --verbose=2 "$HAL_DIR"
+codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 if [ "$SIGN_MODE" != "ad-hoc" ]; then
   echo "Verifying certificate-signed PrismLink.app Designated Requirement..."
-  codesign --verify --deep --strict --verbose=2 "$APP_DIR"
   DR_OUT="$(codesign -d -r- "$APP_DIR" 2>&1)"
   echo "$DR_OUT"
   if printf '%s\n' "$DR_OUT" | grep -q 'cdhash H"'; then
@@ -151,6 +187,9 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE" "$(dirname "$OUT_DMG")"
 cp -R "$APP_DIR" "$STAGE/"
 cp -R "$HAL_DIR" "$STAGE/"
+cp -R "$RUNTIME/ThirdParty" "$STAGE/"
+env -i PATH=/usr/bin:/bin HOME="$HOME" "$STAGE/PrismLink.app/Contents/MacOS/prismlink" --version
+env -i PATH=/usr/bin:/bin HOME="$HOME" "$STAGE/PrismLink.app/Contents/MacOS/prismlink-relay" --help
 cp "$ROOT_DIR/packaging/macos/install-hal-plugin.sh" "$STAGE/"
 chmod 0755 "$STAGE/install-hal-plugin.sh"
 hdiutil create -volname "PrismLink ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO "$OUT_DMG"

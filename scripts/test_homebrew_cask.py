@@ -47,6 +47,8 @@ class HomebrewCaskTests(unittest.TestCase):
             self.assertIn('"/usr/bin/xattr"', content)
             self.assertIn('"#{appdir}/PrismLink.app"', content)
             self.assertIn('PrismLinkVirtualMic.driver', content)
+            self.assertIn('as the PrismLink desktop user', content)
+            self.assertIn('macOS 12.3 or newer', content)
 
 
 if __name__ == '__main__':

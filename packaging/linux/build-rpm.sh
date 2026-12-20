@@ -4,17 +4,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 RAW_VERSION="${PRISMLINK_VERSION:-0.1.0}"
 CLEAN_VERSION="${RAW_VERSION#v}"
-BASE_VERSION="${CLEAN_VERSION%%-*}"
-BASE_VERSION="${BASE_VERSION//-/.}"
-RPM_RELEASE="${PRISMLINK_RPM_RELEASE:-}"
-if [ -z "$RPM_RELEASE" ]; then
-  if [[ "$CLEAN_VERSION" == *-* ]]; then
-    SUFFIX="${CLEAN_VERSION#*-}"
-    RPM_RELEASE="0.${SUFFIX//-/.}"
-  else
-    RPM_RELEASE="1"
-  fi
-fi
+# Keep the prerelease in Version. Release only tracks packaging revisions.
+BASE_VERSION="${CLEAN_VERSION//-/\~}"
+RPM_RELEASE="${PRISMLINK_RPM_RELEASE:-1}"
 
 ARCH="$(rpm --eval '%{_target_cpu}' 2>/dev/null || uname -m)"
 OUT_DIR="${PRISMLINK_OUT_DIR:-$ROOT_DIR/releases}"

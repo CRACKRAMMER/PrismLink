@@ -8,6 +8,9 @@ use std::time::{Duration, Instant, SystemTime};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
+pub const MAX_FOLDER_FILES: usize = 512;
+pub const FILE_OFFER_TIMEOUT: Duration = Duration::from_secs(15);
+
 const MAX_RESUMABLE_PARTS_PER_DIR: usize = 64;
 const MAX_RESUMABLE_PARTS_GLOBAL: usize = 128;
 const MAX_RESUMABLE_PART_SCAN_DIRS: usize = 256;
@@ -546,7 +549,7 @@ impl IncomingFileReceiver {
         }
         if let Some(mut f) = self.file.take() {
             f.flush().map_err(|e| format!("flush part file: {e}"))?;
-            let _ = f.sync_data();
+            f.sync_data().map_err(|e| format!("sync part file: {e}"))?;
         }
         let actual = self.hasher.clone().finalize();
         if actual.as_slice() != self.expected_sha256.as_slice() {

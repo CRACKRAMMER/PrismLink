@@ -4,9 +4,18 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
+from zipfile import BadZipFile, ZipFile
+
+if __package__:
+    from .build_local_release import SEMVER_RE, read_repo_version
+    from .release_versions import rpm_version
+else:
+    from build_local_release import SEMVER_RE, read_repo_version
+    from release_versions import rpm_version
 
 PLATFORMS: dict[str, tuple[str, tuple[str, ...]]] = {
     'linux-x64': ('x86_64-unknown-linux-gnu', ('.tar.gz', '.deb', '.rpm', '.AppImage')),
@@ -18,34 +27,86 @@ PLATFORMS: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 
 
-def _select_installer(candidates: list[Path], suffix: str, platform: str) -> Path:
-    matching = [p for p in candidates if p.name.endswith(suffix)]
-    if platform == 'linux-x64' and suffix == '.tar.gz':
-        matching = [
-            p for p in matching
-            if not p.name.startswith('prismlink-relay') and '-relay-' not in p.name
-        ]
-    elif platform.startswith('relay-'):
-        plat_token = platform.removeprefix('relay-')
-        scoped = [p for p in matching if plat_token in p.name]
-        if scoped:
-            matching = scoped
+def _release_version(root: Path, platform: str, candidates: list[Path]) -> str | None:
+    version = os.environ.get('PRISMLINK_VERSION', '').strip().removeprefix('v')
+    if not version and (root / 'Cargo.toml').is_file():
+        version = read_repo_version(root)
+    if version:
+        if not SEMVER_RE.fullmatch(version):
+            raise ValueError(f'Invalid release version: {version!r}')
+        return version
+
+    # A standalone staging directory may lack a workspace manifest. Do not guess
+    # which build to publish by sorting versions, paths or modification times.
+    ending = f'-{platform}{PLATFORMS[platform][1][0]}'
+    versions = {
+        p.name.removeprefix('prismlink-v').removesuffix(ending)
+        for p in candidates
+        if p.name.startswith('prismlink-v') and p.name.endswith(ending)
+    }
+    versions = {v for v in versions if SEMVER_RE.fullmatch(v)}
+    if len(versions) > 1:
+        raise ValueError(f'Ambiguous {platform} versions: {sorted(versions)}')
+    return next(iter(versions), None)
+
+
+def _matches_android_release(path: Path, version: str | None) -> bool:
+    # Gradle produces app-release.apk even when restricted to a single ABI.
+    # The workflow separately verifies the selected APK with apksigner.
+    if path.name not in ('app-release.apk', 'app-arm64-v8a-release.apk', 'app-arm64-release.apk'):
+        return False
+    metadata = path.with_name('output-metadata.json')
+    if metadata.is_file():
+        info = json.loads(metadata.read_text(encoding='utf-8'))
+        if info.get('variantName') != 'release' or info.get('applicationId') != 'com.crackrammer.prismlink':
+            return False
+        if not any(
+            item.get('outputFile') == path.name and (version is None or item.get('versionName') == version)
+            for item in info.get('elements', [])
+        ):
+            return False
+    elif version is not None or path.name == 'app-release.apk':
+        # A generic APK filename alone does not identify a release or its version.
+        return False
+    try:
+        with ZipFile(path) as apk:
+            libs = {name for name in apk.namelist() if name.startswith('lib/') and name.endswith('.so')}
+    except BadZipFile:
+        return False
+    return (
+        'lib/arm64-v8a/libprismlink_client_ffi.so' in libs
+        and all(name.startswith('lib/arm64-v8a/') for name in libs)
+    )
+
+
+def _select_installer(
+    candidates: list[Path], suffix: str, platform: str, version: str | None
+) -> Path:
+    canonical = f'prismlink-{platform}{suffix}'
+    if platform == 'android-arm64':
+        matching = [p for p in candidates if _matches_android_release(p, version)]
+    elif platform == 'linux-x64' and version:
+        # build_local_release.py emits different package-manager version formats.
+        names = {
+            '.tar.gz': {f'prismlink-v{version}-linux-x64.tar.gz'},
+            '.deb': {f'prismlink_{version.replace("-", "~")}_amd64.deb'},
+            '.rpm': {f'prismlink-{rpm_version(version)}-1.x86_64.rpm'},
+            '.AppImage': {
+                f'prismlink-v{version}-linux-x64.AppImage',
+                f'PrismLink-{version}-linux-x86_64.AppImage',
+            },
+        }
+        matching = [p for p in candidates if p.name in names[suffix]]
+    else:
+        # Windows, macOS and Relay jobs already emit the exact canonical name.
+        matching = [p for p in candidates if p.name == canonical]
+        if not matching and version:
+            matching = [p for p in candidates if p.name == f'prismlink-v{version}-{platform}{suffix}']
 
     if not matching:
-        raise FileNotFoundError(f'No {suffix} installer found for {platform}')
-
-    if suffix == '.apk':
-        signed_release = [
-            p for p in matching
-            if 'release' in p.name.lower() and 'unsigned' not in p.name.lower()
-        ]
-        pool = signed_release or matching
-        for token in ('arm64', 'universal'):
-            for path in pool:
-                if token in path.name.lower():
-                    return path
-        return pool[0]
-
+        raise FileNotFoundError(f'No matching {suffix} installer for {platform} (version {version or "unknown"})')
+    if len(matching) > 1:
+        raise ValueError(f'Ambiguous {platform} {suffix} installers: {", ".join(map(str, matching))}')
     return matching[0]
 
 
@@ -76,13 +137,15 @@ def package(
     if not src_root.is_dir():
         raise FileNotFoundError(f'Source directory does not exist: {src_root}')
 
-    if platform == 'android-arm64':
-        candidates = sorted(p for p in src_root.rglob('*.apk') if p.is_file() and not p.is_symlink())
-    else:
-        candidates = sorted(
-            p for p in src_root.rglob('*')
-            if p.is_file() and not p.is_symlink() and any(p.name.endswith(sfx) for sfx in suffixes)
-        )
+    candidates = sorted(
+        p for p in src_root.rglob('*')
+        if p.is_file() and not p.is_symlink() and p.name.endswith(suffixes)
+        # A versioned relay archive also ends in "-linux-x64.tar.gz".
+        and not (platform == 'linux-x64' and p.name.endswith('-relay-linux-x64.tar.gz'))
+    )
+    version = _release_version(root, platform, candidates)
+    # Resolve every input before publishing any part of a multi-file bundle.
+    selected = {suffix: _select_installer(candidates, suffix, platform, version) for suffix in suffixes}
 
     out_root = output_dir if output_dir is not None else (root / 'artifacts')
     if not out_root.is_absolute():
@@ -90,8 +153,7 @@ def package(
     out_root.mkdir(parents=True, exist_ok=True)
 
     exported: list[Path] = []
-    for suffix in suffixes:
-        installer = _select_installer(candidates, suffix, platform)
+    for suffix, installer in selected.items():
         dest = out_root / f'prismlink-{platform}{suffix}'
         tmp = dest.with_name(f'.{dest.name}.tmp.{os.getpid()}')
         shutil.copy2(installer, tmp)

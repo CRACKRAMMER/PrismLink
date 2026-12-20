@@ -20,6 +20,12 @@ import {
   type SessionPermissionsDto,
   type UnifiedHostCardDto,
 } from "@prismlink/ui";
+import launcherPackage from "../package.json";
+
+export const LAUNCHER_VERSION =
+  typeof __PRISMLINK_VERSION__ === "string" && __PRISMLINK_VERSION__.trim()
+    ? __PRISMLINK_VERSION__.trim()
+    : launcherPackage.version;
 
 export interface LocalHostServiceStatus {
   running: boolean;
@@ -312,8 +318,7 @@ export async function checkAppUpdate(
 ): Promise<AppUpdateCheckResult> {
   if (!isTauriRuntime()) {
     return {
-      current_version:
-        typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.7",
+      current_version: LAUNCHER_VERSION,
       latest_version: null,
       has_update: false,
       status: "up_to_date",
@@ -360,11 +365,7 @@ export async function getClientSettings(): Promise<ClientSettings> {
 
 export async function saveClientSettings(settings: ClientSettings): Promise<ClientSettings> {
   if (!isTauriRuntime()) {
-    try {
-      localStorage.setItem(PREVIEW_SETTINGS_KEY, JSON.stringify(settings));
-    } catch {
-      // ignore
-    }
+    localStorage.setItem(PREVIEW_SETTINGS_KEY, JSON.stringify(settings));
     return settings;
   }
   return tauriInvoke<ClientSettings>("save_client_settings", { settings });
@@ -416,10 +417,7 @@ export async function listLocalCameras(): Promise<LocalCameraDto[]> {
 }
 
 export async function getAppVersion(): Promise<string> {
-  const fallback = typeof __PRISMLINK_VERSION__ === "string" ? __PRISMLINK_VERSION__ : "0.1.7";
-  if (!isTauriRuntime()) {
-    return fallback;
-  }
+  if (!isTauriRuntime()) return LAUNCHER_VERSION;
   try {
     const mod = await import("@tauri-apps/api/app");
     const ver = await mod.getVersion();
@@ -427,7 +425,7 @@ export async function getAppVersion(): Promise<string> {
   } catch {
     // Fall back to build-time package.json version
   }
-  return fallback;
+  return LAUNCHER_VERSION;
 }
 
 export async function listLocalMonitors(): Promise<LocalMonitorDto[]> {

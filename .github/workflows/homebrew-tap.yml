@@ -21,6 +21,7 @@ concurrency:
 jobs:
   publish-cask:
     name: Update CRACKRAMMER/homebrew-tap Casks
+    if: github.event_name != 'release' || !github.event.release.prerelease
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -56,6 +57,15 @@ jobs:
             TAG="$EVENT_TAG"
           else
             TAG="$(gh release view --repo "${GITHUB_REPOSITORY}" --json tagName --jq .tagName)"
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::notice::Skipping non-stable tag."
+            exit 0
+          fi
+          PUBLISHED="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '(.isDraft == false and .isPrerelease == false)')"
+          if [ "$PUBLISHED" != true ]; then
+            echo "::notice::Skipping draft or prerelease."
+            exit 0
           fi
           echo "==> Target release tag: $TAG"
           mkdir -p release-meta

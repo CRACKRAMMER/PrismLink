@@ -1,3 +1,4 @@
+import { version as packageVersion } from "../../package.json";
 import { Button, Checkbox } from "../controls";
 import React, { useCallback, useEffect, useState } from "react";
 import {
@@ -44,7 +45,7 @@ export function shouldRunAutoUpdateCheck(): boolean {
     const raw = window.localStorage.getItem(LAST_UPDATE_CHECK_TS_KEY);
     if (!raw) return true;
     const ts = Number(raw);
-    if (!Number.isFinite(ts) || ts <= 0) return true;
+    if (!Number.isFinite(ts) || ts <= 0 || ts > Date.now()) return true;
     return Date.now() - ts >= UPDATE_CHECK_INTERVAL_MS;
   } catch {
     return true;
@@ -61,6 +62,7 @@ export function loadCachedUpdateResult(expectedVersion?: string): AppUpdateCheck
     const raw = window.localStorage.getItem(LAST_UPDATE_RESULT_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as AppUpdateCheckResult;
+    if (parsed.prerelease || parsed.status === "error") return null;
     const want = normalizeVersion(expectedVersion);
     if (want && normalizeVersion(parsed.current_version) !== want) {
       return null;
@@ -72,7 +74,7 @@ export function loadCachedUpdateResult(expectedVersion?: string): AppUpdateCheck
 }
 
 export function saveCachedUpdateResult(result: AppUpdateCheckResult): void {
-  if (typeof window === "undefined") return;
+  if (typeof window === "undefined" || result.prerelease || result.status === "error") return;
   try {
     window.localStorage.setItem(LAST_UPDATE_RESULT_KEY, JSON.stringify(result));
     window.localStorage.setItem(LAST_UPDATE_CHECK_TS_KEY, String(Date.now()));
@@ -96,7 +98,8 @@ function formatBytesShort(bytes: number): string {
 }
 
 export interface AppUpdateCardProps {
-  currentVersion: string;
+  currentVersion?: string;
+  onResultReady?: () => void;
   onCheckUpdate: (includePrerelease: boolean) => Promise<AppUpdateCheckResult>;
   onOpenExternalUrl?: (url: string) => Promise<void> | void;
   onNotify?: (message: string, severity?: "info" | "error") => void;
@@ -104,40 +107,65 @@ export interface AppUpdateCardProps {
 
 export const AppUpdateCard: React.FC<AppUpdateCardProps> = ({
   currentVersion,
+  onResultReady,
   onCheckUpdate,
   onOpenExternalUrl,
   onNotify,
 }) => {
   const { locale } = usePrismUi();
   const zh = locale === "zh-CN";
-  const liveVersion = normalizeVersion(currentVersion) || "0.1.7";
+  const liveVersion = normalizeVersion(currentVersion) || packageVersion;
 
   const [checking, setChecking] = useState(false);
   const [includePrerelease, setIncludePrerelease] = useState(false);
   const [autoCheck, setAutoCheck] = useState<boolean>(() => isAutoUpdateCheckEnabled());
   const [result, setResult] = useState<AppUpdateCheckResult | null>(() => loadCachedUpdateResult(liveVersion));
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const inFlight = React.useRef<symbol | null>(null);
+
+  React.useLayoutEffect(() => {
+    if (result) onResultReady?.();
+  }, [result, onResultReady]);
+
+  useEffect(() => {
+    if (!copiedCmd) return;
+    const timer = window.setTimeout(() => setCopiedCmd(false), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copiedCmd]);
 
   const openExternal = useCallback(
     async (url?: string | null) => {
       if (!url || !isSafeHttpsUrl(url)) return;
       if (onOpenExternalUrl) {
-        await onOpenExternalUrl(url);
+        try {
+          await onOpenExternalUrl(url);
+        } catch (error) {
+          onNotify?.(error instanceof Error ? error.message : String(error), "error");
+        }
         return;
       }
       window.open(url, "_blank", "noopener,noreferrer");
     },
-    [onOpenExternalUrl],
+    [onOpenExternalUrl, onNotify],
   );
 
   const runCheck = useCallback(
-    async (silent = false) => {
+    async (preview = includePrerelease) => {
+      if (inFlight.current) return;
+      const request = Symbol();
+      inFlight.current = request;
       setChecking(true);
+      setCopiedCmd(false);
+      setResult(null);
+      const failure = zh
+        ? "无法检查更新，请检查网络连接后重试。"
+        : "Couldn’t check for updates. Check your connection and try again.";
       try {
-        const data = await onCheckUpdate(includePrerelease);
+        const data = await onCheckUpdate(preview);
+        if (inFlight.current !== request) return;
         setResult(data);
-        saveCachedUpdateResult(data);
-        if (!silent && onNotify) {
+        if (!preview) saveCachedUpdateResult(data);
+        if (onNotify) {
           if (data.status === "update_available") {
             onNotify(
               zh
@@ -149,33 +177,53 @@ export const AppUpdateCard: React.FC<AppUpdateCardProps> = ({
           } else if (data.status === "no_published_release") {
             onNotify(zh ? "暂未发现已发布版本" : "No published release found");
           } else if (data.status === "error") {
-            onNotify(data.message || (zh ? "检查更新失败" : "Update check failed"), "error");
+            onNotify(failure, "error");
           }
         }
       } catch (err) {
+        if (inFlight.current !== request) return;
         const msg = err instanceof Error ? err.message : String(err);
-        if (!silent && onNotify) {
-          onNotify(msg, "error");
-        }
+        setResult({
+          status: "error", message: msg, current_version: liveVersion,
+          mode: "", platform: "", has_update: false, checked_at: "",
+        });
+        onNotify?.(failure, "error");
       } finally {
-        setChecking(false);
+        if (inFlight.current === request) {
+          inFlight.current = null;
+          setChecking(false);
+        }
       }
     },
-    [includePrerelease, onCheckUpdate, onNotify, zh],
+    [includePrerelease, liveVersion, onCheckUpdate, onNotify, zh],
   );
 
   useEffect(() => {
-    if (result && normalizeVersion(result.current_version) !== liveVersion) {
-      setResult(null);
-      if (autoCheck && !checking) {
-        void runCheck(true);
-      }
-    }
-  }, [liveVersion, result, autoCheck, checking, runCheck]);
+    setIncludePrerelease(false);
+    setResult(loadCachedUpdateResult(liveVersion));
+    setCopiedCmd(false);
+    setChecking(false);
+    return () => { inFlight.current = null; };
+  }, [liveVersion]);
 
   useEffect(() => {
-    const onTrigger = () => void runCheck(false);
+    const onTrigger = (event: Event) => {
+      if (!(event as CustomEvent<{ showStable?: boolean }>).detail?.showStable) {
+        void runCheck();
+        return;
+      }
+      // The sidebar badge always refers to the stable channel. A delayed
+      // preview reply must not replace the release the user just opened.
+      inFlight.current = null;
+      setChecking(false);
+      setCopiedCmd(false);
+      setIncludePrerelease(false);
+      const cached = loadCachedUpdateResult(liveVersion);
+      if (cached?.has_update) setResult(cached);
+      else void runCheck(false);
+    };
     const onBadge = () => {
+      if (inFlight.current || includePrerelease) return;
       const fresh = loadCachedUpdateResult(liveVersion);
       if (fresh) setResult(fresh);
     };
@@ -185,7 +233,7 @@ export const AppUpdateCard: React.FC<AppUpdateCardProps> = ({
       window.removeEventListener(TRIGGER_UPDATE_CHECK_EVENT, onTrigger);
       window.removeEventListener(APP_UPDATE_BADGE_EVENT, onBadge);
     };
-  }, [runCheck, liveVersion]);
+  }, [runCheck, liveVersion, includePrerelease]);
 
   const toggleAutoCheck = (next: boolean) => {
     setAutoCheck(next);
@@ -321,7 +369,7 @@ export const AppUpdateCard: React.FC<AppUpdateCardProps> = ({
               <span>{zh ? "查看发布页" : "Release Page"}</span>
             </Button>
           )}
-          <Button type="button" className="pl-btn" disabled={checking} onClick={() => void runCheck(false)}>
+          <Button type="button" className="pl-btn" disabled={checking} onClick={() => void runCheck()}>
             <RefreshCw size={13} className={checking ? "pl-spin" : undefined} aria-hidden="true" />
             <span>{checking ? (zh ? "检查中…" : "Checking…") : zh ? "检查更新" : "Check for Updates"}</span>
           </Button>
@@ -350,8 +398,14 @@ export const AppUpdateCard: React.FC<AppUpdateCardProps> = ({
           </label>
           <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", cursor: "pointer" }}>
             <Checkbox
+              disabled={checking}
               checked={includePrerelease}
-              onChange={(ev) => setIncludePrerelease(ev.target.checked)}
+              onChange={(ev) => {
+                const preview = ev.target.checked;
+                setIncludePrerelease(preview);
+                setResult(preview ? null : loadCachedUpdateResult(liveVersion));
+                setCopiedCmd(false);
+              }}
             />
             <span>{zh ? "包含预览版 (Pre-release)" : "Include Pre-releases"}</span>
           </label>
@@ -386,10 +440,14 @@ export const AppUpdateCard: React.FC<AppUpdateCardProps> = ({
                 type="button"
                 className="pl-btn"
                 style={{ padding: "2px 8px", fontSize: "11px", minBlockSize: "24px" }}
-                onClick={() => {
-                  void navigator.clipboard?.writeText(result.install_hint ?? "");
-                  setCopiedCmd(true);
-                  window.setTimeout(() => setCopiedCmd(false), 1800);
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(result.install_hint ?? "");
+                    setCopiedCmd(true);
+                  } catch {
+                    setCopiedCmd(false);
+                    onNotify?.(zh ? "复制失败，请手动复制命令" : "Copy failed. Copy the command manually.", "error");
+                  }
                 }}
               >
                 {copiedCmd ? <Check size={11} aria-hidden="true" /> : <Copy size={11} aria-hidden="true" />}
@@ -406,8 +464,7 @@ export const AppUpdateCard: React.FC<AppUpdateCardProps> = ({
       )}
 
       {result?.status === "error" && result.message && (
-        <div
-          className="font-mono"
+        <details
           style={{
             padding: "8px 10px",
             borderRadius: "8px",
@@ -417,8 +474,11 @@ export const AppUpdateCard: React.FC<AppUpdateCardProps> = ({
             fontSize: "11.5px",
           }}
         >
-          {result.message}
-        </div>
+          <summary style={{ cursor: "pointer" }}>{zh ? "错误详情" : "Error details"}</summary>
+          <div className="font-mono" style={{ overflowWrap: "anywhere", marginTop: "6px" }}>
+            {result.message}
+          </div>
+        </details>
       )}
 
       {hasUpdate && result?.release_notes && (

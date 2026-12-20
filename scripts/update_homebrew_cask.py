@@ -82,13 +82,13 @@ def render_cask(
   ]
 
   caveats <<~EOS
-    PrismLink.app is signed with a persistent code-signing certificate so macOS
-    Accessibility & Screen Recording permissions survive upgrades. If you upgraded
-    from an older ad-hoc build, grant Accessibility once (the app automatically
-    clears the stale TCC entry when you click "Grant Accessibility").
+    PrismLink requires macOS 12.3 or newer. After changing signing identities
+    or upgrading an ad-hoc build, macOS may ask you to grant Accessibility
+    and Screen Recording permissions again.
 
-    To enable the full-duplex CoreAudio virtual microphone on macOS Host, open the DMG
-    and run install-hal-plugin.sh to install PrismLinkVirtualMic.driver.
+    To enable the virtual microphone, open the DMG and run ./install-hal-plugin.sh
+    in Terminal as the PrismLink desktop user. This installs PrismLinkVirtualMic.driver,
+    prepares its shared directory and briefly restarts CoreAudio.
   EOS
 end
 '''

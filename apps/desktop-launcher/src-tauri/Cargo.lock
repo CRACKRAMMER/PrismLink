@@ -4165,7 +4165,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-client-core"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -4186,7 +4186,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-client-desktop"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "ash",
  "bytemuck",
@@ -4207,6 +4207,7 @@ dependencies = [
  "sdl3",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -4217,7 +4218,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-host-bin"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "clap",
  "prismlink-host-core",
@@ -4231,7 +4232,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-host-core"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -4258,7 +4259,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-host-linux"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4283,7 +4284,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-host-macos"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4302,7 +4303,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-host-windows"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4318,9 +4319,10 @@ dependencies = [
 
 [[package]]
 name = "prismlink-launcher"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "libc",
+ "libloading 0.8.9",
  "prismlink-client-core",
  "prismlink-client-desktop",
  "prismlink-host-bin",
@@ -4339,7 +4341,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-media-common"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "cc",
@@ -4354,7 +4356,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-net"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4366,6 +4368,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rustls",
  "rustls-pki-types",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4380,7 +4383,7 @@ dependencies = [
 
 [[package]]
 name = "prismlink-protocol"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "blake3",

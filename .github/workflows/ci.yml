@@ -121,6 +121,17 @@ jobs:
           cargo clippy -p prismlink-protocol -p prismlink-net -p prismlink-relay -p prismlink-host-windows --all-targets -- -D warnings
           cargo test -p prismlink-protocol -p prismlink-net -p prismlink-relay -p prismlink-host-windows
 
+      - name: Verify standalone Windows relay and package checks
+        shell: pwsh
+        run: |
+          . ./packaging/windows/runtime.ps1
+          Build-PrismWindowsRelay
+          $relay = Resolve-Path 'target/x86_64-pc-windows-msvc/release/prismlink-relay.exe'
+          Test-PrismRuntime -Relay $relay.Path
+          & $relay.Path --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./scripts/test_windows_package.ps1
+
   macos-rust-and-hal:
     name: macOS (Host + CoreAudio HAL + Relay)
     runs-on: macos-latest
@@ -134,7 +145,7 @@ jobs:
           node-version: 22
           cache: pnpm
       - name: Install macOS dependencies
-        run: brew install opus ffmpeg pkg-config protobuf sdl3
+        run: brew install opus pkg-config protobuf cmake ninja meson nasm
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -145,13 +156,19 @@ jobs:
           pnpm --filter @prismlink/web build
       - name: Compile CoreAudio HAL AudioServerPlugIn bundle
         run: |
-          clang -bundle -O3 -Wall -Wextra -Werror -framework CoreAudio -framework CoreFoundation \
+          clang -bundle -mmacosx-version-min=12.3 -O3 -Wall -Wextra -Werror -framework CoreAudio -framework CoreFoundation \
             packaging/macos/PrismLinkAudioPlugin/PrismLinkAudioPlugin.c \
             -o /tmp/PrismLinkVirtualMic
       - name: Check & test macOS Host + Core + Relay
         run: |
           cargo clippy -p prismlink-protocol -p prismlink-net -p prismlink-relay -p prismlink-host-macos --all-targets -- -D warnings
           cargo test -p prismlink-protocol -p prismlink-net -p prismlink-relay -p prismlink-host-macos
+      - name: Build and smoke-test self-contained macOS DMG
+        env:
+          APPLE_SIGNING_MODE: ad-hoc
+        run: |
+          export PRISMLINK_VERSION="$(node -p 'require("./package.json").version')"
+          ./packaging/macos/build-dmg.sh
 
   android-ndk-and-apk:
     name: Android (NDK + UniFFI + JUnit + Debug APK)

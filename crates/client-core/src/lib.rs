@@ -40,6 +40,10 @@ pub use telemetry::{LatencyWaterfall, RttSource, TelemetryHudModel, ThrottledNum
 
 #[cfg(test)]
 mod tests {
+    mod file_transfers;
+    mod gamepads;
+    mod live_resume;
+    mod path_migration;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -248,13 +252,28 @@ mod tests {
         assert!(frame1.is_idr);
         assert!(frame1.payload.starts_with(&[0x00, 0x00, 0x00, 0x01]));
 
-        // 2. Request forced PLI IDR and verify an IDR frame arrives promptly
+        // 2. UDP binding itself forces an IDR and starts the host's 200 ms
+        // PLI cooldown. Drain startup frames before testing an independent PLI.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut last_idr = Instant::now();
+        let before_pli = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "no steady video after startup");
+            let frame = session.video_rx.recv_timeout(remaining).unwrap();
+            if frame.is_idr {
+                last_idr = Instant::now();
+            } else if last_idr.elapsed() >= Duration::from_millis(250) {
+                break frame.frame_id;
+            }
+        };
         session.request_idr("e2e-test-pli");
         let mut saw_pli_idr = false;
         for _ in 0..20 {
             if let Ok(f) = session.video_rx.recv_timeout(Duration::from_secs(1))
-                && f.frame_id > frame1.frame_id
+                && f.frame_id > before_pli
                 && f.is_idr
+                // The synthetic encoder also generates a periodic IDR every 120 frames.
+                && !f.frame_id.is_multiple_of(120)
             {
                 saw_pli_idr = true;
                 break;
@@ -305,7 +324,7 @@ mod tests {
             AudioCaptureConfig, AudioChannelLayout, AudioPcmFrame, GamepadHapticsEvent,
             GamepadKind, GamepadState, VirtualMicConfig,
         };
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         struct ToneAudioHandle(Arc<AtomicBool>);
         impl AudioStreamHandle for ToneAudioHandle {
@@ -465,11 +484,12 @@ mod tests {
         );
 
         // Install AEC3 downlink reference tap and verify real 5.1 (6-channel) Opus audio arrives!
-        let tap_hits = Arc::new(AtomicUsize::new(0));
-        let tap_hits2 = tap_hits.clone();
+        // Playback may already have queued frames before the tap was installed.
+        // Observe the callback independently of the first frame in audio_rx.
+        let (tap_tx, tap_rx) = crossbeam_channel::bounded(1);
         session.set_audio_reference_tap(Some(Arc::new(move |pcm| {
             if pcm.channels == 6 && !pcm.samples.is_empty() {
-                tap_hits2.fetch_add(1, Ordering::Relaxed);
+                let _ = tap_tx.try_send(());
             }
         })));
         let pcm = session
@@ -477,7 +497,9 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("expected 5.1 Opus audio frame over encrypted UDP");
         assert_eq!(pcm.channels, 6);
-        assert!(tap_hits.load(Ordering::Relaxed) >= 1);
+        tap_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected nonempty 5.1 PCM in the audio reference callback");
 
         // Attach DualSense gamepad -> send sticks + 6-axis IMU + buttons -> receive haptics rumble!
         session.attach_gamepad(0, GamepadKind::DualSense);
@@ -1124,81 +1146,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn udp_path_migration_validates_challenge_response_and_abr_telemetry_flows() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "prismlink-p8-udp-abr-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let cfg = HostConfig {
-            host_name: "PathMig-Host".into(),
-            bind_ip: "127.0.0.1".parse().unwrap(),
-            tcp_port: 0,
-            udp_port: 0,
-            require_pin_always: false,
-            data_dir: tmp_dir.clone(),
-            settings_path: Some(tmp_dir.join("host.toml")),
-            admin_session_path: Some(tmp_dir.join("admin_session.json")),
-            enable_mdns: false,
-            enable_webrtc_gateway: false,
-            enable_admin_http: false,
-            enable_tray: false,
-            test_pattern: true,
-            issue_pin_on_start: false,
-            ..HostConfig::default()
-        };
-        let host = HostServer::new(
-            cfg,
-            PlatformOs::Linux,
-            Arc::new(TestPatternPipelineFactory::new(1280, 720, 60)),
-            Arc::new(RecordingInputInjector::default()),
-        )
-        .unwrap();
-        let running = host.start().await.unwrap();
-        let pin = running.issue_pin().pin;
-
-        let client_id = IdentityKeypair::generate();
-        let mut opts = ConnectOptions::direct_lan(
-            running.tcp_addr,
-            running.udp_addr.port(),
-            ScenePreset::FpsEsports,
-        );
-        opts.pairing_pin = Some(pin);
-        let session = match connect_to_host(&client_id, opts).await.unwrap() {
-            ConnectOutcome::Connected(s) => s,
-            ConnectOutcome::PinRequired { .. } => panic!("PIN should succeed"),
-        };
-
-        // Measure IDR + frame pacing latency over loopback OS pacer + verify continuous delivery
-        let t0 = Instant::now();
-        let mut got_frames = 0u32;
-        while got_frames < 10 && t0.elapsed() < Duration::from_secs(3) {
-            if session
-                .video_rx
-                .recv_timeout(Duration::from_millis(200))
-                .is_ok()
-            {
-                got_frames += 1;
-            }
-        }
-        assert!(
-            got_frames >= 5,
-            "OS UDP pacer must deliver live video frames smoothly, got {got_frames}"
-        );
-        // Wait >300ms so Client -> Host 250ms ABR telemetry snapshot fires at least once
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        // Mouse tail-flush test: single tiny relative delta must still flush within 5ms!
-        session.send_relative_mouse(3, -2);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-
-        session.disconnect();
-        running.shutdown().await;
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn unattended_argon2id_password_auth_rate_limit_and_approval_gate_permissions() {
         let tmp_dir = std::env::temp_dir().join(format!(
             "prismlink-p9-auth-approval-{}",
@@ -1293,6 +1240,38 @@ mod tests {
         );
         ok_opts.expected_host_id = Some(running.host_id);
         ok_opts.unattended_password = Some("PrismS3cret!99".into());
+
+        // A client which cancels during approval must not leave a stale
+        // request for the operator, or interfere with the next real request.
+        let cancelled = {
+            let dial = connect_to_host(&client_id, ok_opts.clone());
+            tokio::pin!(dial);
+            tokio::select! {
+                _ = &mut dial => panic!("the host must wait for approval"),
+                req = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        if let Some(req) = admin.list_pending_approvals().pop() {
+                            break req;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }) => req.expect("expected pending approval"),
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !admin.list_pending_approvals().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelled approval must disappear without waiting for the 30s timeout");
+        assert!(!admin.decide_pending_approval(
+            &cancelled.request_id,
+            prismlink_host_core::ApprovalDecision::Accept(
+                prismlink_host_core::SessionPermissions::view_only_preset(),
+            ),
+        ));
+        assert!(admin.active_sessions().is_empty());
 
         let admin_approver = admin.clone();
         let approver_task = tokio::spawn(async move {

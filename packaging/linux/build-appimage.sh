@@ -11,7 +11,11 @@ CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/tauri"
 
 PLUGIN_EXTRACT_DIR=""
 VERIFY_DIR=""
+TMP_OUT=""
 cleanup() {
+  if [ -n "$TMP_OUT" ]; then
+    rm -f "$TMP_OUT"
+  fi
   if [ -n "$PLUGIN_EXTRACT_DIR" ] && [ -d "$PLUGIN_EXTRACT_DIR" ]; then
     rm -rf "$PLUGIN_EXTRACT_DIR"
   fi
@@ -36,22 +40,21 @@ resolve_runtime_file() {
 }
 
 resolve_appimagetool() {
-  if command -v appimagetool >/dev/null 2>&1; then
-    command -v appimagetool
+  if APPIMAGETOOL_BIN="$(command -v appimagetool)"; then
     return 0
   fi
   local cached_tool="$CACHE_DIR/appimagetool-${ARCH}.AppImage"
   if [ -x "$cached_tool" ]; then
-    printf '%s\n' "$cached_tool"
+    APPIMAGETOOL_BIN="$cached_tool"
     return 0
   fi
   local plugin_appimage="$CACHE_DIR/linuxdeploy-plugin-appimage.AppImage"
   if [ -x "$plugin_appimage" ]; then
-    PLUGIN_EXTRACT_DIR="$(mktemp -d)"
-    (cd "$PLUGIN_EXTRACT_DIR" && APPIMAGE_EXTRACT_AND_RUN=1 "$plugin_appimage" --appimage-extract >/dev/null)
+    PLUGIN_EXTRACT_DIR="$(mktemp -d)" || return 1
+    (cd "$PLUGIN_EXTRACT_DIR" && APPIMAGE_EXTRACT_AND_RUN=1 "$plugin_appimage" --appimage-extract >/dev/null) || return 1
     local extracted="$PLUGIN_EXTRACT_DIR/squashfs-root/usr/bin/appimagetool"
     if [ -x "$extracted" ]; then
-      printf '%s\n' "$extracted"
+      APPIMAGETOOL_BIN="$extracted"
       return 0
     fi
   fi
@@ -110,7 +113,8 @@ EOF
 chmod 0755 "$APPDIR/AppRun"
 
 echo "[3/3] Packing AppImage -> $OUT..."
-APPIMAGETOOL_BIN="$(resolve_appimagetool)" || {
+# Keep the extraction directory in this shell so the EXIT trap can remove it.
+resolve_appimagetool || {
   echo "Error: neither appimagetool nor cached linuxdeploy-plugin-appimage.AppImage found in $CACHE_DIR" >&2
   exit 1
 }
@@ -122,22 +126,23 @@ if RUNTIME_FILE="$(resolve_runtime_file)"; then
 fi
 
 mkdir -p "$(dirname "$OUT")"
-TMP_OUT="${OUT}.tmp.$$"
+TMP_OUT="$(realpath -m "${OUT}.tmp.$$")"
 APPIMAGE_EXTRACT_AND_RUN=1 ARCH="$ARCH" "$APPIMAGETOOL_BIN" "${TOOL_ARGS[@]}" "$APPDIR" "$TMP_OUT"
 chmod 0755 "$TMP_OUT"
-mv -f "$TMP_OUT" "$OUT"
 
 echo "Verifying AppImage excludes libwayland-client.so* and bundles required binaries..."
 VERIFY_DIR="$(mktemp -d)"
-(cd "$VERIFY_DIR" && APPIMAGE_EXTRACT_AND_RUN=1 "$OUT" --appimage-extract >/dev/null)
+(cd "$VERIFY_DIR" && APPIMAGE_EXTRACT_AND_RUN=1 "$TMP_OUT" --appimage-extract >/dev/null)
 if [ -d "$VERIFY_DIR/squashfs-root/usr/lib" ] && find "$VERIFY_DIR/squashfs-root/usr/lib" -name 'libwayland-client.so*' | grep -q .; then
   echo "Error: AppImage bundles host libwayland-client.so*" >&2
   exit 1
 fi
 for req_bin in prismlink prismlink-relay; do
-  if [ ! -f "$VERIFY_DIR/squashfs-root/usr/bin/$req_bin" ]; then
+  if [ ! -x "$VERIFY_DIR/squashfs-root/usr/bin/$req_bin" ]; then
     echo "Error: AppImage is missing usr/bin/$req_bin" >&2
     exit 1
   fi
 done
+mv -f "$TMP_OUT" "$OUT"
+TMP_OUT=""
 echo "Created $OUT"

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use semver::Version;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_GITHUB_REPOSITORY: &str = "CRACKRAMMER/PrismLink";
@@ -51,18 +52,14 @@ pub struct AppUpdateCheckResult {
 #[derive(Debug, Deserialize)]
 struct GhReleasePayload {
     tag_name: String,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    body: String,
-    #[serde(default)]
-    html_url: String,
+    name: Option<String>,
+    body: Option<String>,
+    html_url: Option<String>,
     #[serde(default)]
     draft: bool,
     #[serde(default)]
     prerelease: bool,
-    #[serde(default)]
-    published_at: String,
+    published_at: Option<String>,
     #[serde(default)]
     assets: Vec<GhAssetPayload>,
 }
@@ -75,78 +72,38 @@ struct GhAssetPayload {
     size: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedSemver {
-    major: u64,
-    minor: u64,
-    patch: u64,
-    pre: String,
+fn version_text(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed)
 }
 
-fn parse_semver(raw: &str) -> ParsedSemver {
-    let trimmed = raw
-        .trim()
-        .strip_prefix('v')
-        .or_else(|| raw.trim().strip_prefix('V'))
-        .unwrap_or_else(|| raw.trim());
-    let no_build = trimmed.split('+').next().unwrap_or(trimmed);
-    let (core, pre) = match no_build.split_once('-') {
-        Some((c, p)) => (c, p.to_owned()),
-        None => (no_build, String::new()),
-    };
-    let mut nums = core.split('.').map(|part| part.parse::<u64>().unwrap_or(0));
-    ParsedSemver {
-        major: nums.next().unwrap_or(0),
-        minor: nums.next().unwrap_or(0),
-        patch: nums.next().unwrap_or(0),
-        pre,
-    }
+fn parse_semver(raw: &str) -> Option<Version> {
+    Version::parse(version_text(raw)).ok()
 }
 
-/// Compare two SemVer version strings (`v0.1.3` vs `0.1.4`, including `-rc.1` prereleases).
+/// Compare SemVer precedence, ignoring build metadata. Invalid tags sort below valid versions.
 pub fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
+    match (parse_semver(a), parse_semver(b)) {
+        (Some(a), Some(b)) => a.cmp_precedence(&b),
+        (a, b) => a.is_some().cmp(&b.is_some()),
+    }
+}
 
-    let pa = parse_semver(a);
-    let pb = parse_semver(b);
-    let core_cmp = (pa.major, pa.minor, pa.patch).cmp(&(pb.major, pb.minor, pb.patch));
-    if core_cmp != Ordering::Equal {
-        return core_cmp;
-    }
-    if pa.pre == pb.pre {
-        return Ordering::Equal;
-    }
-    if pa.pre.is_empty() {
-        return Ordering::Greater;
-    }
-    if pb.pre.is_empty() {
-        return Ordering::Less;
-    }
-    let a_parts: Vec<&str> = pa.pre.split('.').collect();
-    let b_parts: Vec<&str> = pb.pre.split('.').collect();
-    let max_len = a_parts.len().max(b_parts.len());
-    for i in 0..max_len {
-        match (a_parts.get(i), b_parts.get(i)) {
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(ap), Some(bp)) => match (ap.parse::<u64>(), bp.parse::<u64>()) {
-                (Ok(ai), Ok(bi)) => {
-                    let ord = ai.cmp(&bi);
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                }
-                _ => {
-                    let ord = ap.cmp(bp);
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                }
-            },
-            (None, None) => break,
-        }
-    }
-    Ordering::Equal
+fn select_release(
+    releases: impl IntoIterator<Item = GhReleasePayload>,
+    include_prerelease: bool,
+) -> Option<GhReleasePayload> {
+    releases
+        .into_iter()
+        .filter(|release| !release.draft)
+        .filter_map(|mut release| {
+            let version = parse_semver(&release.tag_name)?;
+            // A preview tag can be published without GitHub's prerelease flag.
+            release.prerelease |= !version.pre.is_empty();
+            (include_prerelease || !release.prerelease).then_some((version, release))
+        })
+        .max_by(|(a, _), (b, _)| a.cmp_precedence(b))
+        .map(|(_, release)| release)
 }
 
 /// Parse a standard `SHA256SUMS.txt` file into `filename -> lowercase 64-hex sha256`.
@@ -184,6 +141,14 @@ pub fn is_arch_linux_host() -> bool {
     }
 }
 
+fn canonical_arch(arch: &str) -> Option<&'static str> {
+    match arch {
+        "arm64" | "aarch64" => Some("arm64"),
+        "x64" | "amd64" | "x86_64" => Some("x64"),
+        _ => None,
+    }
+}
+
 /// Choose the most appropriate release artifact & optional package-manager upgrade command
 /// for `(os, arch, mode, is_arch_linux)`.
 pub fn pick_recommended_asset(
@@ -193,58 +158,49 @@ pub fn pick_recommended_asset(
     mode: &str,
     is_arch_linux: bool,
 ) -> (Option<AppUpdateAsset>, Option<String>) {
-    let find_first = |predicates: &[&dyn Fn(&str) -> bool]| -> Option<AppUpdateAsset> {
-        for pred in predicates {
-            if let Some(asset) = assets.iter().find(|a| pred(&a.name.to_ascii_lowercase())) {
-                return Some(asset.clone());
-            }
-        }
-        None
+    let Some(arch) = canonical_arch(&arch.to_ascii_lowercase()) else {
+        return (None, None);
+    };
+    let os = if mode == "android" { "android" } else { os };
+    let extensions: &[&str] = match os {
+        "android" => &[".apk"],
+        "windows" => &[".msi", ".exe", ".zip"],
+        "macos" | "darwin" => &[".dmg"],
+        "linux" if is_arch_linux => &[".pkg.tar.zst", ".appimage"],
+        "linux" => &[".appimage", ".deb", ".rpm", ".tar.gz"],
+        _ => return (None, None),
     };
 
-    if mode == "android" || os == "android" {
-        let asset = find_first(&[&|n| n.ends_with(".apk") && n.contains("arm64"), &|n| {
-            n.ends_with(".apk")
-        }]);
-        return (asset, None);
-    }
-
-    match os {
-        "windows" => {
-            let asset = find_first(&[&|n| n.ends_with(".msi"), &|n| n.ends_with(".exe"), &|n| {
-                n.contains("windows") && n.ends_with(".zip")
-            }]);
-            (asset, None)
-        }
-        "macos" | "darwin" => {
-            let asset = find_first(&[
-                &|n| n.ends_with(".dmg") && (arch != "aarch64" || n.contains("arm64")),
-                &|n| n.ends_with(".dmg"),
-            ]);
-            (asset, Some("brew upgrade --cask prismlink".to_owned()))
-        }
-        "linux" => {
-            if is_arch_linux {
-                let asset = find_first(&[
-                    &|n| {
-                        n.starts_with("prismlink-")
-                            && !n.starts_with("prismlink-relay-")
-                            && n.ends_with(".pkg.tar.zst")
-                    },
-                    &|n| n.ends_with(".appimage"),
-                ]);
-                return (asset, Some("sudo pacman -Syu prismlink".to_owned()));
+    let asset = assets
+        .iter()
+        .filter_map(|asset| {
+            let name = asset.name.to_ascii_lowercase().replace("x86_64", "x64");
+            let priority = extensions.iter().position(|ext| name.ends_with(ext))?;
+            let parts: Vec<_> = name.split(['-', '_', '.']).collect();
+            if parts.first() != Some(&"prismlink")
+                || parts.contains(&"relay")
+                || (name.ends_with(".zip") && !parts.contains(&"windows"))
+                || (name.ends_with(".tar.gz") && !parts.contains(&"linux"))
+            {
+                return None;
             }
-            let asset = find_first(&[
-                &|n| n.ends_with(".appimage"),
-                &|n| n.ends_with(".deb"),
-                &|n| n.ends_with(".rpm"),
-                &|n| n.contains("linux") && !n.contains("relay") && n.ends_with(".tar.gz"),
-            ]);
-            (asset, None)
-        }
-        _ => (None, None),
-    }
+            let native = parts.iter().any(|part| canonical_arch(part) == Some(arch));
+            let universal = matches!(os, "android" | "macos" | "darwin")
+                && parts
+                    .iter()
+                    .any(|part| matches!(*part, "universal" | "universal2"));
+            (native || universal).then_some(((priority, !native), asset))
+        })
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, asset)| asset.clone());
+
+    // The published cask and pacman repository currently support one architecture each.
+    let hint = match (os, arch) {
+        ("macos" | "darwin", "arm64") if asset.is_some() => Some("brew upgrade --cask prismlink"),
+        ("linux", "x64") if is_arch_linux => Some("sudo pacman -Syu prismlink"),
+        _ => None,
+    };
+    (asset, hint.map(str::to_owned))
 }
 
 fn checked_at_iso_utc() -> String {
@@ -309,9 +265,10 @@ async fn fetch_latest_release(
         if status == reqwest::StatusCode::OK {
             let rel: GhReleasePayload =
                 serde_json::from_str(&body).map_err(|e| format!("invalid release JSON: {e}"))?;
-            return Ok(Some(rel));
-        }
-        if status != reqwest::StatusCode::NOT_FOUND {
+            if let Some(stable) = select_release([rel], false) {
+                return Ok(Some(stable));
+            }
+        } else if status != reqwest::StatusCode::NOT_FOUND {
             return Err(format!(
                 "GitHub Releases API returned HTTP {}",
                 status.as_u16()
@@ -333,7 +290,7 @@ async fn fetch_latest_release(
     }
     let list: Vec<GhReleasePayload> =
         serde_json::from_str(&body).map_err(|e| format!("invalid releases list JSON: {e}"))?;
-    Ok(list.into_iter().find(|r| !r.draft))
+    Ok(select_release(list, include_prerelease))
 }
 
 /// Check GitHub Releases for a newer PrismLink version and select the best installer asset.
@@ -342,10 +299,7 @@ pub async fn check_github_app_update(
     mode: &str,
     include_prerelease: bool,
 ) -> AppUpdateCheckResult {
-    let clean_current = current_version
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .to_owned();
+    let clean_current = version_text(current_version).to_owned();
     let platform = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
     let mut result = AppUpdateCheckResult {
         current_version: clean_current.clone(),
@@ -365,6 +319,11 @@ pub async fn check_github_app_update(
         mode: mode.to_owned(),
         checked_at: checked_at_iso_utc(),
     };
+
+    if Version::parse(&clean_current).is_err() {
+        result.message = Some("Invalid current application version.".to_owned());
+        return result;
+    }
 
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
@@ -396,11 +355,7 @@ pub async fn check_github_app_update(
             }
         };
 
-    let latest = rel
-        .tag_name
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .to_owned();
+    let latest = version_text(&rel.tag_name).to_owned();
     let mut sha_by_name = HashMap::new();
     for asset in &rel.assets {
         let low = asset.name.trim().to_ascii_lowercase();
@@ -451,25 +406,23 @@ pub async fn check_github_app_update(
         "up_to_date".to_owned()
     };
     result.prerelease = rel.prerelease;
-    result.release_name = Some(if rel.name.trim().is_empty() {
-        rel.tag_name.clone()
-    } else {
+    result.release_name = Some(
         rel.name
-    });
-    result.release_notes = Some(rel.body.trim().to_owned());
-    result.published_at = if rel.published_at.is_empty() {
-        None
-    } else {
-        Some(rel.published_at)
-    };
-    result.release_url = Some(if rel.html_url.starts_with("https://") {
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| rel.tag_name.clone()),
+    );
+    result.release_notes = rel.body.map(|body| body.trim().to_owned());
+    result.published_at = rel.published_at.filter(|date| !date.trim().is_empty());
+    result.release_url = Some(
         rel.html_url
-    } else {
-        format!(
-            "https://github.com/{DEFAULT_GITHUB_REPOSITORY}/releases/tag/{}",
-            rel.tag_name
-        )
-    });
+            .filter(|url| url.starts_with("https://"))
+            .unwrap_or_else(|| {
+                format!(
+                    "https://github.com/{DEFAULT_GITHUB_REPOSITORY}/releases/tag/{}",
+                    rel.tag_name
+                )
+            }),
+    );
     result.recommended_asset = recommended_asset;
     result.install_hint = install_hint;
     result.assets = assets;
@@ -492,6 +445,75 @@ mod tests {
     }
 
     #[test]
+    fn semver_respects_numeric_identifiers_and_ignores_build_metadata() {
+        assert_eq!(
+            compare_semver("V1.0.0+build.7", "1.0.0+build.9"),
+            Ordering::Equal
+        );
+        assert_eq!(compare_semver("1.0.0-9", "1.0.0-1a"), Ordering::Less);
+        assert_eq!(
+            compare_semver(
+                "1.0.0-rc.99999999999999999999",
+                "1.0.0-rc.100000000000000000000"
+            ),
+            Ordering::Less,
+        );
+    }
+
+    #[test]
+    fn stable_fallback_excludes_all_previews_drafts_and_invalid_tags() {
+        let releases: Vec<GhReleasePayload> = serde_json::from_str(
+            r#"[
+            {"tag_name":"v9.0.0","draft":true,"published_at":null},
+            {"tag_name":"v8.0.0","prerelease":true,"name":null},
+            {"tag_name":"v7.0.0-preview.1","prerelease":false,"body":null},
+            {"tag_name":"nightly"},
+            {"tag_name":"v6.0.0-01"}
+        ]"#,
+        )
+        .unwrap();
+        assert!(select_release(releases, false).is_none());
+    }
+
+    #[test]
+    fn list_selection_uses_the_highest_eligible_semver_even_with_nullable_metadata() {
+        let releases = || {
+            serde_json::from_str::<Vec<GhReleasePayload>>(
+                r#"[
+            {"tag_name":"v3.0.0","draft":true},
+            {"tag_name":"v2.0.0-rc.2","prerelease":true},
+            {"tag_name":"v1.2.0"},
+            {"tag_name":"v2.0.0-rc.10"},
+            {"tag_name":"v1.10.0","name":null,"body":null,"published_at":null}
+        ]"#,
+            )
+            .unwrap()
+        };
+        let stable = select_release(releases(), false).unwrap();
+        assert_eq!(stable.tag_name, "v1.10.0");
+        assert!(!stable.prerelease);
+        assert!(stable.name.is_none() && stable.body.is_none() && stable.published_at.is_none());
+        let preview = select_release(releases(), true).unwrap();
+        assert_eq!(preview.tag_name, "v2.0.0-rc.10");
+        assert!(preview.prerelease);
+    }
+
+    #[test]
+    fn preview_opt_in_still_includes_stable_and_respects_github_flags() {
+        let releases: Vec<GhReleasePayload> = serde_json::from_str(
+            r#"[
+            {"tag_name":"v2.0.0-beta.1","prerelease":true},
+            {"tag_name":"v2.0.0"}
+        ]"#,
+        )
+        .unwrap();
+        assert_eq!(select_release(releases, true).unwrap().tag_name, "v2.0.0");
+        let marked: GhReleasePayload =
+            serde_json::from_str(r#"{"tag_name":"v2.0.0","prerelease":true}"#).unwrap();
+        assert!(select_release([marked], true).unwrap().prerelease);
+    }
+
+    #[test]
     fn parse_sha256_sums_extracts_valid_64_hex_entries_only() {
         let raw = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  *dist/prismlink-macos-arm64.dmg\n\
                    badhash  ignored.bin\n\
@@ -508,14 +530,69 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pick_recommended_asset_matches_all_supported_platforms() {
-        let mk = |name: &str| AppUpdateAsset {
+    fn mk(name: &str) -> AppUpdateAsset {
+        AppUpdateAsset {
             name: name.to_owned(),
             download_url: format!("https://example.com/{name}"),
             size: 1024,
             sha256: None,
-        };
+        }
+    }
+
+    #[test]
+    fn incompatible_architectures_and_relay_packages_are_not_recommended() {
+        let assets = [
+            mk("prismlink-macos-arm64.dmg"),
+            mk("prismlink-windows-x64.msi"),
+            mk("prismlink-linux-x64.AppImage"),
+            mk("prismlink-relay-linux-arm64.tar.gz"),
+            mk("prismlink-v0.1.7-relay-linux-arm64.tar.gz"),
+            mk("prismlink-android-arm64.apk"),
+            mk("prismlink-android.apk"),
+        ];
+        for (os, arch) in [
+            ("macos", "x86_64"),
+            ("windows", "aarch64"),
+            ("linux", "aarch64"),
+            ("linux", "riscv64"),
+            ("android", "x86_64"),
+        ] {
+            assert_eq!(
+                pick_recommended_asset(&assets, os, arch, "desktop", false),
+                (None, None)
+            );
+        }
+        assert_eq!(
+            pick_recommended_asset(&assets, "linux", "arm64", "desktop", true),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn native_assets_beat_universal_and_incompatible_formats_are_skipped() {
+        let assets = [
+            mk("prismlink-macos-universal2.dmg"),
+            mk("prismlink-macos-x86_64.dmg"),
+            mk("prismlink-linux-x64.AppImage"),
+            mk("prismlink_0.1.7_arm64.deb"),
+            mk("prismlink-windows-arm64.msi"),
+            mk("prismlink-windows-x64.zip"),
+            mk("prismlink-android-universal.apk"),
+        ];
+        for (os, arch, expected) in [
+            ("macos", "amd64", "prismlink-macos-x86_64.dmg"),
+            ("darwin", "aarch64", "prismlink-macos-universal2.dmg"),
+            ("windows", "x64", "prismlink-windows-x64.zip"),
+            ("linux", "aarch64", "prismlink_0.1.7_arm64.deb"),
+            ("android", "arm64", "prismlink-android-universal.apk"),
+        ] {
+            let (asset, _) = pick_recommended_asset(&assets, os, arch, "desktop", false);
+            assert_eq!(asset.unwrap().name, expected);
+        }
+    }
+
+    #[test]
+    fn pick_recommended_asset_matches_all_supported_platforms() {
         let assets = vec![
             mk("prismlink-macos-arm64.dmg"),
             mk("prismlink-windows-x64.msi"),

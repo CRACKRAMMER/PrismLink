@@ -339,14 +339,20 @@ impl SharedMediaHub {
                         Err(RecvTimeoutError::Timeout) => continue,
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
-                    if is_web_feed && webrtc.is_enabled() {
+                    // Serialize both WebRTC and native delivery with a display swap.
+                    // The retired runner must never enqueue after its replacement's IDR.
+                    let queues = subscribers.lock().unwrap();
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // Feed ownership may have changed while waiting for the packet.
+                    if stream_id == 0
+                        && webrtc_pub_bg.load(Ordering::Acquire)
+                        && webrtc.is_enabled()
+                    {
                         webrtc.publish_encoded_video(&pkt);
                     }
-                    let queues: Vec<LatestFrameQueue> = {
-                        let guard = subscribers.lock().unwrap();
-                        guard.values().cloned().collect()
-                    };
-                    for q in queues {
+                    for q in queues.values() {
                         // `EncodedPacket.payload` is `Bytes`, so `.clone()` is an O(1) refcount bump.
                         let _ = q.push(pkt.clone());
                     }
@@ -636,58 +642,69 @@ impl SharedMediaHub {
                 .filter(|(sid, _)| *sid == stream_id)
                 .copied()
                 .collect();
-            for k in keys {
-                if let Some(mut slot) = slots.remove(&k) {
-                    let sub_ids: Vec<u64> =
-                        slot.subscribers.lock().unwrap().keys().copied().collect();
-                    affected_sessions.extend_from_slice(&sub_ids);
-                    let mut cfg_for_slot = new_config.clone();
-                    if let Some(&min_br) = slot.session_bitrates_kbps.values().min() {
-                        cfg_for_slot.target_bitrate_kbps = min_br;
-                    }
-                    let next_key = VideoStreamProfileKey::from_config(&cfg_for_slot);
-                    for sid in &sub_ids {
-                        sess_profiles.insert((*sid, stream_id), next_key);
-                    }
-                    if let Some(existing) = slots.get_mut(&(stream_id, next_key)) {
-                        // Collision after unifying slots onto `new_config`: merge subscribers
-                        // into the surviving slot (preserving their existing `LatestFrameQueue`s!)
-                        // and retire the redundant encoder runner cleanly.
-                        let drained_subs: Vec<(u64, LatestFrameQueue)> =
-                            slot.subscribers.lock().unwrap().drain().collect();
-                        {
-                            let mut dst_subs = existing.subscribers.lock().unwrap();
-                            for (sid, q) in drained_subs {
-                                dst_subs.insert(sid, q);
-                            }
-                        }
-                        for (sid, br) in slot.session_bitrates_kbps.drain() {
-                            existing.session_bitrates_kbps.insert(sid, br);
-                        }
-                        Self::apply_slot_conservative_bitrate(existing);
-                        if let Some(old) = slot.runner.take() {
-                            old_runners.push(old);
-                        }
-                    } else {
-                        slot.current_config = cfg_for_slot.clone();
-                        if let Some(ref factory) = override_factory {
-                            let new_runner = Self::spawn_video_runner(
-                                stream_id,
-                                factory.clone(),
-                                cfg_for_slot.clone(),
-                                slot.subscribers.clone(),
-                                webrtc.clone(),
-                                false,
-                            )?;
-                            if let Some(old) = slot.runner.replace(new_runner) {
-                                old_runners.push(old);
-                            }
-                        } else if let Some(ref runner) = slot.runner {
-                            runner.media_handle.reconfigure(cfg_for_slot.clone());
-                        }
-                        slots.insert((stream_id, next_key), slot);
-                    }
+            if let Some(&first) = keys.first() {
+                // A global display swap maps every old profile to one destination.
+                // Keep its fan-out blocked until ALL subscribers have moved, or a
+                // later subscriber can miss the replacement encoder's only IDR.
+                let next_key = VideoStreamProfileKey::from_config(&new_config);
+                let target = (stream_id, next_key);
+                let base = if slots.contains_key(&target) {
+                    target
+                } else {
+                    first
+                };
+                let subscribers = slots[&base].subscribers.clone();
+                let mut queues = subscribers.lock().unwrap();
+                let mut config = new_config.clone();
+                if let Some(&min_br) = keys
+                    .iter()
+                    .flat_map(|key| slots[key].session_bitrates_kbps.values())
+                    .min()
+                {
+                    config.target_bitrate_kbps = min_br;
                 }
+
+                // Start before removing anything so a synchronous setup error
+                // leaves the original subscriptions and their runners intact.
+                let replacement = override_factory
+                    .map(|factory| {
+                        Self::spawn_video_runner(
+                            stream_id,
+                            factory,
+                            config.clone(),
+                            subscribers.clone(),
+                            webrtc.clone(),
+                            stream_id == 0,
+                        )
+                    })
+                    .transpose()?;
+                let mut slot = slots.remove(&base).unwrap();
+                if let Some(runner) = replacement {
+                    if let Some(old) = slot.runner.replace(runner) {
+                        old.fanout_stop.store(true, Ordering::Release);
+                        old_runners.push(old);
+                    }
+                } else if let Some(runner) = &slot.runner {
+                    runner.media_handle.reconfigure(config.clone());
+                    runner.media_handle.request_idr();
+                }
+                for key in keys.into_iter().filter(|key| *key != base) {
+                    let mut other = slots.remove(&key).unwrap();
+                    if let Some(old) = other.runner.take() {
+                        old.fanout_stop.store(true, Ordering::Release);
+                        old_runners.push(old);
+                    }
+                    queues.extend(other.subscribers.lock().unwrap().drain());
+                    slot.session_bitrates_kbps
+                        .extend(other.session_bitrates_kbps);
+                }
+                for (&sid, queue) in queues.iter() {
+                    queue.inner.0.lock().unwrap().queue.clear();
+                    affected_sessions.push(sid);
+                    sess_profiles.insert((sid, stream_id), next_key);
+                }
+                slot.current_config = config;
+                slots.insert(target, slot);
             }
             if stream_id == 0 {
                 Self::assign_webrtc_feed_locked(&slots);
@@ -1053,26 +1070,74 @@ const VMIC_PER_SESSION_MAX_SAMPLES: usize = 4_800;
 
 struct VmicSourceBuffer {
     samples: VecDeque<f32>,
+    // Input can be discontinuous while the OS is still opening the device.
+    arrivals: VecDeque<(Instant, usize)>,
     last_sample: f32,
     was_active: bool,
     last_push_at: Instant,
 }
 
-struct ActiveVmicRunner {
-    stop_flag: Arc<AtomicBool>,
-    mixer_join: Option<JoinHandle<()>>,
-    /// Kept behind `Arc<Mutex<Option<...>>>` so `stop_runner()` can join cleanly without holding `state` lock.
-    vmic_handle: Option<Box<dyn AudioStreamHandle>>,
+impl VmicSourceBuffer {
+    fn new(now: Instant) -> Self {
+        Self {
+            samples: VecDeque::with_capacity(VMIC_MIX_FRAME_SAMPLES * 4),
+            arrivals: VecDeque::with_capacity(10),
+            last_sample: 0.0,
+            was_active: false,
+            last_push_at: now,
+        }
+    }
+
+    fn push(&mut self, pcm: &[f32], now: Instant) {
+        self.samples.extend(pcm);
+        self.arrivals.push_back((now, pcm.len()));
+        self.last_push_at = now;
+        if self.samples.len() > VMIC_PER_SESSION_MAX_SAMPLES {
+            self.consume(self.samples.len() - VMIC_MIX_FRAME_SAMPLES * 4);
+        }
+    }
+
+    fn consume(&mut self, count: usize) {
+        self.samples.drain(..count);
+        let mut left = count;
+        while let Some((_, len)) = self.arrivals.front_mut() {
+            if *len > left {
+                *len -= left;
+                break;
+            }
+            left -= *len;
+            self.arrivals.pop_front();
+        }
+    }
+
+    fn discard_expired(&mut self, now: Instant) {
+        while let Some(&(at, count)) = self.arrivals.front() {
+            if now.saturating_duration_since(at) < Duration::from_millis(100) {
+                break;
+            }
+            self.consume(count);
+            self.last_sample = 0.0;
+            self.was_active = false;
+        }
+    }
 }
 
-impl ActiveVmicRunner {
-    fn stop(mut self) {
-        self.stop_flag.store(true, Ordering::Release);
-        if let Some(j) = self.mixer_join.take() {
-            let _ = j.join();
-        }
-        if let Some(h) = self.vmic_handle.take() {
-            h.stop();
+struct ActiveVmicRunner {
+    stop_flag: Arc<AtomicBool>,
+    mixer_join: JoinHandle<Instant>,
+}
+
+#[derive(Default)]
+struct VmicRunnerState {
+    active: Option<ActiveVmicRunner>,
+    failed_at: Option<Instant>,
+}
+
+impl VmicRunnerState {
+    fn stop(&mut self) {
+        if let Some(runner) = self.active.take() {
+            runner.stop_flag.store(true, Ordering::Release);
+            let _ = runner.mixer_join.join();
         }
     }
 }
@@ -1080,7 +1145,7 @@ impl ActiveVmicRunner {
 /// Host-wide on-demand multi-controller voice mixer feeding the single `PrismLink Virtual Microphone`.
 ///
 /// - **On-demand lifecycle**: never opens PipeWire/WASAPI/CoreAudio virtual mic on connect while
-///   clients are muted; starts lazily on the first authorized voice frame, enters zero-CPU silent
+///   clients are muted; starts lazily on the first authorized voice frame, enters silent
 ///   idle when nobody is speaking, and destroys the virtual mic cleanly when all voice sessions
 ///   disconnect or `virtual_mic_enabled` is toggled off.
 /// - **Multi-controller mixing**: sums all active authorized speakers (both Native UDP and WebRTC
@@ -1089,16 +1154,14 @@ impl ActiveVmicRunner {
 ///   duplicate virtual mic devices.
 pub struct SharedVirtualMicMixer {
     sources: Arc<Mutex<HashMap<u64, VmicSourceBuffer>>>,
-    runner: Mutex<Option<ActiveVmicRunner>>,
-    last_init_error_at: Mutex<Option<Instant>>,
+    runner: Mutex<VmicRunnerState>,
 }
 
 impl SharedVirtualMicMixer {
     pub fn new() -> Self {
         Self {
             sources: Arc::new(Mutex::new(HashMap::new())),
-            runner: Mutex::new(None),
-            last_init_error_at: Mutex::new(None),
+            runner: Mutex::new(VmicRunnerState::default()),
         }
     }
 
@@ -1116,64 +1179,76 @@ impl SharedVirtualMicMixer {
         let peak = samples_48k_mono.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
         let is_silent = peak < 1e-6;
 
-        let should_start_runner = {
-            let mut map = self.sources.lock().unwrap();
-            // Do not spin up the OS virtual mic on pure DTX silence before any real speech arrives.
-            if is_silent && !map.contains_key(&session_id) {
+        // Serialize last-session teardown with first speech. The worker only locks sources.
+        let mut runner = self.runner.lock().unwrap();
+        if runner
+            .active
+            .as_ref()
+            .is_some_and(|r| r.mixer_join.is_finished())
+        {
+            let finished = runner.active.take().unwrap();
+            runner.failed_at = Some(
+                finished
+                    .mixer_join
+                    .join()
+                    .unwrap_or_else(|_| Instant::now()),
+            );
+            self.sources.lock().unwrap().clear();
+        }
+        if runner.active.is_none() {
+            if is_silent
+                || runner
+                    .failed_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+            {
                 return;
             }
-            let entry = map.entry(session_id).or_insert_with(|| VmicSourceBuffer {
-                samples: VecDeque::with_capacity(VMIC_MIX_FRAME_SAMPLES * 4),
-                last_sample: 0.0,
-                was_active: false,
-                last_push_at: Instant::now(),
-            });
-            if !is_silent || entry.was_active {
-                entry.samples.extend(samples_48k_mono.iter().copied());
-                if entry.samples.len() > VMIC_PER_SESSION_MAX_SAMPLES {
-                    let excess = entry.samples.len() - (VMIC_MIX_FRAME_SAMPLES * 4);
-                    entry.samples.drain(..excess);
+            match self.start_runner(audio_backend.clone()) {
+                Ok(active) => {
+                    runner.active = Some(active);
+                    runner.failed_at = None;
                 }
-                entry.last_push_at = Instant::now();
+                Err(error) => {
+                    warn!(%error, "Cannot start virtual microphone mixer");
+                    runner.failed_at = Some(Instant::now());
+                    return;
+                }
             }
-            !is_silent
-        };
-
-        if should_start_runner {
-            self.ensure_runner_started(audio_backend);
+        }
+        let mut map = self.sources.lock().unwrap();
+        if is_silent && !map.contains_key(&session_id) {
+            return;
+        }
+        let now = Instant::now();
+        let entry = map
+            .entry(session_id)
+            .or_insert_with(|| VmicSourceBuffer::new(now));
+        if !is_silent || entry.was_active {
+            entry.push(samples_48k_mono, now);
         }
     }
 
-    fn ensure_runner_started(&self, audio_backend: &Arc<dyn AudioBackend>) {
-        let mut runner_slot = self.runner.lock().unwrap();
-        if runner_slot.is_some() {
-            return;
-        }
-        // Throttle retry spam if virtual mic driver is absent (e.g. Windows without VB-CABLE).
-        {
-            let mut last_err = self.last_init_error_at.lock().unwrap();
-            if last_err.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
-                return;
-            }
-            *last_err = None;
-        }
-        let (pcm_tx, pcm_rx) = crossbeam_channel::bounded::<AudioPcmFrame>(24);
-        let vmic_handle = match audio_backend.start_virtual_mic(VirtualMicConfig::default(), pcm_rx)
-        {
-            Ok(h) => h,
-            Err(e) => {
-                warn!(error = %e, "SharedVirtualMicMixer: virtual microphone unavailable");
-                *self.last_init_error_at.lock().unwrap() = Some(Instant::now());
-                return;
-            }
-        };
-
+    fn start_runner(
+        &self,
+        audio_backend: Arc<dyn AudioBackend>,
+    ) -> std::io::Result<ActiveVmicRunner> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = stop_flag.clone();
         let sources_bg = self.sources.clone();
         let mixer_join = thread::Builder::new()
             .name("prismlink-vmic-mixer".into())
             .spawn(move || {
+                // Some drivers block while creating a device. Do not stall the input loop.
+                let (pcm_tx, pcm_rx) = crossbeam_channel::bounded::<AudioPcmFrame>(24);
+                let vmic_handle =
+                    match audio_backend.start_virtual_mic(VirtualMicConfig::default(), pcm_rx) {
+                        Ok(h) => h,
+                        Err(error) => {
+                            warn!(%error, "Virtual microphone unavailable");
+                            return Instant::now();
+                        }
+                    };
+                info!("Shared virtual microphone mixer started");
                 let tick = Duration::from_millis(10);
                 let mut next_tick = Instant::now() + tick;
                 let mut ts_48k: u32 = 0;
@@ -1191,131 +1266,116 @@ impl SharedVirtualMicMixer {
                         next_tick += tick;
                     }
 
-                    let mut mixed = vec![0.0f32; VMIC_MIX_FRAME_SAMPLES];
-                    let mut active_speakers: usize = 0;
-                    {
-                        let mut map = sources_bg.lock().unwrap();
-                        for src in map.values_mut() {
-                            if !src.samples.is_empty() {
-                                active_speakers += 1;
-                                src.was_active = true;
-                                let take = src.samples.len().min(VMIC_MIX_FRAME_SAMPLES);
-                                for dst in mixed.iter_mut().take(take) {
-                                    let s = src.samples.pop_front().unwrap_or(0.0);
-                                    *dst += s;
-                                    src.last_sample = s;
-                                }
-                                // If this session ran dry mid-frame, smoothly fade its tail over 2ms
-                                // so talkspurt endings never inject step pops into the mix.
-                                if take < VMIC_MIX_FRAME_SAMPLES && src.last_sample.abs() > 1e-5 {
-                                    let fade_len = (VMIC_MIX_FRAME_SAMPLES - take).min(96);
-                                    for i in 0..fade_len {
-                                        let g = 1.0 - ((i + 1) as f32 / fade_len as f32);
-                                        mixed[take + i] += src.last_sample * g;
-                                    }
-                                    src.last_sample = 0.0;
-                                    src.was_active = false;
-                                }
-                            } else if src.was_active {
-                                // Talkspurt ended on an exact frame boundary: emit a 2ms fade-out tail
-                                if src.last_sample.abs() > 1e-5 {
-                                    active_speakers += 1;
-                                    let fade_len = 96usize;
-                                    for (i, dst) in mixed.iter_mut().take(fade_len).enumerate() {
-                                        let g = 1.0 - ((i + 1) as f32 / fade_len as f32);
-                                        *dst += src.last_sample * g;
-                                    }
-                                }
-                                src.last_sample = 0.0;
-                                src.was_active = false;
-                            }
-                        }
-                        // Prune completely silent buffers idle for > 2s so dead entries never linger
-                        map.retain(|_, src| {
-                            !src.samples.is_empty()
-                                || src.was_active
-                                || src.last_push_at.elapsed() < Duration::from_secs(2)
-                        });
-                    }
-
-                    if active_speakers > 0 {
-                        // C1-continuous soft-knee peak limiter guarantees 1 speaker is unity-clean
-                        // while 2–4 simultaneous speakers mix naturally without harsh digital clipping.
-                        for s in &mut mixed {
-                            *s = soft_limit_sample(*s);
-                        }
-                        let _ = pcm_tx.try_send(AudioPcmFrame {
+                    if let Some(samples) = mix_voice_frame(&mut sources_bg.lock().unwrap()) {
+                        let frame = AudioPcmFrame {
                             timestamp_48k: ts_48k,
                             sample_rate_hz: 48_000,
                             channels: 1,
-                            samples: mixed,
-                        });
+                            samples,
+                        };
+                        // A full queue drops one real-time frame. A dead endpoint needs a new runner.
+                        if let Err(crossbeam_channel::TrySendError::Disconnected(_)) =
+                            pcm_tx.try_send(frame)
+                        {
+                            warn!("Virtual microphone audio thread exited");
+                            break;
+                        }
                         ts_48k = ts_48k.wrapping_add(VMIC_MIX_FRAME_SAMPLES as u32);
                     }
                 }
-            })
-            .ok();
-
-        info!("Started Host-wide SharedVirtualMicMixer (on-demand multi-controller 48kHz mono)");
-        *runner_slot = Some(ActiveVmicRunner {
+                vmic_handle.stop();
+                Instant::now()
+            })?;
+        Ok(ActiveVmicRunner {
             stop_flag,
             mixer_join,
-            vmic_handle: Some(vmic_handle),
-        });
+        })
     }
 
     /// Remove a session from the virtual mic mixer (on disconnect, StopStream, or demotion to Observer).
     /// Tears down the OS virtual mic cleanly when no active voice sessions remain.
     pub fn remove_session(&self, session_id: u64) {
-        let should_stop = {
+        let mut runner = self.runner.lock().unwrap();
+        let empty = {
             let mut map = self.sources.lock().unwrap();
             map.remove(&session_id);
             map.is_empty()
         };
-        if should_stop {
-            self.stop_runner_only();
-        }
-    }
-
-    /// Immediately stop the virtual mic mixer and clear all buffered session voices
-    /// (called when Host disables `virtual_mic_enabled` or shuts down).
-    pub fn stop_all(&self) {
-        self.sources.lock().unwrap().clear();
-        self.stop_runner_only();
-    }
-
-    fn stop_runner_only(&self) {
-        let to_stop = self.runner.lock().unwrap().take();
-        if let Some(runner) = to_stop {
-            info!("Stopping Host-wide SharedVirtualMicMixer (no active voice sessions)");
+        if empty {
             runner.stop();
         }
     }
 
-    /// Helper for unit tests: mix a single 10ms frame synchronously from currently buffered sources.
-    #[cfg(test)]
-    pub(crate) fn mix_one_frame_for_test(&self) -> Option<Vec<f32>> {
-        let mut mixed = vec![0.0f32; VMIC_MIX_FRAME_SAMPLES];
-        let mut active = 0usize;
-        {
-            let mut map = self.sources.lock().unwrap();
-            for src in map.values_mut() {
-                if !src.samples.is_empty() {
-                    active += 1;
-                    let take = src.samples.len().min(VMIC_MIX_FRAME_SAMPLES);
-                    for dst in mixed.iter_mut().take(take) {
-                        *dst += src.samples.pop_front().unwrap_or(0.0);
-                    }
+    pub fn stop_all(&self) {
+        let mut runner = self.runner.lock().unwrap();
+        self.sources.lock().unwrap().clear();
+        runner.stop();
+        runner.failed_at = None;
+    }
+}
+
+impl Drop for SharedVirtualMicMixer {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+fn mix_voice_frame(map: &mut HashMap<u64, VmicSourceBuffer>) -> Option<Vec<f32>> {
+    let mut mixed = [0.0f32; VMIC_MIX_FRAME_SAMPLES];
+    let mut active_speakers: usize = 0;
+    let now = Instant::now();
+    for src in map.values_mut() {
+        src.discard_expired(now);
+        if !src.samples.is_empty() {
+            active_speakers += 1;
+            src.was_active = true;
+            let take = src.samples.len().min(VMIC_MIX_FRAME_SAMPLES);
+            for (dst, &s) in mixed.iter_mut().zip(&src.samples) {
+                *dst += s;
+                src.last_sample = s;
+            }
+            src.consume(take);
+            // If this session ran dry mid-frame, smoothly fade its tail over 2ms
+            // so talkspurt endings never inject step pops into the mix.
+            if take < VMIC_MIX_FRAME_SAMPLES && src.last_sample.abs() > 1e-5 {
+                let fade_len = (VMIC_MIX_FRAME_SAMPLES - take).min(96);
+                for i in 0..fade_len {
+                    let g = 1.0 - ((i + 1) as f32 / fade_len as f32);
+                    mixed[take + i] += src.last_sample * g;
+                }
+                src.last_sample = 0.0;
+                src.was_active = false;
+            }
+        } else if src.was_active {
+            // Talkspurt ended on an exact frame boundary: emit a 2ms fade-out tail
+            if src.last_sample.abs() > 1e-5 {
+                active_speakers += 1;
+                let fade_len = 96usize;
+                for (i, dst) in mixed.iter_mut().take(fade_len).enumerate() {
+                    let g = 1.0 - ((i + 1) as f32 / fade_len as f32);
+                    *dst += src.last_sample * g;
                 }
             }
+            src.last_sample = 0.0;
+            src.was_active = false;
         }
-        if active == 0 {
-            return None;
-        }
+    }
+    // Prune completely silent buffers idle for > 2s so dead entries never linger
+    map.retain(|_, src| {
+        !src.samples.is_empty()
+            || src.was_active
+            || src.last_push_at.elapsed() < Duration::from_secs(2)
+    });
+
+    if active_speakers > 0 {
+        // C1-continuous soft-knee peak limiter guarantees 1 speaker is unity-clean
+        // while 2–4 simultaneous speakers mix naturally without harsh digital clipping.
         for s in &mut mixed {
             *s = soft_limit_sample(*s);
         }
-        Some(mixed)
+        Some(mixed.to_vec())
+    } else {
+        None
     }
 }
 
@@ -1341,6 +1401,7 @@ mod tests {
     }
 
     struct DummyPipeline {
+        generation: u8,
         n: u32,
     }
 
@@ -1368,7 +1429,7 @@ mod tests {
                 codec: VideoCodec::H264,
                 is_idr: force_idr || self.n == 1,
                 has_codec_config: force_idr || self.n == 1,
-                payload: Bytes::from_static(b"h264-nal"),
+                payload: Bytes::copy_from_slice(&[self.generation]),
             }))
         }
         fn update_bitrate(&mut self, _kbps: u32) -> Result<(), HostError> {
@@ -1381,8 +1442,8 @@ mod tests {
             &self,
             _initial: StreamVideoConfig,
         ) -> Result<Box<dyn VideoPipeline>, HostError> {
-            self.created.fetch_add(1, Ordering::AcqRel);
-            Ok(Box::new(DummyPipeline { n: 0 }))
+            let generation = self.created.fetch_add(1, Ordering::AcqRel) as u8;
+            Ok(Box::new(DummyPipeline { generation, n: 0 }))
         }
         fn probe_displays(&self) -> Result<Vec<DisplayInfo>, HostError> {
             Ok(vec![])
@@ -1453,7 +1514,21 @@ mod tests {
         let factory: Arc<dyn VideoPipelineFactory> = Arc::new(CountingPipelineFactory {
             created: created.clone(),
         });
-        let webrtc: Arc<dyn WebRtcGatewayHook> = Arc::new(DisabledWebRtcGateway);
+        #[derive(Default)]
+        struct WebFrames(Mutex<Vec<(u8, u32)>>);
+        impl WebRtcGatewayHook for WebFrames {
+            fn is_enabled(&self) -> bool {
+                true
+            }
+            fn publish_encoded_video(&self, packet: &EncodedPacket) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((packet.payload[0], packet.frame_id));
+            }
+        }
+        let web = Arc::new(WebFrames::default());
+        let webrtc: Arc<dyn WebRtcGatewayHook> = web.clone();
         let hub = SharedMediaHub::new();
 
         let cfg_1080 = StreamVideoConfig {
@@ -1518,7 +1593,7 @@ mod tests {
 
         // Reconfigure Session 2 independently onto 1440p120 -> migrates without disturbing Session 1!
         let (new_q2, actual2) = hub
-            .reconfigure_video_for_session(2, 0, cfg_1440, factory, None, webrtc.clone(), 2)
+            .reconfigure_video_for_session(2, 0, cfg_1440, factory.clone(), None, webrtc.clone(), 2)
             .unwrap();
         assert!(new_q2.is_some());
         assert_eq!(actual2.width, 2560);
@@ -1529,6 +1604,29 @@ mod tests {
         // Once Session 4 leaves, Session 1 becomes sole subscriber on 1080p60.
         hub.unsubscribe_video(4, 0, &webrtc);
         assert!(hub.is_sole_video_subscriber(1, 0));
+
+        // A global switch onto an existing profile must replace both old
+        // encoders exactly once and deliver the new initial IDR on every queue.
+        let q2 = new_q2.unwrap();
+        hub.reconfigure_video(0, cfg_1080, Some(factory), webrtc.clone())
+            .unwrap();
+        assert_eq!(hub.active_video_slot_count(0), 1);
+        for (sid, queue) in [(1, q1), (2, q2), (3, q3)] {
+            let frame = queue.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(frame.is_idr && frame.frame_id == 1 && frame.payload[0] == 2);
+            let config = hub.current_video_config_for_session(sid, 0).unwrap();
+            assert_eq!((config.width, config.target_bitrate_kbps), (1920, 20_000));
+        }
+        assert_eq!(created.load(Ordering::Acquire), 3);
+        {
+            let frames = web.0.lock().unwrap();
+            let switch = frames.iter().position(|entry| *entry == (2, 1)).unwrap();
+            assert!(
+                frames[switch..]
+                    .iter()
+                    .all(|(generation, _)| *generation == 2)
+            );
+        }
 
         for sid in [1, 2, 3] {
             hub.unsubscribe_video(sid, 0, &webrtc);
@@ -1546,27 +1644,13 @@ mod tests {
         {
             let mut map = mixer.sources.lock().unwrap();
             let now = Instant::now();
-            map.insert(
-                101,
-                VmicSourceBuffer {
-                    samples: frame_a.into_iter().collect(),
-                    last_sample: 0.60,
-                    was_active: true,
-                    last_push_at: now,
-                },
-            );
-            map.insert(
-                202,
-                VmicSourceBuffer {
-                    samples: frame_b.into_iter().collect(),
-                    last_sample: 0.60,
-                    was_active: true,
-                    last_push_at: now,
-                },
-            );
+            for (id, frame) in [(101, frame_a), (202, frame_b)] {
+                let mut source = VmicSourceBuffer::new(now);
+                source.push(&frame, now);
+                map.insert(id, source);
+            }
         }
-        let mixed = mixer
-            .mix_one_frame_for_test()
+        let mixed = mix_voice_frame(&mut mixer.sources.lock().unwrap())
             .expect("expected mixed 10ms mono frame");
         assert_eq!(mixed.len(), VMIC_MIX_FRAME_SAMPLES);
         for &s in &mixed {
@@ -1579,6 +1663,195 @@ mod tests {
         // Removing both sessions leaves mixer idle.
         mixer.remove_session(101);
         mixer.remove_session(202);
-        assert!(mixer.mix_one_frame_for_test().is_none());
+        assert!(mix_voice_frame(&mut mixer.sources.lock().unwrap()).is_none());
+    }
+
+    #[test]
+    fn virtual_mic_expires_individual_packets_in_sparse_and_partial_queues() {
+        let start = Instant::now();
+        let mut src = VmicSourceBuffer::new(start);
+        for i in 0..5 {
+            src.push(&[i as f32; 480], start + Duration::from_millis(80 * i));
+        }
+        src.consume(200);
+        src.discard_expired(start + Duration::from_millis(330));
+        assert_eq!(src.arrivals.len(), 2);
+        assert_eq!(src.samples.len(), 960);
+        assert_eq!(src.samples[0], 3.0);
+        src.consume(120);
+        src.discard_expired(start + Duration::from_millis(340));
+        assert_eq!(src.samples, vec![4.0; 480]);
+        src.consume(480);
+        assert!(src.arrivals.is_empty());
+        assert!(src.samples.is_empty());
+    }
+
+    #[test]
+    fn virtual_mic_recent_speech_cannot_refresh_older_packets() {
+        let now = Instant::now();
+        let mut first = VmicSourceBuffer::new(now);
+        first.push(&[0.72; 480], now - Duration::from_millis(320));
+        first.push(&[-0.35; 480], now);
+        let mut second = VmicSourceBuffer::new(now);
+        second.push(&[0.1; 480], now);
+        let mut sources = HashMap::from([(1, first), (2, second)]);
+        let mixed = mix_voice_frame(&mut sources).unwrap();
+        assert_eq!(mixed, vec![-0.25; 480]);
+    }
+
+    struct TestMic {
+        starts: crossbeam_channel::Sender<crossbeam_channel::Receiver<AudioPcmFrame>>,
+        startup: crossbeam_channel::Receiver<bool>,
+        stops: crossbeam_channel::Sender<()>,
+    }
+
+    struct TestMicHandle(crossbeam_channel::Sender<()>);
+
+    impl AudioStreamHandle for TestMicHandle {
+        fn stop(self: Box<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    const TEST_DEADLINE: Duration = Duration::from_secs(3);
+
+    impl AudioBackend for TestMic {
+        fn start_virtual_mic(
+            &self,
+            config: VirtualMicConfig,
+            pcm: crossbeam_channel::Receiver<AudioPcmFrame>,
+        ) -> Result<Box<dyn AudioStreamHandle>, HostError> {
+            assert_eq!(config, VirtualMicConfig::default());
+            self.starts.send(pcm).unwrap();
+            if self.startup.recv_timeout(TEST_DEADLINE).unwrap_or(false) {
+                Ok(Box::new(TestMicHandle(self.stops.clone())))
+            } else {
+                Err(HostError::Audio("simulated unavailable driver".into()))
+            }
+        }
+
+        fn start_system_capture(
+            &self,
+            _: AudioCaptureConfig,
+            _: crossbeam_channel::Sender<AudioPcmFrame>,
+        ) -> Result<Box<dyn AudioStreamHandle>, HostError> {
+            unreachable!()
+        }
+
+        fn check_virtual_mic_readiness(&self) -> crate::VirtualMicStatus {
+            unreachable!()
+        }
+    }
+
+    struct MicHarness {
+        backend: Arc<dyn AudioBackend>,
+        started: crossbeam_channel::Receiver<crossbeam_channel::Receiver<AudioPcmFrame>>,
+        succeed: crossbeam_channel::Sender<bool>,
+        stopped: crossbeam_channel::Receiver<()>,
+    }
+
+    impl MicHarness {
+        fn new() -> Self {
+            let (starts, started) = crossbeam_channel::unbounded();
+            let (succeed, startup) = crossbeam_channel::unbounded();
+            let (stops, stopped) = crossbeam_channel::unbounded();
+            Self {
+                backend: Arc::new(TestMic {
+                    starts,
+                    startup,
+                    stops,
+                }),
+                started,
+                succeed,
+                stopped,
+            }
+        }
+
+        fn wait_for_exit(&self, mixer: &SharedVirtualMicMixer) {
+            let start = Instant::now();
+            while !mixer
+                .runner
+                .lock()
+                .unwrap()
+                .active
+                .as_ref()
+                .unwrap()
+                .mixer_join
+                .is_finished()
+            {
+                assert!(start.elapsed() < TEST_DEADLINE);
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    #[test]
+    fn virtual_mic_recovers_from_start_failure_and_does_not_replay_buffered_speech() {
+        let mixer = SharedVirtualMicMixer::new();
+        let h = MicHarness::new();
+        mixer.push_session_pcm(1, &[0.0; 480], &h.backend);
+        assert!(mixer.runner.lock().unwrap().active.is_none());
+        h.succeed.send(false).unwrap();
+        mixer.push_session_pcm(1, &[0.7; 480], &h.backend);
+        drop(h.started.recv_timeout(TEST_DEADLINE).unwrap());
+        h.wait_for_exit(&mixer);
+        mixer.push_session_pcm(1, &[0.6; 480], &h.backend);
+        assert!(mixer.runner.lock().unwrap().active.is_none());
+        assert!(mixer.sources.lock().unwrap().is_empty());
+        mixer.runner.lock().unwrap().failed_at = Some(Instant::now() - Duration::from_secs(6));
+        h.succeed.send(true).unwrap();
+        mixer.push_session_pcm(2, &[0.1; 480], &h.backend);
+        let pcm = h.started.recv_timeout(TEST_DEADLINE).unwrap();
+        assert_eq!(
+            pcm.recv_timeout(TEST_DEADLINE).unwrap().samples,
+            vec![0.1; 480]
+        );
+        drop(mixer);
+        h.stopped.recv_timeout(TEST_DEADLINE).unwrap();
+    }
+
+    #[test]
+    fn virtual_mic_endpoint_exit_allows_a_fresh_runner() {
+        let mixer = SharedVirtualMicMixer::new();
+        let h = MicHarness::new();
+        h.succeed.send(true).unwrap();
+        mixer.push_session_pcm(1, &[0.5; 480], &h.backend);
+        let pcm = h.started.recv_timeout(TEST_DEADLINE).unwrap();
+        let first = pcm.recv_timeout(TEST_DEADLINE).unwrap();
+        assert_eq!(first.samples, vec![0.5; 480]);
+        drop(pcm);
+        mixer.push_session_pcm(1, &[0.4; 480], &h.backend);
+        h.stopped.recv_timeout(TEST_DEADLINE).unwrap();
+        h.wait_for_exit(&mixer);
+        mixer.push_session_pcm(1, &[0.6; 480], &h.backend);
+        assert!(mixer.runner.lock().unwrap().active.is_none());
+        mixer.runner.lock().unwrap().failed_at = Some(Instant::now() - Duration::from_secs(6));
+        h.succeed.send(true).unwrap();
+        mixer.push_session_pcm(1, &[0.3; 480], &h.backend);
+        let next = h.started.recv_timeout(TEST_DEADLINE).unwrap();
+        assert_eq!(
+            next.recv_timeout(TEST_DEADLINE).unwrap().samples,
+            vec![0.3; 480]
+        );
+        mixer.stop_all();
+        h.stopped.recv_timeout(TEST_DEADLINE).unwrap();
+    }
+
+    #[test]
+    fn virtual_mic_teardown_during_driver_init_excludes_departed_speakers() {
+        let mixer = SharedVirtualMicMixer::new();
+        let h = MicHarness::new();
+        mixer.push_session_pcm(1, &[0.5; 480], &h.backend);
+        let pcm = h.started.recv_timeout(TEST_DEADLINE).unwrap();
+        // A second speaker and disconnect can proceed before driver init finishes.
+        mixer.push_session_pcm(2, &[0.2; 480], &h.backend);
+        mixer.remove_session(1);
+        h.succeed.send(true).unwrap();
+        let mixed = pcm.recv_timeout(TEST_DEADLINE).unwrap();
+        assert_eq!(mixed.samples, vec![0.2; 480]);
+        assert!(h.started.is_empty());
+        mixer.remove_session(2);
+        h.stopped.recv_timeout(TEST_DEADLINE).unwrap();
+        assert!(mixer.sources.lock().unwrap().is_empty());
     }
 }

@@ -1,0 +1,5 @@
+FROM debian:bookworm-slim
+COPY --chmod=0755 prismlink-relay /usr/local/bin/prismlink-relay
+USER 65532:65532
+EXPOSE 48995/tcp 48995/udp
+ENTRYPOINT ["/usr/local/bin/prismlink-relay"]

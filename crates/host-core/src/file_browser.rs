@@ -1,11 +1,10 @@
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use prismlink_media_common::sanitize_transfer_filename;
+use prismlink_media_common::{file_transfer::MAX_FOLDER_FILES, sanitize_transfer_filename};
 use serde::{Deserialize, Serialize};
 
 const MAX_LIST_ENTRIES: usize = 2000;
-const MAX_RECURSIVE_DOWNLOAD_FILES: usize = 512;
 
 /// Single directory entry returned by `FileBrowserService::list_dir`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,36 +430,30 @@ impl FileBrowserService {
         let mut out = Vec::new();
         let mut stack: Vec<(PathBuf, String)> = vec![(canon_target, root_folder_name)];
         while let Some((dir, rel_dir)) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for item in rd {
-                let Ok(ent) = item else { continue };
+            for item in std::fs::read_dir(&dir).map_err(|e| format!("read folder: {e}"))? {
+                let ent = item.map_err(|e| format!("read folder item: {e}"))?;
                 let p = ent.path();
-                // Skip symlinks during recursive download so they cannot loop or escape root
-                let Ok(sm) = std::fs::symlink_metadata(&p) else {
-                    continue;
-                };
+                // Skip symlinks during recursive download so they cannot loop or escape root.
+                let sm =
+                    std::fs::symlink_metadata(&p).map_err(|e| format!("stat folder item: {e}"))?;
                 if sm.file_type().is_symlink() {
                     continue;
                 }
-                let Ok(cp) = std::fs::canonicalize(&p) else {
-                    continue;
-                };
+                let cp =
+                    std::fs::canonicalize(&p).map_err(|e| format!("resolve folder item: {e}"))?;
                 if !cp.starts_with(&canon_root) || Self::is_sensitive_denied_path(&cp) {
                     continue;
                 }
                 if sm.is_dir() {
-                    if let Some(sub) = ent.file_name().to_str()
-                        && let Ok(clean) = sanitize_transfer_filename(sub)
-                    {
-                        stack.push((cp, format!("{rel_dir}/{clean}")));
-                    }
+                    let name = ent.file_name();
+                    let clean =
+                        sanitize_transfer_filename(name.to_str().ok_or("invalid folder name")?)?;
+                    stack.push((cp, format!("{rel_dir}/{clean}")));
                 } else if sm.is_file() {
-                    out.push((cp, rel_dir.clone(), sm.len()));
-                    if out.len() >= MAX_RECURSIVE_DOWNLOAD_FILES {
-                        return Ok(out);
+                    if out.len() == MAX_FOLDER_FILES {
+                        return Err(format!("folder exceeds {MAX_FOLDER_FILES} files"));
                     }
+                    out.push((cp, rel_dir.clone(), sm.len()));
                 }
             }
         }

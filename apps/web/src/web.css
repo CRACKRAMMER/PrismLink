@@ -1,0 +1,129 @@
+.pl-web-admin-bar {
+  padding: 12px 24px;
+}
+
+.pl-web-admin-content .pl-tablist-sticky {
+  inset-block-start: var(--pl-web-bar-height, 0px);
+}
+
+.pl-web-admin-content,
+.pl-web-landing {
+  padding: 24px;
+}
+
+.pl-web-landing .pl-section {
+  padding: 28px 30px;
+}
+
+.pl-web-auth {
+  padding: 16px;
+}
+
+.pl-web-auth .pl-segmented-btn {
+  white-space: normal;
+  text-wrap: balance;
+  align-self: stretch;
+}
+
+.pl-web-telemetry {
+  inline-size: max-content;
+  max-inline-size: calc(100vw - 24px);
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.pl-web-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+#web-tools-popover {
+  --dock-offset: min(45dvh, calc(var(--pl-web-bar-height, 46px) + 24px));
+  padding: 16px 18px;
+  inline-size: min(520px, calc(100vw - 2rem));
+  max-block-size: min(80dvh, 660px, calc(100dvh - var(--dock-offset) - 12px));
+  inset: auto 1rem var(--dock-offset) auto;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+#web-tools-popover .pl-tab:focus-visible {
+  outline-offset: -2px;
+  border-radius: var(--radius-sm);
+}
+
+#web-tools-popover [role="tabpanel"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.pl-web-file-row {
+  min-inline-size: 0;
+  flex-wrap: wrap;
+}
+
+.pl-web-file-row > :first-child {
+  max-inline-size: 100%;
+  white-space: normal;
+}
+
+.pl-web-file-row > :last-child {
+  margin-inline-start: auto;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 480px) {
+  .pl-web-stats {
+    gap: 3px;
+  }
+
+  .pl-web-admin-bar,
+  .pl-web-admin-content,
+  .pl-web-landing {
+    padding: 12px;
+  }
+
+  .pl-web-landing .pl-section {
+    padding: 20px 14px;
+  }
+
+  .pl-web-auth {
+    padding: 10px;
+  }
+
+  .pl-web-presets [role="group"] {
+    inline-size: 100%;
+    justify-content: center;
+  }
+
+  .pl-web-presets button {
+    flex: 1;
+    justify-content: center;
+    overflow-wrap: normal;
+    text-wrap: balance;
+  }
+
+  .pl-web-presets button svg,
+  #web-tools-popover .pl-tab svg {
+    display: none;
+  }
+
+  #web-tools-popover {
+    padding: 12px;
+    inline-size: calc(100vw - 1rem);
+    inset-inline-end: 0.5rem;
+  }
+
+  #web-tools-popover .pl-tablist {
+    justify-content: space-between;
+    gap: 0;
+  }
+
+  #web-tools-popover .pl-tab {
+    padding-inline: 4px;
+    font-size: 12px;
+    white-space: normal;
+    flex-shrink: 1;
+  }
+}

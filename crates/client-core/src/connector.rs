@@ -35,9 +35,8 @@ use prismlink_protocol::{
 };
 use prost::Message;
 use rustls_pki_types::ServerName;
-use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
@@ -45,6 +44,14 @@ use crate::client_settings::{ClipboardDirection, FileReceiveMode, default_downlo
 use crate::error::ClientError;
 use crate::session::{MouseCoalescer, VideoReceiveEngine};
 use crate::telemetry::{RttSource, TelemetryHudModel};
+
+mod migration;
+mod roaming;
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+mod route;
+mod transfers;
+use prismlink_media_common::file_transfer::{FILE_OFFER_TIMEOUT, MAX_FOLDER_FILES};
+use transfers::Download;
 
 const MAX_CONCURRENT_INCOMING_FILES: usize = 4;
 const MAX_PENDING_INCOMING_FILE_OFFERS: usize = 8;
@@ -95,6 +102,7 @@ struct RxTelemetryReport {
 
 #[derive(Debug, Clone)]
 struct PendingIncomingFileOffer {
+    offered_at: Instant,
     filename: String,
     total_bytes: u64,
     expected_sha256: [u8; 32],
@@ -119,6 +127,18 @@ pub enum ClientFileBrowserOp {
     Mkdir,
     Delete,
     Download,
+}
+
+impl From<proto::FileBrowserOp> for ClientFileBrowserOp {
+    fn from(value: proto::FileBrowserOp) -> Self {
+        match value {
+            proto::FileBrowserOp::List => Self::List,
+            proto::FileBrowserOp::Mkdir => Self::Mkdir,
+            proto::FileBrowserOp::Delete => Self::Delete,
+            proto::FileBrowserOp::Download => Self::Download,
+            proto::FileBrowserOp::Unspecified => Self::Unspecified,
+        }
+    }
 }
 
 /// Async response emitted to UI when Host answers `FileBrowserRequest`.
@@ -264,6 +284,12 @@ pub struct ClientSessionPermissions {
     pub allow_file_transfer: bool,
     pub allow_remote_power: bool,
     pub view_only: bool,
+}
+
+impl ClientSessionPermissions {
+    pub fn can_transfer_files(&self) -> bool {
+        self.allow_file_transfer && !self.view_only
+    }
 }
 
 impl Default for ClientSessionPermissions {
@@ -544,6 +570,7 @@ pub enum ClientCommand {
         relative_dir: String,
         rate_limit_mbps: u32,
     },
+    SetFileTransferEnabled(bool),
     CancelFileTransfer {
         transfer_id: u64,
     },
@@ -567,11 +594,7 @@ pub enum ClientCommand {
         mute_host_speakers: Option<bool>,
         abr_enabled: Option<bool>,
     },
-    MigrateUdpPath {
-        new_udp_addr: SocketAddr,
-        new_profile: LinkProfile,
-        relay_ticket: Option<RelayUdpTicket>,
-    },
+    OfferUdpProfile(LinkProfile),
     SendChat {
         message_id: u64,
         sender_name: String,
@@ -629,6 +652,7 @@ pub struct ActiveClientSession {
     pub host_name: String,
     pub host_tcp_addr: SocketAddr,
     pub session_id: u64,
+    /// Initial handshake snapshot. Read `active_link_profile` for live settings.
     pub link_profile: LinkProfile,
     pub active_link_profile: Arc<RwLock<LinkProfile>>,
     pub link_warning: Option<LinkWarning>,
@@ -681,6 +705,8 @@ pub struct ActiveClientSession {
     clipboard_max_bytes: usize,
     audio_reconfig_tx: mpsc::UnboundedSender<(AudioChannelLayout, u16)>,
     p0_udp_tx: mpsc::Sender<P0UdpInput>,
+    network_changed: Arc<Notify>,
+    migration_tx: watch::Sender<Option<(SocketAddr, LinkProfile)>>,
     cmd_tx: mpsc::UnboundedSender<ClientCommand>,
     shutdown_tx: watch::Sender<bool>,
     disconnected: Arc<AtomicBool>,
@@ -762,15 +788,17 @@ impl ActiveClientSession {
         (self.session_id, self.resume_token.clone())
     }
 
-    /// Migrate the active UDP data plane mid-session (e.g. Wi-Fi -> 5G or Relay -> LAN) without
-    /// tearing down video/audio pipelines: rebinds UDP socket, triggers Host `PathChallenge`/`PathResponse`,
-    /// sends `PathMigrationOffer`, and updates `MouseCoalescer` & `TelemetryHudModel` live.
+    /// Try a direct UDP path while the current TCP control session is alive.
+    /// Keep using the existing path and profile until the Host validates the
+    /// rebound socket and returns authenticated traffic on it.
     pub fn migrate_udp_path(&self, new_udp_addr: SocketAddr, new_profile: LinkProfile) {
-        let _ = self.cmd_tx.send(ClientCommand::MigrateUdpPath {
-            new_udp_addr,
-            new_profile,
-            relay_ticket: None,
-        });
+        let _ = self.migration_tx.send(Some((new_udp_addr, new_profile)));
+    }
+
+    /// The OS has a new default route. Probe the current direct peer from a
+    /// fresh socket, without interrupting an explicit handoff or changing tiers.
+    pub fn notify_network_changed(&self) {
+        self.network_changed.notify_one();
     }
 
     /// Send a real-time session text chat message to the Host operator and connected peers.
@@ -952,6 +980,9 @@ impl ActiveClientSession {
         mut video: StreamVideoConfig,
     ) -> Result<(u8, Receiver<ReassembledVideoFrame>), ClientError> {
         clamp_video_cfg_to_negotiated(&self.negotiated, &mut video);
+        video.target_bitrate_kbps = video
+            .target_bitrate_kbps
+            .min(self.active_link_profile.read().unwrap().max_bitrate_kbps);
         video.display_id = display_id;
         let mut streams = self.video_streams.lock().unwrap();
         let stream_id = (1u8..=3u8)
@@ -1089,10 +1120,10 @@ impl ActiveClientSession {
         rate_limit_mbps: u32,
     ) -> Result<Vec<u64>, ClientError> {
         let meta = std::fs::symlink_metadata(&dir_path).map_err(|e| {
-            ClientError::AuthRejected(format!("folder unavailable {}: {e}", dir_path.display()))
+            ClientError::FileTransfer(format!("folder unavailable {}: {e}", dir_path.display()))
         })?;
         if !meta.is_dir() {
-            return Err(ClientError::AuthRejected(
+            return Err(ClientError::FileTransfer(
                 "selected path is not a directory".into(),
             ));
         }
@@ -1110,35 +1141,42 @@ impl ActiveClientSession {
             format!("{}/{folder_name}", base_prefix.trim_end_matches('/'))
         };
 
-        let mut tids = Vec::new();
-        let mut stack: Vec<(PathBuf, String)> = vec![(dir_path, initial_rel)];
+        // Finish scanning before scheduling any writes. An oversized or unreadable
+        // folder must never appear to have been uploaded in full.
+        let mut files = Vec::new();
+        let mut stack = vec![(dir_path, initial_rel)];
+        let scan_error = |e: std::io::Error| ClientError::FileTransfer(format!("read folder: {e}"));
         while let Some((cur_dir, cur_rel)) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&cur_dir) else {
-                continue;
-            };
-            for ent in rd.flatten() {
-                let p = ent.path();
-                let Ok(sm) = std::fs::symlink_metadata(&p) else {
-                    continue;
-                };
-                if sm.file_type().is_symlink() {
-                    continue;
-                }
-                if sm.is_dir() {
-                    if let Some(sub) = ent.file_name().to_str()
-                        && let Ok(clean) = prismlink_media_common::sanitize_transfer_filename(sub)
-                    {
-                        stack.push((p, format!("{cur_rel}/{clean}")));
+            for ent in std::fs::read_dir(&cur_dir).map_err(scan_error)? {
+                let ent = ent.map_err(scan_error)?;
+                let kind = ent.file_type().map_err(scan_error)?;
+                if kind.is_dir() {
+                    let name = ent.file_name();
+                    let sub = name
+                        .to_str()
+                        .ok_or_else(|| ClientError::FileTransfer("invalid folder name".into()))?;
+                    let clean = prismlink_media_common::sanitize_transfer_filename(sub)
+                        .map_err(ClientError::FileTransfer)?;
+                    stack.push((ent.path(), format!("{cur_rel}/{clean}")));
+                } else if kind.is_file() {
+                    if files.len() == MAX_FOLDER_FILES {
+                        return Err(ClientError::FileTransfer(format!(
+                            "folder exceeds {MAX_FOLDER_FILES} files"
+                        )));
                     }
-                } else if sm.is_file() {
-                    tids.push(self.send_file_to_dir(p, cur_rel.clone(), rate_limit_mbps));
-                    if tids.len() >= 512 {
-                        return Ok(tids);
-                    }
+                    files.push((ent.path(), cur_rel.clone()));
                 }
             }
         }
-        Ok(tids)
+        if files.is_empty() {
+            return Err(ClientError::FileTransfer(
+                "directory contains no uploadable regular files".into(),
+            ));
+        }
+        Ok(files
+            .into_iter()
+            .map(|(path, dir)| self.send_file_to_dir(path, dir, rate_limit_mbps))
+            .collect())
     }
 
     pub fn list_remote_dir(&self, path: impl Into<String>) -> u64 {
@@ -1179,6 +1217,13 @@ impl ActiveClientSession {
             path: path.into(),
         });
         request_id
+    }
+
+    /// Update the local file switch without changing the host's permissions.
+    pub fn set_file_transfer_enabled(&self, enabled: bool) {
+        let _ = self
+            .cmd_tx
+            .send(ClientCommand::SetFileTransferEnabled(enabled));
     }
 
     pub fn cancel_file_transfer(&self, transfer_id: u64) {
@@ -1432,6 +1477,9 @@ impl ActiveClientSession {
         audio: Option<AudioCaptureConfig>,
     ) {
         clamp_video_cfg_to_negotiated(&self.negotiated, &mut video);
+        video.target_bitrate_kbps = video
+            .target_bitrate_kbps
+            .min(self.active_link_profile.read().unwrap().max_bitrate_kbps);
         *self.active_video_config.write().unwrap() = video.clone();
         if let Some(a) = &audio {
             *self.active_audio_layout.write().unwrap() = a.layout;
@@ -1454,7 +1502,8 @@ impl ActiveClientSession {
 
     pub fn reconfigure_preset(&self, preset: ScenePreset) {
         let cur = self.active_video_config.read().unwrap().clone();
-        let mut video = preset.build_video_config(cur.display_id, &self.link_profile);
+        let mut video =
+            preset.build_video_config(cur.display_id, &self.active_link_profile.read().unwrap());
         video.width = cur.width;
         video.height = cur.height;
         video.codec = cur.codec;
@@ -1468,11 +1517,12 @@ impl ActiveClientSession {
 
     pub fn reconfigure_audio_layout(&self, layout: AudioChannelLayout) {
         let cur_video = self.active_video_config.read().unwrap().clone();
-        let frame_ms = if self.link_profile.kind == LinkProfileKind::LanDirect {
-            5
-        } else {
-            10
-        };
+        let frame_ms =
+            if self.active_link_profile.read().unwrap().kind == LinkProfileKind::LanDirect {
+                5
+            } else {
+                10
+            };
         let bitrate_kbps = match layout {
             AudioChannelLayout::Stereo20 => 192,
             AudioChannelLayout::Surround51 => 384,
@@ -1552,7 +1602,7 @@ pub async fn connect_to_host_with_progress(
     }
 
     // Step 1: 4-tier Happy Eyeballs probe (LAN > Tailscale P2P > Relay P2P > DERP/Relay Tunnel)
-    let prober = PathProber::new(Duration::from_millis(350));
+    let mut lan_refresh = roaming::resume_lan_peer(&options);
     let (mut target_ep, mut link_profile, mut link_warning, probed_rtt_ms, probe_succeeded) =
         if usable_candidates.is_empty() {
             let relay_addr = resolve_relay_addr(options.relay_server.as_deref().unwrap()).await?;
@@ -1569,10 +1619,7 @@ pub async fn connect_to_host_with_progress(
                 true,
             )
         } else {
-            match prober
-                .probe_and_select_with_preference(&usable_candidates, options.preferred_ip)
-                .await
-            {
+            match roaming::select_path(&options, &mut usable_candidates, &mut lan_refresh).await {
                 Ok(sel) => (
                     sel.winner.endpoint,
                     sel.winner.resolved_profile,
@@ -1607,7 +1654,7 @@ pub async fn connect_to_host_with_progress(
         CLIENT_HANDSHAKE_TIMEOUT
     };
     let mut relay_ticket_opt: Option<RelayUdpTicket> = None;
-    let tcp = if target_ep.source == EndpointSource::RelayTunnel {
+    let control = if target_ep.source == EndpointSource::RelayTunnel {
         let host_id = options.expected_host_id.ok_or_else(|| {
             ClientError::AuthRejected("relay tunnel requires expected_host_id".into())
         })?;
@@ -1618,7 +1665,7 @@ pub async fn connect_to_host_with_progress(
         )
         .await?;
         relay_ticket_opt = Some(ticket);
-        stream
+        ControlSocket::Tcp(stream)
     } else {
         let mut tcp_order: Vec<CandidateEndpoint> = Vec::with_capacity(usable_candidates.len() + 1);
         tcp_order.push(target_ep.clone());
@@ -1627,7 +1674,12 @@ pub async fn connect_to_host_with_progress(
                 tcp_order.push(cand.clone());
             }
         }
-        match connect_tcp_candidates(&tcp_order, connect_timeout).await {
+        // A reused address can accept TCP but belong to another Host. Do
+        // not cancel the other paths until a pinned handshake has succeeded.
+        let verify = (options.expected_host_id.is_some()
+            && (tcp_order.len() > 1 || lan_refresh.is_some()))
+        .then_some(&connector);
+        match roaming::connect_tcp(&tcp_order, connect_timeout, verify, lan_refresh).await {
             Ok((connected_ep, stream)) => {
                 if connected_ep.tcp_addr != target_ep.tcp_addr || !probe_succeeded {
                     if connected_ep.tcp_addr != target_ep.tcp_addr {
@@ -1679,26 +1731,27 @@ pub async fn connect_to_host_with_progress(
                     link_profile = LinkProfile::relay_tunnel(None);
                     link_warning = Some(LinkWarning::RelayTunnelActive);
                     relay_ticket_opt = Some(ticket);
-                    stream
+                    ControlSocket::Tcp(stream)
                 } else {
                     return Err(ClientError::Net(prismlink_net::NetError::from(direct_err)));
                 }
             }
         }
     };
-    let _ = tcp.set_nodelay(true);
-
     let tls_deadline = tokio::time::Instant::now() + CLIENT_HANDSHAKE_TIMEOUT;
-    let server_name = ServerName::try_from("localhost")
-        .map_err(|e| ClientError::Net(prismlink_net::NetError::Tls(e.to_string())))?;
-    let tls = tokio::time::timeout_at(tls_deadline, connector.connect(server_name, tcp))
-        .await
-        .map_err(|_| {
-            ClientError::Net(prismlink_net::NetError::Tls(
-                "TLS 1.3 handshake with host timed out (10s)".into(),
-            ))
-        })?
-        .map_err(|e| ClientError::Net(prismlink_net::NetError::Tls(e.to_string())))?;
+    let tls = match control {
+        ControlSocket::Verified(stream) => *stream,
+        ControlSocket::Tcp(tcp) => {
+            tokio::time::timeout_at(tls_deadline, start_tls(&connector, tcp))
+                .await
+                .map_err(|_| {
+                    prismlink_net::NetError::Tls(
+                        "TLS 1.3 handshake with host timed out (10s)".into(),
+                    )
+                })?
+                .map_err(|e| prismlink_net::NetError::Tls(e.to_string()))?
+        }
+    };
 
     let (host_node_id, secrets) = {
         let (_io, conn) = tls.get_ref();
@@ -1922,7 +1975,7 @@ pub async fn connect_to_host_with_progress(
         dest: host_udp_addr,
         relay_ticket: relay_ticket_opt,
     }));
-    let (udp_swap_tx, udp_swap_rx) = watch::channel(0u64);
+    let (migration_tx, mut migration_rx) = watch::channel(None);
     let (link_profile_tx, link_profile_rx) = watch::channel(link_profile.clone());
     let active_link_profile = Arc::new(RwLock::new(link_profile.clone()));
 
@@ -2056,7 +2109,8 @@ pub async fn connect_to_host_with_progress(
     let (audio_tx, audio_rx) = crossbeam_channel::bounded::<AudioPcmFrame>(24);
     let (haptics_tx, haptics_rx) = crossbeam_channel::bounded::<GamepadHapticsEvent>(32);
     let (clipboard_tx, clipboard_rx) = crossbeam_channel::bounded::<ClientClipboardEvent>(64);
-    let (file_event_tx, file_event_rx) = crossbeam_channel::bounded::<ClientFileTransferEvent>(128);
+    let (file_event_tx, file_event_rx) =
+        crossbeam_channel::bounded::<ClientFileTransferEvent>(transfers::EVENT_CAPACITY);
     let (file_browser_tx, file_browser_rx) =
         crossbeam_channel::bounded::<ClientFileBrowserResponse>(32);
     let (power_result_tx, power_result_rx) = crossbeam_channel::bounded::<ClientPowerResult>(16);
@@ -2194,11 +2248,23 @@ pub async fn connect_to_host_with_progress(
         crossbeam_channel::bounded::<ClientCursorCaptureState>(8);
 
     // Task 2: Lock-free UDP Rx task (supports hot UDP socket rebind + transparent PLRY relay unwrap!)
+    let network_changed = Arc::new(Notify::new());
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    if relay_ticket_opt.is_none() {
+        tokio::spawn(route::watch_direct(
+            udp_target.clone(),
+            network_changed.clone(),
+            shutdown_rx.clone(),
+        ));
+    }
+    let rx_network_changed = network_changed.clone();
     let rx_udp_target = udp_target.clone();
-    let mut rx_udp_swap = udp_swap_rx;
+    let rx_commands = cmd_tx.downgrade();
     let rx_tx_cipher = tx_cipher.clone();
     let rx_telemetry = telemetry.clone();
     let rx_discrete = discrete_tx.clone();
+    let input_path_restored = Arc::new(Notify::new());
+    let rx_path_restored = input_path_restored.clone();
     let rx_video_streams = video_streams.clone();
     let rx_audio_rec_tap = audio_recorder_tap.clone();
     let rx_udp_rtt_pending = udp_rtt_pending.clone();
@@ -2230,21 +2296,54 @@ pub async fn connect_to_host_with_progress(
         let mut last_inter_arrival_us: Option<f64> = None;
         let mut jitter_us_est: f64 = 0.0;
         let mut rx_udp = rx_udp_target.read().unwrap().sock.clone();
-
+        let mut candidate: Option<migration::Candidate> = None;
+        let mut last_path_reply: Option<Instant> = None;
+        let mut retried_after_gap = None;
+        let mut stall_check = tokio::time::interval(Duration::from_secs(2));
+        stall_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = rx_shutdown.changed() => break,
-                _ = rx_udp_swap.changed() => {
-                    rx_udp = rx_udp_target.read().unwrap().sock.clone();
+                // Once a response is in flight the Host may already be switching
+                // egress. Finish that handoff before probing the latest request.
+                changed = migration_rx.changed(), if !candidate.as_ref().is_some_and(|p| p.answered) => {
+                    if changed.is_err() { break; }
+                    if let Some((dest, profile)) = migration_rx.borrow_and_update().clone() {
+                        candidate = migration::Candidate::bind(dest, Some(profile));
+                    }
                 }
-                res = rx_udp.recv_from(&mut buf) => {
-                    let Ok((first_n, first_from)) = res else { continue };
+                // Coalesce route changes while validating a candidate. A relay
+                // ticket is bound to its transport, never probe it as direct UDP.
+                _ = rx_network_changed.notified(), if candidate.is_none() => {
+                    let active = rx_udp_target.read().unwrap();
+                    if active.relay_ticket.is_none() {
+                        candidate = migration::Candidate::bind(active.dest, None);
+                    }
+                }
+                _ = stall_check.tick() => {
+                    // Video can still arrive when the uplink mapping has
+                    // expired. Require prior pong support and at least four
+                    // missing 500ms replies before testing a fresh socket.
+                    if candidate.is_none()
+                        && rx_first_video.load(Ordering::Acquire)
+                        && last_path_reply.is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
+                    {
+                        let active = rx_udp_target.read().unwrap();
+                        if active.relay_ticket.is_none() {
+                            candidate = migration::Candidate::bind(active.dest, None);
+                            stall_check.reset_after(Duration::from_secs(8));
+                        }
+                    }
+                }
+                res = migration::receive(&rx_udp, &mut candidate, &rx_tx_cipher, &mut buf) => {
+                    let Some((first_n, first_from, probing)) = res else { continue };
                     let mut n = first_n;
                     let mut from = first_from;
                     // Greedy non-blocking batch drain (up to 64 datagrams per wakeup) to absorb
                     // high-bitrate 120fps IDR bursts without per-packet Tokio scheduling stalls.
                     for batch_idx in 0..64usize {
                         if batch_idx > 0 {
+                            if probing { break; }
                             match rx_udp.try_recv_from(&mut buf) {
                                 Ok((next_n, next_from)) => {
                                     n = next_n;
@@ -2256,7 +2355,7 @@ pub async fn connect_to_host_with_progress(
                         let raw = &buf[..n];
                         if let Some((tid, dir_h2c, challenge_nonce)) = decode_relay_challenge(raw) {
                             let cur = rx_udp_target.read().unwrap().clone();
-                            if from == cur.dest
+                            if !probing && from == cur.dest
                                 && let Some(ticket) = cur.relay_ticket
                                 && ticket.ticket_id == tid
                                 && !dir_h2c
@@ -2295,6 +2394,31 @@ pub async fn connect_to_host_with_progress(
                             }
                         }
 
+                        if probing && outer.pkt_type != UdpPacketType::PathChallenge {
+                            let Some(path) = candidate.take_if(|p| p.confirmed(outer.pkt_type, &plaintext))
+                            else { continue };
+                            stall_check.reset();
+                            if last_path_reply.is_some() {
+                                last_path_reply = Some(Instant::now());
+                            }
+                            rx_udp = path.target.sock.clone();
+                            *rx_udp_target.write().unwrap() = path.target;
+                            // The bounded input retries can expire during an
+                            // outage. Wake them only after the path is verified.
+                            if rx_discrete.lock().unwrap().unacked_len() != 0 {
+                                rx_path_restored.notify_one();
+                            }
+                            if let Some(commands) = rx_commands.upgrade() {
+                                if let Some(profile) = path.profile {
+                                    let _ = commands.send(ClientCommand::OfferUdpProfile(profile));
+                                }
+                                let _ = commands.send(ClientCommand::RequestIdr {
+                                    stream_id: 0,
+                                    reason: "udp-path-restored".into(),
+                                });
+                            }
+                        }
+
                         // Encrypted UDP data-path keepalive sub-opcodes:
                         // - `[0x02, nonce_u64_be]`: RTT Pong (media-path RTT without TCP lock contention)
                         // - `[0x03, reason_u8]`: Redundant 3x graceful Host shutdown/kick burst
@@ -2310,6 +2434,25 @@ pub async fn connect_to_host_with_progress(
                                     plaintext[7],
                                     plaintext[8],
                                 ]);
+                                // Late authenticated pongs confirm the uplink even
+                                // when a newer nonce owns the RTT sample slot.
+                                if !probing && pong_nonce != 0 {
+                                    // A short outage can exhaust input retries
+                                    // without triggering a socket change. Give
+                                    // each outstanding head one new retry window
+                                    // when regular 500ms replies resume.
+                                    let now = Instant::now();
+                                    if last_path_reply.is_none_or(|prev|
+                                        now.duration_since(prev) >= Duration::from_millis(750))
+                                    {
+                                        let pending = rx_discrete.lock().unwrap().oldest_unacked_seq();
+                                        if pending.is_some() && retried_after_gap != pending {
+                                            rx_path_restored.notify_one();
+                                        }
+                                        retried_after_gap = pending;
+                                    }
+                                    last_path_reply = Some(now);
+                                }
                                 let measured_ms = {
                                     let mut slot = rx_udp_rtt_pending.lock().unwrap();
                                     if let Some((expected, sent_at)) = *slot
@@ -2357,7 +2500,13 @@ pub async fn connect_to_host_with_progress(
                                     )
                                     .is_ok();
                                 if ok {
-                                    send_client_udp_datagram(&rx_udp_target, &wire_scratch).await;
+                                    if probing {
+                                        if let Some(path) = candidate.as_mut() {
+                                            path.respond(&wire_scratch).await;
+                                        }
+                                    } else {
+                                        send_client_udp_datagram(&rx_udp_target, &wire_scratch).await;
+                                    }
                                 }
                             }
                             continue;
@@ -2415,13 +2564,12 @@ pub async fn connect_to_host_with_progress(
                                                             .total_fec_recovered_shards();
                                                     }
                                                     last_frame_at = Some(now);
-                                                    let incoming_is_idr = frame.is_idr;
                                                     if push_latest_video(
                                                         &stream0_vtx,
                                                         &stream0_vevict,
                                                         frame,
-                                                    ) && !incoming_is_idr
-                                                    {
+                                                    ) {
+                                                        stream0_engine.wait_for_keyframe();
                                                         let _ = pli_tx.try_send((
                                                             0,
                                                             "client-rx-queue-eviction".into(),
@@ -2441,16 +2589,14 @@ pub async fn connect_to_host_with_progress(
                                                         "unrecovered-frame-gap".into(),
                                                     ));
                                                 }
-                                                if let Some(frame) = outcome.frame {
-                                                    let incoming_is_idr = frame.is_idr;
-                                                    if push_latest_video(vtx, vevict, frame)
-                                                        && !incoming_is_idr
-                                                    {
-                                                        let _ = pli_tx.try_send((
-                                                            sid,
-                                                            "client-rx-queue-eviction".into(),
-                                                        ));
-                                                    }
+                                                if let Some(frame) = outcome.frame
+                                                    && push_latest_video(vtx, vevict, frame)
+                                                {
+                                                    engine.wait_for_keyframe();
+                                                    let _ = pli_tx.try_send((
+                                                        sid,
+                                                        "client-rx-queue-eviction".into(),
+                                                    ));
                                                 }
                                             }
                                         }
@@ -2481,6 +2627,9 @@ pub async fn connect_to_host_with_progress(
                                             0,
                                             0,
                                         );
+                                        if retransmit.is_none() {
+                                            retried_after_gap = None;
+                                        }
                                         if let Some(pkt) = retransmit {
                                             let ok = rx_tx_cipher
                                                 .lock()
@@ -2591,6 +2740,13 @@ pub async fn connect_to_host_with_progress(
                     Ok(()) = p0_profile_rx.changed() => {
                         let new_prof = p0_profile_rx.borrow().clone();
                         coalescer.update_profile(&new_prof);
+                    }
+                    _ = input_path_restored.notified() => {
+                        // Reuse the existing sequence numbers and SACK window.
+                        // No later key event is required to release a held key.
+                        discrete_retry_armed = true;
+                        discrete_retry_attempts = 0;
+                        discrete_retry_sleep.as_mut().reset(tokio::time::Instant::now());
                     }
                     Some(inp) = p0_udp_rx.recv() => {
                         match inp {
@@ -2787,7 +2943,6 @@ pub async fn connect_to_host_with_progress(
 
     // Task 4: Background TCP Control, ABR Telemetry Feedback, Seamless Roaming & Bidirectional File Transfer
     let tx_udp_target = udp_target.clone();
-    let tx_udp_swap = udp_swap_tx;
     let tx_active_profile = active_link_profile.clone();
     let tx_link_profile_tx = link_profile_tx;
     let tx_cipher_ctrl = tx_cipher.clone();
@@ -2823,15 +2978,12 @@ pub async fn connect_to_host_with_progress(
         let mut missed_pongs: u8 = 0;
         let mut last_pli_sent: Option<Instant> = None;
         let mut pending_incoming_offers: HashMap<u64, PendingIncomingFileOffer> = HashMap::new();
-        let mut incoming_files: HashMap<u64, (String, Arc<Mutex<IncomingFileReceiver>>)> =
-            HashMap::new();
-        type OutboundOfferWaiters =
-            Arc<Mutex<HashMap<u64, oneshot::Sender<(bool, u32, u64, String)>>>>;
-        let pending_outbound_offers: OutboundOfferWaiters = Arc::new(Mutex::new(HashMap::new()));
-        let outbound_filenames: Arc<Mutex<HashMap<u64, String>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let cancelled_outbound: Arc<Mutex<std::collections::HashSet<u64>>> =
-            Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let mut incoming_files: HashMap<u64, Download> = HashMap::new();
+        let uploads = transfers::Uploads::new(tx_file_ev.clone(), tcp_tx.clone());
+        let mut local_files = client_file_transfer_enabled;
+        let mut host_files = tx_session_perms.read().unwrap().can_transfer_files();
+        const FILES_DISABLED: &str = "file transfer disabled by client settings";
+        const FILES_REVOKED: &str = "file transfer disabled by host permissions";
 
         loop {
             tokio::select! {
@@ -2883,6 +3035,17 @@ pub async fn connect_to_host_with_progress(
                     }
                 }
                 _ = keepalive_tick.tick() => {
+                    // Older hosts stop waiting after 15 s without withdrawing the prompt.
+                    pending_incoming_offers.retain(|id, offer| {
+                        if offer.offered_at.elapsed() < FILE_OFFER_TIMEOUT { return true; }
+                        transfers::download_failed(&tx_file_ev, *id, offer.filename.clone(), "file offer expired".into());
+                        false
+                    });
+                    // A legacy sender can silently stop waiting while acceptance
+                    // is in flight. Release its destination lock even if TCP stays up.
+                    for id in transfers::expire_downloads(&mut incoming_files, &tx_file_ev) {
+                        transfers::cancel(&tcp_tx, id, "download timed out").await;
+                    }
                     if pending_ping.is_some() {
                         missed_pongs = missed_pongs.saturating_add(1);
                         if missed_pongs >= 3 {
@@ -3169,7 +3332,7 @@ pub async fn connect_to_host_with_progress(
                                 ChannelId::ControlSignaling,
                                 Some(control_envelope::Payload::SessionPermissions(upd)),
                             ) => {
-                                *tx_session_perms.write().unwrap() = ClientSessionPermissions {
+                                let perms = ClientSessionPermissions {
                                     allow_keyboard_mouse: upd.allow_keyboard_mouse,
                                     allow_gamepad: upd.allow_gamepad,
                                     allow_clipboard: upd.allow_clipboard,
@@ -3177,6 +3340,11 @@ pub async fn connect_to_host_with_progress(
                                     allow_remote_power: upd.allow_remote_power,
                                     view_only: upd.view_only,
                                 };
+                                host_files = perms.can_transfer_files();
+                                *tx_session_perms.write().unwrap() = perms;
+                                if !host_files {
+                                    uploads.suspend(&mut pending_incoming_offers, &mut incoming_files, FILES_REVOKED).await;
+                                }
                             }
                             (
                                 ChannelId::ControlSignaling,
@@ -3218,10 +3386,19 @@ pub async fn connect_to_host_with_progress(
                                         .min(prof.max_udp_payload_bytes);
                                     prof.set_max_udp_payload_bytes(clamped);
                                 }
+                                if upd.recommended_bitrate_kbps > 0 {
+                                    prof.limit_bitrate_kbps(upd.recommended_bitrate_kbps);
+                                }
+                                prof.base_fec_ratio_permille = upd.fec_ratio_permille.min(500) as u16;
+                                prof.max_fec_ratio_permille = prof.max_fec_ratio_permille.max(prof.base_fec_ratio_permille);
                                 if upd.mouse_coalesce_us >= 250 {
                                     prof.mouse_coalesce_us = upd.mouse_coalesce_us;
                                 }
                                 *tx_active_profile.write().unwrap() = prof.clone();
+                                {
+                                    let mut video = tx_active_video_cfg.write().unwrap();
+                                    video.target_bitrate_kbps = video.target_bitrate_kbps.min(prof.max_bitrate_kbps);
+                                }
                                 tx_cipher_ctrl.lock().unwrap().update_link_profile(&prof);
                                 let _ = tx_link_profile_tx.send(prof.clone());
                                 {
@@ -3315,8 +3492,8 @@ pub async fn connect_to_host_with_progress(
                                 Some(control_envelope::Payload::FileOffer(offer)),
                             ) => {
                                 let mut reject_reason: Option<String> = None;
-                                if !client_file_transfer_enabled {
-                                    reject_reason = Some("file transfer disabled by client settings".into());
+                                if !local_files || !host_files {
+                                    reject_reason = Some(if local_files { FILES_REVOKED } else { FILES_DISABLED }.into());
                                 } else if offer.sha256.len() != 32 {
                                     reject_reason = Some("invalid SHA-256 length in file offer".into());
                                 } else if offer.total_bytes > client_file_max_bytes {
@@ -3333,6 +3510,11 @@ pub async fn connect_to_host_with_progress(
                                 }
 
                                 if let Some(reason) = reject_reason {
+                                    if !incoming_files.contains_key(&offer.transfer_id)
+                                        && !pending_incoming_offers.contains_key(&offer.transfer_id) {
+                                        transfers::download_failed(&tx_file_ev, offer.transfer_id,
+                                            offer.filename.clone(), reason.clone());
+                                    }
                                     let ack = ControlEnvelope {
                                         payload: Some(control_envelope::Payload::FileAccept(
                                             proto::FileTransferAccept {
@@ -3386,6 +3568,7 @@ pub async fn connect_to_host_with_progress(
                                             pending_incoming_offers.insert(
                                                 tid,
                                                 PendingIncomingFileOffer {
+                                                    offered_at: Instant::now(),
                                                     filename: fname.clone(),
                                                     total_bytes: total,
                                                     expected_sha256: expected_sha,
@@ -3426,7 +3609,7 @@ pub async fn connect_to_host_with_progress(
                                             Ok((recv, off)) => {
                                                 incoming_files.insert(
                                                     tid,
-                                                    (offer.filename.clone(), Arc::new(Mutex::new(recv))),
+                                                    Download::new(offer.filename.clone(), recv),
                                                 );
                                                 let _ = tx_file_ev.try_send(
                                                     ClientFileTransferEvent::Started {
@@ -3440,6 +3623,9 @@ pub async fn connect_to_host_with_progress(
                                             }
                                             Err(e) => (false, e, 0),
                                         };
+                                        if !accepted {
+                                            transfers::download_failed(&tx_file_ev, tid, offer.filename, reason.clone());
+                                        }
                                         let ack = ControlEnvelope {
                                             payload: Some(control_envelope::Payload::FileAccept(
                                                 proto::FileTransferAccept {
@@ -3467,18 +3653,7 @@ pub async fn connect_to_host_with_progress(
                                 ChannelId::FileTransfer,
                                 Some(control_envelope::Payload::FileAccept(accept)),
                             ) => {
-                                if let Some(tx_reply) = pending_outbound_offers
-                                    .lock()
-                                    .unwrap()
-                                    .remove(&accept.transfer_id)
-                                {
-                                    let _ = tx_reply.send((
-                                        accept.accepted,
-                                        accept.rate_limit_mbps,
-                                        accept.accepted_resume_offset,
-                                        accept.reason,
-                                    ));
-                                }
+                                uploads.accept(accept);
                             }
                             (
                                 ChannelId::FileTransfer,
@@ -3486,7 +3661,10 @@ pub async fn connect_to_host_with_progress(
                             ) => {
                                 let tid = chunk.transfer_id;
                                 let mut err_msg: Option<(String, String)> = None;
-                                if let Some((fname, recv_arc)) = incoming_files.get(&tid).cloned() {
+                                if let Some(download) = incoming_files.get_mut(&tid) {
+                                    download.last_activity = Instant::now();
+                                    let fname = download.filename.clone();
+                                    let recv_arc = download.receiver.clone();
                                     let data = chunk.data;
                                     let offset = chunk.offset;
                                     let write_res = tokio::task::spawn_blocking(move || {
@@ -3501,7 +3679,7 @@ pub async fn connect_to_host_with_progress(
                                     .unwrap_or_else(|e| Err(format!("chunk task panicked: {e}")));
                                     match write_res {
                                         Ok((received, expected)) => {
-                                            let _ = tx_file_ev.try_send(
+                                            transfers::progress(&tx_file_ev,
                                                 ClientFileTransferEvent::Progress {
                                                     transfer_id: tid,
                                                     direction: "download".into(),
@@ -3544,7 +3722,7 @@ pub async fn connect_to_host_with_progress(
                                     )
                                     .await;
                                 } else if chunk.is_last
-                                    && let Some((fname, recv_arc)) = incoming_files.remove(&tid)
+                                    && let Some(Download { filename: fname, receiver: recv_arc, .. }) = incoming_files.remove(&tid)
                                 {
                                     let fin_file_ev = tx_file_ev.clone();
                                     let fin_tcp_tx = tcp_tx.clone();
@@ -3564,56 +3742,33 @@ pub async fn connect_to_host_with_progress(
                                         .unwrap_or_else(|e| {
                                             Err(format!("finish task panicked: {e}"))
                                         });
-                                        match fin_res {
+                                        let (verified, saved_path, error) = match fin_res {
                                             Ok((final_path, digest)) => {
-                                                let sha_hex: String = digest
-                                                    .iter()
-                                                    .map(|b| format!("{b:02x}"))
-                                                    .collect();
-                                                let saved_str =
-                                                    final_path.to_string_lossy().into_owned();
-                                                let _ = fin_file_ev.try_send(
-                                                    ClientFileTransferEvent::Completed {
-                                                        transfer_id: tid,
-                                                        direction: "download".into(),
-                                                        filename: fname,
-                                                        saved_path: saved_str.clone(),
-                                                        sha256_hex: sha_hex,
-                                                    },
-                                                );
-                                                let done = ControlEnvelope {
-                                                    payload: Some(
-                                                        control_envelope::Payload::FileComplete(
-                                                            proto::FileTransferComplete {
-                                                                transfer_id: tid,
-                                                                verified: true,
-                                                                saved_path: saved_str,
-                                                                error: String::new(),
-                                                            },
-                                                        ),
-                                                    ),
-                                                };
-                                                let mut w = fin_tcp_tx.lock().await;
-                                                let _ = write_tcp_mux_frame(
-                                                    &mut *w,
-                                                    &TcpMuxFrame::new(
-                                                        ChannelId::FileTransfer,
-                                                        Bytes::from(done.encode_to_vec()),
-                                                    ),
-                                                )
-                                                .await;
+                                                let saved = final_path.to_string_lossy().into_owned();
+                                                let _ = fin_file_ev.try_send(ClientFileTransferEvent::Completed {
+                                                    transfer_id: tid,
+                                                    direction: "download".into(),
+                                                    filename: fname,
+                                                    saved_path: saved.clone(),
+                                                    sha256_hex: digest.iter().map(|b| format!("{b:02x}")).collect(),
+                                                });
+                                                (true, saved, String::new())
                                             }
                                             Err(e) => {
-                                                let _ = fin_file_ev.try_send(
-                                                    ClientFileTransferEvent::Failed {
-                                                        transfer_id: tid,
-                                                        direction: "download".into(),
-                                                        filename: fname,
-                                                        reason: e,
-                                                    },
-                                                );
+                                                transfers::download_failed(&fin_file_ev, tid, fname, e.clone());
+                                                (false, String::new(), e)
                                             }
-                                        }
+                                        };
+                                        let done = ControlEnvelope {
+                                            payload: Some(control_envelope::Payload::FileComplete(
+                                                proto::FileTransferComplete { transfer_id: tid, verified, saved_path, error },
+                                            )),
+                                        };
+                                        let mut w = fin_tcp_tx.lock().await;
+                                        let _ = write_tcp_mux_frame(
+                                            &mut *w,
+                                            &TcpMuxFrame::new(ChannelId::FileTransfer, Bytes::from(done.encode_to_vec())),
+                                        ).await;
                                     });
                                 }
                             }
@@ -3621,58 +3776,27 @@ pub async fn connect_to_host_with_progress(
                                 ChannelId::FileTransfer,
                                 Some(control_envelope::Payload::FileComplete(comp)),
                             ) => {
-                                let fname = outbound_filenames
-                                    .lock()
-                                    .unwrap()
-                                    .remove(&comp.transfer_id)
-                                    .unwrap_or_else(|| format!("transfer-{}", comp.transfer_id));
-                                if comp.verified {
-                                    let _ = tx_file_ev.try_send(
-                                        ClientFileTransferEvent::Completed {
-                                            transfer_id: comp.transfer_id,
-                                            direction: "upload".into(),
-                                            filename: fname,
-                                            saved_path: comp.saved_path,
-                                            sha256_hex: String::new(),
-                                        },
-                                    );
-                                } else {
-                                    let _ = tx_file_ev.try_send(ClientFileTransferEvent::Failed {
-                                        transfer_id: comp.transfer_id,
-                                        direction: "upload".into(),
-                                        filename: fname,
-                                        reason: comp.error,
-                                    });
-                                }
+                                uploads.complete(comp);
                             }
                             (
                                 ChannelId::FileTransfer,
                                 Some(control_envelope::Payload::FileCancel(cancel)),
                             ) => {
-                                pending_incoming_offers.remove(&cancel.transfer_id);
-                                if let Some((_, recv_arc)) =
-                                    incoming_files.remove(&cancel.transfer_id)
-                                {
-                                    recv_arc.lock().unwrap().discard_part();
+                                let id = cancel.transfer_id;
+                                if let Some(offer) = pending_incoming_offers.remove(&id) {
+                                    transfers::download_failed(&tx_file_ev, id, offer.filename, cancel.reason);
+                                } else if let Some(Download { filename: name, receiver: recv, .. }) = incoming_files.remove(&id) {
+                                    recv.lock().unwrap().discard_part();
+                                    transfers::download_failed(&tx_file_ev, id, name, cancel.reason);
+                                } else {
+                                    uploads.fail(id, &cancel.reason, false);
                                 }
-                                cancelled_outbound
-                                    .lock()
-                                    .unwrap()
-                                    .insert(cancel.transfer_id);
                             }
                             (
                                 ChannelId::FileTransfer,
                                 Some(control_envelope::Payload::FileBrowserResponse(resp)),
                             ) => {
-                                let op = match proto::FileBrowserOp::try_from(resp.op) {
-                                    Ok(proto::FileBrowserOp::List) => ClientFileBrowserOp::List,
-                                    Ok(proto::FileBrowserOp::Mkdir) => ClientFileBrowserOp::Mkdir,
-                                    Ok(proto::FileBrowserOp::Delete) => ClientFileBrowserOp::Delete,
-                                    Ok(proto::FileBrowserOp::Download) => {
-                                        ClientFileBrowserOp::Download
-                                    }
-                                    _ => ClientFileBrowserOp::Unspecified,
-                                };
+                                let op = proto::FileBrowserOp::try_from(resp.op).unwrap_or_default().into();
                                 let _ = tx_fb_ev.try_send(ClientFileBrowserResponse {
                                     request_id: resp.request_id,
                                     op,
@@ -3842,7 +3966,9 @@ pub async fn connect_to_host_with_progress(
                             accept,
                         } => {
                             if let Some(offer) = pending_incoming_offers.remove(&transfer_id) {
-                                let (accepted, reason, acc_off) = if !accept {
+                                let (accepted, reason, acc_off) = if offer.offered_at.elapsed() >= FILE_OFFER_TIMEOUT {
+                                    (false, "file offer expired".to_owned(), 0)
+                                } else if !accept {
                                     (false, "declined by user".to_owned(), 0)
                                 } else if incoming_files.len() >= MAX_CONCURRENT_INCOMING_FILES {
                                     (false, "too many concurrent file transfers".to_owned(), 0)
@@ -3870,13 +3996,13 @@ pub async fn connect_to_host_with_progress(
                                         Ok((recv, off)) => {
                                             incoming_files.insert(
                                                 transfer_id,
-                                                (offer.filename.clone(), Arc::new(Mutex::new(recv))),
+                                                Download::new(offer.filename.clone(), recv),
                                             );
                                             let _ = tx_file_ev.try_send(
                                                 ClientFileTransferEvent::Started {
                                                     transfer_id,
                                                     direction: "download".into(),
-                                                    filename: offer.filename,
+                                                    filename: offer.filename.clone(),
                                                     total_bytes: total,
                                                 },
                                             );
@@ -3885,6 +4011,9 @@ pub async fn connect_to_host_with_progress(
                                         Err(e) => (false, e, 0),
                                     }
                                 };
+                                if !accepted {
+                                    transfers::download_failed(&tx_file_ev, transfer_id, offer.filename, reason.clone());
+                                }
                                 let ack = ControlEnvelope {
                                     payload: Some(control_envelope::Payload::FileAccept(
                                         proto::FileTransferAccept {
@@ -3912,6 +4041,18 @@ pub async fn connect_to_host_with_progress(
                             op,
                             path,
                         } => {
+                            if !local_files || !host_files {
+                                let _ = tx_fb_ev.try_send(ClientFileBrowserResponse {
+                                    request_id,
+                                    op: op.into(),
+                                    ok: false,
+                                    error: if local_files { FILES_REVOKED } else { FILES_DISABLED }.into(),
+                                    root_label: String::new(),
+                                    current_path: String::new(),
+                                    entries: Vec::new(),
+                                });
+                                continue;
+                            }
                             let env = ControlEnvelope {
                                 payload: Some(control_envelope::Payload::FileBrowserRequest(
                                     proto::FileBrowserRequest {
@@ -4320,218 +4461,34 @@ pub async fn connect_to_host_with_progress(
                             relative_dir,
                             rate_limit_mbps,
                         } => {
-                            // Guardrail #2: Offload SHA-256 + 24KB paced streaming so P0 input/control never stalls!
-                            let tx_clone = tcp_tx.clone();
-                            let pending_map = pending_outbound_offers.clone();
-                            let fname_map = outbound_filenames.clone();
-                            let cancel_set = cancelled_outbound.clone();
-                            let ev_tx = tx_file_ev.clone();
-                            tokio::spawn(async move {
-                                let fname = path
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("file.bin")
-                                    .to_owned();
-                                let meta = match std::fs::metadata(&path) {
-                                    Ok(m) => m,
-                                    Err(e) => {
-                                        let _ = ev_tx.try_send(ClientFileTransferEvent::Failed {
-                                            transfer_id,
-                                            direction: "upload".into(),
-                                            filename: fname,
-                                            reason: format!("stat failed: {e}"),
-                                        });
-                                        return;
-                                    }
-                                };
-                                let total_bytes = meta.len();
-                                let path_for_hash = path.clone();
-                                let digest = match tokio::task::spawn_blocking(move || {
-                                    sha256_file(&path_for_hash)
-                                })
-                                .await
-                                {
-                                    Ok(Ok(d)) => d,
-                                    _ => {
-                                        let _ = ev_tx.try_send(ClientFileTransferEvent::Failed {
-                                            transfer_id,
-                                            direction: "upload".into(),
-                                            filename: fname,
-                                            reason: "failed to compute SHA-256".into(),
-                                        });
-                                        return;
-                                    }
-                                };
-                                struct OutboundCleanupGuard {
-                                    transfer_id: u64,
-                                    pending_map: OutboundOfferWaiters,
-                                    fname_map: Arc<Mutex<HashMap<u64, String>>>,
-                                    keep_filename_until_complete: bool,
-                                }
-                                impl Drop for OutboundCleanupGuard {
-                                    fn drop(&mut self) {
-                                        self.pending_map.lock().unwrap().remove(&self.transfer_id);
-                                        if !self.keep_filename_until_complete {
-                                            self.fname_map.lock().unwrap().remove(&self.transfer_id);
-                                        }
-                                    }
-                                }
-                                let (accept_tx, accept_rx) = oneshot::channel();
-                                pending_map.lock().unwrap().insert(transfer_id, accept_tx);
-                                fname_map.lock().unwrap().insert(transfer_id, fname.clone());
-                                let mut outbound_guard = OutboundCleanupGuard {
+                            if local_files && host_files {
+                                uploads.start(transfer_id, path, relative_dir, rate_limit_mbps);
+                            } else {
+                                let _ = tx_file_ev.try_send(ClientFileTransferEvent::Failed {
                                     transfer_id,
-                                    pending_map: pending_map.clone(),
-                                    fname_map: fname_map.clone(),
-                                    keep_filename_until_complete: false,
-                                };
-                                let _ = ev_tx.try_send(ClientFileTransferEvent::Started {
-                                    transfer_id,
+                                    filename: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
                                     direction: "upload".into(),
-                                    filename: fname.clone(),
-                                    total_bytes,
+                                    reason: if local_files { FILES_REVOKED } else { FILES_DISABLED }.into(),
                                 });
-                                let offer = ControlEnvelope {
-                                    payload: Some(control_envelope::Payload::FileOffer(
-                                        proto::FileTransferOffer {
-                                            transfer_id,
-                                            filename: fname.clone(),
-                                            total_bytes,
-                                            sha256: Bytes::copy_from_slice(&digest),
-                                            from_host: false,
-                                            resume_offset: 0,
-                                            relative_dir,
-                                        },
-                                    )),
-                                };
-                                {
-                                    let mut w = tx_clone.lock().await;
-                                    if write_tcp_mux_frame(
-                                        &mut *w,
-                                        &TcpMuxFrame::new(
-                                            ChannelId::FileTransfer,
-                                            Bytes::from(offer.encode_to_vec()),
-                                        ),
-                                    )
-                                    .await
-                                    .is_err()
-                                    {
-                                        return;
-                                    }
-                                }
-                                let Ok(Ok((accepted, host_rate, resume_off, reason))) =
-                                    tokio::time::timeout(Duration::from_secs(10), accept_rx).await
-                                else {
-                                    let _ = ev_tx.try_send(ClientFileTransferEvent::Failed {
-                                        transfer_id,
-                                        direction: "upload".into(),
-                                        filename: fname,
-                                        reason: "timed out waiting for host accept".into(),
-                                    });
-                                    return;
-                                };
-                                pending_map.lock().unwrap().remove(&transfer_id);
-                                if !accepted {
-                                    let _ = ev_tx.try_send(ClientFileTransferEvent::Failed {
-                                        transfer_id,
-                                        direction: "upload".into(),
-                                        filename: fname,
-                                        reason,
-                                    });
-                                    return;
-                                }
-                                let eff_rate = rate_limit_mbps.min(host_rate.max(5)).clamp(5, 100);
-                                let mut pacer = FileRatePacer::new_mb_per_sec(eff_rate);
-                                let Ok(mut file) = tokio::fs::File::open(&path).await else {
-                                    return;
-                                };
-                                let mut offset: u64 = resume_off.min(total_bytes);
-                                if offset > 0
-                                    && tokio::io::AsyncSeekExt::seek(
-                                        &mut file,
-                                        std::io::SeekFrom::Start(offset),
-                                    )
-                                    .await
-                                    .is_err()
-                                {
-                                    offset = 0;
-                                }
-                                let mut buf = vec![0u8; FILE_TRANSFER_CHUNK_BYTES];
-                                loop {
-                                    if cancel_set.lock().unwrap().remove(&transfer_id) {
-                                        break;
-                                    }
-                                    let n = match file.read(&mut buf).await {
-                                        Ok(n) => n,
-                                        Err(_) => break,
-                                    };
-                                    let is_last = n == 0 || offset + (n as u64) >= total_bytes;
-                                    let wait = pacer.reserve(n, Instant::now());
-                                    if !wait.is_zero() {
-                                        tokio::time::sleep(wait).await;
-                                    }
-                                    let env = ControlEnvelope {
-                                        payload: Some(control_envelope::Payload::FileChunk(
-                                            proto::FileTransferChunk {
-                                                transfer_id,
-                                                offset,
-                                                data: Bytes::copy_from_slice(&buf[..n]),
-                                                is_last,
-                                            },
-                                        )),
-                                    };
-                                    {
-                                        let mut w = tx_clone.lock().await;
-                                        if write_tcp_mux_frame(
-                                            &mut *w,
-                                            &TcpMuxFrame::new(
-                                                ChannelId::FileTransfer,
-                                                Bytes::from(env.encode_to_vec()),
-                                            ),
-                                        )
-                                        .await
-                                        .is_err()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                    offset += n as u64;
-                                    let _ = ev_tx.try_send(ClientFileTransferEvent::Progress {
-                                        transfer_id,
-                                        direction: "upload".into(),
-                                        filename: fname.clone(),
-                                        transferred_bytes: offset,
-                                        total_bytes,
-                                    });
-                                    if is_last {
-                                        outbound_guard.keep_filename_until_complete = true;
-                                        break;
-                                    }
-                                }
-                            });
+                            }
+                        }
+                        ClientCommand::SetFileTransferEnabled(enabled) => {
+                            local_files = enabled;
+                            if !enabled {
+                                uploads.suspend(&mut pending_incoming_offers, &mut incoming_files, FILES_DISABLED).await;
+                            }
                         }
                         ClientCommand::CancelFileTransfer { transfer_id } => {
-                            cancelled_outbound.lock().unwrap().insert(transfer_id);
-                            if let Some((_, recv_arc)) = incoming_files.remove(&transfer_id) {
-                                recv_arc.lock().unwrap().discard_part();
+                            let reason = "cancelled by client";
+                            if let Some(offer) = pending_incoming_offers.remove(&transfer_id) {
+                                transfers::download_failed(&tx_file_ev, transfer_id, offer.filename, reason.into());
+                            } else if let Some(Download { filename: name, receiver: recv, .. }) = incoming_files.remove(&transfer_id) {
+                                recv.lock().unwrap().discard_part();
+                                transfers::download_failed(&tx_file_ev, transfer_id, name, reason.into());
+                            } else if !uploads.fail(transfer_id, reason, true) {
+                                continue;
                             }
-                            let env = ControlEnvelope {
-                                payload: Some(control_envelope::Payload::FileCancel(
-                                    proto::FileTransferCancel {
-                                        transfer_id,
-                                        reason: "cancelled by client".into(),
-                                    },
-                                )),
-                            };
-                            let mut w = tcp_tx.lock().await;
-                            let _ = write_tcp_mux_frame(
-                                &mut *w,
-                                &TcpMuxFrame::new(
-                                    ChannelId::FileTransfer,
-                                    Bytes::from(env.encode_to_vec()),
-                                ),
-                            )
-                            .await;
+                            transfers::cancel(&tcp_tx, transfer_id, reason).await;
                         }
                         ClientCommand::RequestIdr { stream_id, reason } => {
                             let bypass_cooldown = reason.starts_with("manual")
@@ -4593,64 +4550,33 @@ pub async fn connect_to_host_with_progress(
                             )
                             .await;
                         }
-                        ClientCommand::MigrateUdpPath {
-                            new_udp_addr,
-                            new_profile,
-                            relay_ticket,
-                        } => {
-                            let baddr: SocketAddr = match new_udp_addr {
-                                SocketAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
-                                SocketAddr::V6(_) => "[::]:0".parse().unwrap(),
+                        ClientCommand::OfferUdpProfile(new_profile) => {
+                            let offer_id = ping_nonce;
+                            ping_nonce += 1;
+                            let offer_env = ControlEnvelope {
+                                payload: Some(control_envelope::Payload::PathMigrationOffer(
+                                    proto::PathMigrationOffer {
+                                        migration_id: offer_id,
+                                        target_profile: proto_from_link_kind(new_profile.kind)
+                                            as i32,
+                                        probed_mtu_payload: new_profile.max_udp_payload_bytes
+                                            as u32,
+                                        relay_region: new_profile
+                                            .derp_region
+                                            .clone()
+                                            .unwrap_or_default(),
+                                    },
+                                )),
                             };
-                            if let Ok((new_sock, _)) =
-                                bind_tuned_udp_socket(baddr, RECOMMENDED_UDP_BUF_BYTES)
-                            {
-                                {
-                                    let mut guard = tx_udp_target.write().unwrap();
-                                    guard.sock = Arc::new(new_sock);
-                                    guard.dest = new_udp_addr;
-                                    guard.relay_ticket = relay_ticket;
-                                }
-                                let next_gen = tx_udp_swap.borrow().wrapping_add(1);
-                                let _ = tx_udp_swap.send(next_gen);
-                                // Trigger Host QUIC-style PathChallenge/PathResponse from the rebound UDP socket!
-                                let sealed = {
-                                    tx_cipher_ctrl.lock().unwrap().seal_packet(
-                                        UdpPacketType::EncryptedKeepalive,
-                                        outer_flags::PATH_MIGRATION,
-                                        &[],
-                                    )
-                                };
-                                if let Ok((_, ping_wire)) = sealed {
-                                    send_client_udp_datagram(&tx_udp_target, &ping_wire).await;
-                                }
-                                let offer_id = ping_nonce;
-                                ping_nonce += 1;
-                                let offer_env = ControlEnvelope {
-                                    payload: Some(control_envelope::Payload::PathMigrationOffer(
-                                        proto::PathMigrationOffer {
-                                            migration_id: offer_id,
-                                            target_profile: proto_from_link_kind(new_profile.kind)
-                                                as i32,
-                                            probed_mtu_payload: new_profile.max_udp_payload_bytes
-                                                as u32,
-                                            relay_region: new_profile
-                                                .derp_region
-                                                .clone()
-                                                .unwrap_or_default(),
-                                        },
-                                    )),
-                                };
-                                let mut w = tcp_tx.lock().await;
-                                let _ = write_tcp_mux_frame(
-                                    &mut *w,
-                                    &TcpMuxFrame::new(
-                                        ChannelId::ControlSignaling,
-                                        Bytes::from(offer_env.encode_to_vec()),
-                                    ),
-                                )
-                                .await;
-                            }
+                            let mut w = tcp_tx.lock().await;
+                            let _ = write_tcp_mux_frame(
+                                &mut *w,
+                                &TcpMuxFrame::new(
+                                    ChannelId::ControlSignaling,
+                                    Bytes::from(offer_env.encode_to_vec()),
+                                ),
+                            )
+                            .await;
                         }
                         ClientCommand::SendChat {
                             message_id,
@@ -4806,6 +4732,18 @@ pub async fn connect_to_host_with_progress(
             }
         }
         warn!("client control/input task stopped");
+        uploads.shutdown();
+        for (id, offer) in pending_incoming_offers {
+            transfers::download_failed(
+                &tx_file_ev,
+                id,
+                offer.filename,
+                "session disconnected".into(),
+            );
+        }
+        for (id, Download { filename, .. }) in incoming_files {
+            transfers::download_failed(&tx_file_ev, id, filename, "session disconnected".into());
+        }
         tx_disconnected.store(true, Ordering::Release);
         let _ = tx_shutdown_sender.send(true);
     });
@@ -4867,6 +4805,8 @@ pub async fn connect_to_host_with_progress(
         clipboard_max_bytes: client_clipboard_max_bytes,
         audio_reconfig_tx,
         p0_udp_tx,
+        migration_tx,
+        network_changed,
         cmd_tx,
         shutdown_tx,
         disconnected,
@@ -4939,24 +4879,18 @@ fn audio_cfg_to_proto(cfg: &AudioCaptureConfig) -> proto::AudioStreamConfig {
     }
 }
 
+/// Single producer per stream. A new IDR supersedes the entire backlog.
+/// A P-frame cannot replace its own reference: on overflow retain the
+/// decodable prefix and tell the receiver to request a fresh keyframe.
 fn push_latest_video(
     tx: &Sender<ReassembledVideoFrame>,
     rx_evict: &Receiver<ReassembledVideoFrame>,
-    mut frame: ReassembledVideoFrame,
+    frame: ReassembledVideoFrame,
 ) -> bool {
-    let mut evicted = false;
-    loop {
-        match tx.try_send(frame) {
-            Ok(()) => return evicted,
-            Err(TrySendError::Full(returned)) => {
-                frame = returned;
-                if rx_evict.try_recv().is_ok() {
-                    evicted = true;
-                }
-            }
-            Err(TrySendError::Disconnected(_)) => return evicted,
-        }
+    if frame.is_idr {
+        while rx_evict.try_recv().is_ok() {}
     }
+    matches!(tx.try_send(frame), Err(TrySendError::Full(_)))
 }
 
 fn default_client_capabilities() -> Capabilities {
@@ -5131,20 +5065,36 @@ fn default_profile_for_endpoint(ep: &CandidateEndpoint) -> LinkProfile {
     }
 }
 
+enum ControlSocket {
+    Tcp(TcpStream),
+    Verified(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+async fn start_tls(
+    connector: &TlsConnector,
+    tcp: TcpStream,
+) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let _ = tcp.set_nodelay(true);
+    let name = ServerName::try_from("localhost")
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    connector.connect(name, tcp).await
+}
+
 /// Staggered RFC 8305 Happy Eyeballs TCP connect across all deduplicated candidate endpoints.
 /// An immediate OS failure (e.g. `EHOSTUNREACH` / `ECONNREFUSED` on a virtual/firewalled IP)
 /// wakes the next candidate immediately so failover takes milliseconds instead of waiting for timeouts.
 async fn connect_tcp_candidates(
     ordered: &[CandidateEndpoint],
     total_timeout: Duration,
-) -> Result<(CandidateEndpoint, TcpStream), std::io::Error> {
+    verify: Option<&TlsConnector>,
+) -> Result<(CandidateEndpoint, ControlSocket), std::io::Error> {
     if ordered.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AddrNotAvailable,
             "no TCP candidates available",
         ));
     }
-    if ordered.len() == 1 {
+    if ordered.len() == 1 && verify.is_none() {
         let ep = ordered[0].clone();
         let stream = tokio::time::timeout(total_timeout, TcpStream::connect(ep.tcp_addr))
             .await
@@ -5154,28 +5104,31 @@ async fn connect_tcp_candidates(
                     format!("TCP connect to {} timed out", ep.tcp_addr),
                 )
             })??;
-        return Ok((ep, stream));
+        return Ok((ep, ControlSocket::Tcp(stream)));
     }
 
     let deadline = tokio::time::Instant::now() + total_timeout;
-    let mut join_set: tokio::task::JoinSet<(
-        usize,
-        CandidateEndpoint,
-        Result<TcpStream, std::io::Error>,
-    )> = tokio::task::JoinSet::new();
+    type Attempt = (CandidateEndpoint, std::io::Result<ControlSocket>);
+    let mut join_set = tokio::task::JoinSet::<Attempt>::new();
     let stagger = Duration::from_millis(150);
     let mut first_err: Option<std::io::Error> = None;
 
-    let spawn_next = |idx: usize,
-                      set: &mut tokio::task::JoinSet<(
-        usize,
-        CandidateEndpoint,
-        Result<TcpStream, std::io::Error>,
-    )>| {
+    let spawn_next = |idx: usize, set: &mut tokio::task::JoinSet<Attempt>| {
         let ep = ordered[idx].clone();
+        let verify = verify.cloned();
         set.spawn(async move {
-            let res = TcpStream::connect(ep.tcp_addr).await;
-            (idx, ep, res)
+            let res = async {
+                let tcp = TcpStream::connect(ep.tcp_addr).await?;
+                match verify {
+                    Some(connector) => {
+                        let tls = start_tls(&connector, tcp).await?;
+                        Ok(ControlSocket::Verified(Box::new(tls)))
+                    }
+                    None => Ok(ControlSocket::Tcp(tcp)),
+                }
+            }
+            .await;
+            (ep, res)
         });
     };
 
@@ -5217,11 +5170,11 @@ async fn connect_tcp_candidates(
         tokio::select! {
             joined = join_set.join_next() => {
                 match joined {
-                    Some(Ok((_idx, ep, Ok(stream)))) => {
+                    Some(Ok((ep, Ok(stream)))) => {
                         join_set.abort_all();
                         return Ok((ep, stream));
                     }
-                    Some(Ok((_idx, _ep, Err(err)))) => {
+                    Some(Ok((_ep, Err(err)))) => {
                         if first_err.is_none() {
                             first_err = Some(err);
                         }
@@ -5281,9 +5234,88 @@ fn decode_disconnect_reason_u8(code: u8) -> ClientDisconnectReason {
 }
 
 #[cfg(test)]
+mod video_queue_tests {
+    use super::*;
+
+    fn frame(frame_id: u32, is_idr: bool) -> ReassembledVideoFrame {
+        ReassembledVideoFrame {
+            frame_id,
+            timestamp_us: u64::from(frame_id) * 8333,
+            stream_id: 0,
+            is_idr,
+            has_codec_config: is_idr,
+            payload: vec![1],
+            fec_recovered_shards: 0,
+        }
+    }
+
+    #[test]
+    fn stalled_decoder_does_not_lose_its_only_keyframe() {
+        let (tx, rx) = crossbeam_channel::bounded(2);
+        assert!(!push_latest_video(&tx, &rx, frame(1, true)));
+        assert!(!push_latest_video(&tx, &rx, frame(2, false)));
+        assert!(
+            push_latest_video(&tx, &rx, frame(3, false)),
+            "queue loss should request a fresh IDR"
+        );
+        assert_eq!(rx.try_recv().unwrap().frame_id, 1);
+        assert_eq!(rx.try_recv().unwrap().frame_id, 2);
+    }
+
+    #[test]
+    fn recovery_idr_replaces_stale_backlog() {
+        let (tx, rx) = crossbeam_channel::bounded(2);
+        tx.try_send(frame(1, true)).unwrap();
+        tx.try_send(frame(2, false)).unwrap();
+        assert!(!push_latest_video(&tx, &rx, frame(4, true)));
+        assert_eq!(rx.try_recv().unwrap().frame_id, 4);
+        assert!(rx.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod tcp_failover_tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn pinned_failover_waits_for_the_verified_host() {
+        let expected = IdentityKeypair::generate();
+        let previous = IdentityKeypair::generate();
+        let client = IdentityKeypair::generate();
+        let connector = TlsConnector::from(
+            build_tls13_client_config(&client, PeerTrustPolicy::Pinned(expected.node_id()))
+                .unwrap(),
+        );
+        let mut candidates = Vec::new();
+        for host in [&previous, &expected] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            candidates.push(CandidateEndpoint {
+                source: EndpointSource::LanMdns,
+                tcp_addr: addr,
+                udp_addr: addr,
+                tailscale_derp_region: None,
+            });
+            let acceptor = tokio_rustls::TlsAcceptor::from(
+                prismlink_net::build_tls13_server_config(
+                    host,
+                    PeerTrustPolicy::Pinned(client.node_id()),
+                )
+                .unwrap(),
+            );
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ = acceptor.accept(stream).await;
+            });
+        }
+        let (winner, socket) =
+            connect_tcp_candidates(&candidates, Duration::from_secs(2), Some(&connector))
+                .await
+                .unwrap();
+        assert_eq!(winner, candidates[1]);
+        assert!(matches!(socket, ControlSocket::Verified(_)));
+    }
 
     #[tokio::test]
     async fn connect_tcp_candidates_fails_over_from_dead_primary_to_live_secondary() {
@@ -5311,7 +5343,7 @@ mod tcp_failover_tests {
             },
         ];
 
-        let (winner, _stream) = connect_tcp_candidates(&candidates, Duration::from_secs(2))
+        let (winner, _stream) = connect_tcp_candidates(&candidates, Duration::from_secs(2), None)
             .await
             .expect("should fail over to live secondary candidate");
         assert_eq!(winner.tcp_addr, live_addr);

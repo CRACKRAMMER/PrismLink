@@ -1,7 +1,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use prismlink_protocol::{LinkProfile, ProbeHostInfo, ProbePacket, UdpPacketType};
+use prismlink_protocol::{LinkProfile, NodeId, ProbeHostInfo, ProbePacket, UdpPacketType};
 use tokio::net::UdpSocket;
 use tokio::task::JoinSet;
 
@@ -151,6 +151,7 @@ pub fn select_best_path_with_preference(
 /// Concurrent Happy Eyeballs prober executing RTT + stepped Path MTU probes across all candidate endpoints.
 pub struct PathProber {
     probe_timeout: Duration,
+    expected_host_id: Option<NodeId>,
 }
 
 impl Default for PathProber {
@@ -161,7 +162,17 @@ impl Default for PathProber {
 
 impl PathProber {
     pub fn new(probe_timeout: Duration) -> Self {
-        Self { probe_timeout }
+        Self {
+            probe_timeout,
+            expected_host_id: None,
+        }
+    }
+
+    /// Reject RTT and MTU samples from a different host at a reused address.
+    /// TCP still performs the authoritative TLS identity check.
+    pub fn with_expected_host_id(mut self, expected: Option<NodeId>) -> Self {
+        self.expected_host_id = expected;
+        self
     }
 
     pub async fn probe_and_select(
@@ -180,7 +191,10 @@ impl PathProber {
         let mut tasks = JoinSet::new();
         for (idx, ep) in candidates.iter().cloned().enumerate() {
             let timeout = self.probe_timeout;
-            tasks.spawn(async move { probe_single_endpoint(ep, idx as u64 + 1, timeout).await });
+            let expected = self.expected_host_id;
+            tasks.spawn(async move {
+                probe_single_endpoint(ep, idx as u64 + 1, timeout, expected).await
+            });
         }
 
         let mut reachable = Vec::new();
@@ -199,6 +213,7 @@ async fn probe_single_endpoint(
     endpoint: CandidateEndpoint,
     nonce_base: u64,
     timeout: Duration,
+    expected: Option<NodeId>,
 ) -> Result<PathProbeResult, NetError> {
     if crate::discovery::is_unscoped_ipv6_link_local(endpoint.udp_addr)
         || crate::discovery::is_unscoped_ipv6_link_local(endpoint.tcp_addr)
@@ -235,24 +250,36 @@ async fn probe_single_endpoint(
     let mut max_confirmed_mtu = 0u16;
     let mut recv_buf = vec![0u8; 2048];
 
+    let ping = |nonce, size| {
+        if expected.is_some() {
+            ProbePacket::encode_discovery_ping_padded(nonce, 0, size)
+        } else {
+            ProbePacket {
+                pkt_type: UdpPacketType::ProbePing,
+                probe_nonce: nonce,
+                sent_at_us: 0,
+                target_payload_bytes: size,
+            }
+            .encode_padded()
+        }
+    };
+    let valid_pong = |wire: &[u8], nonce| {
+        ProbePacket::decode(wire).is_ok_and(|pong| {
+            pong.pkt_type == UdpPacketType::ProbePong && pong.probe_nonce == nonce
+        }) && expected.is_none_or(|id| {
+            ProbeHostInfo::decode_from_pong(wire).is_some_and(|info| info.host_id == id)
+        })
+    };
     for (i, &size) in probe_sizes.iter().enumerate() {
         let nonce = (nonce_base << 16) | (i as u64 + 1);
-        let ping = ProbePacket {
-            pkt_type: UdpPacketType::ProbePing,
-            probe_nonce: nonce,
-            sent_at_us: 0,
-            target_payload_bytes: size,
-        };
-        let wire = ping.encode_padded();
+        let wire = ping(nonce, size);
         let start = Instant::now();
         if sock.send(&wire).await.is_err() {
             continue;
         }
 
         if let Ok(Ok(n)) = tokio::time::timeout(timeout, sock.recv(&mut recv_buf)).await
-            && let Ok(pong) = ProbePacket::decode(&recv_buf[..n])
-            && pong.pkt_type == UdpPacketType::ProbePong
-            && pong.probe_nonce == nonce
+            && valid_pong(&recv_buf[..n], nonce)
         {
             rtts.push(start.elapsed());
             max_confirmed_mtu = max_confirmed_mtu.max(size);
@@ -261,19 +288,12 @@ async fn probe_single_endpoint(
             if i == 0 {
                 for extra in 1..=2u64 {
                     let nonce_extra = nonce + extra * 1000;
-                    let ping_extra = ProbePacket {
-                        pkt_type: UdpPacketType::ProbePing,
-                        probe_nonce: nonce_extra,
-                        sent_at_us: 0,
-                        target_payload_bytes: ProbePacket::MIN_LEN as u16,
-                    };
+                    let ping_extra = ping(nonce_extra, ProbePacket::MIN_LEN as u16);
                     let t_extra = Instant::now();
-                    if sock.send(&ping_extra.encode_padded()).await.is_ok()
+                    if sock.send(&ping_extra).await.is_ok()
                         && let Ok(Ok(n_extra)) =
                             tokio::time::timeout(timeout, sock.recv(&mut recv_buf)).await
-                        && let Ok(pong_extra) = ProbePacket::decode(&recv_buf[..n_extra])
-                        && pong_extra.pkt_type == UdpPacketType::ProbePong
-                        && pong_extra.probe_nonce == nonce_extra
+                        && valid_pong(&recv_buf[..n_extra], nonce_extra)
                     {
                         rtts.push(t_extra.elapsed());
                     }
@@ -449,20 +469,19 @@ pub async fn probe_udp_host_info(
         }
         let sample_budget = rem.min(Duration::from_millis(120));
         let warm_nonce = base_nonce.wrapping_add(extra * 0x9E37_79B9);
-        let warm_ping = ProbePacket {
-            pkt_type: UdpPacketType::ProbePing,
-            probe_nonce: warm_nonce,
-            sent_at_us: 0,
-            target_payload_bytes: ProbePacket::MIN_LEN as u16,
-        };
+        let warm_ping = ProbePacket::encode_discovery_ping(warm_nonce, 0);
         let t_warm = Instant::now();
-        if sock.send(&warm_ping.encode_padded()).await.is_err() {
+        if sock.send(&warm_ping).await.is_err() {
             break;
         }
         if let Ok(Ok(wn)) = tokio::time::timeout(sample_budget, sock.recv(&mut buf)).await
             && let Ok(wpkt) = ProbePacket::decode(&buf[..wn])
             && wpkt.pkt_type == UdpPacketType::ProbePong
             && wpkt.probe_nonce == warm_nonce
+            && info.as_ref().is_none_or(|first| {
+                ProbeHostInfo::decode_from_pong(&buf[..wn])
+                    .is_some_and(|next| next.host_id == first.host_id)
+            })
         {
             samples.push(t_warm.elapsed().as_secs_f32() * 1000.0);
         }
@@ -602,6 +621,58 @@ mod tests {
             summarize_rtt_samples_ms(&mut [28.4, 27.9, 28.1]),
             Some(28.1)
         );
+    }
+
+    #[tokio::test]
+    async fn pinned_path_requires_the_expected_udp_host_and_preserves_mtu() {
+        let expected = NodeId::from_bytes([1; 16]);
+        let other = NodeId::from_bytes([2; 16]);
+        for reply in [Some(other), None, Some(expected)] {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = sock.local_addr().unwrap();
+            let candidate = CandidateEndpoint {
+                source: EndpointSource::LanMdns,
+                tcp_addr: addr,
+                udp_addr: addr,
+                tailscale_derp_region: None,
+            };
+            let responder = tokio::spawn(async move {
+                let info = reply.map(|host_id| ProbeHostInfo {
+                    host_id,
+                    tcp_port: addr.port(),
+                    platform_os: "linux".into(),
+                    display_name: "Lab".into(),
+                });
+                for index in 0..3 {
+                    let mut buf = [0u8; 1500];
+                    let (n, from) = sock.recv_from(&mut buf).await.unwrap();
+                    assert!(ProbePacket::requests_host_info(&buf[..n]));
+                    if index == 0 {
+                        assert_eq!(n, 1420);
+                    }
+                    assert_eq!(
+                        usize::from(ProbePacket::decode(&buf[..n]).unwrap().target_payload_bytes),
+                        n
+                    );
+                    handle_probe_datagram_with_info(&sock, &buf[..n], from, info.as_ref())
+                        .await
+                        .unwrap();
+                }
+            });
+            let result = PathProber::new(Duration::from_millis(300))
+                .with_expected_host_id(Some(expected))
+                .probe_and_select(&[candidate])
+                .await;
+            tokio::time::timeout(Duration::from_secs(2), responder)
+                .await
+                .unwrap()
+                .unwrap();
+            if reply == Some(expected) {
+                assert_eq!(result.unwrap().winner.path_mtu_payload, 1420);
+            } else {
+                assert!(matches!(result, Err(NetError::NoReachableEndpoint)));
+            }
+        }
     }
 
     #[tokio::test]

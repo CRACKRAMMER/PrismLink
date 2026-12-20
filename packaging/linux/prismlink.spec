@@ -1,4 +1,4 @@
-%{!?pkg_version:%define pkg_version 0.1.7}
+%{!?pkg_version:%define pkg_version 0.2.0}
 %{!?pkg_release:%define pkg_release 1%{?dist}}
 %{!?_unitdir:%define _unitdir /usr/lib/systemd/system}
 %{!?_userunitdir:%define _userunitdir /usr/lib/systemd/user}
@@ -18,6 +18,7 @@ BuildRequires:  cargo rust clang cmake pkgconfig pnpm nodejs protobuf-compiler
 BuildRequires:  pipewire-devel opus-devel libva-devel ffmpeg-free-devel vulkan-loader-devel
 %endif
 Requires:       pipewire-libs opus libva vulkan-loader
+Recommends:     (libayatana-appindicator-gtk3 or libappindicator-gtk3)
 
 %description
 PrismLink provides GPU zero-copy Wayland streaming, multi-channel Opus audio,

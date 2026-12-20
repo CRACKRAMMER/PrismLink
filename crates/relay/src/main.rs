@@ -57,6 +57,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|| std::env::var("PRISMLINK_RELAY_KEY").ok())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    // Register before publishing readiness, including when running as PID 1.
+    #[cfg(unix)]
+    let (mut interrupt, mut terminate) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        (
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+        )
+    };
+
     let srv = start_relay_server(RelayConfig {
         bind_addr,
         relay_key,
@@ -70,6 +80,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         udp = %srv.udp_addr,
         "prismlink-relay ready; press Ctrl+C to stop"
     );
+    #[cfg(unix)]
+    tokio::select! {
+        _ = interrupt.recv() => {},
+        _ = terminate.recv() => {},
+    }
+    #[cfg(not(unix))]
     tokio::signal::ctrl_c().await?;
     info!("Shutting down prismlink-relay");
     srv.stop();

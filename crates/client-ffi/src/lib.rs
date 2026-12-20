@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -388,6 +388,25 @@ fn parse_mac_address(raw: &str) -> Option<[u8; 6]> {
 
 type ClipboardHashSlot = Arc<Mutex<Option<([u8; 32], Instant)>>>;
 
+// Serialize session replacement with cancellation. Never keep this guard
+// while waiting for network I/O or for a Host approval decision.
+#[derive(Default)]
+struct DialState {
+    generation: u64,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    approval: Option<AndroidPendingApproval>,
+}
+
+impl DialState {
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.approval = None;
+        if let Some(tx) = self.cancel.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct PrismLinkAndroidClient {
     rt: tokio::runtime::Runtime,
@@ -396,9 +415,7 @@ pub struct PrismLinkAndroidClient {
     session: Mutex<Option<Arc<ActiveClientSession>>>,
     /// TOFU pin map: binds `tcp_addr -> host_id` upon `PinRequired` so PIN retries cannot be MITM'd.
     pinned_hosts: Mutex<HashMap<SocketAddr, NodeId>>,
-    pending_approval: Arc<Mutex<Option<AndroidPendingApproval>>>,
-    connect_gen: AtomicU64,
-    connect_cancel: Mutex<Option<(u64, tokio::sync::oneshot::Sender<()>)>>,
+    dial: Arc<Mutex<DialState>>,
     /// Cached local UTF-8 clipboard bytes so lazy Host `RemoteFetchRequest`s always receive real data.
     local_clipboard_utf8: Arc<Mutex<Vec<u8>>>,
     /// Last remote hash + timestamp pushed into Android clipboard (2s TTL anti-loop window).
@@ -406,8 +423,6 @@ pub struct PrismLinkAndroidClient {
     /// Inbound remote clipboard text queue polled by Android UI.
     remote_clipboard_queue: Arc<Mutex<VecDeque<String>>>,
     clipboard_stop: Mutex<Option<Arc<AtomicBool>>>,
-    /// Short-lived auto-accept deadline set when the user explicitly initiates a file download.
-    user_download_until: Mutex<Option<Instant>>,
 }
 
 impl PrismLinkAndroidClient {
@@ -428,14 +443,11 @@ impl PrismLinkAndroidClient {
             storage_dir,
             session: Mutex::new(None),
             pinned_hosts: Mutex::new(loaded_pins),
-            pending_approval: Arc::new(Mutex::new(None)),
-            connect_gen: AtomicU64::new(0),
-            connect_cancel: Mutex::new(None),
+            dial: Arc::new(Mutex::new(DialState::default())),
             local_clipboard_utf8: Arc::new(Mutex::new(Vec::new())),
             last_clipboard_hash: Arc::new(Mutex::new(None)),
             remote_clipboard_queue: Arc::new(Mutex::new(VecDeque::new())),
             clipboard_stop: Mutex::new(None),
-            user_download_until: Mutex::new(None),
         }
     }
 
@@ -557,15 +569,18 @@ impl PrismLinkAndroidClient {
     }
 
     pub fn pending_approval(&self) -> Option<AndroidPendingApproval> {
-        self.pending_approval.lock().unwrap().clone()
+        self.dial.lock().unwrap().approval.clone()
     }
 
     pub fn cancel_connect(&self) {
-        self.connect_gen.fetch_add(1, Ordering::AcqRel);
-        if let Some((_, tx)) = self.connect_cancel.lock().unwrap().take() {
-            let _ = tx.send(());
+        self.dial.lock().unwrap().invalidate();
+    }
+
+    pub fn notify_network_changed(&self) {
+        let current = self.session.lock().unwrap();
+        if let Some(session) = current.as_ref().filter(|s| !s.is_disconnected()) {
+            session.notify_network_changed();
         }
-        *self.pending_approval.lock().unwrap() = None;
     }
 
     pub fn is_disconnected(&self) -> bool {
@@ -648,9 +663,39 @@ impl PrismLinkAndroidClient {
         &self,
         config: AndroidConnectConfig,
     ) -> Result<String, PrismLinkFfiError> {
-        self.disconnect();
-        *self.pending_approval.lock().unwrap() = None;
-        *self.user_download_until.lock().unwrap() = None;
+        self.dial_with_config(config, false)
+    }
+
+    /// Resume only a dropped session. Keep the credentials in Rust and use
+    /// the verified HostID even when a different candidate address wins.
+    pub fn reconnect_with_config(
+        &self,
+        config: AndroidConnectConfig,
+    ) -> Result<String, PrismLinkFfiError> {
+        self.dial_with_config(config, true)
+    }
+}
+
+impl PrismLinkAndroidClient {
+    fn stop_session(&self) {
+        if let Some(stop) = self.clipboard_stop.lock().unwrap().take() {
+            stop.store(true, Ordering::Release);
+        }
+        if let Some(sess) = self.session.lock().unwrap().take() {
+            sess.disconnect();
+        }
+    }
+
+    fn dial_with_config(
+        &self,
+        config: AndroidConnectConfig,
+        reconnect: bool,
+    ) -> Result<String, PrismLinkFfiError> {
+        let mut dial = self.dial.lock().unwrap();
+        if !reconnect {
+            dial.invalidate();
+            self.stop_session();
+        }
 
         let mut parsed_addrs = Vec::new();
         for raw in &config.candidate_tcp_addrs {
@@ -770,18 +815,28 @@ impl PrismLinkAndroidClient {
             opts.file_save_dir = dir.join("downloads");
         }
 
-        let my_gen = self.connect_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        if reconnect {
+            let current = self.session.lock().unwrap();
+            let Some(previous) = current.as_ref().filter(|s| {
+                dial.cancel.is_none()
+                    && s.is_disconnected()
+                    && s.disconnect_reason().is_none_or(|r| r.allow_reconnect)
+                    && explicit_pin == Some(s.host_id)
+            }) else {
+                return Err(PrismLinkFfiError::ConnectionFailed {
+                    reason: "no matching interrupted session to resume".to_owned(),
+                });
+            };
+            opts.pairing_pin = None;
+            (opts.resume_session_id, opts.resume_token) = previous.resume_credentials();
+            dial.invalidate();
+        }
+        let my_gen = dial.generation;
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        if let Some((_, prev_tx)) = self
-            .connect_cancel
-            .lock()
-            .unwrap()
-            .replace((my_gen, cancel_tx))
-        {
-            let _ = prev_tx.send(());
-        }
-        let approval_slot = self.pending_approval.clone();
+        dial.cancel = Some(cancel_tx);
+        drop(dial);
+        let progress_state = self.dial.clone();
 
         let progress_task = self.rt.spawn(async move {
             while let Some(ev) = progress_rx.recv().await {
@@ -791,7 +846,11 @@ impl PrismLinkAndroidClient {
                         detail,
                         timeout_secs,
                     } => {
-                        *approval_slot.lock().unwrap() = Some(AndroidPendingApproval {
+                        let mut dial = progress_state.lock().unwrap();
+                        if dial.generation != my_gen || dial.cancel.is_none() {
+                            return;
+                        }
+                        dial.approval = Some(AndroidPendingApproval {
                             host_name,
                             detail,
                             timeout_secs,
@@ -808,14 +867,10 @@ impl PrismLinkAndroidClient {
             }
         });
         progress_task.abort();
-        {
-            let mut slot = self.connect_cancel.lock().unwrap();
-            if slot.as_ref().is_some_and(|(g, _)| *g == my_gen) {
-                *slot = None;
-            }
-        }
-        if self.connect_gen.load(Ordering::Acquire) == my_gen {
-            *self.pending_approval.lock().unwrap() = None;
+        let mut dial = self.dial.lock().unwrap();
+        if dial.generation == my_gen {
+            dial.cancel = None;
+            dial.approval = None;
         }
 
         let Some(res) = outcome else {
@@ -824,7 +879,7 @@ impl PrismLinkAndroidClient {
             });
         };
 
-        if self.connect_gen.load(Ordering::Acquire) != my_gen {
+        if dial.generation != my_gen {
             if let Ok(ConnectOutcome::Connected(sess)) = res {
                 sess.disconnect();
             }
@@ -875,7 +930,10 @@ impl PrismLinkAndroidClient {
             }),
         }
     }
+}
 
+#[uniffi::export]
+impl PrismLinkAndroidClient {
     pub fn displays(&self) -> Vec<AndroidDisplayInfo> {
         let guard = self.session.lock().unwrap();
         let Some(sess) = guard.as_ref() else {
@@ -1057,9 +1115,8 @@ impl PrismLinkAndroidClient {
     }
 
     pub fn file_browser_download(&self, path: String) -> u64 {
-        // Arm a 60s user-initiated download auto-accept window so Host's FileOffer does NOT hang
-        // waiting for a prompt response in `FileReceiveMode::Prompt` (fixes M2 Android download hang).
-        *self.user_download_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(60));
+        // Offers have no request ID. A browser request must not grant permission
+        // for unrelated host pushes. Prompt mode delegates each offer to the UI.
         self.session
             .lock()
             .unwrap()
@@ -1132,29 +1189,15 @@ impl PrismLinkAndroidClient {
                 transfer_id,
                 filename,
                 total_bytes,
-            } => {
-                let auto_accept = self
-                    .user_download_until
-                    .lock()
-                    .unwrap()
-                    .is_some_and(|dl| Instant::now() <= dl);
-                if auto_accept {
-                    sess.respond_incoming_file_offer(transfer_id, true);
-                }
-                AndroidFileTransferEvent {
-                    transfer_id,
-                    direction: "download".to_owned(),
-                    filename,
-                    bytes_transferred: 0,
-                    total_bytes,
-                    status: if auto_accept {
-                        "active".to_owned()
-                    } else {
-                        "pending".to_owned()
-                    },
-                    detail: String::new(),
-                }
-            }
+            } => AndroidFileTransferEvent {
+                transfer_id,
+                direction: "download".to_owned(),
+                filename,
+                bytes_transferred: 0,
+                total_bytes,
+                status: "pending".to_owned(),
+                detail: String::new(),
+            },
             ClientFileTransferEvent::Started {
                 transfer_id,
                 direction,
@@ -1304,7 +1347,6 @@ impl PrismLinkAndroidClient {
             let mut agg = DiscoveryAggregator::new();
             agg.add_provider(Arc::new(MdnsDiscoveryProvider::new(dur)));
             let hosts = agg.discover_all().await;
-            let prober = prismlink_net::PathProber::new(Duration::from_millis(250));
             let mut out = Vec::new();
             for h in hosts {
                 let mut usable: Vec<CandidateEndpoint> = h
@@ -1318,7 +1360,11 @@ impl PrismLinkAndroidClient {
                 }
                 // For multi-homed hosts (e.g. LAN + virtual bridge), pick the actively reachable LAN IP.
                 let ep = if usable.len() > 1 {
-                    match prober.probe_and_select(&usable).await {
+                    match prismlink_net::PathProber::new(Duration::from_millis(250))
+                        .with_expected_host_id(Some(h.host_id))
+                        .probe_and_select(&usable)
+                        .await
+                    {
                         Ok(sel) => sel.winner.endpoint,
                         Err(_) => usable.remove(0),
                     }
@@ -1402,11 +1448,22 @@ impl PrismLinkAndroidClient {
         })
     }
 
+    /// Activate the playback reference on open and discard incomplete near-end
+    /// frames before a mute or route change. Serialized with push_mic_pcm.
+    pub fn set_voice_tx_active(&self, active: bool) {
+        if let Some(sess) = self.session.lock().unwrap().as_ref() {
+            sess.set_voice_tx_active(active);
+        }
+    }
+
     pub fn push_mic_pcm(&self, mono_48k_f32_le: Vec<u8>) {
         if mono_48k_f32_le.len() < 4 {
             return;
         }
         if let Some(sess) = self.session.lock().unwrap().as_ref() {
+            if !sess.is_voice_tx_active() {
+                return;
+            }
             let count = mono_48k_f32_le.len() / 4;
             if count <= 960 {
                 let mut stack_buf = [0.0f32; 960];
@@ -1469,6 +1526,12 @@ impl PrismLinkAndroidClient {
     pub fn attach_gamepad(&self, slot: u8) {
         if let Some(sess) = self.session.lock().unwrap().as_ref() {
             sess.attach_gamepad(slot, GamepadKind::Xbox360);
+        }
+    }
+
+    pub fn detach_gamepad(&self, slot: u8) {
+        if let Some(sess) = self.session.lock().unwrap().as_ref() {
+            sess.detach_gamepad(slot);
         }
     }
 
@@ -1687,17 +1750,15 @@ impl PrismLinkAndroidClient {
     }
 
     pub fn disconnect(&self) {
-        if let Some(stop) = self.clipboard_stop.lock().unwrap().take() {
-            stop.store(true, Ordering::Release);
-        }
-        if let Some(sess) = self.session.lock().unwrap().take() {
-            sess.disconnect();
-        }
+        let mut dial = self.dial.lock().unwrap();
+        dial.invalidate();
+        self.stop_session();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    mod reconnect;
     use super::*;
     use prismlink_host_core::{
         HostConfig, HostError, HostServer, InputInjector, TestPatternPipelineFactory,
@@ -1884,19 +1945,51 @@ mod tests {
 
         let displays = client.displays();
         assert!(!displays.is_empty(), "expected at least 1 host display");
-        client.switch_display(7);
-        {
+        let config_updates = {
+            let guard = client.session.lock().unwrap();
+            guard.as_ref().unwrap().active_stream_config_rx.clone()
+        };
+        // The initial host config can arrive after switch_display's optimistic
+        // local write. Require a host round trip for each switch, including back.
+        for display_id in [7, displays[0].display_id] {
+            client.switch_display(display_id);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let config = config_updates
+                    .recv_deadline(deadline)
+                    .unwrap_or_else(|e| panic!("host did not confirm display {display_id}: {e}"));
+                if config.display_id == display_id {
+                    break;
+                }
+            }
             let guard = client.session.lock().unwrap();
             let active = guard.as_ref().expect("connected session");
-            assert_eq!(active.active_video_config.read().unwrap().display_id, 7);
+            assert_eq!(
+                active.active_video_config.read().unwrap().display_id,
+                display_id
+            );
         }
         // Raw LE f32 audio uplink helper handles valid and unaligned frames cleanly
-        let mic_le: Vec<u8> = [0.25f32, -0.5f32, 0.125f32]
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        client.push_mic_pcm(mic_le);
+        // A partially filled 10 ms AEC frame must not cross mute or route changes.
+        let audio_session = client.session.lock().unwrap().clone().unwrap();
+        let partial = 0.25f32.to_le_bytes().repeat(192);
+        assert!(!audio_session.is_voice_tx_active());
+        client.set_voice_tx_active(true);
+        assert!(audio_session.is_voice_tx_active());
+        client.push_mic_pcm(partial.clone());
         client.push_mic_pcm(vec![1u8, 2u8]);
+        client.set_voice_tx_active(false);
+        assert!(!audio_session.is_voice_tx_active());
+        client.push_mic_pcm(partial);
+        client.set_voice_tx_active(true);
+        assert!(
+            audio_session
+                .process_mic_dsp_48k_mono(&[0.1; 288])
+                .is_empty()
+        );
+        assert_eq!(audio_session.process_mic_dsp_48k_mono(&[0.1; 192]).len(), 1);
+        client.set_voice_tx_active(false);
+        drop(audio_session);
 
         let perms = client.session_permissions();
         assert!(perms.allow_keyboard_mouse && !perms.view_only);
@@ -1928,19 +2021,42 @@ mod tests {
         assert!(resp.ok, "file_browser_list failed: {}", resp.error);
         assert!(resp.entries.iter().any(|e| e.name == "readme.txt"));
 
-        // M2: Android file_browser_download must auto-accept the host offer and save the file cleanly
-        let dl_req_id = client.file_browser_download("readme.txt".into());
-        assert!(dl_req_id > 0);
+        // Even a failed browser request used to auto-accept unrelated pushes for a minute.
+        assert!(client.file_browser_download("missing.txt".into()) > 0);
+        client
+            .rt
+            .block_on(
+                running
+                    .admin_handle()
+                    .send_file_to_active_session(browse_root.join("readme.txt"), None),
+            )
+            .unwrap();
+        let next_event = || {
+            for _ in 0..120 {
+                if let Some(event) = client.poll_file_transfer_event() {
+                    return event;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            panic!("missing Android transfer event")
+        };
+        let unsolicited = next_event();
+        assert_eq!(unsolicited.status, "pending");
+        client.respond_incoming_file_offer(unsolicited.transfer_id, false);
+        assert_eq!(next_event().status, "failed");
+
+        assert!(client.file_browser_download("readme.txt".into()) > 0);
+        let offer = next_event();
+        assert_eq!(offer.status, "pending");
+        client.respond_incoming_file_offer(offer.transfer_id, true);
         let mut completed_download_path: Option<String> = None;
-        for _ in 0..80 {
-            if let Some(ev) = client.poll_file_transfer_event()
-                && ev.status == "completed"
-                && ev.direction == "download"
-            {
+        for _ in 0..6 {
+            let ev = next_event();
+            assert_eq!(ev.transfer_id, offer.transfer_id);
+            if ev.status == "completed" && ev.direction == "download" {
                 completed_download_path = Some(ev.detail);
                 break;
             }
-            std::thread::sleep(Duration::from_millis(25));
         }
         let saved = completed_download_path
             .expect("Android file_browser_download must complete without 15s PendingOffer timeout");

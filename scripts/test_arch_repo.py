@@ -18,7 +18,10 @@ class ArchRepoTests(unittest.TestCase):
     def test_parse_arch_pkgname_and_normalize(self) -> None:
         self.assertEqual(build_repo.parse_arch_pkgname('prismlink-0.1.0-1-x86_64.pkg.tar.zst'), 'prismlink')
         self.assertEqual(build_repo.parse_arch_pkgname('prismlink-relay-0.1.0.local.2-1-x86_64.pkg.tar.zst'), 'prismlink-relay')
-        self.assertEqual(build_repo.normalize_pkgver('v0.1.0-rc.1'), '0.1.0.rc.1')
+        self.assertEqual(build_repo.normalize_pkgver('v0.1.0-rc.1'), '0.1.0rc.1')
+        self.assertEqual(build_repo.normalize_pkgver('v0.1.0'), '0.1.0')
+        self.assertEqual(build_repo.normalize_pkgver('0.1.0-1'), '0.1.0pre.1')
+        self.assertEqual(build_repo.normalize_pkgver('0.1.0-preview-beta.1'), '0.1.0preview.beta.1')
 
     def test_stage_pkgbuilds_renders_tarball_and_hashes(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
@@ -35,15 +38,18 @@ class ArchRepoTests(unittest.TestCase):
                 pkgrel='2',
                 tarball=tarball,
             )
-            self.assertEqual(info['pkgver'], '0.2.0.beta.1')
+            self.assertEqual(info['tag'], 'v0.2.0-beta.1')
+            self.assertEqual(info['pkgver'], '0.2.0beta.1')
             self.assertEqual(info['pkgrel'], '2')
             self.assertEqual(info['sha256'], expected_hash)
             for pkg in build_repo.PACKAGES:
                 rendered = (out / pkg / 'PKGBUILD').read_text(encoding='utf-8')
-                self.assertIn('pkgver=0.2.0.beta.1', rendered)
+                self.assertIn('pkgver=0.2.0beta.1', rendered)
                 self.assertIn('pkgrel=2', rendered)
+                self.assertIn('_sourcever=${pkgver}', rendered)
+                self.assertIn('source=("PrismLink-${pkgver}.tar.gz")', rendered)
                 self.assertIn(f"sha256sums=('{expected_hash}')", rendered)
-                self.assertTrue((out / pkg / 'PrismLink-0.2.0.beta.1.tar.gz').is_file())
+                self.assertTrue((out / pkg / 'PrismLink-0.2.0beta.1.tar.gz').is_file())
 
     def test_build_site_incremental_merge_and_symlink_dereference(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

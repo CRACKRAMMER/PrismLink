@@ -16,6 +16,11 @@ import sys
 import tarfile
 import tempfile
 
+if __package__:
+    from . import release_versions
+else:
+    import release_versions
+
 ROOT = Path(__file__).resolve().parents[1]
 VALID_TARGETS = (
     'auto',
@@ -101,8 +106,23 @@ def bump_repo_version(root: Path, new_version: str) -> list[str]:
     clean = new_version.strip().lstrip('vV')
     if not SEMVER_RE.fullmatch(clean):
         raise ValueError(f'Expected MAJOR.MINOR.PATCH[-prerelease], got {new_version!r}')
-    updated: list[str] = []
+    metadata = {
+        rel: release_versions.updated_lock_text(root / rel, clean)
+        for rel in release_versions.CARGO_LOCKS
+    }
+    for rel, fields in release_versions.plist_versions(clean).items():
+        text = (root / rel).read_text(encoding='utf-8')
+        if rel == release_versions.APP_PLIST:
+            previous = release_versions.plist_field(text, 'CFBundleShortVersionString', rel)[1]
+            build = release_versions.plist_field(text, 'CFBundleVersion', rel)[1]
+            if previous != clean:
+                fields['CFBundleVersion'] = str(int(build) + 1)
+        for field, version in fields.items():
+            match = release_versions.plist_field(text, field, rel)
+            text = text[:match.start(1)] + version + text[match.end(1):]
+        metadata[rel] = text
 
+    updated: list[str] = []
     cargo_root = root / 'Cargo.toml'
     if cargo_root.is_file():
         text = cargo_root.read_text(encoding='utf-8')
@@ -153,17 +173,18 @@ def bump_repo_version(root: Path, new_version: str) -> list[str]:
             gradle_path.write_text(next_text, encoding='utf-8')
             updated.append('apps/android/app/build.gradle.kts')
 
-    arch_ver = clean.replace('-', '.')
+    arch_ver = release_versions.normalize_pkgver(clean)
     for rel in ('packaging/arch/prismlink/PKGBUILD', 'packaging/arch/prismlink-relay/PKGBUILD'):
         p = root / rel
         if p.is_file():
             text = p.read_text(encoding='utf-8')
             next_text, n = re.subn(r'^(pkgver=)[^\s]+', rf'\g<1>{arch_ver}', text, count=1, flags=re.M)
             if n:
+                next_text = re.sub(r'^_sourcever=.*$', f'_sourcever={clean}', next_text, flags=re.M)
                 p.write_text(next_text, encoding='utf-8')
                 updated.append(rel)
 
-    spec_ver = clean.replace('-', '~')
+    spec_ver = release_versions.rpm_version(clean)
     spec_path = root / 'packaging/linux/prismlink.spec'
     if spec_path.is_file():
         text = spec_path.read_text(encoding='utf-8')
@@ -178,18 +199,9 @@ def bump_repo_version(root: Path, new_version: str) -> list[str]:
             spec_path.write_text(next_text, encoding='utf-8')
             updated.append('packaging/linux/prismlink.spec')
 
-    plist_path = root / 'packaging/macos/Info.plist'
-    if plist_path.is_file():
-        text = plist_path.read_text(encoding='utf-8')
-        next_text, n = re.subn(
-            r'(<key>CFBundleShortVersionString</key>\s*<string>)[^<]+(</string>)',
-            rf'\g<1>{clean}\2',
-            text,
-            count=1,
-        )
-        if n:
-            plist_path.write_text(next_text, encoding='utf-8')
-            updated.append('packaging/macos/Info.plist')
+    for rel, text in metadata.items():
+        (root / rel).write_text(text, encoding='utf-8')
+        updated.append(rel)
 
     return updated
 
@@ -273,6 +285,14 @@ def _resolve_unified_linux_binary(root: Path) -> Path:
     return primary
 
 
+def _build_linux_binary(root: Path, name: str, manifest: Path) -> None:
+    # The installers consume these exact native paths, including when Cargo's
+    # global target directory points elsewhere.
+    cmd = ['cargo', 'build', '--release', '--locked', '--manifest-path', str(manifest),
+           '--bin', name, '--target-dir', str(manifest.parent / 'target')]
+    run(cmd, cwd=root)
+
+
 def _ensure_linux_binaries(root: Path, *, skip_build: bool, skip_launcher: bool) -> None:
     _ = skip_launcher
     unified_bin = _resolve_unified_linux_binary(root)
@@ -282,9 +302,9 @@ def _ensure_linux_binaries(root: Path, *, skip_build: bool, skip_launcher: bool)
     run(['pnpm', 'install', '--frozen-lockfile'], cwd=root)
     run(['pnpm', '--filter', '@prismlink/web', 'build'], cwd=root)
     run(['pnpm', '--filter', '@prismlink/desktop-launcher', 'build'], cwd=root)
-    run(['cargo', 'build', '--release', '--locked', '--bin', 'prismlink-relay'], cwd=root)
+    _build_linux_binary(root, 'prismlink-relay', root / 'Cargo.toml')
     launcher_toml = root / 'apps' / 'desktop-launcher' / 'src-tauri' / 'Cargo.toml'
-    run(['cargo', 'build', '--release', '--locked', '--manifest-path', str(launcher_toml), '--bin', 'prismlink'], cwd=root)
+    _build_linux_binary(root, 'prismlink', launcher_toml)
 
 
 def build_arch_packages(
@@ -433,6 +453,8 @@ def build_relay_archive(
     arch_label: str,
     skip_build: bool = False,
 ) -> Path:
+    if arch_label not in ('x64', 'arm64'):
+        raise ValueError(f'Unsupported Linux relay architecture: {arch_label}')
     target = 'x86_64-unknown-linux-gnu' if arch_label == 'x64' else 'aarch64-unknown-linux-gnu'
     plat = f'linux-{arch_label}'
     with tempfile.TemporaryDirectory(prefix='prismlink-relay-local-') as tmp_dir:
@@ -447,7 +469,9 @@ def build_relay_archive(
             tmp_dir,
         ]
         if skip_build:
-            cmd.append('--skip-build')
+            # The desktop build uses Cargo's native output, not the --target tree.
+            native = root / 'target' / 'release' / 'prismlink-relay'
+            cmd.extend(['--skip-build', '--binary', str(native.resolve())])
         run(cmd, cwd=root)
         src = Path(tmp_dir) / f'prismlink-relay-{plat}.tar.gz'
         dest = output_dir / format_versioned_artifact_name(resolved_ver, f'relay-{plat}.tar.gz')
@@ -642,27 +666,34 @@ def main(argv: list[str] | None = None) -> int:
         seq = args.local_seq if args.local_seq is not None else next_local_build_seq(output_dir / '.local_build_seq.json', base_version)
 
     resolved_ver = f'{base_version}-local.{seq}' if seq is not None else base_version
-    arch_pkgver = f'{base_version}.local.{seq}' if seq is not None else base_version.replace('-', '.')
     rpm_rel = f'0.local.{seq}' if seq is not None else '1'
     arch_label = normalize_arch_label()
 
     targets = _resolve_targets(args.targets, root=ROOT, no_android=args.no_android)
     print(f'==> Local release targets ({resolved_ver}): {", ".join(targets)}', flush=True)
 
-    linux_bin_targets = {'arch', 'linux-tarball', 'linux-rpm', 'linux-deb', 'linux-appimage', 'relay'}
-    if any(t in linux_bin_targets for t in targets):
+    desktop_targets = {'arch', 'linux-tarball', 'linux-rpm', 'linux-deb', 'linux-appimage'}
+    build_desktop = bool(desktop_targets.intersection(targets))
+    if build_desktop:
         _ensure_linux_binaries(ROOT, skip_build=args.skip_build, skip_launcher=args.skip_launcher)
 
     exported: list[Path] = []
     if 'arch' in targets:
-        exported.extend(build_arch_packages(ROOT, output_dir, pkgver=arch_pkgver, pkgrel='1', skip_launcher=args.skip_launcher))
+        # Local package revisions must sort below the official pkgrel=1.
+        exported.extend(build_arch_packages(
+            ROOT, output_dir,
+            pkgver=release_versions.normalize_pkgver(base_version),
+            pkgrel=f'0.{seq}' if seq is not None else '1',
+            skip_launcher=args.skip_launcher,
+        ))
     if 'linux-tarball' in targets:
         exported.append(build_linux_tarball(ROOT, output_dir, resolved_ver=resolved_ver, arch_label=arch_label, skip_launcher=args.skip_launcher))
     if 'linux-rpm' in targets:
-        rpm_dest = output_dir / f'prismlink-{base_version.split("-", 1)[0]}-{rpm_rel}.{py_platform.machine()}.rpm'
+        rpm_ver = release_versions.rpm_version(base_version)
+        rpm_dest = output_dir / f'prismlink-{rpm_ver}-{rpm_rel}.{py_platform.machine()}.rpm'
         env = {
             **os.environ,
-            'PRISMLINK_VERSION': resolved_ver,
+            'PRISMLINK_VERSION': base_version,
             'PRISMLINK_RPM_RELEASE': rpm_rel,
             'PRISMLINK_OUT_DIR': str(output_dir),
             'PRISMLINK_RPM_OUT': str(rpm_dest),
@@ -701,7 +732,14 @@ def main(argv: list[str] | None = None) -> int:
         run([str(ROOT / 'packaging' / 'linux' / 'build-appimage.sh')], cwd=ROOT, env=env)
         exported.append(app_dest)
     if 'relay' in targets:
-        exported.append(build_relay_archive(ROOT, output_dir, resolved_ver=resolved_ver, arch_label=arch_label, skip_build=True))
+        if not build_desktop and py_platform.system() == 'Linux':
+            native = ROOT / 'target' / 'release' / 'prismlink-relay'
+            if not args.skip_build or not native.is_file():
+                _build_linux_binary(ROOT, 'prismlink-relay', ROOT / 'Cargo.toml')
+        exported.append(build_relay_archive(
+            ROOT, output_dir, resolved_ver=resolved_ver, arch_label=arch_label,
+            skip_build=build_desktop or py_platform.system() == 'Linux',
+        ))
     if 'macos' in targets:
         dmg_dest = output_dir / format_versioned_artifact_name(resolved_ver, f'macos-{arch_label}.dmg')
         env = {

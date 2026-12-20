@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -33,6 +36,48 @@ class BuildLocalReleaseTests(unittest.TestCase):
             self.assertEqual(build_local_release.next_local_build_seq(state, '0.1.0'), 1)
             self.assertEqual(build_local_release.next_local_build_seq(state, '0.1.0'), 2)
             self.assertEqual(build_local_release.next_local_build_seq(state, '0.2.0'), 1)
+
+    def test_arch_revisions_keep_local_below_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(build_local_release, '_ensure_linux_binaries'), \
+                mock.patch.object(build_local_release, 'build_arch_packages', return_value=[]) as package:
+            ordered = []
+            for base, seq, version, revision in (
+                ('0.1.7-rc.2', 1, '0.1.7rc.2', '0.1'),
+                ('0.1.7-rc.2', None, '0.1.7rc.2', '1'),
+                ('0.1.7', 1, '0.1.7', '0.1'),
+                ('0.1.7', 2, '0.1.7', '0.2'),
+                ('0.1.7', 998, '0.1.7', '0.998'),
+                ('0.1.7', None, '0.1.7', '1'),
+                ('0.1.8', 1, '0.1.8', '0.1'),
+            ):
+                args = ['--version', base, '--targets', 'arch', '--output-dir', tmp]
+                args += ['--release-version'] if seq is None else ['--local-seq', str(seq)]
+                self.assertEqual(build_local_release.main(args), 0)
+                self.assertEqual(package.call_args.kwargs['pkgver'], version)
+                self.assertEqual(package.call_args.kwargs['pkgrel'], revision)
+                ordered.append(f'{version}-{revision}')
+            if shutil.which('vercmp'):
+                for older, newer in zip(ordered, ordered[1:]):
+                    result = subprocess.check_output(['vercmp', older, newer], text=True)
+                    self.assertLess(int(result), 0, f'{older} must be older than {newer}')
+
+    def test_rpm_release_and_prerelease_use_distinct_versions(self) -> None:
+        def package(_args, *, cwd, env):
+            Path(env['PRISMLINK_RPM_OUT']).touch()
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(build_local_release, '_ensure_linux_binaries'), \
+                mock.patch.object(build_local_release, 'run', side_effect=package) as run:
+            for base, version in [('1.4.0-rc.2', '1.4.0~rc.2'), ('1.4.0', '1.4.0')]:
+                for flags, revision in [(['--local-seq', '5'], '0.local.5'), (['--release-version'], '1')]:
+                    args = ['--version', base, '--targets', 'linux-rpm', '--output-dir', tmp, *flags]
+                    self.assertEqual(build_local_release.main(args), 0)
+                    env = run.call_args.kwargs['env']
+                    self.assertEqual(env['PRISMLINK_VERSION'], base)
+                    self.assertEqual(env['PRISMLINK_RPM_RELEASE'], revision)
+                    arch = build_local_release.py_platform.machine()
+                    self.assertEqual(Path(env['PRISMLINK_RPM_OUT']).name, f'prismlink-{version}-{revision}.{arch}.rpm')
 
     def test_format_versioned_artifact_name(self) -> None:
         self.assertEqual(

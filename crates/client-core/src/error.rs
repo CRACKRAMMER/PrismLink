@@ -22,6 +22,9 @@ pub enum ClientError {
     #[error("session not connected")]
     NotConnected,
 
+    #[error("{0}")]
+    FileTransfer(String),
+
     #[error("configuration error: {0}")]
     Config(String),
 }

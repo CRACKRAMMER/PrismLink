@@ -372,6 +372,165 @@ pub struct FileTransferUiItem {
     pub failed: bool,
 }
 
+impl FileTransferUiItem {
+    fn is_active(&self) -> bool {
+        !self.completed && !self.failed
+    }
+
+    fn can_cancel(&self) -> bool {
+        self.is_active() && self.transferred_bytes < self.total_bytes
+    }
+
+    fn fraction(&self) -> f32 {
+        if self.total_bytes == 0 {
+            return if self.completed { 1.0 } else { 0.0 };
+        }
+        (self.transferred_bytes as f32 / self.total_bytes as f32).clamp(0.0, 1.0)
+    }
+
+    fn status_label(&self, zh: bool) -> &str {
+        if self.completed {
+            return if zh { "校验通过" } else { "Verified" };
+        }
+        if self.failed {
+            return transfer_reason(&self.status, zh);
+        }
+        match (self.can_cancel(), zh) {
+            (false, true) => "校验中…",
+            (false, false) => "Verifying…",
+            (true, true) => "传输中…",
+            (true, false) => "Transferring…",
+        }
+    }
+}
+
+pub(crate) fn queued_folder(count: usize, zh: bool) -> String {
+    if zh {
+        format!("已将 {count} 个文件加入上传队列")
+    } else if count == 1 {
+        "Queued 1 file for upload".to_owned()
+    } else {
+        format!("Queued {count} files for upload")
+    }
+}
+
+pub(crate) fn queued_download(message: &str, zh: bool) -> String {
+    let count = message
+        .strip_prefix("queued ")
+        .and_then(|m| m.strip_suffix(" file(s)"))
+        .and_then(|n| n.parse::<usize>().ok());
+    match (count, zh) {
+        (Some(n), true) => format!("已将 {n} 个文件加入下载队列"),
+        (Some(1), false) => "Queued 1 file for download".into(),
+        (Some(n), false) => format!("Queued {n} files for download"),
+        (None, true) => "已加入下载队列".into(),
+        (None, false) => "Download queued".into(),
+    }
+}
+
+pub(crate) fn files_unavailable(zh: bool) -> &'static str {
+    if zh {
+        "当前会话未开放文件传输"
+    } else {
+        "File transfer is unavailable for this session"
+    }
+}
+
+pub(crate) fn transfer_reason(reason: &str, zh: bool) -> &str {
+    match reason {
+        "cancelled by client" => {
+            if zh {
+                "已取消"
+            } else {
+                "Cancelled"
+            }
+        }
+        "declined by user" => {
+            if zh {
+                "已拒收"
+            } else {
+                "Declined"
+            }
+        }
+        "file offer expired" => {
+            if zh {
+                "接收邀请已过期"
+            } else {
+                "Offer expired"
+            }
+        }
+        "download timed out" if zh => "下载超时，请重试",
+        "folder exceeds 512 files" if zh => "文件夹超过 512 个文件，请分批传输",
+        "directory contains no uploadable regular files" if zh => "文件夹内没有可上传的文件",
+        "directory contains no downloadable regular files" if zh => "文件夹内没有可下载的文件",
+        "source file unavailable" if zh => "源文件不可用",
+        "source file size changed" if zh => "源文件大小已改变，请重试",
+        "file transfer disabled by client settings" if zh => "本机已关闭文件传输",
+        "file transfer disabled by host permissions" if zh => "被控端已关闭文件传输",
+        "session disconnected" if zh => "会话已断开",
+        "timed out waiting for host confirmation" if zh => "等待被控端确认超时",
+        "timed out waiting for host accept" if zh => "等待被控端接收超时",
+        _ => reason,
+    }
+}
+
+/// Failures can precede Started, for example when the receive directory cannot be opened.
+pub(crate) fn fail_file_transfer(
+    history: &mut Vec<FileTransferUiItem>,
+    offers: &mut Vec<PendingFileOfferUi>,
+    transfer_id: u64,
+    direction: &str,
+    filename: &str,
+    reason: &str,
+) {
+    let mut total_bytes = 0;
+    if let Some(idx) = offers.iter().position(|o| o.transfer_id == transfer_id) {
+        total_bytes = offers.remove(idx).total_bytes;
+    }
+    if let Some(item) = history.iter_mut().find(|ft| ft.transfer_id == transfer_id) {
+        if item.is_active() {
+            item.failed = true;
+            item.status = reason.to_owned();
+        }
+        return;
+    }
+    add_file_transfer(
+        history,
+        FileTransferUiItem {
+            transfer_id,
+            direction: direction.to_owned(),
+            filename: filename.to_owned(),
+            transferred_bytes: 0,
+            total_bytes,
+            status: reason.to_owned(),
+            completed: false,
+            failed: true,
+        },
+    );
+}
+
+const FILE_TRANSFER_HISTORY_LIMIT: usize = 12;
+
+/// Keep start order, newest first. Prefer retiring the oldest finished row when full.
+pub(crate) fn add_file_transfer(history: &mut Vec<FileTransferUiItem>, item: FileTransferUiItem) {
+    if history.len() >= FILE_TRANSFER_HISTORY_LIMIT {
+        let index = history
+            .iter()
+            .rposition(|entry| !entry.is_active())
+            .unwrap_or(history.len() - 1);
+        history.remove(index);
+    }
+    history.insert(0, item);
+}
+
+/// Both views prioritize active jobs without reordering the history on every progress update.
+fn ordered_transfers(history: &[FileTransferUiItem]) -> impl Iterator<Item = &FileTransferUiItem> {
+    history
+        .iter()
+        .filter(|entry| entry.is_active())
+        .chain(history.iter().filter(|entry| !entry.is_active()))
+}
+
 /// Floating Voice Typing / Local ASR Dictation dialog state.
 #[derive(Debug, Clone, Default)]
 pub struct VoiceTypingState {
@@ -382,13 +541,20 @@ pub struct VoiceTypingState {
     pub asr_available: bool,
 }
 
-/// Non-blocking auto-reconnect countdown HUD banner state.
+#[derive(Debug, Clone, Copy)]
+pub enum ReconnectPhase {
+    Countdown(u32),
+    Connecting,
+    AwaitingApproval,
+}
+
+/// Non-blocking auto-reconnect HUD state.
 #[derive(Debug, Clone)]
 pub struct ReconnectUiState {
     pub host_name: String,
     pub attempt: u32,
     pub max_attempts: u32,
-    pub seconds_remaining: u32,
+    pub phase: ReconnectPhase,
     pub last_error: Option<String>,
 }
 
@@ -446,6 +612,27 @@ pub struct ChatUiState {
     pub input: String,
     pub messages: Vec<ClientChatMessage>,
     pub unread_count: u32,
+}
+
+impl ChatUiState {
+    pub(crate) fn set_open(&mut self, open: bool) {
+        self.open = open;
+        if open {
+            self.unread_count = 0;
+        }
+    }
+}
+
+pub(crate) fn clear_session_panels(
+    chat: &mut ChatUiState,
+    browser: &mut FileBrowserUiState,
+    transfers: &mut Vec<FileTransferUiItem>,
+    offers: &mut Vec<PendingFileOfferUi>,
+) {
+    *chat = ChatUiState::default();
+    *browser = FileBrowserUiState::default();
+    transfers.clear();
+    offers.clear();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -521,6 +708,7 @@ pub struct InStreamUiContext<'a> {
     pub clipboard_status: &'a str,
     pub voice_typing_open: bool,
     pub file_browser_open: bool,
+    pub files_allowed: bool,
     pub active_virtual_display_id: Option<u32>,
     pub mouse_captured: bool,
     pub mouse_mode: MouseMode,
@@ -558,6 +746,7 @@ pub struct InStreamUiContext<'a> {
     pub drawer_tab: &'a mut HudDrawerTab,
     pub is_recording: bool,
     pub recording_elapsed_secs: u64,
+    pub screenshot_busy: bool,
     pub capture_status: Option<&'a str>,
     pub chat_open: bool,
     pub chat_unread: u32,
@@ -666,7 +855,7 @@ pub enum UiAction {
     SetHudOpacity(u32),
     ToggleRecording,
     TakeScreenshot,
-    ToggleChatDrawer,
+    SetChatDrawerOpen(bool),
     SendChatMessage(String),
     ToggleWhiteboard,
     SendAnnotation(ClientAnnotationEvent),
@@ -2531,7 +2720,7 @@ pub fn draw_in_stream_osd(
                                                         actions.push(UiAction::ToggleCameraUplink(cam_on));
                                                     }
                                                     let host_locked_vo = stream_ctx.host_session_permissions.view_only
-                                                        || !stream_ctx.host_session_permissions.allow_keyboard_mouse;
+                                                        || stream_ctx.control_state.your_role == ClientControlRole::Observer;
                                                     let mut vo = stream_ctx.view_only || host_locked_vo;
                                                     let vo_label = if host_locked_vo {
                                                         if zh {
@@ -2599,7 +2788,9 @@ pub fn draw_in_stream_osd(
                                                         .size(11.5),
                                                     )
                                                     .selected(stream_ctx.file_browser_open);
-                                                    if ui.add(fb_btn).clicked() {
+                                                    if ui.add_enabled(stream_ctx.files_allowed, fb_btn)
+                                                        .on_disabled_hover_text(files_unavailable(zh))
+                                                        .clicked() {
                                                         actions.push(UiAction::ToggleFileBrowserWindow);
                                                     }
                                                     if !stream_ctx.active_file_transfers.is_empty() {
@@ -2660,14 +2851,8 @@ pub fn draw_in_stream_osd(
                                                         }
                                                     });
                                                 }
-                                                for ft in stream_ctx.active_file_transfers.iter().take(3) {
-                                                    let pct = if ft.total_bytes > 0 {
-                                                        (ft.transferred_bytes as f32
-                                                            / ft.total_bytes as f32)
-                                                            .clamp(0.0, 1.0)
-                                                    } else {
-                                                        1.0
-                                                    };
+                                                for ft in ordered_transfers(stream_ctx.active_file_transfers).take(3) {
+                                                    let pct = ft.fraction();
                                                     let col = if ft.failed {
                                                         c32(pal.status_danger, 255)
                                                     } else if ft.completed {
@@ -2683,7 +2868,7 @@ pub fn draw_in_stream_osd(
                                                                 ft.filename,
                                                                 format_bytes_human(ft.transferred_bytes),
                                                                 format_bytes_human(ft.total_bytes),
-                                                                ft.status
+                                                                ft.status_label(zh)
                                                             ))
                                                             .monospace()
                                                             .size(10.5)
@@ -2692,8 +2877,7 @@ pub fn draw_in_stream_osd(
                                                         ui.with_layout(
                                                             egui::Layout::right_to_left(egui::Align::Center),
                                                             |ui| {
-                                                                if !ft.completed
-                                                                    && !ft.failed
+                                                                if ft.can_cancel()
                                                                     && vector_close_button(
                                                                         ui,
                                                                         c32(pal.text_muted, 255),
@@ -2734,10 +2918,16 @@ pub fn draw_in_stream_osd(
                                                         .size(12.0)
                                                         .color(c32(pal.text_secondary, 255)),
                                                     );
-                                                    if ui
-                                                        .small_button(if zh { "截图 PNG" } else { "Screenshot" })
-                                                        .clicked()
-                                                    {
+                                                    let shot_label = match (stream_ctx.screenshot_busy, zh) {
+                                                        (true, true) => "截图中…",
+                                                        (true, false) => "Capturing…",
+                                                        (false, true) => "截图 PNG",
+                                                        (false, false) => "Screenshot",
+                                                    };
+                                                    if ui.add_enabled(
+                                                        !stream_ctx.screenshot_busy,
+                                                        egui::Button::new(shot_label).small(),
+                                                    ).clicked() {
                                                         actions.push(UiAction::TakeScreenshot);
                                                     }
                                                     let rec_lbl = if stream_ctx.is_recording {
@@ -2785,7 +2975,7 @@ pub fn draw_in_stream_osd(
                                                     )
                                                     .selected(stream_ctx.chat_open);
                                                     if ui.add(chat_btn).clicked() {
-                                                        actions.push(UiAction::ToggleChatDrawer);
+                                                        actions.push(UiAction::SetChatDrawerOpen(!stream_ctx.chat_open));
                                                     }
                                                     let wb_btn = egui::Button::new(
                                                         egui::RichText::new(if zh {
@@ -4121,60 +4311,59 @@ pub fn draw_file_browser_window(
                     if !transfers.is_empty() {
                         ui.add_space(6.0);
                         ui.separator();
-                        for ft in transfers.iter().rev().take(4) {
-                            let pct = if ft.total_bytes > 0 {
-                                (ft.transferred_bytes as f32 / ft.total_bytes as f32)
-                                    .clamp(0.0, 1.0)
-                            } else {
-                                1.0
-                            };
-                            let bar_col = if ft.failed {
-                                c32(pal.status_danger, 255)
-                            } else if ft.completed {
-                                c32(pal.status_lan, 255)
-                            } else {
-                                c32(pal.accent, 255)
-                            };
-                            ui.horizontal(|ui| {
-                                paint_arrow_dir(ui, ft.direction != "download", bar_col);
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} · {} / {} ({:.0}%) · {}",
-                                        ft.filename,
-                                        format_bytes_human(ft.transferred_bytes),
-                                        format_bytes_human(ft.total_bytes),
-                                        pct * 100.0,
-                                        ft.status
-                                    ))
-                                    .monospace()
-                                    .size(10.5)
-                                    .color(c32(pal.text_secondary, 255)),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if !ft.completed
-                                            && !ft.failed
-                                            && vector_close_button(
-                                                ui,
-                                                c32(pal.text_muted, 255),
-                                                c32(pal.status_danger, 255),
-                                            )
-                                            .clicked()
-                                        {
-                                            actions.push(UiAction::CancelFileTransfer(
-                                                ft.transfer_id,
-                                            ));
-                                        }
-                                    },
-                                );
+                        egui::ScrollArea::vertical()
+                            .id_salt("fb_transfer_scroll")
+                            .max_height(124.0)
+                            .show(ui, |ui| {
+                                for ft in ordered_transfers(transfers) {
+                                    let pct = ft.fraction();
+                                    let bar_col = if ft.failed {
+                                        c32(pal.status_danger, 255)
+                                    } else if ft.completed {
+                                        c32(pal.status_lan, 255)
+                                    } else {
+                                        c32(pal.accent, 255)
+                                    };
+                                    ui.horizontal(|ui| {
+                                        paint_arrow_dir(ui, ft.direction != "download", bar_col);
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} · {} / {} ({:.0}%) · {}",
+                                                ft.filename,
+                                                format_bytes_human(ft.transferred_bytes),
+                                                format_bytes_human(ft.total_bytes),
+                                                pct * 100.0,
+                                                ft.status_label(zh)
+                                            ))
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(c32(pal.text_secondary, 255)),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ft.can_cancel()
+                                                    && vector_close_button(
+                                                        ui,
+                                                        c32(pal.text_muted, 255),
+                                                        c32(pal.status_danger, 255),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    actions.push(UiAction::CancelFileTransfer(
+                                                        ft.transfer_id,
+                                                    ));
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add(
+                                        egui::ProgressBar::new(pct)
+                                            .desired_height(6.0)
+                                            .fill(bar_col),
+                                    );
+                                }
                             });
-                            ui.add(
-                                egui::ProgressBar::new(pct)
-                                    .desired_height(6.0)
-                                    .fill(bar_col),
-                            );
-                        }
                     }
                 });
         });
@@ -4209,22 +4398,28 @@ pub fn draw_reconnect_banner(
                 .inner_margin(egui::Margin::symmetric(16, 10))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let msg = if zh {
-                            format!(
-                                "连接已断开，正在重连 {}（第 {}/{} 次，{}s 后重试）…",
-                                state.host_name,
-                                state.attempt,
-                                state.max_attempts,
-                                state.seconds_remaining
-                            )
-                        } else {
-                            format!(
-                                "Connection lost — reconnecting to {} (attempt {}/{}, retrying in {}s)…",
-                                state.host_name,
-                                state.attempt,
-                                state.max_attempts,
-                                state.seconds_remaining
-                            )
+                        let host = &state.host_name;
+                        let attempt = state.attempt;
+                        let max = state.max_attempts;
+                        let msg = match (state.phase, zh) {
+                            (ReconnectPhase::Countdown(seconds), true) => {
+                                format!("{seconds} 秒后重连 {host}（第 {attempt}/{max} 次）")
+                            }
+                            (ReconnectPhase::Countdown(seconds), false) => {
+                                format!("Retrying {host} in {seconds}s ({attempt}/{max})")
+                            }
+                            (ReconnectPhase::Connecting, true) => {
+                                format!("正在重连 {host}（第 {attempt}/{max} 次）…")
+                            }
+                            (ReconnectPhase::Connecting, false) => {
+                                format!("Reconnecting to {host} ({attempt}/{max})…")
+                            }
+                            (ReconnectPhase::AwaitingApproval, true) => {
+                                format!("等待 {host} 批准重连…")
+                            }
+                            (ReconnectPhase::AwaitingApproval, false) => {
+                                format!("Waiting for {host} to approve reconnection…")
+                            }
                         };
                         ui.label(
                             egui::RichText::new(msg)
@@ -4233,10 +4428,7 @@ pub fn draw_reconnect_banner(
                                 .color(c32(pal.status_derp, 255)),
                         );
                         ui.add_space(10.0);
-                        if ui
-                            .button(if zh { "取消重连" } else { "Cancel" })
-                            .clicked()
-                        {
+                        if ui.button(if zh { "取消重连" } else { "Cancel" }).clicked() {
                             actions.push(UiAction::CancelReconnect);
                         }
                     });
@@ -4716,7 +4908,7 @@ pub fn draw_notification_toast(
                 .corner_radius(egui::CornerRadius::same(12))
                 .inner_margin(egui::Margin::symmetric(14, 10))
                 .show(ui, |ui| {
-                    ui.set_max_width(340.0);
+                    ui.set_max_width((ctx.content_rect().width() - 66.0).clamp(120.0, 340.0));
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(title)
@@ -4725,14 +4917,21 @@ pub fn draw_notification_toast(
                                 .color(c32(pal.text_primary, 255)),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button(
-                                    egui::RichText::new("✕")
-                                        .size(11.0)
-                                        .color(c32(pal.text_muted, 255)),
-                                )
-                                .clicked()
-                            {
+                            let label = if locale.is_zh() {
+                                "关闭通知"
+                            } else {
+                                "Dismiss notification"
+                            };
+                            let close = vector_close_button(
+                                ui,
+                                c32(pal.text_secondary, 255),
+                                c32(pal.text_primary, 255),
+                            )
+                            .on_hover_text(label);
+                            close.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
+                            });
+                            if close.clicked() {
                                 dismissed = true;
                             }
                             if open_chat_on_click {
@@ -4748,7 +4947,7 @@ pub fn draw_notification_toast(
                                     )
                                     .clicked()
                                 {
-                                    actions.push(UiAction::ToggleChatDrawer);
+                                    actions.push(UiAction::SetChatDrawerOpen(true));
                                     dismissed = true;
                                 }
                             }
@@ -5075,6 +5274,153 @@ pub fn draw_no_video_diagnostic_overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn transfer(transfer_id: u64) -> FileTransferUiItem {
+        FileTransferUiItem {
+            transfer_id,
+            direction: "upload".into(),
+            filename: format!("{transfer_id}.txt"),
+            transferred_bytes: 0,
+            total_bytes: 100,
+            status: String::new(),
+            completed: false,
+            failed: false,
+        }
+    }
+
+    #[test]
+    fn folder_queue_feedback_matches_locale_and_limits() {
+        assert_eq!(
+            queued_download("queued 12 file(s)", true),
+            "已将 12 个文件加入下载队列"
+        );
+        assert_eq!(queued_download("", false), "Download queued");
+        assert_eq!(queued_folder(1, false), "Queued 1 file for upload");
+        assert_eq!(
+            transfer_reason("folder exceeds 512 files", true),
+            "文件夹超过 512 个文件，请分批传输"
+        );
+    }
+
+    #[test]
+    fn verification_and_failure_are_not_cancellable_transfers() {
+        let mut item = transfer(3);
+        item.transferred_bytes = item.total_bytes;
+        assert!(item.is_active());
+        assert!(!item.can_cancel());
+        assert_eq!(item.status_label(true), "校验中…");
+        let mut history = vec![item];
+        let mut pending = vec![PendingFileOfferUi {
+            transfer_id: 5,
+            filename: "new.txt".into(),
+            total_bytes: 120,
+        }];
+        fail_file_transfer(
+            &mut history,
+            &mut pending,
+            3,
+            "upload",
+            "3.txt",
+            "cancelled by client",
+        );
+        assert_eq!(history[0].status_label(true), "已取消");
+        assert!(!history[0].is_active());
+        fail_file_transfer(
+            &mut history,
+            &mut pending,
+            5,
+            "download",
+            "new.txt",
+            "file offer expired",
+        );
+        assert!(pending.is_empty());
+        assert_eq!(history[0].status_label(false), "Offer expired");
+        assert_eq!(history[0].total_bytes, 120);
+        assert_eq!(history[0].fraction(), 0.0);
+    }
+
+    #[test]
+    fn transfer_views_show_newest_active_first_and_keep_older_rows_accessible() {
+        let mut history = Vec::new();
+        for id in 1..=7 {
+            add_file_transfer(&mut history, transfer(id));
+        }
+        history[1].completed = true; // 6
+        history[3].failed = true; // 4
+        let ids: Vec<_> = ordered_transfers(&history)
+            .map(|ft| ft.transfer_id)
+            .collect();
+        assert_eq!(&ids[..3], &[7, 5, 3]);
+        assert_eq!(ids, [7, 5, 3, 2, 1, 6, 4]);
+    }
+
+    #[test]
+    fn transfer_history_evicts_oldest_finished_rows_before_active_ones() {
+        let mut history = Vec::new();
+        for id in 1..=12 {
+            add_file_transfer(&mut history, transfer(id));
+        }
+        history[10].failed = true; // 2
+        history[4].completed = true; // 8
+        for (new_id, evicted) in [(13, 2), (14, 8), (15, 1)] {
+            add_file_transfer(&mut history, transfer(new_id));
+            assert_eq!(history.len(), 12);
+            assert_eq!(history[0].transfer_id, new_id);
+            assert!(!history.iter().any(|ft| ft.transfer_id == evicted));
+            assert_eq!(history.iter().any(|ft| ft.transfer_id == 1), new_id < 15);
+        }
+    }
+
+    #[test]
+    fn returning_to_the_dashboard_clears_session_panels() {
+        let mut chat = ChatUiState {
+            unread_count: 3,
+            input: "draft".into(),
+            ..Default::default()
+        };
+        let mut browser = FileBrowserUiState {
+            remote_path: "old-folder".into(),
+            new_folder_name: "draft".into(),
+            manual_upload_path: "old-file".into(),
+            confirm_delete_path: Some("old-file".into()),
+            loading_remote: true,
+            ..Default::default()
+        };
+        let mut transfers = vec![transfer(1)];
+        let mut offers = vec![PendingFileOfferUi {
+            transfer_id: 2,
+            filename: "old-offer".into(),
+            total_bytes: 123,
+        }];
+
+        clear_session_panels(&mut chat, &mut browser, &mut transfers, &mut offers);
+        assert!(chat.input.is_empty());
+        assert_eq!(chat.unread_count, 0);
+        assert!(browser.remote_path.is_empty());
+        assert!(browser.new_folder_name.is_empty());
+        assert!(browser.manual_upload_path.is_empty());
+        assert!(browser.confirm_delete_path.is_none());
+        assert!(!browser.loading_remote);
+        assert!(transfers.is_empty());
+        assert!(offers.is_empty());
+    }
+
+    #[test]
+    fn opening_chat_again_keeps_the_drawer_and_draft_open() {
+        let mut chat = ChatUiState {
+            unread_count: 3,
+            input: "draft".into(),
+            ..Default::default()
+        };
+        chat.set_open(!chat.open);
+        assert!(chat.open);
+        assert_eq!(chat.unread_count, 0);
+        chat.set_open(true);
+        assert!(chat.open);
+        assert_eq!(chat.input, "draft");
+        chat.set_open(!chat.open);
+        assert!(!chat.open);
+    }
 
     #[test]
     fn compute_frametime_stats_handles_empty_and_ordered_p99() {

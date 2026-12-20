@@ -3,6 +3,9 @@ use prismlink_host_core::{HostConfig, HostError};
 
 pub mod keymap;
 
+#[cfg(any(target_os = "windows", test))]
+mod virtual_mic;
+
 #[cfg(target_os = "windows")]
 pub mod audio_wasapi;
 #[cfg(target_os = "windows")]
