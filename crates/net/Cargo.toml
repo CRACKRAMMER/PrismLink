@@ -10,6 +10,7 @@ async-trait.workspace = true
 bytes.workspace = true
 mdns-sd.workspace = true
 prismlink-protocol.workspace = true
+prost.workspace = true
 rand.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true

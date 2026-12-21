@@ -78,6 +78,10 @@ impl FileBrowserService {
             && matches!(
                 last.as_str(),
                 "host_identity.key"
+                    | "device_identity.key"
+                    | "paired_devices.toml"
+                    | "adb_identity_rsa.pem"
+                    | "commands.toml"
                     | "admin_session.json"
                     | "host.toml"
                     | "authorized_clients.toml"

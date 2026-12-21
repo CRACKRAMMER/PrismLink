@@ -1,0 +1,23 @@
+[package]
+name = "prismlink-host-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "PrismLink 2.0 Android Host backend (Tier 1 Shell/ADB/Shizuku & Tier 2 Root only; Binder Surface zero-copy + socketpair PCM audio)"
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+crossbeam-channel.workspace = true
+prismlink-host-core.workspace = true
+prismlink-media-common.workspace = true
+prismlink-protocol.workspace = true
+prismlink-uinput-linux.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -23,6 +23,11 @@ use prismlink_protocol::{
     proto,
 };
 
+mod adb_host_ffi;
+mod peer_daemon_ffi;
+pub use adb_host_ffi::*;
+pub use peer_daemon_ffi::*;
+
 uniffi::setup_scaffolding!();
 
 #[derive(Debug, Clone, uniffi::Record)]

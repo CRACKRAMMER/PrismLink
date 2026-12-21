@@ -8,7 +8,10 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, Sender};
 use prismlink_host_core::{ClipboardBackend, ClipboardLazyFetcher, HostError};
-use prismlink_media_common::{ClipboardFormatMeta, ClipboardOfferMeta, sha256_bytes};
+use prismlink_media_common::{
+    ClipboardFormatMeta, ClipboardOfferMeta, ClipboardOsMetadata, is_sensitive_clipboard_metadata,
+    sha256_bytes,
+};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 use wayland_client::protocol::{wl_registry, wl_seat};
@@ -173,6 +176,18 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandClipState {
                 // Suppress self-echo when KWin/Mutter broadcasts our own `set_selection()` back
                 // to us, preserving true Lazy Fetch (no eager network download until a local app pastes).
                 if mimes.iter().any(|m| m == PRISMLINK_OWN_CLIP_MIME) {
+                    offer.destroy();
+                    return;
+                }
+
+                // Mandatory sensitive clipboard filter (e.g. `x-kde-passwordManagerHint` / KeePassXC):
+                // never read, sync, queue, or cache password-manager selections.
+                if is_sensitive_clipboard_metadata(&ClipboardOsMetadata {
+                    format_names: mimes.clone(),
+                    android_is_sensitive: false,
+                    windows_can_include_in_history: None,
+                }) {
+                    debug!("skipping sensitive Linux Wayland clipboard offer");
                     offer.destroy();
                     return;
                 }

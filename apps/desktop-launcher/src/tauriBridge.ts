@@ -900,3 +900,91 @@ export function createLocalHostAdminAdapter(): HostAdminAdapter {
       ),
   };
 }
+
+// ---- PrismLink 2.0 Persistent User-Session Peer Daemon IPC Bridge ----
+
+export async function daemonGetStatus(): Promise<Record<string, unknown>> {
+  if (!isTauriRuntime()) {
+    return { connected_peer_count: 0, active_media_sessions: 0, supported_plugins: [] };
+  }
+  return tauriInvoke("daemon_get_status");
+}
+
+export async function daemonListPairedDevices(): Promise<
+  Array<{
+    record: {
+      device_id: string;
+      display_name: string;
+      platform_os: string;
+      revoked: boolean;
+      acl: import("@prismlink/ui").PerPeerAclDto;
+    };
+    connected: boolean;
+    via_relay: boolean;
+    telemetry?: import("@prismlink/ui").PeerDeviceTelemetryDto | null;
+  }>
+> {
+  if (!isTauriRuntime()) return [];
+  return tauriInvoke("daemon_list_paired_devices");
+}
+
+export async function daemonUpdatePeerAcl(
+  deviceId: string,
+  acl: import("@prismlink/ui").PerPeerAclDto,
+): Promise<unknown> {
+  if (!isTauriRuntime()) return null;
+  return tauriInvoke("daemon_update_peer_acl", { deviceId, acl });
+}
+
+export async function daemonRingPeer(deviceId: string, durationSecs = 10, stop = false): Promise<unknown> {
+  if (!isTauriRuntime()) return null;
+  return tauriInvoke("daemon_ring_peer", { deviceId, durationSecs, stop });
+}
+
+export async function daemonPluginAction(
+  pluginId: string,
+  action: string,
+  params: Record<string, unknown> = {},
+): Promise<unknown> {
+  if (!isTauriRuntime()) return null;
+  return tauriInvoke("daemon_plugin_action", { pluginId, action, params });
+}
+
+export async function adbDiscoverWireless(timeoutMs = 1500): Promise<{
+  pairing: Array<{ service_type: string; instance_name: string; addrs: string[] }>;
+  connect: Array<{ service_type: string; instance_name: string; addrs: string[] }>;
+}> {
+  if (!isTauriRuntime()) return { pairing: [], connect: [] };
+  return tauriInvoke("adb_discover_wireless", { timeoutMs });
+}
+
+export async function adbPairWireless(
+  host: string,
+  port: number,
+  pairingCode: string,
+): Promise<{ peer_device_guid: string }> {
+  if (!isTauriRuntime()) return { peer_device_guid: "preview-guid" };
+  return tauriInvoke("adb_pair_wireless", { host, port, pairingCode });
+}
+
+export async function adbActivateAndroidHost(
+  host: string,
+  port: number,
+  apkPath: string,
+  binderToken: string,
+  packageName = "com.crackrammer.prismlink",
+): Promise<{ output: string }> {
+  if (!isTauriRuntime()) return { output: "" };
+  return tauriInvoke("adb_activate_android_host", {
+    host,
+    port,
+    apkPath,
+    packageName,
+    binderToken,
+  });
+}
+
+export async function adbDetectUsbDevices(): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  return tauriInvoke("adb_detect_usb_devices");
+}

@@ -1,7 +1,10 @@
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 use std::process::Command;
 
 use prismlink_protocol::proto::RemotePowerAction;
-use tracing::{info, warn};
+use tracing::info;
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+use tracing::warn;
 
 /// RAII guard that mutes the Host's default speakers upon stream start and
 /// **precisely restores the original mute state** on disconnect/drop (Guardrail #4).
@@ -62,6 +65,7 @@ impl Drop for HostSpeakerMuteGuard {
 }
 
 /// Prefer trusted absolute OS binary paths before falling back to `PATH` (L-3).
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 fn resolve_system_bin(candidates: &[&str], fallback: &str) -> std::ffi::OsString {
     for path in candidates {
         if std::path::Path::new(path).is_file() {
@@ -270,6 +274,10 @@ pub fn lock_host_session() -> Result<(), String> {
             Err("pmset displaysleepnow failed".to_owned())
         }
     }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        Err("session lock is handled by platform host binder on this OS".to_owned())
+    }
 }
 
 /// Execute a remote power action (Lock / Sleep / Restart / Shutdown).
@@ -303,6 +311,11 @@ pub fn execute_remote_power_action(action: RemotePowerAction, dry_run: bool) -> 
             let res = Command::new(resolve_system_bin(&["/usr/bin/pmset"], "pmset"))
                 .arg("sleepnow")
                 .status();
+            #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+            let res: Result<std::process::ExitStatus, std::io::Error> = Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unsupported on this OS",
+            ));
             match res {
                 Ok(st) if st.success() => (true, "host sleep initiated".to_owned()),
                 Ok(st) => (false, format!("sleep command exited {st}")),
@@ -328,6 +341,11 @@ pub fn execute_remote_power_action(action: RemotePowerAction, dry_run: bool) -> 
             let res = Command::new(resolve_system_bin(&["/usr/bin/osascript"], "osascript"))
                 .args(["-e", "tell app \"System Events\" to restart"])
                 .status();
+            #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+            let res: Result<std::process::ExitStatus, std::io::Error> = Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unsupported on this OS",
+            ));
             match res {
                 Ok(st) if st.success() => (true, "host restart initiated".to_owned()),
                 Ok(st) => (false, format!("restart command exited {st}")),
@@ -353,6 +371,11 @@ pub fn execute_remote_power_action(action: RemotePowerAction, dry_run: bool) -> 
             let res = Command::new(resolve_system_bin(&["/usr/bin/osascript"], "osascript"))
                 .args(["-e", "tell app \"System Events\" to shut down"])
                 .status();
+            #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+            let res: Result<std::process::ExitStatus, std::io::Error> = Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unsupported on this OS",
+            ));
             match res {
                 Ok(st) if st.success() => (true, "host shutdown initiated".to_owned()),
                 Ok(st) => (false, format!("shutdown command exited {st}")),

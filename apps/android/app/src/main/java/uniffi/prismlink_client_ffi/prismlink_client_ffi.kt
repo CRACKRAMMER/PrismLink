@@ -675,6 +675,14 @@ internal object IntegrityCheckingUniffiLib {
     }
 
     internal fun ensureInitialized() = Unit
+    external fun uniffi_prismlink_client_ffi_checksum_func_adb_activate_privileged_daemon(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_func_adb_discover_wireless_services(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_func_adb_pair_wireless_device(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_func_android_host_resolve_input_route(
+    ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_active_virtual_display_id(
     ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_apps(
@@ -811,9 +819,59 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_wake_host_wol(
     ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_androidhostmediabridge_audio_stats(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_androidhostmediabridge_mark_audio_degraded(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_androidhostmediabridge_push_encoded_annex_b_frame(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_androidhostmediabridge_push_pcm_f32_le_frame(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_androidhostmediabridge_stop(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_androidhostmediabridge_take_idr_requested(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_androidhostmediabridge_target_bitrate_kbps(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_broadcast_android_notification(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_broadcast_media_state(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_connect_peer(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_issue_pairing_pin(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_list_clipboard_history(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_list_paired_devices(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_poll_ui_event(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_push_local_clipboard_text(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_resolve_media_approval(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_revoke_peer(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_ring_peer(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_send_media_control(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_share_url_or_text(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_status(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_update_local_telemetry(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_update_peer_acl(
+    ): Int
     external fun uniffi_prismlink_client_ffi_checksum_constructor_prismlinkandroidclient_new(
     ): Int
     external fun uniffi_prismlink_client_ffi_checksum_constructor_prismlinkandroidclient_new_with_storage_dir(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_constructor_androidhostmediabridge_new(
+    ): Int
+    external fun uniffi_prismlink_client_ffi_checksum_constructor_prismlinkpeerdaemon_start(
     ): Int
     external fun ffi_prismlink_client_ffi_uniffi_contract_version(
     ): Int
@@ -873,7 +931,7 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_destroy_virtual_display(`ptr`: Long,`displayId`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_detach_gamepad(`ptr`: Long,`slot`: Byte,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_detach_gamepad(`ptr`: Long,`slot`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_disconnect(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -893,7 +951,7 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_is_disconnected(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
-    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_notify_network_changed(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_notify_network_changed(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_pending_approval(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -921,7 +979,7 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_reconfigure_stream(`ptr`: Long,`width`: Int,`height`: Int,`fps`: Int,`bitrateKbps`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_reconnect_with_config(`ptr`: Long,`config`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_reconnect_with_config(`ptr`: Long,`config`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_release_control(`ptr`: Long,`reason`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -969,7 +1027,7 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_set_privacy_mode(`ptr`: Long,`blackScreen`: Byte,`lockPhysicalInput`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_set_voice_tx_active(`ptr`: Long,`active`: Byte,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_set_voice_tx_active(`ptr`: Long,`active`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_switch_display(`ptr`: Long,`displayId`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
@@ -979,6 +1037,72 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_wake_host_wol(`ptr`: Long,`macColonHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_clone_androidhostmediabridge(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Long
+    external fun uniffi_prismlink_client_ffi_fn_free_androidhostmediabridge(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_constructor_androidhostmediabridge_new(`width`: Int,`height`: Int,`fps`: Int,`bitrateKbps`: Int,`audioFrameMs`: Short,uniffi_out_err: UniffiRustCallStatus, 
+    ): Long
+    external fun uniffi_prismlink_client_ffi_fn_method_androidhostmediabridge_audio_stats(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_androidhostmediabridge_mark_audio_degraded(`ptr`: Long,`reason`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_androidhostmediabridge_push_encoded_annex_b_frame(`ptr`: Long,`streamId`: Byte,`frameId`: Int,`captureTsUs`: Long,`isIdr`: Byte,`hasCodecConfig`: Byte,`codec`: RustBuffer.ByValue,`payload`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
+    external fun uniffi_prismlink_client_ffi_fn_method_androidhostmediabridge_push_pcm_f32_le_frame(`ptr`: Long,`rawLeBytes`: RustBuffer.ByValue,`timestamp48k`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_androidhostmediabridge_stop(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_androidhostmediabridge_take_idr_requested(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
+    external fun uniffi_prismlink_client_ffi_fn_method_androidhostmediabridge_target_bitrate_kbps(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Int
+    external fun uniffi_prismlink_client_ffi_fn_clone_prismlinkpeerdaemon(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Long
+    external fun uniffi_prismlink_client_ffi_fn_free_prismlinkpeerdaemon(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_constructor_prismlinkpeerdaemon_start(`storageDir`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,`tcpPort`: Short,uniffi_out_err: UniffiRustCallStatus, 
+    ): Long
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_broadcast_android_notification(`ptr`: Long,`notifKey`: RustBuffer.ByValue,`packageName`: RustBuffer.ByValue,`appName`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`body`: RustBuffer.ByValue,`postTimeMs`: Long,`iconPng`: RustBuffer.ByValue,`replyActionId`: RustBuffer.ByValue,`hasContentIntent`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Int
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_broadcast_media_state(`ptr`: Long,`playerName`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`artist`: RustBuffer.ByValue,`album`: RustBuffer.ByValue,`playing`: Byte,`positionMs`: Long,`durationMs`: Long,`volumePct`: Int,`muted`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Int
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_connect_peer(`ptr`: Long,`tcpAddr`: RustBuffer.ByValue,`expectedDeviceId`: RustBuffer.ByValue,`pairingPin`: RustBuffer.ByValue,`viaRelay`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_issue_pairing_pin(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_list_clipboard_history(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_list_paired_devices(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_poll_ui_event(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_push_local_clipboard_text(`ptr`: Long,`text`: RustBuffer.ByValue,`androidIsSensitive`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_resolve_media_approval(`ptr`: Long,`requestId`: Long,`approved`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_revoke_peer(`ptr`: Long,`deviceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_ring_peer(`ptr`: Long,`deviceId`: RustBuffer.ByValue,`durationSecs`: Int,`stop`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_send_media_control(`ptr`: Long,`deviceId`: RustBuffer.ByValue,`command`: RustBuffer.ByValue,`value`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_share_url_or_text(`ptr`: Long,`deviceId`: RustBuffer.ByValue,`isUrl`: Byte,`content`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`autoOpen`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_status(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_update_local_telemetry(`ptr`: Long,`batteryPercent`: Byte,`isCharging`: Byte,`networkType`: RustBuffer.ByValue,`remoteHostReady`: Byte,`androidHostTier`: RustBuffer.ByValue,`screenLocked`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Int
+    external fun uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_update_peer_acl(`ptr`: Long,`deviceId`: RustBuffer.ByValue,`acl`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_prismlink_client_ffi_fn_func_adb_activate_privileged_daemon(`storageDir`: RustBuffer.ByValue,`host`: RustBuffer.ByValue,`port`: Short,`apkPath`: RustBuffer.ByValue,`packageName`: RustBuffer.ByValue,`binderToken`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_func_adb_discover_wireless_services(`timeoutMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_func_adb_pair_wireless_device(`storageDir`: RustBuffer.ByValue,`host`: RustBuffer.ByValue,`port`: Short,`pairingCode`: RustBuffer.ByValue,`keyLabel`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_prismlink_client_ffi_fn_func_android_host_resolve_input_route(`tier`: RustBuffer.ByValue,`displayId`: Int,`rootUinputAvailable`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun ffi_prismlink_client_ffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun ffi_prismlink_client_ffi_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1098,6 +1222,18 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 }
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
+    if ((lib.uniffi_prismlink_client_ffi_checksum_func_adb_activate_privileged_daemon() and 0xFFFF) != 1801) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_func_adb_discover_wireless_services() and 0xFFFF) != 62999) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_func_adb_pair_wireless_device() and 0xFFFF) != 21266) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_func_android_host_resolve_input_route() and 0xFFFF) != 41983) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_active_virtual_display_id() and 0xFFFF) != 62202) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1302,10 +1438,85 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkandroidclient_wake_host_wol() and 0xFFFF) != 15663) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_androidhostmediabridge_audio_stats() and 0xFFFF) != 24028) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_androidhostmediabridge_mark_audio_degraded() and 0xFFFF) != 11302) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_androidhostmediabridge_push_encoded_annex_b_frame() and 0xFFFF) != 65453) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_androidhostmediabridge_push_pcm_f32_le_frame() and 0xFFFF) != 446) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_androidhostmediabridge_stop() and 0xFFFF) != 36290) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_androidhostmediabridge_take_idr_requested() and 0xFFFF) != 36635) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_androidhostmediabridge_target_bitrate_kbps() and 0xFFFF) != 62905) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_broadcast_android_notification() and 0xFFFF) != 47985) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_broadcast_media_state() and 0xFFFF) != 65211) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_connect_peer() and 0xFFFF) != 59970) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_issue_pairing_pin() and 0xFFFF) != 4635) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_list_clipboard_history() and 0xFFFF) != 23675) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_list_paired_devices() and 0xFFFF) != 34702) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_poll_ui_event() and 0xFFFF) != 40497) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_push_local_clipboard_text() and 0xFFFF) != 27980) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_resolve_media_approval() and 0xFFFF) != 52328) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_revoke_peer() and 0xFFFF) != 41552) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_ring_peer() and 0xFFFF) != 9748) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_send_media_control() and 0xFFFF) != 655) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_share_url_or_text() and 0xFFFF) != 47685) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_status() and 0xFFFF) != 24829) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_update_local_telemetry() and 0xFFFF) != 15939) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_method_prismlinkpeerdaemon_update_peer_acl() and 0xFFFF) != 25847) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_prismlink_client_ffi_checksum_constructor_prismlinkandroidclient_new() and 0xFFFF) != 53590) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_prismlink_client_ffi_checksum_constructor_prismlinkandroidclient_new_with_storage_dir() and 0xFFFF) != 49281) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_constructor_androidhostmediabridge_new() and 0xFFFF) != 41352) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_prismlink_client_ffi_checksum_constructor_prismlinkpeerdaemon_start() and 0xFFFF) != 2085) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -1829,6 +2040,378 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
 //
 
 
+/**
+ * Android Host zero-copy `AMediaCodec` video ingress + non-blocking `socketpair` PCM audio bridge.
+ */
+public interface AndroidHostMediaBridgeInterface {
+    
+    fun `audioStats`(): AndroidHostAudioStats
+    
+    fun `markAudioDegraded`(`reason`: kotlin.String)
+    
+    fun `pushEncodedAnnexBFrame`(`streamId`: kotlin.UByte, `frameId`: kotlin.UInt, `captureTsUs`: kotlin.ULong, `isIdr`: kotlin.Boolean, `hasCodecConfig`: kotlin.Boolean, `codec`: kotlin.String, `payload`: kotlin.ByteArray): kotlin.Boolean
+    
+    fun `pushPcmF32LeFrame`(`rawLeBytes`: kotlin.ByteArray, `timestamp48k`: kotlin.UInt)
+    
+    fun `stop`()
+    
+    fun `takeIdrRequested`(): kotlin.Boolean
+    
+    fun `targetBitrateKbps`(): kotlin.UInt
+    
+    companion object
+}
+
+/**
+ * Android Host zero-copy `AMediaCodec` video ingress + non-blocking `socketpair` PCM audio bridge.
+ */
+open class AndroidHostMediaBridge: Disposable, AutoCloseable, AndroidHostMediaBridgeInterface
+{
+
+    @Suppress("UNUSED_PARAMETER")
+    /**
+     * @suppress
+     */
+    constructor(withHandle: UniffiWithHandle, handle: Long) {
+        this.handle = handle
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(handle))
+    }
+
+    /**
+     * @suppress
+     *
+     * This constructor can be used to instantiate a fake object. Only used for tests. Any
+     * attempt to actually use an object constructed this way will fail as there is no
+     * connected Rust object.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    constructor(noHandle: NoHandle) {
+        this.handle = 0
+        this.cleanable = null
+    }
+    constructor(`width`: kotlin.UInt, `height`: kotlin.UInt, `fps`: kotlin.UInt, `bitrateKbps`: kotlin.UInt, `audioFrameMs`: kotlin.UShort) :
+        this(UniffiWithHandle, 
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_constructor_androidhostmediabridge_new(
+    
+        
+        FfiConverterUInt.lower(`width`),
+        FfiConverterUInt.lower(`height`),
+        FfiConverterUInt.lower(`fps`),
+        FfiConverterUInt.lower(`bitrateKbps`),
+        FfiConverterUShort.lower(`audioFrameMs`),_status)
+}
+    )
+
+    protected val handle: Long
+    protected val cleanable: UniffiCleaner.Cleanable?
+
+    private val wasDestroyed = AtomicBoolean(false)
+    private val callCounter = AtomicLong(1)
+
+    /**
+     * Whether the current object has been destroyed and its reference is gone in the Rust side.
+     */
+    val uniffiIsDestroyed: Boolean get() = wasDestroyed.get()
+
+    override fun destroy() {
+        // Only allow a single call to this method.
+        // TODO: maybe we should log a warning if called more than once?
+        if (this.wasDestroyed.compareAndSet(false, true)) {
+            // This decrement always matches the initial count of 1 given at creation time.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable?.clean()
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        this.destroy()
+    }
+
+    internal inline fun <R> callWithHandle(block: (handle: Long) -> R): R {
+        // Check and increment the call counter, to keep the object alive.
+        // This needs a compare-and-set retry loop in case of concurrent updates.
+        do {
+            val c = this.callCounter.get()
+            if (c == 0L) {
+                throw IllegalStateException("${this.javaClass.simpleName} object has already been destroyed")
+            }
+            if (c == Long.MAX_VALUE) {
+                throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
+            }
+        } while (! this.callCounter.compareAndSet(c, c + 1L))
+        // Now we can safely do the method call without the handle being freed concurrently.
+        try {
+            return block(this.uniffiCloneHandle())
+        } finally {
+            // This decrement always matches the increment we performed above.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable?.clean()
+            }
+        }
+    }
+
+    // Use a static inner class instead of a closure so as not to accidentally
+    // capture `this` as part of the cleanable's action.
+    private class UniffiCleanAction(private val handle: Long) : Runnable {
+        override fun run() {
+            if (handle == 0.toLong()) {
+                // Fake object created with `NoHandle`, don't try to free.
+                return;
+            }
+            uniffiRustCall { status ->
+                UniffiLib.uniffi_prismlink_client_ffi_fn_free_androidhostmediabridge(handle, status)
+            }
+        }
+    }
+
+    /**
+     * @suppress
+     */
+    fun uniffiCloneHandle(): Long {
+        if (handle == 0.toLong()) {
+            throw InternalException("uniffiCloneHandle() called on NoHandle object");
+        }
+        return uniffiRustCall() { status ->
+            UniffiLib.uniffi_prismlink_client_ffi_fn_clone_androidhostmediabridge(handle, status)
+        }
+    }
+
+    override fun `audioStats`(): AndroidHostAudioStats {
+            return FfiConverterTypeAndroidHostAudioStats.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_androidhostmediabridge_audio_stats(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `markAudioDegraded`(`reason`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_androidhostmediabridge_mark_audio_degraded(
+        it,
+        
+        FfiConverterString.lower(`reason`),_status)
+}
+    }
+    
+    
+
+    override fun `pushEncodedAnnexBFrame`(`streamId`: kotlin.UByte, `frameId`: kotlin.UInt, `captureTsUs`: kotlin.ULong, `isIdr`: kotlin.Boolean, `hasCodecConfig`: kotlin.Boolean, `codec`: kotlin.String, `payload`: kotlin.ByteArray): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_androidhostmediabridge_push_encoded_annex_b_frame(
+        it,
+        
+        FfiConverterUByte.lower(`streamId`),
+        FfiConverterUInt.lower(`frameId`),
+        FfiConverterULong.lower(`captureTsUs`),
+        FfiConverterBoolean.lower(`isIdr`),
+        FfiConverterBoolean.lower(`hasCodecConfig`),
+        FfiConverterString.lower(`codec`),
+        FfiConverterByteArray.lower(`payload`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(PrismLinkFfiException::class)override fun `pushPcmF32LeFrame`(`rawLeBytes`: kotlin.ByteArray, `timestamp48k`: kotlin.UInt)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(PrismLinkFfiException) { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_androidhostmediabridge_push_pcm_f32_le_frame(
+        it,
+        
+        FfiConverterByteArray.lower(`rawLeBytes`),
+        FfiConverterUInt.lower(`timestamp48k`),_status)
+}
+    }
+    
+    
+
+    override fun `stop`()
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_androidhostmediabridge_stop(
+        it,
+        _status)
+}
+    }
+    
+    
+
+    override fun `takeIdrRequested`(): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_androidhostmediabridge_take_idr_requested(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `targetBitrateKbps`(): kotlin.UInt {
+            return FfiConverterUInt.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_androidhostmediabridge_target_bitrate_kbps(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+
+    
+
+
+    
+    
+    /**
+     * @suppress
+     */
+    companion object
+    
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidHostMediaBridge: FfiConverter<AndroidHostMediaBridge, Long> {
+    override fun lower(value: AndroidHostMediaBridge): Long {
+        return value.uniffiCloneHandle()
+    }
+
+    override fun lift(value: Long): AndroidHostMediaBridge {
+        return AndroidHostMediaBridge(UniffiWithHandle, value)
+    }
+
+    override fun read(buf: ByteBuffer): AndroidHostMediaBridge {
+        return lift(buf.getLong())
+    }
+
+    override fun allocationSize(value: AndroidHostMediaBridge) = 8UL
+
+    override fun write(value: AndroidHostMediaBridge, buf: ByteBuffer) {
+        buf.putLong(lower(value))
+    }
+}
+
+
+// This template implements a class for working with a Rust struct via a handle
+// to the live Rust struct on the other side of the FFI.
+//
+// There's some subtlety here, because we have to be careful not to operate on a Rust
+// struct after it has been dropped, and because we must expose a public API for freeing
+// theq Kotlin wrapper object in lieu of reliable finalizers. The core requirements are:
+//
+//   * Each instance holds an opaque handle to the underlying Rust struct.
+//     Method calls need to read this handle from the object's state and pass it in to
+//     the Rust FFI.
+//
+//   * When an instance is no longer needed, its handle should be passed to a
+//     special destructor function provided by the Rust FFI, which will drop the
+//     underlying Rust struct.
+//
+//   * Given an instance, calling code is expected to call the special
+//     `destroy` method in order to free it after use, either by calling it explicitly
+//     or by using a higher-level helper like the `use` method. Failing to do so risks
+//     leaking the underlying Rust struct.
+//
+//   * We can't assume that calling code will do the right thing, and must be prepared
+//     to handle Kotlin method calls executing concurrently with or even after a call to
+//     `destroy`, and to handle multiple (possibly concurrent!) calls to `destroy`.
+//
+//   * We must never allow Rust code to operate on the underlying Rust struct after
+//     the destructor has been called, and must never call the destructor more than once.
+//     Doing so may trigger memory unsafety.
+//
+//   * To mitigate many of the risks of leaking memory and use-after-free unsafety, a `Cleaner`
+//     is implemented to call the destructor when the Kotlin object becomes unreachable.
+//     This is done in a background thread. This is not a panacea, and client code should be aware that
+//      1. the thread may starve if some there are objects that have poorly performing
+//     `drop` methods or do significant work in their `drop` methods.
+//      2. the thread is shared across the whole library. This can be tuned by using `android_cleaner = true`,
+//         or `android = true` in the [`kotlin` section of the `uniffi.toml` file](https://mozilla.github.io/uniffi-rs/kotlin/configuration.html).
+//
+// If we try to implement this with mutual exclusion on access to the handle, there is the
+// possibility of a race between a method call and a concurrent call to `destroy`:
+//
+//    * Thread A starts a method call, reads the value of the handle, but is interrupted
+//      before it can pass the handle over the FFI to Rust.
+//    * Thread B calls `destroy` and frees the underlying Rust struct.
+//    * Thread A resumes, passing the already-read handle value to Rust and triggering
+//      a use-after-free.
+//
+// One possible solution would be to use a `ReadWriteLock`, with each method call taking
+// a read lock (and thus allowed to run concurrently) and the special `destroy` method
+// taking a write lock (and thus blocking on live method calls). However, we aim not to
+// generate methods with any hidden blocking semantics, and a `destroy` method that might
+// block if called incorrectly seems to meet that bar.
+//
+// So, we achieve our goals by giving each instance an associated `AtomicLong` counter to track
+// the number of in-flight method calls, and an `AtomicBoolean` flag to indicate whether `destroy`
+// has been called. These are updated according to the following rules:
+//
+//    * The initial value of the counter is 1, indicating a live object with no in-flight calls.
+//      The initial value for the flag is false.
+//
+//    * At the start of each method call, we atomically check the counter.
+//      If it is 0 then the underlying Rust struct has already been destroyed and the call is aborted.
+//      If it is nonzero them we atomically increment it by 1 and proceed with the method call.
+//
+//    * At the end of each method call, we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+//    * When `destroy` is called, we atomically flip the flag from false to true.
+//      If the flag was already true we silently fail.
+//      Otherwise we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+// Astute readers may observe that this all sounds very similar to the way that Rust's `Arc<T>` works,
+// and indeed it is, with the addition of a flag to guard against multiple calls to `destroy`.
+//
+// The overall effect is that the underlying Rust struct is destroyed only when `destroy` has been
+// called *and* all in-flight method calls have completed, avoiding violating any of the expectations
+// of the underlying Rust code.
+//
+// This makes a cleaner a better alternative to _not_ calling `destroy()` as
+// and when the object is finished with, but the abstraction is not perfect: if the Rust object's `drop`
+// method is slow, and/or there are many objects to cleanup, and it's on a low end Android device, then the cleaner
+// thread may be starved, and the app will leak memory.
+//
+// In this case, `destroy`ing manually may be a better solution.
+//
+// The cleaner can live side by side with the manual calling of `destroy`. In the order of responsiveness, uniffi objects
+// with Rust peers are reclaimed:
+//
+// 1. By calling the `destroy` method of the object, which calls `rustObject.free()`. If that doesn't happen:
+// 2. When the object becomes unreachable, AND the Cleaner thread gets to call `rustObject.free()`. If the thread is starved then:
+// 3. The memory is reclaimed when the process terminates.
+//
+// [1] https://stackoverflow.com/questions/24376768/can-java-finalize-an-object-when-it-is-still-in-scope/24380219
+//
+
+
 public interface PrismLinkAndroidClientInterface {
     
     fun `activeVirtualDisplayId`(): kotlin.UInt?
@@ -1876,7 +2459,7 @@ public interface PrismLinkAndroidClientInterface {
     fun `destroyVirtualDisplay`(`displayId`: kotlin.UInt)
     
     fun `detachGamepad`(`slot`: kotlin.UByte)
-
+    
     fun `disconnect`()
     
     fun `disconnectReason`(): AndroidDisconnectReason?
@@ -1899,7 +2482,7 @@ public interface PrismLinkAndroidClientInterface {
     fun `isDisconnected`(): kotlin.Boolean
     
     fun `notifyNetworkChanged`()
-
+    
     fun `pendingApproval`(): AndroidPendingApproval?
     
     fun `pollAnnotation`(): AndroidAnnotationEvent?
@@ -1934,7 +2517,7 @@ public interface PrismLinkAndroidClientInterface {
      * the verified HostID even when a different candidate address wins.
      */
     fun `reconnectWithConfig`(`config`: AndroidConnectConfig): kotlin.String
-
+    
     fun `releaseControl`(`reason`: kotlin.String)
     
     fun `requestControlHandoff`(`reason`: kotlin.String)
@@ -1986,7 +2569,7 @@ public interface PrismLinkAndroidClientInterface {
      * frames before a mute or route change. Serialized with push_mic_pcm.
      */
     fun `setVoiceTxActive`(`active`: kotlin.Boolean)
-
+    
     fun `switchDisplay`(`displayId`: kotlin.UInt)
     
     fun `telemetrySnapshot`(): AndroidTelemetrySnapshot?
@@ -2347,17 +2930,17 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
     
 
     override fun `detachGamepad`(`slot`: kotlin.UByte)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_detach_gamepad(
         it,
-
+        
         FfiConverterUByte.lower(`slot`),_status)
 }
     }
-
-
+    
+    
 
     override fun `disconnect`()
         = 
@@ -2484,7 +3067,7 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
     
 
     override fun `notifyNetworkChanged`()
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_notify_network_changed(
@@ -2492,8 +3075,8 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
         _status)
 }
     }
-
-
+    
+    
 
     override fun `pendingApproval`(): AndroidPendingApproval? {
             return FfiConverterOptionalTypeAndroidPendingApproval.lift(
@@ -2671,7 +3254,7 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
     
     
 
-
+    
     /**
      * Resume only a dropped session. Keep the credentials in Rust and use
      * the verified HostID even when a different candidate address wins.
@@ -2682,13 +3265,13 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
     uniffiRustCallWithError(PrismLinkFfiException) { _status ->
     UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_reconnect_with_config(
         it,
-
+        
         FfiConverterTypeAndroidConnectConfig.lower(`config`),_status)
 }
     }
     )
     }
-
+    
 
     override fun `releaseControl`(`reason`: kotlin.String)
         = 
@@ -3008,22 +3591,22 @@ open class PrismLinkAndroidClient: Disposable, AutoCloseable, PrismLinkAndroidCl
     
     
 
-
+    
     /**
      * Activate the playback reference on open and discard incomplete near-end
      * frames before a mute or route change. Serialized with push_mic_pcm.
      */override fun `setVoiceTxActive`(`active`: kotlin.Boolean)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkandroidclient_set_voice_tx_active(
         it,
-
+        
         FfiConverterBoolean.lower(`active`),_status)
 }
     }
-
-
+    
+    
 
     override fun `switchDisplay`(`displayId`: kotlin.UInt)
         = 
@@ -3131,6 +3714,642 @@ public object FfiConverterTypePrismLinkAndroidClient: FfiConverter<PrismLinkAndr
 
     override fun write(value: PrismLinkAndroidClient, buf: ByteBuffer) {
         buf.putLong(lower(value))
+    }
+}
+
+
+// This template implements a class for working with a Rust struct via a handle
+// to the live Rust struct on the other side of the FFI.
+//
+// There's some subtlety here, because we have to be careful not to operate on a Rust
+// struct after it has been dropped, and because we must expose a public API for freeing
+// theq Kotlin wrapper object in lieu of reliable finalizers. The core requirements are:
+//
+//   * Each instance holds an opaque handle to the underlying Rust struct.
+//     Method calls need to read this handle from the object's state and pass it in to
+//     the Rust FFI.
+//
+//   * When an instance is no longer needed, its handle should be passed to a
+//     special destructor function provided by the Rust FFI, which will drop the
+//     underlying Rust struct.
+//
+//   * Given an instance, calling code is expected to call the special
+//     `destroy` method in order to free it after use, either by calling it explicitly
+//     or by using a higher-level helper like the `use` method. Failing to do so risks
+//     leaking the underlying Rust struct.
+//
+//   * We can't assume that calling code will do the right thing, and must be prepared
+//     to handle Kotlin method calls executing concurrently with or even after a call to
+//     `destroy`, and to handle multiple (possibly concurrent!) calls to `destroy`.
+//
+//   * We must never allow Rust code to operate on the underlying Rust struct after
+//     the destructor has been called, and must never call the destructor more than once.
+//     Doing so may trigger memory unsafety.
+//
+//   * To mitigate many of the risks of leaking memory and use-after-free unsafety, a `Cleaner`
+//     is implemented to call the destructor when the Kotlin object becomes unreachable.
+//     This is done in a background thread. This is not a panacea, and client code should be aware that
+//      1. the thread may starve if some there are objects that have poorly performing
+//     `drop` methods or do significant work in their `drop` methods.
+//      2. the thread is shared across the whole library. This can be tuned by using `android_cleaner = true`,
+//         or `android = true` in the [`kotlin` section of the `uniffi.toml` file](https://mozilla.github.io/uniffi-rs/kotlin/configuration.html).
+//
+// If we try to implement this with mutual exclusion on access to the handle, there is the
+// possibility of a race between a method call and a concurrent call to `destroy`:
+//
+//    * Thread A starts a method call, reads the value of the handle, but is interrupted
+//      before it can pass the handle over the FFI to Rust.
+//    * Thread B calls `destroy` and frees the underlying Rust struct.
+//    * Thread A resumes, passing the already-read handle value to Rust and triggering
+//      a use-after-free.
+//
+// One possible solution would be to use a `ReadWriteLock`, with each method call taking
+// a read lock (and thus allowed to run concurrently) and the special `destroy` method
+// taking a write lock (and thus blocking on live method calls). However, we aim not to
+// generate methods with any hidden blocking semantics, and a `destroy` method that might
+// block if called incorrectly seems to meet that bar.
+//
+// So, we achieve our goals by giving each instance an associated `AtomicLong` counter to track
+// the number of in-flight method calls, and an `AtomicBoolean` flag to indicate whether `destroy`
+// has been called. These are updated according to the following rules:
+//
+//    * The initial value of the counter is 1, indicating a live object with no in-flight calls.
+//      The initial value for the flag is false.
+//
+//    * At the start of each method call, we atomically check the counter.
+//      If it is 0 then the underlying Rust struct has already been destroyed and the call is aborted.
+//      If it is nonzero them we atomically increment it by 1 and proceed with the method call.
+//
+//    * At the end of each method call, we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+//    * When `destroy` is called, we atomically flip the flag from false to true.
+//      If the flag was already true we silently fail.
+//      Otherwise we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+// Astute readers may observe that this all sounds very similar to the way that Rust's `Arc<T>` works,
+// and indeed it is, with the addition of a flag to guard against multiple calls to `destroy`.
+//
+// The overall effect is that the underlying Rust struct is destroyed only when `destroy` has been
+// called *and* all in-flight method calls have completed, avoiding violating any of the expectations
+// of the underlying Rust code.
+//
+// This makes a cleaner a better alternative to _not_ calling `destroy()` as
+// and when the object is finished with, but the abstraction is not perfect: if the Rust object's `drop`
+// method is slow, and/or there are many objects to cleanup, and it's on a low end Android device, then the cleaner
+// thread may be starved, and the app will leak memory.
+//
+// In this case, `destroy`ing manually may be a better solution.
+//
+// The cleaner can live side by side with the manual calling of `destroy`. In the order of responsiveness, uniffi objects
+// with Rust peers are reclaimed:
+//
+// 1. By calling the `destroy` method of the object, which calls `rustObject.free()`. If that doesn't happen:
+// 2. When the object becomes unreachable, AND the Cleaner thread gets to call `rustObject.free()`. If the thread is starved then:
+// 3. The memory is reclaimed when the process terminates.
+//
+// [1] https://stackoverflow.com/questions/24376768/can-java-finalize-an-object-when-it-is-still-in-scope/24380219
+//
+
+
+/**
+ * Unified PrismLink 2.0 Android Peer Daemon handle hosted inside `ForegroundService`.
+ */
+public interface PrismLinkPeerDaemonInterface {
+    
+    fun `broadcastAndroidNotification`(`notifKey`: kotlin.String, `packageName`: kotlin.String, `appName`: kotlin.String, `title`: kotlin.String, `body`: kotlin.String, `postTimeMs`: kotlin.ULong, `iconPng`: kotlin.ByteArray, `replyActionId`: kotlin.String?, `hasContentIntent`: kotlin.Boolean): kotlin.UInt
+    
+    fun `broadcastMediaState`(`playerName`: kotlin.String, `title`: kotlin.String, `artist`: kotlin.String, `album`: kotlin.String, `playing`: kotlin.Boolean, `positionMs`: kotlin.ULong, `durationMs`: kotlin.ULong, `volumePct`: kotlin.UInt, `muted`: kotlin.Boolean): kotlin.UInt
+    
+    fun `connectPeer`(`tcpAddr`: kotlin.String, `expectedDeviceId`: kotlin.String?, `pairingPin`: kotlin.String?, `viaRelay`: kotlin.Boolean): kotlin.String
+    
+    fun `issuePairingPin`(): kotlin.String
+    
+    fun `listClipboardHistory`(): List<AndroidClipboardHistoryItem>
+    
+    fun `listPairedDevices`(): List<AndroidPairedPeer>
+    
+    fun `pollUiEvent`(): AndroidPeerUiEvent?
+    
+    /**
+     * Push a local Android clipboard text copy, strictly honoring Android `EXTRA_IS_SENSITIVE`.
+     * Returns `"rejected_sensitive"`, `"suppressed"`, or `"accepted"`.
+     */
+    fun `pushLocalClipboardText`(`text`: kotlin.String, `androidIsSensitive`: kotlin.Boolean): kotlin.String
+    
+    fun `resolveMediaApproval`(`requestId`: kotlin.ULong, `approved`: kotlin.Boolean): kotlin.Boolean
+    
+    fun `revokePeer`(`deviceId`: kotlin.String)
+    
+    fun `ringPeer`(`deviceId`: kotlin.String, `durationSecs`: kotlin.UInt, `stop`: kotlin.Boolean)
+    
+    fun `sendMediaControl`(`deviceId`: kotlin.String, `command`: kotlin.String, `value`: kotlin.ULong)
+    
+    fun `shareUrlOrText`(`deviceId`: kotlin.String, `isUrl`: kotlin.Boolean, `content`: kotlin.String, `title`: kotlin.String, `autoOpen`: kotlin.Boolean): kotlin.String
+    
+    fun `status`(): AndroidPeerDaemonStatus
+    
+    fun `updateLocalTelemetry`(`batteryPercent`: kotlin.UByte, `isCharging`: kotlin.Boolean, `networkType`: kotlin.String, `remoteHostReady`: kotlin.Boolean, `androidHostTier`: kotlin.String, `screenLocked`: kotlin.Boolean): kotlin.UInt
+    
+    fun `updatePeerAcl`(`deviceId`: kotlin.String, `acl`: AndroidPerPeerAcl)
+    
+    companion object
+}
+
+/**
+ * Unified PrismLink 2.0 Android Peer Daemon handle hosted inside `ForegroundService`.
+ */
+open class PrismLinkPeerDaemon: Disposable, AutoCloseable, PrismLinkPeerDaemonInterface
+{
+
+    @Suppress("UNUSED_PARAMETER")
+    /**
+     * @suppress
+     */
+    constructor(withHandle: UniffiWithHandle, handle: Long) {
+        this.handle = handle
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(handle))
+    }
+
+    /**
+     * @suppress
+     *
+     * This constructor can be used to instantiate a fake object. Only used for tests. Any
+     * attempt to actually use an object constructed this way will fail as there is no
+     * connected Rust object.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    constructor(noHandle: NoHandle) {
+        this.handle = 0
+        this.cleanable = null
+    }
+
+    protected val handle: Long
+    protected val cleanable: UniffiCleaner.Cleanable?
+
+    private val wasDestroyed = AtomicBoolean(false)
+    private val callCounter = AtomicLong(1)
+
+    /**
+     * Whether the current object has been destroyed and its reference is gone in the Rust side.
+     */
+    val uniffiIsDestroyed: Boolean get() = wasDestroyed.get()
+
+    override fun destroy() {
+        // Only allow a single call to this method.
+        // TODO: maybe we should log a warning if called more than once?
+        if (this.wasDestroyed.compareAndSet(false, true)) {
+            // This decrement always matches the initial count of 1 given at creation time.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable?.clean()
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        this.destroy()
+    }
+
+    internal inline fun <R> callWithHandle(block: (handle: Long) -> R): R {
+        // Check and increment the call counter, to keep the object alive.
+        // This needs a compare-and-set retry loop in case of concurrent updates.
+        do {
+            val c = this.callCounter.get()
+            if (c == 0L) {
+                throw IllegalStateException("${this.javaClass.simpleName} object has already been destroyed")
+            }
+            if (c == Long.MAX_VALUE) {
+                throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
+            }
+        } while (! this.callCounter.compareAndSet(c, c + 1L))
+        // Now we can safely do the method call without the handle being freed concurrently.
+        try {
+            return block(this.uniffiCloneHandle())
+        } finally {
+            // This decrement always matches the increment we performed above.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable?.clean()
+            }
+        }
+    }
+
+    // Use a static inner class instead of a closure so as not to accidentally
+    // capture `this` as part of the cleanable's action.
+    private class UniffiCleanAction(private val handle: Long) : Runnable {
+        override fun run() {
+            if (handle == 0.toLong()) {
+                // Fake object created with `NoHandle`, don't try to free.
+                return;
+            }
+            uniffiRustCall { status ->
+                UniffiLib.uniffi_prismlink_client_ffi_fn_free_prismlinkpeerdaemon(handle, status)
+            }
+        }
+    }
+
+    /**
+     * @suppress
+     */
+    fun uniffiCloneHandle(): Long {
+        if (handle == 0.toLong()) {
+            throw InternalException("uniffiCloneHandle() called on NoHandle object");
+        }
+        return uniffiRustCall() { status ->
+            UniffiLib.uniffi_prismlink_client_ffi_fn_clone_prismlinkpeerdaemon(handle, status)
+        }
+    }
+
+    override fun `broadcastAndroidNotification`(`notifKey`: kotlin.String, `packageName`: kotlin.String, `appName`: kotlin.String, `title`: kotlin.String, `body`: kotlin.String, `postTimeMs`: kotlin.ULong, `iconPng`: kotlin.ByteArray, `replyActionId`: kotlin.String?, `hasContentIntent`: kotlin.Boolean): kotlin.UInt {
+            return FfiConverterUInt.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_broadcast_android_notification(
+        it,
+        
+        FfiConverterString.lower(`notifKey`),
+        FfiConverterString.lower(`packageName`),
+        FfiConverterString.lower(`appName`),
+        FfiConverterString.lower(`title`),
+        FfiConverterString.lower(`body`),
+        FfiConverterULong.lower(`postTimeMs`),
+        FfiConverterByteArray.lower(`iconPng`),
+        FfiConverterOptionalString.lower(`replyActionId`),
+        FfiConverterBoolean.lower(`hasContentIntent`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `broadcastMediaState`(`playerName`: kotlin.String, `title`: kotlin.String, `artist`: kotlin.String, `album`: kotlin.String, `playing`: kotlin.Boolean, `positionMs`: kotlin.ULong, `durationMs`: kotlin.ULong, `volumePct`: kotlin.UInt, `muted`: kotlin.Boolean): kotlin.UInt {
+            return FfiConverterUInt.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_broadcast_media_state(
+        it,
+        
+        FfiConverterString.lower(`playerName`),
+        FfiConverterString.lower(`title`),
+        FfiConverterString.lower(`artist`),
+        FfiConverterString.lower(`album`),
+        FfiConverterBoolean.lower(`playing`),
+        FfiConverterULong.lower(`positionMs`),
+        FfiConverterULong.lower(`durationMs`),
+        FfiConverterUInt.lower(`volumePct`),
+        FfiConverterBoolean.lower(`muted`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(PrismLinkFfiException::class)override fun `connectPeer`(`tcpAddr`: kotlin.String, `expectedDeviceId`: kotlin.String?, `pairingPin`: kotlin.String?, `viaRelay`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(PrismLinkFfiException) { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_connect_peer(
+        it,
+        
+        FfiConverterString.lower(`tcpAddr`),
+        FfiConverterOptionalString.lower(`expectedDeviceId`),
+        FfiConverterOptionalString.lower(`pairingPin`),
+        FfiConverterBoolean.lower(`viaRelay`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `issuePairingPin`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_issue_pairing_pin(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `listClipboardHistory`(): List<AndroidClipboardHistoryItem> {
+            return FfiConverterSequenceTypeAndroidClipboardHistoryItem.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_list_clipboard_history(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `listPairedDevices`(): List<AndroidPairedPeer> {
+            return FfiConverterSequenceTypeAndroidPairedPeer.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_list_paired_devices(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `pollUiEvent`(): AndroidPeerUiEvent? {
+            return FfiConverterOptionalTypeAndroidPeerUiEvent.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_poll_ui_event(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Push a local Android clipboard text copy, strictly honoring Android `EXTRA_IS_SENSITIVE`.
+     * Returns `"rejected_sensitive"`, `"suppressed"`, or `"accepted"`.
+     */override fun `pushLocalClipboardText`(`text`: kotlin.String, `androidIsSensitive`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_push_local_clipboard_text(
+        it,
+        
+        FfiConverterString.lower(`text`),
+        FfiConverterBoolean.lower(`androidIsSensitive`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `resolveMediaApproval`(`requestId`: kotlin.ULong, `approved`: kotlin.Boolean): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_resolve_media_approval(
+        it,
+        
+        FfiConverterULong.lower(`requestId`),
+        FfiConverterBoolean.lower(`approved`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(PrismLinkFfiException::class)override fun `revokePeer`(`deviceId`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(PrismLinkFfiException) { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_revoke_peer(
+        it,
+        
+        FfiConverterString.lower(`deviceId`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(PrismLinkFfiException::class)override fun `ringPeer`(`deviceId`: kotlin.String, `durationSecs`: kotlin.UInt, `stop`: kotlin.Boolean)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(PrismLinkFfiException) { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_ring_peer(
+        it,
+        
+        FfiConverterString.lower(`deviceId`),
+        FfiConverterUInt.lower(`durationSecs`),
+        FfiConverterBoolean.lower(`stop`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(PrismLinkFfiException::class)override fun `sendMediaControl`(`deviceId`: kotlin.String, `command`: kotlin.String, `value`: kotlin.ULong)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(PrismLinkFfiException) { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_send_media_control(
+        it,
+        
+        FfiConverterString.lower(`deviceId`),
+        FfiConverterString.lower(`command`),
+        FfiConverterULong.lower(`value`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(PrismLinkFfiException::class)override fun `shareUrlOrText`(`deviceId`: kotlin.String, `isUrl`: kotlin.Boolean, `content`: kotlin.String, `title`: kotlin.String, `autoOpen`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(PrismLinkFfiException) { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_share_url_or_text(
+        it,
+        
+        FfiConverterString.lower(`deviceId`),
+        FfiConverterBoolean.lower(`isUrl`),
+        FfiConverterString.lower(`content`),
+        FfiConverterString.lower(`title`),
+        FfiConverterBoolean.lower(`autoOpen`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `status`(): AndroidPeerDaemonStatus {
+            return FfiConverterTypeAndroidPeerDaemonStatus.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_status(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `updateLocalTelemetry`(`batteryPercent`: kotlin.UByte, `isCharging`: kotlin.Boolean, `networkType`: kotlin.String, `remoteHostReady`: kotlin.Boolean, `androidHostTier`: kotlin.String, `screenLocked`: kotlin.Boolean): kotlin.UInt {
+            return FfiConverterUInt.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_update_local_telemetry(
+        it,
+        
+        FfiConverterUByte.lower(`batteryPercent`),
+        FfiConverterBoolean.lower(`isCharging`),
+        FfiConverterString.lower(`networkType`),
+        FfiConverterBoolean.lower(`remoteHostReady`),
+        FfiConverterString.lower(`androidHostTier`),
+        FfiConverterBoolean.lower(`screenLocked`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(PrismLinkFfiException::class)override fun `updatePeerAcl`(`deviceId`: kotlin.String, `acl`: AndroidPerPeerAcl)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(PrismLinkFfiException) { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_method_prismlinkpeerdaemon_update_peer_acl(
+        it,
+        
+        FfiConverterString.lower(`deviceId`),
+        FfiConverterTypeAndroidPerPeerAcl.lower(`acl`),_status)
+}
+    }
+    
+    
+
+    
+
+    
+
+
+    
+    companion object {
+        
+    @Throws(PrismLinkFfiException::class) fun `start`(`storageDir`: kotlin.String, `deviceName`: kotlin.String, `tcpPort`: kotlin.UShort): PrismLinkPeerDaemon {
+            return FfiConverterTypePrismLinkPeerDaemon.lift(
+    uniffiRustCallWithError(PrismLinkFfiException) { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_constructor_prismlinkpeerdaemon_start(
+    
+        
+        FfiConverterString.lower(`storageDir`),
+        FfiConverterString.lower(`deviceName`),
+        FfiConverterUShort.lower(`tcpPort`),_status)
+}
+    )
+    }
+    
+
+        
+    }
+    
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypePrismLinkPeerDaemon: FfiConverter<PrismLinkPeerDaemon, Long> {
+    override fun lower(value: PrismLinkPeerDaemon): Long {
+        return value.uniffiCloneHandle()
+    }
+
+    override fun lift(value: Long): PrismLinkPeerDaemon {
+        return PrismLinkPeerDaemon(UniffiWithHandle, value)
+    }
+
+    override fun read(buf: ByteBuffer): PrismLinkPeerDaemon {
+        return lift(buf.getLong())
+    }
+
+    override fun allocationSize(value: PrismLinkPeerDaemon) = 8UL
+
+    override fun write(value: PrismLinkPeerDaemon, buf: ByteBuffer) {
+        buf.putLong(lower(value))
+    }
+}
+
+
+
+data class AndroidAdbPairingOutcome (
+    var `peerDeviceGuid`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidAdbPairingOutcome: FfiConverterRustBuffer<AndroidAdbPairingOutcome> {
+    override fun read(buf: ByteBuffer): AndroidAdbPairingOutcome {
+        return AndroidAdbPairingOutcome(
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidAdbPairingOutcome) = (
+            FfiConverterString.allocationSize(value.`peerDeviceGuid`)
+    )
+
+    override fun write(value: AndroidAdbPairingOutcome, buf: ByteBuffer) {
+            FfiConverterString.write(value.`peerDeviceGuid`, buf)
+    }
+}
+
+
+
+data class AndroidAdbServiceRecord (
+    var `serviceType`: kotlin.String
+    , 
+    var `instanceName`: kotlin.String
+    , 
+    var `addrs`: List<kotlin.String>
+    , 
+    var `isPairing`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidAdbServiceRecord: FfiConverterRustBuffer<AndroidAdbServiceRecord> {
+    override fun read(buf: ByteBuffer): AndroidAdbServiceRecord {
+        return AndroidAdbServiceRecord(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidAdbServiceRecord) = (
+            FfiConverterString.allocationSize(value.`serviceType`) +
+            FfiConverterString.allocationSize(value.`instanceName`) +
+            FfiConverterSequenceString.allocationSize(value.`addrs`) +
+            FfiConverterBoolean.allocationSize(value.`isPairing`)
+    )
+
+    override fun write(value: AndroidAdbServiceRecord, buf: ByteBuffer) {
+            FfiConverterString.write(value.`serviceType`, buf)
+            FfiConverterString.write(value.`instanceName`, buf)
+            FfiConverterSequenceString.write(value.`addrs`, buf)
+            FfiConverterBoolean.write(value.`isPairing`, buf)
     }
 }
 
@@ -3421,6 +4640,94 @@ public object FfiConverterTypeAndroidChatMessage: FfiConverterRustBuffer<Android
             FfiConverterBoolean.write(value.`fromHost`, buf)
             FfiConverterString.write(value.`text`, buf)
             FfiConverterULong.write(value.`timestampUnix`, buf)
+    }
+}
+
+
+
+data class AndroidClipboardHistoryItem (
+    var `itemId`: kotlin.String
+    , 
+    var `originDeviceId`: kotlin.String
+    , 
+    var `originDeviceName`: kotlin.String
+    , 
+    var `createdAtMs`: kotlin.ULong
+    , 
+    var `kind`: kotlin.String
+    , 
+    var `mimeType`: kotlin.String
+    , 
+    var `byteLen`: kotlin.ULong
+    , 
+    var `previewText`: kotlin.String
+    , 
+    var `inlineText`: kotlin.String?
+    , 
+    var `thumbnailBytes`: kotlin.ByteArray
+    , 
+    var `thumbnailMime`: kotlin.String
+    , 
+    var `localBlobReady`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidClipboardHistoryItem: FfiConverterRustBuffer<AndroidClipboardHistoryItem> {
+    override fun read(buf: ByteBuffer): AndroidClipboardHistoryItem {
+        return AndroidClipboardHistoryItem(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidClipboardHistoryItem) = (
+            FfiConverterString.allocationSize(value.`itemId`) +
+            FfiConverterString.allocationSize(value.`originDeviceId`) +
+            FfiConverterString.allocationSize(value.`originDeviceName`) +
+            FfiConverterULong.allocationSize(value.`createdAtMs`) +
+            FfiConverterString.allocationSize(value.`kind`) +
+            FfiConverterString.allocationSize(value.`mimeType`) +
+            FfiConverterULong.allocationSize(value.`byteLen`) +
+            FfiConverterString.allocationSize(value.`previewText`) +
+            FfiConverterOptionalString.allocationSize(value.`inlineText`) +
+            FfiConverterByteArray.allocationSize(value.`thumbnailBytes`) +
+            FfiConverterString.allocationSize(value.`thumbnailMime`) +
+            FfiConverterBoolean.allocationSize(value.`localBlobReady`)
+    )
+
+    override fun write(value: AndroidClipboardHistoryItem, buf: ByteBuffer) {
+            FfiConverterString.write(value.`itemId`, buf)
+            FfiConverterString.write(value.`originDeviceId`, buf)
+            FfiConverterString.write(value.`originDeviceName`, buf)
+            FfiConverterULong.write(value.`createdAtMs`, buf)
+            FfiConverterString.write(value.`kind`, buf)
+            FfiConverterString.write(value.`mimeType`, buf)
+            FfiConverterULong.write(value.`byteLen`, buf)
+            FfiConverterString.write(value.`previewText`, buf)
+            FfiConverterOptionalString.write(value.`inlineText`, buf)
+            FfiConverterByteArray.write(value.`thumbnailBytes`, buf)
+            FfiConverterString.write(value.`thumbnailMime`, buf)
+            FfiConverterBoolean.write(value.`localBlobReady`, buf)
     }
 }
 
@@ -4111,6 +5418,231 @@ public object FfiConverterTypeAndroidHostApp: FfiConverterRustBuffer<AndroidHost
 
 
 
+data class AndroidHostAudioStats (
+    var `receivedFrames`: kotlin.ULong
+    , 
+    var `droppedOldFrames`: kotlin.ULong
+    , 
+    var `degraded`: kotlin.Boolean
+    , 
+    var `degradedReason`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidHostAudioStats: FfiConverterRustBuffer<AndroidHostAudioStats> {
+    override fun read(buf: ByteBuffer): AndroidHostAudioStats {
+        return AndroidHostAudioStats(
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidHostAudioStats) = (
+            FfiConverterULong.allocationSize(value.`receivedFrames`) +
+            FfiConverterULong.allocationSize(value.`droppedOldFrames`) +
+            FfiConverterBoolean.allocationSize(value.`degraded`) +
+            FfiConverterOptionalString.allocationSize(value.`degradedReason`)
+    )
+
+    override fun write(value: AndroidHostAudioStats, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`receivedFrames`, buf)
+            FfiConverterULong.write(value.`droppedOldFrames`, buf)
+            FfiConverterBoolean.write(value.`degraded`, buf)
+            FfiConverterOptionalString.write(value.`degradedReason`, buf)
+    }
+}
+
+
+
+data class AndroidPairedPeer (
+    var `deviceId`: kotlin.String
+    , 
+    var `displayName`: kotlin.String
+    , 
+    var `platformOs`: kotlin.String
+    , 
+    var `connected`: kotlin.Boolean
+    , 
+    var `viaRelay`: kotlin.Boolean
+    , 
+    var `revoked`: kotlin.Boolean
+    , 
+    var `batteryPercent`: kotlin.UByte
+    , 
+    var `isCharging`: kotlin.Boolean
+    , 
+    var `networkType`: kotlin.String
+    , 
+    var `remoteHostReady`: kotlin.Boolean
+    , 
+    var `acl`: AndroidPerPeerAcl
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidPairedPeer: FfiConverterRustBuffer<AndroidPairedPeer> {
+    override fun read(buf: ByteBuffer): AndroidPairedPeer {
+        return AndroidPairedPeer(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterUByte.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterTypeAndroidPerPeerAcl.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidPairedPeer) = (
+            FfiConverterString.allocationSize(value.`deviceId`) +
+            FfiConverterString.allocationSize(value.`displayName`) +
+            FfiConverterString.allocationSize(value.`platformOs`) +
+            FfiConverterBoolean.allocationSize(value.`connected`) +
+            FfiConverterBoolean.allocationSize(value.`viaRelay`) +
+            FfiConverterBoolean.allocationSize(value.`revoked`) +
+            FfiConverterUByte.allocationSize(value.`batteryPercent`) +
+            FfiConverterBoolean.allocationSize(value.`isCharging`) +
+            FfiConverterString.allocationSize(value.`networkType`) +
+            FfiConverterBoolean.allocationSize(value.`remoteHostReady`) +
+            FfiConverterTypeAndroidPerPeerAcl.allocationSize(value.`acl`)
+    )
+
+    override fun write(value: AndroidPairedPeer, buf: ByteBuffer) {
+            FfiConverterString.write(value.`deviceId`, buf)
+            FfiConverterString.write(value.`displayName`, buf)
+            FfiConverterString.write(value.`platformOs`, buf)
+            FfiConverterBoolean.write(value.`connected`, buf)
+            FfiConverterBoolean.write(value.`viaRelay`, buf)
+            FfiConverterBoolean.write(value.`revoked`, buf)
+            FfiConverterUByte.write(value.`batteryPercent`, buf)
+            FfiConverterBoolean.write(value.`isCharging`, buf)
+            FfiConverterString.write(value.`networkType`, buf)
+            FfiConverterBoolean.write(value.`remoteHostReady`, buf)
+            FfiConverterTypeAndroidPerPeerAcl.write(value.`acl`, buf)
+    }
+}
+
+
+
+data class AndroidPeerDaemonStatus (
+    var `deviceId`: kotlin.String
+    , 
+    var `deviceName`: kotlin.String
+    , 
+    var `listenPort`: kotlin.UShort
+    , 
+    var `connectedPeerCount`: kotlin.UInt
+    , 
+    var `activeMediaSessions`: kotlin.UInt
+    , 
+    var `supportedPlugins`: List<kotlin.String>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidPeerDaemonStatus: FfiConverterRustBuffer<AndroidPeerDaemonStatus> {
+    override fun read(buf: ByteBuffer): AndroidPeerDaemonStatus {
+        return AndroidPeerDaemonStatus(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterSequenceString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidPeerDaemonStatus) = (
+            FfiConverterString.allocationSize(value.`deviceId`) +
+            FfiConverterString.allocationSize(value.`deviceName`) +
+            FfiConverterUShort.allocationSize(value.`listenPort`) +
+            FfiConverterUInt.allocationSize(value.`connectedPeerCount`) +
+            FfiConverterUInt.allocationSize(value.`activeMediaSessions`) +
+            FfiConverterSequenceString.allocationSize(value.`supportedPlugins`)
+    )
+
+    override fun write(value: AndroidPeerDaemonStatus, buf: ByteBuffer) {
+            FfiConverterString.write(value.`deviceId`, buf)
+            FfiConverterString.write(value.`deviceName`, buf)
+            FfiConverterUShort.write(value.`listenPort`, buf)
+            FfiConverterUInt.write(value.`connectedPeerCount`, buf)
+            FfiConverterUInt.write(value.`activeMediaSessions`, buf)
+            FfiConverterSequenceString.write(value.`supportedPlugins`, buf)
+    }
+}
+
+
+
+data class AndroidPeerUiEvent (
+    /**
+     * JSON-serialized `PluginUiEvent` for flexible Kotlin/Compose dispatching.
+     */
+    var `eventJson`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidPeerUiEvent: FfiConverterRustBuffer<AndroidPeerUiEvent> {
+    override fun read(buf: ByteBuffer): AndroidPeerUiEvent {
+        return AndroidPeerUiEvent(
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidPeerUiEvent) = (
+            FfiConverterString.allocationSize(value.`eventJson`)
+    )
+
+    override fun write(value: AndroidPeerUiEvent, buf: ByteBuffer) {
+            FfiConverterString.write(value.`eventJson`, buf)
+    }
+}
+
+
+
 data class AndroidPendingApproval (
     var `hostName`: kotlin.String
     , 
@@ -4149,6 +5681,92 @@ public object FfiConverterTypeAndroidPendingApproval: FfiConverterRustBuffer<And
             FfiConverterString.write(value.`hostName`, buf)
             FfiConverterString.write(value.`detail`, buf)
             FfiConverterUInt.write(value.`timeoutSecs`, buf)
+    }
+}
+
+
+
+data class AndroidPerPeerAcl (
+    var `allowTelemetry`: kotlin.Boolean
+    , 
+    var `allowClipboard`: kotlin.Boolean
+    , 
+    var `clipboardInAppOnly`: kotlin.Boolean
+    , 
+    var `clipboardAutoFetchLanMb`: kotlin.UInt
+    , 
+    var `allowFileShare`: kotlin.Boolean
+    , 
+    var `allowNotifications`: kotlin.Boolean
+    , 
+    var `allowMediaControl`: kotlin.Boolean
+    , 
+    var `allowTouchpad`: kotlin.Boolean
+    , 
+    var `allowRemoteFs`: kotlin.Boolean
+    , 
+    var `allowRemoteCommands`: kotlin.Boolean
+    , 
+    /**
+     * `"deny"`, `"ask"`, or `"unattended"`.
+     */
+    var `incomingRemoteControl`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAndroidPerPeerAcl: FfiConverterRustBuffer<AndroidPerPeerAcl> {
+    override fun read(buf: ByteBuffer): AndroidPerPeerAcl {
+        return AndroidPerPeerAcl(
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: AndroidPerPeerAcl) = (
+            FfiConverterBoolean.allocationSize(value.`allowTelemetry`) +
+            FfiConverterBoolean.allocationSize(value.`allowClipboard`) +
+            FfiConverterBoolean.allocationSize(value.`clipboardInAppOnly`) +
+            FfiConverterUInt.allocationSize(value.`clipboardAutoFetchLanMb`) +
+            FfiConverterBoolean.allocationSize(value.`allowFileShare`) +
+            FfiConverterBoolean.allocationSize(value.`allowNotifications`) +
+            FfiConverterBoolean.allocationSize(value.`allowMediaControl`) +
+            FfiConverterBoolean.allocationSize(value.`allowTouchpad`) +
+            FfiConverterBoolean.allocationSize(value.`allowRemoteFs`) +
+            FfiConverterBoolean.allocationSize(value.`allowRemoteCommands`) +
+            FfiConverterString.allocationSize(value.`incomingRemoteControl`)
+    )
+
+    override fun write(value: AndroidPerPeerAcl, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`allowTelemetry`, buf)
+            FfiConverterBoolean.write(value.`allowClipboard`, buf)
+            FfiConverterBoolean.write(value.`clipboardInAppOnly`, buf)
+            FfiConverterUInt.write(value.`clipboardAutoFetchLanMb`, buf)
+            FfiConverterBoolean.write(value.`allowFileShare`, buf)
+            FfiConverterBoolean.write(value.`allowNotifications`, buf)
+            FfiConverterBoolean.write(value.`allowMediaControl`, buf)
+            FfiConverterBoolean.write(value.`allowTouchpad`, buf)
+            FfiConverterBoolean.write(value.`allowRemoteFs`, buf)
+            FfiConverterBoolean.write(value.`allowRemoteCommands`, buf)
+            FfiConverterString.write(value.`incomingRemoteControl`, buf)
     }
 }
 
@@ -4850,6 +6468,38 @@ public object FfiConverterOptionalTypeAndroidHapticsEvent: FfiConverterRustBuffe
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeAndroidPeerUiEvent: FfiConverterRustBuffer<AndroidPeerUiEvent?> {
+    override fun read(buf: ByteBuffer): AndroidPeerUiEvent? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeAndroidPeerUiEvent.read(buf)
+    }
+
+    override fun allocationSize(value: AndroidPeerUiEvent?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeAndroidPeerUiEvent.allocationSize(value)
+        }
+    }
+
+    override fun write(value: AndroidPeerUiEvent?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeAndroidPeerUiEvent.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeAndroidPendingApproval: FfiConverterRustBuffer<AndroidPendingApproval?> {
     override fun read(buf: ByteBuffer): AndroidPendingApproval? {
         if (buf.get().toInt() == 0) {
@@ -4974,6 +6624,34 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeAndroidAdbServiceRecord: FfiConverterRustBuffer<List<AndroidAdbServiceRecord>> {
+    override fun read(buf: ByteBuffer): List<AndroidAdbServiceRecord> {
+        val len = buf.getInt()
+        return List<AndroidAdbServiceRecord>(len) {
+            FfiConverterTypeAndroidAdbServiceRecord.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<AndroidAdbServiceRecord>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeAndroidAdbServiceRecord.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<AndroidAdbServiceRecord>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeAndroidAdbServiceRecord.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeAndroidAnnotationPoint: FfiConverterRustBuffer<List<AndroidAnnotationPoint>> {
     override fun read(buf: ByteBuffer): List<AndroidAnnotationPoint> {
         val len = buf.getInt()
@@ -4992,6 +6670,34 @@ public object FfiConverterSequenceTypeAndroidAnnotationPoint: FfiConverterRustBu
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeAndroidAnnotationPoint.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeAndroidClipboardHistoryItem: FfiConverterRustBuffer<List<AndroidClipboardHistoryItem>> {
+    override fun read(buf: ByteBuffer): List<AndroidClipboardHistoryItem> {
+        val len = buf.getInt()
+        return List<AndroidClipboardHistoryItem>(len) {
+            FfiConverterTypeAndroidClipboardHistoryItem.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<AndroidClipboardHistoryItem>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeAndroidClipboardHistoryItem.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<AndroidClipboardHistoryItem>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeAndroidClipboardHistoryItem.write(it, buf)
         }
     }
 }
@@ -5107,4 +6813,107 @@ public object FfiConverterSequenceTypeAndroidHostApp: FfiConverterRustBuffer<Lis
         }
     }
 }
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeAndroidPairedPeer: FfiConverterRustBuffer<List<AndroidPairedPeer>> {
+    override fun read(buf: ByteBuffer): List<AndroidPairedPeer> {
+        val len = buf.getInt()
+        return List<AndroidPairedPeer>(len) {
+            FfiConverterTypeAndroidPairedPeer.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<AndroidPairedPeer>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeAndroidPairedPeer.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<AndroidPairedPeer>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeAndroidPairedPeer.write(it, buf)
+        }
+    }
+}
+        /**
+         * Connect to `_adb-tls-connect._tcp` and launch the thin `privileged-daemon` via `app_process`
+         * using strictly validated, shell-injection-safe arguments.
+         */
+    @Throws(PrismLinkFfiException::class) fun `adbActivatePrivilegedDaemon`(`storageDir`: kotlin.String, `host`: kotlin.String, `port`: kotlin.UShort, `apkPath`: kotlin.String, `packageName`: kotlin.String, `binderToken`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(PrismLinkFfiException) { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_func_adb_activate_privileged_daemon(
+    
+        
+        FfiConverterString.lower(`storageDir`),
+        FfiConverterString.lower(`host`),
+        FfiConverterUShort.lower(`port`),
+        FfiConverterString.lower(`apkPath`),
+        FfiConverterString.lower(`packageName`),
+        FfiConverterString.lower(`binderToken`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Discover local/LAN Android Wireless Debugging services (`_adb-tls-pairing._tcp` & `_adb-tls-connect._tcp`).
+         */
+    @Throws(PrismLinkFfiException::class) fun `adbDiscoverWirelessServices`(`timeoutMs`: kotlin.ULong): List<AndroidAdbServiceRecord> {
+            return FfiConverterSequenceTypeAndroidAdbServiceRecord.lift(
+    uniffiRustCallWithError(PrismLinkFfiException) { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_func_adb_discover_wireless_services(
+    
+        
+        FfiConverterULong.lower(`timeoutMs`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Pair with Android Wireless Debugging using pure-Rust TLS 1.3 EKM (`"adb-label\0"`) +
+         * BoringSSL-compatible `spake25519` + persistent RSA-2048 identity.
+         */
+    @Throws(PrismLinkFfiException::class) fun `adbPairWirelessDevice`(`storageDir`: kotlin.String, `host`: kotlin.String, `port`: kotlin.UShort, `pairingCode`: kotlin.String, `keyLabel`: kotlin.String): AndroidAdbPairingOutcome {
+            return FfiConverterTypeAndroidAdbPairingOutcome.lift(
+    uniffiRustCallWithError(PrismLinkFfiException) { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_func_adb_pair_wireless_device(
+    
+        
+        FfiConverterString.lower(`storageDir`),
+        FfiConverterString.lower(`host`),
+        FfiConverterUShort.lower(`port`),
+        FfiConverterString.lower(`pairingCode`),
+        FfiConverterString.lower(`keyLabel`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Determine deterministic input injection route for an Android Host session:
+         * - `display_id > 0` (independent VirtualDisplay) ALWAYS returns `"binder_input_manager"`.
+         * - `display_id == 0` with `tier == "tier2_root"` and `root_uinput_available == true`
+         * returns `"root_uinput_physical"`.
+         */ fun `androidHostResolveInputRoute`(`tier`: kotlin.String, `displayId`: kotlin.UInt, `rootUinputAvailable`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_prismlink_client_ffi_fn_func_android_host_resolve_input_route(
+    
+        
+        FfiConverterString.lower(`tier`),
+        FfiConverterUInt.lower(`displayId`),
+        FfiConverterBoolean.lower(`rootUinputAvailable`),_status)
+}
+    )
+    }
+    
+
 

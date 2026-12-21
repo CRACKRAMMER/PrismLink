@@ -1,0 +1,28 @@
+[package]
+name = "prismlink-plugin-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "PrismLink 2.0 cross-device collaboration PluginBus, Per-Peer ACL, trust migration, and P0/P1 plugins"
+
+[dependencies]
+async-trait.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+prismlink-media-common.workspace = true
+prismlink-net.workspace = true
+prismlink-protocol.workspace = true
+prost.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

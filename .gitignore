@@ -28,6 +28,7 @@ packages/ui/dist/
 apps/android/.gradle/
 apps/android/build/
 apps/android/app/build/
+apps/android/privileged-daemon/build/
 apps/android/local.properties
 apps/android/app/src/main/jniLibs/**/*.so
 *.apk
@@ -50,9 +51,13 @@ apps/android/app/src/main/jniLibs/**/*.so
 keystore/
 keystore.properties
 host_identity.key
+device_identity.key
 client_identity.key
+adb_identity_rsa.pem
 authorized_clients.toml
+paired_devices.toml
 known_hosts.toml
+commands.toml
 admin_session.json
 portal_restore_token
 audit.jsonl

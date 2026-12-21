@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package prismlink.v2;
+
+enum BulkStreamKindProto {
+  BULK_STREAM_KIND_UNSPECIFIED = 0;
+  BULK_STREAM_KIND_FILE_UPLOAD = 1;
+  BULK_STREAM_KIND_CLIPBOARD_BLOB_DOWNLOAD = 2;
+  BULK_STREAM_KIND_REMOTE_FS_READ = 3;
+  BULK_STREAM_KIND_REMOTE_FS_WRITE = 4;
+}
+
+// First length-prefixed header on an ALPN "prismlink-bulk/2" TLS 1.3 data stream.
+message BulkStreamHeader {
+  // 32-byte single-use token minted on the control plane and bound to peer DeviceId + plugin ACL.
+  bytes transfer_token = 1;
+  string plugin_id = 2;
+  BulkStreamKindProto kind = 3;
+  string item_id = 4;
+  uint64 offset = 5;
+  uint64 total_bytes = 6;
+  bytes content_hash = 7;
+}
+
+message BulkStreamAck {
+  bool accepted = 1;
+  uint64 resume_offset = 2;
+  uint64 total_bytes = 3;
+  uint32 rate_limit_mbps = 4;
+  string reason = 5;
+}

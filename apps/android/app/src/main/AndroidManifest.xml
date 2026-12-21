@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
@@ -36,5 +38,33 @@
                 <data android:scheme="prismlink" android:host="pair" />
             </intent-filter>
         </activity>
+
+        <!-- Persistent low-power PrismLink 2.0 Control Plane & P0 collaboration foreground service -->
+        <service
+            android:name=".host.PrismLinkPeerService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <!-- Notification sync, quick-reply, MediaSession control, and VirtualDisplay deep-link bridge -->
+        <service
+            android:name=".host.PrismLinkNotificationListener"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- Zero-socket Binder handoff provider strictly gated by calling UID (0 or 2000) + one-time token -->
+        <provider
+            android:name=".host.PrismLinkBinderProvider"
+            android:authorities="${applicationId}.binder"
+            android:exported="true" />
+
+        <!-- Notification direct-reply handler for Wireless ADB 6-digit pairing code -->
+        <receiver
+            android:name=".host.AdbPairingReplyReceiver"
+            android:exported="false" />
     </application>
 </manifest>

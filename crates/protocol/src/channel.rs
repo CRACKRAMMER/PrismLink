@@ -3,6 +3,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::ProtocolError;
 
+/// TLS 1.3 ALPN identifier for the PrismLink 2.0 persistent control plane & PluginBus stream.
+pub const ALPN_CONTROL_V2: &[u8] = b"prismlink-ctrl/2";
+/// TLS 1.3 ALPN identifier for PrismLink 2.0 on-demand parallel bulk data streams.
+pub const ALPN_BULK_V2: &[u8] = b"prismlink-bulk/2";
+/// Hard per-frame limit before authentication succeeds (anti-OOM DoS guard).
+pub const CONTROL_FRAME_MAX_PRE_AUTH: usize = 64 * 1024;
+/// Hard per-frame limit for post-auth ControlSignaling frames.
+pub const CONTROL_FRAME_MAX_POST_AUTH: usize = 256 * 1024;
+/// Hard per-frame limit for PluginBus envelopes (bulk payloads MUST use `prismlink-bulk/2`).
+pub const PLUGIN_BUS_FRAME_MAX_BYTES: usize = 256 * 1024;
+
 /// Unified channel multiplexer identifiers across TLS 1.3 TCP and encrypted UDP.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -19,16 +30,18 @@ pub enum ChannelId {
     VoiceUp = 0x05,
     /// Encrypted UDP, micro-reliable (piggyback redundancy + SACK): keyboard/gamepad digital buttons.
     DiscreteInput = 0x06,
-    /// TLS 1.3 TCP, lowest priority + rate-limited: SHA-256 metadata & lazy-fetch chunks.
+    /// TLS 1.3 TCP, legacy session clipboard channel.
     Clipboard = 0x07,
-    /// TLS 1.3 TCP, medium priority: Phase 5 virtual display management.
+    /// TLS 1.3 TCP, medium priority: virtual display management.
     VirtualDisplay = 0x08,
     /// Encrypted UDP, micro-reliable: gamepad rumble motors & adaptive trigger haptics.
     HapticsDown = 0x09,
     /// Encrypted UDP, unreliable low-latency video uplink: client camera -> host virtual camera.
     CameraUplink = 0x0A,
-    /// TLS 1.3 TCP, strictly lowest priority + token-bucket rate-limited (16-32KB chunks): bidirectional files.
+    /// TLS 1.3 TCP, legacy session file transfer channel.
     FileTransfer = 0x0B,
+    /// TLS 1.3 TCP, persistent cross-device collaboration PluginBus envelope (`prismlink.v2`).
+    PluginBus = 0x0C,
 }
 
 impl ChannelId {
@@ -45,6 +58,7 @@ impl ChannelId {
             0x09 => Ok(Self::HapticsDown),
             0x0A => Ok(Self::CameraUplink),
             0x0B => Ok(Self::FileTransfer),
+            0x0C => Ok(Self::PluginBus),
             other => Err(ProtocolError::UnknownChannelId(other)),
         }
     }
@@ -52,7 +66,11 @@ impl ChannelId {
     pub const fn is_reliable_tcp(self) -> bool {
         matches!(
             self,
-            Self::ControlSignaling | Self::Clipboard | Self::VirtualDisplay | Self::FileTransfer
+            Self::ControlSignaling
+                | Self::Clipboard
+                | Self::VirtualDisplay
+                | Self::FileTransfer
+                | Self::PluginBus
         )
     }
 
@@ -60,7 +78,7 @@ impl ChannelId {
     pub const fn tcp_priority(self) -> u8 {
         match self {
             Self::ControlSignaling => 0,
-            Self::VirtualDisplay => 1,
+            Self::PluginBus | Self::VirtualDisplay => 1,
             Self::Clipboard => 2,
             Self::FileTransfer => 3,
             _ => 4,

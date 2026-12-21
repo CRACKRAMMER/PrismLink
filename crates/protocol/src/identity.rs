@@ -12,6 +12,17 @@ use crate::ProtocolError;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId([u8; 16]);
 
+/// Unified PrismLink 2.0 device identity (identical wire representation to `NodeId`).
+pub type DeviceId = NodeId;
+
+/// Deterministic tie-breaker for simultaneous bidirectional persistent control-plane connections:
+/// when two devices dial each other at the same time, the connection whose initiator has the
+/// lexicographically greater `DeviceId` is kept, and the reverse connection closes gracefully
+/// with `PEER_WELCOME_STATUS_DUPLICATE_KEEP_REVERSE`.
+pub fn prefers_outbound_over_inbound(local: DeviceId, remote: DeviceId) -> bool {
+    local.as_bytes() > remote.as_bytes()
+}
+
 impl NodeId {
     pub const LEN: usize = 16;
 

@@ -4,6 +4,13 @@ pluginManagement {
         mavenCentral()
         gradlePluginPortal()
     }
+    resolutionStrategy {
+        eachPlugin {
+            if (requested.id.id == "com.android.library" && requested.version != null) {
+                useModule("com.android.tools.build:gradle:${requested.version}")
+            }
+        }
+    }
 }
 
 dependencyResolutionManagement {
@@ -15,4 +22,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "PrismLinkAndroid"
-include(":app")
+include(":app", ":privileged-daemon")

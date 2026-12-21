@@ -2,7 +2,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use prismlink_protocol::{
-    IdentityKeypair, NodeId, TLS_EKM_CONTEXT, TLS_EKM_LABEL, TLS_EKM_LEN, UdpSessionSecrets,
+    ALPN_BULK_V2, ALPN_CONTROL_V2, IdentityKeypair, NodeId, TLS_EKM_CONTEXT, TLS_EKM_LABEL,
+    TLS_EKM_LEN, UdpSessionSecrets,
 };
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, Ia5String, KeyPair, PKCS_ECDSA_P256_SHA256,
@@ -139,14 +140,25 @@ pub fn generate_self_signed_web_tls_pem(
 pub fn extract_peer_ed25519_identity(
     cert_der: &CertificateDer<'_>,
 ) -> Result<([u8; 32], NodeId), NetError> {
-    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der.as_ref())
+    let (rem, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der.as_ref())
         .map_err(|e| NetError::Certificate(format!("invalid X.509 DER: {e}")))?;
+    if !rem.is_empty() {
+        return Err(NetError::Certificate(format!(
+            "X.509 DER contains {} trailing bytes",
+            rem.len()
+        )));
+    }
     let spki = cert.public_key();
     if spki.algorithm.algorithm != OID_SIG_ED25519 {
         return Err(NetError::Certificate(format!(
             "expected Ed25519 SPKI OID, got {}",
             spki.algorithm.algorithm
         )));
+    }
+    if spki.subject_public_key.unused_bits != 0 {
+        return Err(NetError::Certificate(
+            "Ed25519 SPKI BIT STRING must have 0 unused bits".into(),
+        ));
     }
     let raw_key = spki.subject_public_key.data.as_ref();
     if raw_key.len() != 32 {
@@ -286,23 +298,66 @@ impl ClientCertVerifier for Ed25519CertVerifier {
     }
 }
 
+/// Negotiated TLS 1.3 ALPN route on PrismLink's unified TCP listener port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlpnRoute {
+    /// Persistent Control Plane + PluginBus (`ALPN: "prismlink-ctrl/2"`).
+    ControlV2,
+    /// On-demand parallel high-speed bulk transfer stream (`ALPN: "prismlink-bulk/2"`).
+    BulkV2,
+    /// No ALPN negotiated (legacy / raw media session fallback).
+    LegacyOrNone,
+}
+
+/// Classify the negotiated TLS 1.3 ALPN byte slice into a PrismLink route.
+pub fn negotiated_alpn_route(alpn: Option<&[u8]>) -> AlpnRoute {
+    match alpn {
+        Some(proto) if proto == ALPN_CONTROL_V2 => AlpnRoute::ControlV2,
+        Some(proto) if proto == ALPN_BULK_V2 => AlpnRoute::BulkV2,
+        _ => AlpnRoute::LegacyOrNone,
+    }
+}
+
 /// Build a strict TLS 1.3 `ServerConfig` enforcing mutual Ed25519 client certificate auth.
 pub fn build_tls13_server_config(
     host_identity: &IdentityKeypair,
     client_policy: PeerTrustPolicy,
 ) -> Result<Arc<ServerConfig>, NetError> {
+    build_tls13_server_config_with_alpn(host_identity, client_policy, &[])
+}
+
+/// Build a strict TLS 1.3 `ServerConfig` with explicit ALPN protocol advertisement.
+pub fn build_tls13_server_config_with_alpn(
+    host_identity: &IdentityKeypair,
+    client_policy: PeerTrustPolicy,
+    alpn_protocols: &[&[u8]],
+) -> Result<Arc<ServerConfig>, NetError> {
     let provider = Arc::new(default_provider());
     let (cert, key) = generate_ed25519_tls_identity(host_identity)?;
     let verifier = Arc::new(Ed25519CertVerifier::new(client_policy, provider.clone()));
 
-    let config = ServerConfig::builder_with_provider(provider)
+    let mut config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])
         .map_err(|e| NetError::Tls(e.to_string()))?
         .with_client_cert_verifier(verifier)
         .with_single_cert(vec![cert], key)
         .map_err(|e| NetError::Tls(e.to_string()))?;
+    config.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
 
     Ok(Arc::new(config))
+}
+
+/// Build the unified PrismLink 2.0 single-port TLS 1.3 `ServerConfig` advertising both
+/// `prismlink-ctrl/2` and `prismlink-bulk/2` ALPN routes.
+pub fn build_v2_server_config(
+    device_identity: &IdentityKeypair,
+    peer_policy: PeerTrustPolicy,
+) -> Result<Arc<ServerConfig>, NetError> {
+    build_tls13_server_config_with_alpn(
+        device_identity,
+        peer_policy,
+        &[ALPN_CONTROL_V2, ALPN_BULK_V2],
+    )
 }
 
 /// Build a strict TLS 1.3 `ClientConfig` presenting the Client's Ed25519 certificate and
@@ -311,17 +366,43 @@ pub fn build_tls13_client_config(
     client_identity: &IdentityKeypair,
     host_policy: PeerTrustPolicy,
 ) -> Result<Arc<ClientConfig>, NetError> {
+    build_tls13_client_config_with_alpn(client_identity, host_policy, &[])
+}
+
+/// Build a strict TLS 1.3 `ClientConfig` with explicit ALPN protocol selection.
+pub fn build_tls13_client_config_with_alpn(
+    client_identity: &IdentityKeypair,
+    host_policy: PeerTrustPolicy,
+    alpn_protocols: &[&[u8]],
+) -> Result<Arc<ClientConfig>, NetError> {
     let provider = Arc::new(default_provider());
     let (cert, key) = generate_ed25519_tls_identity(client_identity)?;
     let verifier = Arc::new(Ed25519CertVerifier::new(host_policy, provider.clone()));
 
-    let config = ClientConfig::builder_with_provider(provider)
+    let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS13])
         .map_err(|e| NetError::Tls(e.to_string()))?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(vec![cert], key)
         .map_err(|e| NetError::Tls(e.to_string()))?;
+    config.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
 
     Ok(Arc::new(config))
+}
+
+/// Build a PrismLink 2.0 Control Plane TLS 1.3 `ClientConfig` (`ALPN: "prismlink-ctrl/2"`).
+pub fn build_v2_control_client_config(
+    device_identity: &IdentityKeypair,
+    peer_policy: PeerTrustPolicy,
+) -> Result<Arc<ClientConfig>, NetError> {
+    build_tls13_client_config_with_alpn(device_identity, peer_policy, &[ALPN_CONTROL_V2])
+}
+
+/// Build a PrismLink 2.0 Parallel Bulk Stream TLS 1.3 `ClientConfig` (`ALPN: "prismlink-bulk/2"`).
+pub fn build_v2_bulk_client_config(
+    device_identity: &IdentityKeypair,
+    peer_policy: PeerTrustPolicy,
+) -> Result<Arc<ClientConfig>, NetError> {
+    build_tls13_client_config_with_alpn(device_identity, peer_policy, &[ALPN_BULK_V2])
 }

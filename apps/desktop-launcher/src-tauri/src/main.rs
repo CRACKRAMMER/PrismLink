@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod daemon_ipc;
 mod desktop_integration;
 mod discovery;
 mod local_host;
@@ -7,6 +8,7 @@ mod session_ipc;
 mod settings;
 
 use std::ffi::OsString;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
 use prismlink_host_core::tray::TrayLocale;
@@ -17,6 +19,7 @@ use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, PartialEq, Eq)]
 enum UnifiedSubcommand {
+    Daemon(Vec<OsString>),
     Host(Vec<OsString>),
     Greeter(Vec<OsString>),
     Stream(Vec<OsString>),
@@ -24,11 +27,17 @@ enum UnifiedSubcommand {
     Version,
 }
 
-/// Inspect raw argv BEFORE initializing GTK/WebKitGTK/Tauri so background host daemons,
+/// Inspect raw argv BEFORE initializing GTK/WebKitGTK/Tauri so background peer/host daemons,
 /// SDDM greeter daemons, and isolated SDL3/Vulkan streaming players start with zero GUI overhead.
 fn dispatch_subcommand(raw_args: &[OsString]) -> Option<UnifiedSubcommand> {
     let first = raw_args.get(1)?.to_str()?;
     match first {
+        "daemon" => {
+            let mut forwarded = Vec::with_capacity(raw_args.len().saturating_sub(1));
+            forwarded.push(OsString::from("prismlink daemon"));
+            forwarded.extend(raw_args.iter().skip(2).cloned());
+            Some(UnifiedSubcommand::Daemon(forwarded))
+        }
         "host" => {
             let mut forwarded = Vec::with_capacity(raw_args.len().saturating_sub(1));
             forwarded.push(OsString::from("prismlink host"));
@@ -66,6 +75,7 @@ fn print_unified_help() {
          \n\
          USAGE:\n\
          \x20 prismlink                     Launch the unified PrismLink desktop app (GUI workbench)\n\
+         \x20 prismlink daemon [OPTIONS]    Run persistent user-session collaboration & control-plane daemon\n\
          \x20 prismlink host [OPTIONS]      Run headless remote-control host daemon (~30 MB RAM)\n\
          \x20 prismlink greeter [OPTIONS]   Run Linux SDDM/plasmalogin DRM/KMS greeter daemon\n\
          \x20 prismlink stream [OPTIONS]    Run native zero-copy SDL3 + Vulkan/wgpu streaming player\n\
@@ -352,6 +362,13 @@ fn setup_unified_tray(
 fn main() {
     let raw_args: Vec<OsString> = std::env::args_os().collect();
     match dispatch_subcommand(&raw_args) {
+        Some(UnifiedSubcommand::Daemon(args)) => {
+            if let Err(e) = daemon_ipc::run_daemon_cli(args) {
+                eprintln!("prismlink daemon error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Some(UnifiedSubcommand::Host(args)) | Some(UnifiedSubcommand::Greeter(args)) => {
             if let Err(e) = prismlink_host_bin::run_host_cli(args) {
                 eprintln!("prismlink host error: {e}");
@@ -470,6 +487,19 @@ fn main() {
             settings::check_macos_accessibility,
             settings::request_macos_accessibility,
             settings::reset_macos_accessibility,
+            daemon_ipc::daemon_get_status,
+            daemon_ipc::daemon_list_paired_devices,
+            daemon_ipc::daemon_issue_pin,
+            daemon_ipc::daemon_update_peer_acl,
+            daemon_ipc::daemon_revoke_peer,
+            daemon_ipc::daemon_ring_peer,
+            daemon_ipc::daemon_list_pending_approvals,
+            daemon_ipc::daemon_resolve_media_approval,
+            daemon_ipc::daemon_plugin_action,
+            daemon_ipc::adb_discover_wireless,
+            daemon_ipc::adb_pair_wireless,
+            daemon_ipc::adb_activate_android_host,
+            daemon_ipc::adb_detect_usb_devices,
         ])
         .on_window_event(|win, ev| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
@@ -595,6 +625,14 @@ mod tests {
     #[test]
     fn unified_subcommand_dispatcher_routes_all_modes_cleanly() {
         assert_eq!(dispatch_subcommand(&os_args(&["prismlink"])), None);
+        assert_eq!(
+            dispatch_subcommand(&os_args(&["prismlink", "daemon", "--port", "48990"])),
+            Some(UnifiedSubcommand::Daemon(os_args(&[
+                "prismlink daemon",
+                "--port",
+                "48990"
+            ])))
+        );
         assert_eq!(
             dispatch_subcommand(&os_args(&["prismlink", "host", "--enable-web"])),
             Some(UnifiedSubcommand::Host(os_args(&[

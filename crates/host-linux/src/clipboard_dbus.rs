@@ -9,7 +9,10 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use prismlink_host_core::{ClipboardBackend, ClipboardLazyFetcher, HostError};
-use prismlink_media_common::{ClipboardFormatMeta, ClipboardOfferMeta, sha256_bytes};
+use prismlink_media_common::{
+    ClipboardFormatMeta, ClipboardOfferMeta, ClipboardOsMetadata, is_sensitive_clipboard_metadata,
+    sha256_bytes,
+};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 use zbus::zvariant::{OwnedFd as ZbusOwnedFd, OwnedObjectPath, OwnedValue, Value};
@@ -330,6 +333,14 @@ async fn handle_owner_changed(
         .or_else(|| opts.get("mime_types"))
         .and_then(|v| Vec::<String>::try_from(v.clone()).ok())
         .unwrap_or_default();
+    if is_sensitive_clipboard_metadata(&ClipboardOsMetadata {
+        format_names: mimes.clone(),
+        android_is_sensitive: false,
+        windows_can_include_in_history: None,
+    }) {
+        debug!("skipping sensitive Linux DBus clipboard selection");
+        return;
+    }
     let Some(first_mime) = DbusSessionClipboardBackend::select_preferred_mime_types(&mimes)
         .into_iter()
         .next()
@@ -612,6 +623,29 @@ impl ClipboardBackend for DbusSessionClipboardBackend {
         }
         let mime_owned = mime_type.to_owned();
         tokio::task::spawn_blocking(move || {
+            // Mandatory password-manager sensitivity guard before reading via wl-paste.
+            if let Ok(list_out) = std::process::Command::new("wl-paste")
+                .arg("--list-types")
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                && list_out.status.success()
+            {
+                let types: Vec<String> = String::from_utf8_lossy(&list_out.stdout)
+                    .lines()
+                    .map(|l| l.trim().to_owned())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if is_sensitive_clipboard_metadata(&ClipboardOsMetadata {
+                    format_names: types,
+                    android_is_sensitive: false,
+                    windows_can_include_in_history: None,
+                }) {
+                    return Err(HostError::Clipboard(
+                        "sensitive clipboard selection skipped".into(),
+                    ));
+                }
+            }
             let mut child = std::process::Command::new("wl-paste")
                 .args(["--no-newline", "--type", &mime_owned])
                 .stdin(std::process::Stdio::null())

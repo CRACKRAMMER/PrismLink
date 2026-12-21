@@ -1,0 +1,196 @@
+//! USB HID Usage Page 0x07 & ASCII -> Linux `evdev` keycode tables shared across
+//! Linux Wayland EIS, Linux SDDM `/dev/uinput`, and Android Tier 2 Root `/dev/uinput`.
+
+/// Convert printable ASCII / basic control chars to `(evdev_keycode, needs_shift)`.
+pub fn ascii_to_evdev(c: char) -> Option<(u32, bool)> {
+    let pair = match c {
+        'a' => (30, false),
+        'b' => (48, false),
+        'c' => (46, false),
+        'd' => (32, false),
+        'e' => (18, false),
+        'f' => (33, false),
+        'g' => (34, false),
+        'h' => (35, false),
+        'i' => (23, false),
+        'j' => (36, false),
+        'k' => (37, false),
+        'l' => (38, false),
+        'm' => (50, false),
+        'n' => (49, false),
+        'o' => (24, false),
+        'p' => (25, false),
+        'q' => (16, false),
+        'r' => (19, false),
+        's' => (31, false),
+        't' => (20, false),
+        'u' => (22, false),
+        'v' => (47, false),
+        'w' => (17, false),
+        'x' => (45, false),
+        'y' => (21, false),
+        'z' => (44, false),
+        'A'..='Z' => {
+            let (code, _) = ascii_to_evdev(c.to_ascii_lowercase())?;
+            (code, true)
+        }
+        '1' => (2, false),
+        '2' => (3, false),
+        '3' => (4, false),
+        '4' => (5, false),
+        '5' => (6, false),
+        '6' => (7, false),
+        '7' => (8, false),
+        '8' => (9, false),
+        '9' => (10, false),
+        '0' => (11, false),
+        '!' => (2, true),
+        '@' => (3, true),
+        '#' => (4, true),
+        '$' => (5, true),
+        '%' => (6, true),
+        '^' => (7, true),
+        '&' => (8, true),
+        '*' => (9, true),
+        '(' => (10, true),
+        ')' => (11, true),
+        '-' => (12, false),
+        '_' => (12, true),
+        '=' => (13, false),
+        '+' => (13, true),
+        '[' => (26, false),
+        '{' => (26, true),
+        ']' => (27, false),
+        '}' => (27, true),
+        ';' => (39, false),
+        ':' => (39, true),
+        '\'' => (40, false),
+        '"' => (40, true),
+        ',' => (51, false),
+        '<' => (51, true),
+        '.' => (52, false),
+        '>' => (52, true),
+        '/' => (53, false),
+        '?' => (53, true),
+        '\\' => (43, false),
+        '|' => (43, true),
+        ' ' => (57, false),
+        '\n' => (28, false),
+        '\t' => (15, false),
+        _ => return None,
+    };
+    Some(pair)
+}
+
+/// Complete USB HID Usage Page 0x07 (also native SDL3 Scancode) -> Linux `evdev` keycode mapping.
+pub fn hid_usage_to_evdev(hid: u16) -> Option<u32> {
+    match hid {
+        0x04 => Some(30),  // A
+        0x05 => Some(48),  // B
+        0x06 => Some(46),  // C
+        0x07 => Some(32),  // D
+        0x08 => Some(18),  // E
+        0x09 => Some(33),  // F
+        0x0A => Some(34),  // G
+        0x0B => Some(35),  // H
+        0x0C => Some(23),  // I
+        0x0D => Some(36),  // J
+        0x0E => Some(37),  // K
+        0x0F => Some(38),  // L
+        0x10 => Some(50),  // M
+        0x11 => Some(49),  // N
+        0x12 => Some(24),  // O
+        0x13 => Some(25),  // P
+        0x14 => Some(16),  // Q
+        0x15 => Some(19),  // R
+        0x16 => Some(31),  // S
+        0x17 => Some(20),  // T
+        0x18 => Some(22),  // U
+        0x19 => Some(47),  // V
+        0x1A => Some(17),  // W
+        0x1B => Some(45),  // X
+        0x1C => Some(21),  // Y
+        0x1D => Some(44),  // Z
+        0x1E => Some(2),   // 1
+        0x1F => Some(3),   // 2
+        0x20 => Some(4),   // 3
+        0x21 => Some(5),   // 4
+        0x22 => Some(6),   // 5
+        0x23 => Some(7),   // 6
+        0x24 => Some(8),   // 7
+        0x25 => Some(9),   // 8
+        0x26 => Some(10),  // 9
+        0x27 => Some(11),  // 0
+        0x28 => Some(28),  // Enter
+        0x29 => Some(1),   // Esc
+        0x2A => Some(14),  // Backspace
+        0x2B => Some(15),  // Tab
+        0x2C => Some(57),  // Space
+        0x2D => Some(12),  // Minus
+        0x2E => Some(13),  // Equal
+        0x2F => Some(26),  // LeftBrace
+        0x30 => Some(27),  // RightBrace
+        0x31 => Some(43),  // Backslash
+        0x32 => Some(43),  // Non-US Hash
+        0x33 => Some(39),  // Semicolon
+        0x34 => Some(40),  // Apostrophe
+        0x35 => Some(41),  // Grave
+        0x36 => Some(51),  // Comma
+        0x37 => Some(52),  // Dot
+        0x38 => Some(53),  // Slash
+        0x39 => Some(58),  // CapsLock
+        0x3A => Some(59),  // F1
+        0x3B => Some(60),  // F2
+        0x3C => Some(61),  // F3
+        0x3D => Some(62),  // F4
+        0x3E => Some(63),  // F5
+        0x3F => Some(64),  // F6
+        0x40 => Some(65),  // F7
+        0x41 => Some(66),  // F8
+        0x42 => Some(67),  // F9
+        0x43 => Some(68),  // F10
+        0x44 => Some(87),  // F11
+        0x45 => Some(88),  // F12
+        0x46 => Some(99),  // PrintScreen (KEY_SYSRQ)
+        0x47 => Some(70),  // ScrollLock
+        0x48 => Some(119), // Pause
+        0x49 => Some(110), // Insert
+        0x4A => Some(102), // Home
+        0x4B => Some(104), // PageUp
+        0x4C => Some(111), // Delete
+        0x4D => Some(107), // End
+        0x4E => Some(109), // PageDown
+        0x4F => Some(106), // Right
+        0x50 => Some(105), // Left
+        0x51 => Some(108), // Down
+        0x52 => Some(103), // Up
+        0x53 => Some(69),  // NumLock
+        0x54 => Some(98),  // KP /
+        0x55 => Some(55),  // KP *
+        0x56 => Some(74),  // KP -
+        0x57 => Some(78),  // KP +
+        0x58 => Some(96),  // KP Enter
+        0x59 => Some(79),  // KP 1
+        0x5A => Some(80),  // KP 2
+        0x5B => Some(81),  // KP 3
+        0x5C => Some(75),  // KP 4
+        0x5D => Some(76),  // KP 5
+        0x5E => Some(77),  // KP 6
+        0x5F => Some(71),  // KP 7
+        0x60 => Some(72),  // KP 8
+        0x61 => Some(73),  // KP 9
+        0x62 => Some(82),  // KP 0
+        0x63 => Some(83),  // KP .
+        0x64 => Some(86),  // Non-US Backslash (KEY_102ND)
+        0x65 => Some(127), // Application / Menu (KEY_COMPOSE)
+        0xE0 => Some(29),  // LCtrl
+        0xE1 => Some(42),  // LShift
+        0xE2 => Some(56),  // LAlt
+        0xE3 => Some(125), // LMeta / Super
+        0xE4 => Some(97),  // RCtrl
+        0xE5 => Some(54),  // RShift
+        0xE6 => Some(100), // RAlt
+        0xE7 => Some(126), // RMeta / Super
+        _ => None,
+    }
+}

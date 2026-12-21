@@ -158,6 +158,8 @@ android {
 }
 
 dependencies {
+    implementation(project(":privileged-daemon"))
+
     val composeBom = platform("androidx.compose:compose-bom:2025.02.00")
     implementation(composeBom)
     implementation("androidx.core:core-ktx:1.15.0")

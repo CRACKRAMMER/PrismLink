@@ -3,11 +3,16 @@ resolver = "3"
 members = [
     "crates/protocol",
     "crates/media-common",
+    "crates/adb-wireless",
     "crates/net",
+    "crates/plugin-core",
+    "crates/peer-daemon",
     "crates/host-core",
+    "crates/uinput-linux",
     "crates/host-linux",
     "crates/host-windows",
     "crates/host-macos",
+    "crates/host-android",
     "crates/host-bin",
     "crates/client-core",
     "crates/client-desktop",
@@ -27,11 +32,16 @@ rust-version = "1.88"
 # Internal workspace crates
 prismlink-protocol = { path = "crates/protocol" }
 prismlink-media-common = { path = "crates/media-common" }
+prismlink-adb-wireless = { path = "crates/adb-wireless" }
 prismlink-net = { path = "crates/net" }
+prismlink-plugin-core = { path = "crates/plugin-core" }
+prismlink-peer-daemon = { path = "crates/peer-daemon" }
 prismlink-host-core = { path = "crates/host-core" }
+prismlink-uinput-linux = { path = "crates/uinput-linux" }
 prismlink-host-linux = { path = "crates/host-linux" }
 prismlink-host-windows = { path = "crates/host-windows" }
 prismlink-host-macos = { path = "crates/host-macos" }
+prismlink-host-android = { path = "crates/host-android" }
 prismlink-client-core = { path = "crates/client-core" }
 
 # Core utilities

@@ -6,12 +6,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parent()
         .and_then(|p| p.parent())
         .ok_or("unable to locate workspace root")?
-        .join("proto");
+        .join("proto")
+        .join("v2");
 
     let protos = [
         proto_dir.join("common.proto"),
         proto_dir.join("handshake.proto"),
         proto_dir.join("control.proto"),
+        proto_dir.join("plugin.proto"),
+        proto_dir.join("bulk.proto"),
     ];
 
     for proto in &protos {

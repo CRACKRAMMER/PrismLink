@@ -1,3 +1,4 @@
+pub mod bulk;
 pub mod discovery;
 pub mod error;
 pub mod prober;
@@ -9,6 +10,12 @@ pub mod transport;
 pub mod update_check;
 pub mod zerotier;
 
+pub use bulk::{
+    AsyncBulkStream, BULK_HEADER_MAX_BYTES, BULK_TOKEN_TTL, BoxedBulkStream, BulkConnectTarget,
+    BulkStreamTransport, BulkTokenGrant, BulkTokenRegistry, MAX_PARALLEL_BULK_DIRECT,
+    MAX_PARALLEL_BULK_RELAY, PeerCollisionDecision, TlsBulkStreamTransport, read_bulk_proto_msg,
+    resolve_inbound_collision, write_bulk_proto_msg,
+};
 pub use discovery::{
     CandidateEndpoint, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, DiscoveredHost, DiscoveredRecord,
     DiscoveryAggregator, DiscoveryProvider, EndpointSource, MdnsAdvertisementGuard,
@@ -42,9 +49,11 @@ pub use tailscale::{
     parse_whois_json,
 };
 pub use tls::{
-    PeerTrustPolicy, build_tls13_client_config, build_tls13_server_config,
-    export_udp_session_secrets, extract_peer_ed25519_identity, generate_ed25519_tls_identity,
-    generate_self_signed_web_tls_pem,
+    AlpnRoute, PeerTrustPolicy, build_tls13_client_config, build_tls13_client_config_with_alpn,
+    build_tls13_server_config, build_tls13_server_config_with_alpn, build_v2_bulk_client_config,
+    build_v2_control_client_config, build_v2_server_config, export_udp_session_secrets,
+    extract_peer_ed25519_identity, generate_ed25519_tls_identity, generate_self_signed_web_tls_pem,
+    negotiated_alpn_route,
 };
 pub use transport::{
     NativeTransport, Transport, TransportEvent, read_tcp_mux_frame, read_tcp_mux_frame_limited,
@@ -470,5 +479,226 @@ mod tests {
         assert!(!prober::is_rfc1918_lan_ip(mapped_ts));
         assert!(prober::is_rfc1918_lan_ip(mapped_lan));
         assert!(!prober::is_tailscale_cgnat_ip(mapped_lan));
+    }
+
+    #[tokio::test]
+    async fn single_port_alpn_routes_control_and_parallel_bulk_without_hol_blocking() {
+        use prismlink_protocol::proto::{BulkStreamAck, BulkStreamHeader, BulkStreamKindProto};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server_kp = IdentityKeypair::generate();
+        let client_kp = IdentityKeypair::generate();
+        let server_id = server_kp.node_id();
+        let client_id = client_kp.node_id();
+
+        let tokens = Arc::new(BulkTokenRegistry::new());
+        let token = tokens
+            .issue_token(
+                client_id,
+                "core.fileshare",
+                BulkStreamKindProto::BulkStreamKindFileUpload,
+                "item-1",
+                1024 * 1024,
+                0,
+            )
+            .unwrap();
+
+        let server_cfg =
+            build_v2_server_config(&server_kp, PeerTrustPolicy::Pinned(client_id)).unwrap();
+        let acceptor = TlsAcceptor::from(server_cfg);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let tokens_srv = tokens.clone();
+        let server_task = tokio::spawn(async move {
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acc = acceptor.clone();
+                let tok_reg = tokens_srv.clone();
+                handles.push(tokio::spawn(async move {
+                    let mut tls = acc.accept(tcp).await.unwrap();
+                    let route = negotiated_alpn_route(tls.get_ref().1.alpn_protocol());
+                    match route {
+                        AlpnRoute::ControlV2 => {
+                            let frame = read_tcp_mux_frame(&mut tls).await.unwrap();
+                            assert_eq!(frame.channel, ChannelId::PluginBus);
+                            write_tcp_mux_frame(
+                                &mut tls,
+                                &prismlink_protocol::TcpMuxFrame::new(
+                                    ChannelId::PluginBus,
+                                    Bytes::from_static(b"pong-fast"),
+                                ),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        AlpnRoute::BulkV2 => {
+                            let hdr: BulkStreamHeader =
+                                read_bulk_proto_msg(&mut tls).await.unwrap();
+                            let grant = tok_reg
+                                .consume_token(
+                                    &hdr.transfer_token,
+                                    client_id,
+                                    &hdr.plugin_id,
+                                    BulkStreamKindProto::BulkStreamKindFileUpload,
+                                    &hdr.item_id,
+                                )
+                                .unwrap();
+                            assert_eq!(grant.plugin_id, "core.fileshare");
+                            write_bulk_proto_msg(
+                                &mut tls,
+                                &BulkStreamAck {
+                                    accepted: true,
+                                    resume_offset: 0,
+                                    total_bytes: hdr.total_bytes,
+                                    rate_limit_mbps: 0,
+                                    reason: String::new(),
+                                },
+                            )
+                            .await
+                            .unwrap();
+                            let mut payload = vec![0u8; hdr.total_bytes as usize];
+                            tls.read_exact(&mut payload).await.unwrap();
+                            assert_eq!(payload.len(), 256 * 1024);
+                        }
+                        AlpnRoute::LegacyOrNone => panic!("unexpected legacy ALPN route"),
+                    }
+                }));
+            }
+            for h in handles {
+                h.await.unwrap();
+            }
+        });
+
+        // 1. Open persistent control connection on ALPN "prismlink-ctrl/2"
+        let ctrl_cfg =
+            build_v2_control_client_config(&client_kp, PeerTrustPolicy::Pinned(server_id)).unwrap();
+        let ctrl_tcp = TcpStream::connect(addr).await.unwrap();
+        let mut ctrl_tls = TlsConnector::from(ctrl_cfg)
+            .connect(ServerName::try_from("localhost").unwrap(), ctrl_tcp)
+            .await
+            .unwrap();
+        assert_eq!(
+            negotiated_alpn_route(ctrl_tls.get_ref().1.alpn_protocol()),
+            AlpnRoute::ControlV2
+        );
+
+        // 2. Open parallel bulk stream on the SAME server port via ALPN "prismlink-bulk/2"
+        let bulk_transport = TlsBulkStreamTransport::new(client_kp.clone());
+        assert_eq!(bulk_transport.max_parallel_streams(false), 4);
+        assert_eq!(bulk_transport.max_parallel_streams(true), 1);
+
+        let (mut bulk_stream, ack) = bulk_transport
+            .open_bulk_stream(
+                &BulkConnectTarget {
+                    peer_id: server_id,
+                    tcp_addr: addr,
+                    via_relay: false,
+                },
+                BulkStreamHeader {
+                    transfer_token: Bytes::copy_from_slice(&token),
+                    plugin_id: "core.fileshare".into(),
+                    kind: BulkStreamKindProto::BulkStreamKindFileUpload as i32,
+                    item_id: "item-1".into(),
+                    offset: 0,
+                    total_bytes: 256 * 1024,
+                    content_hash: Bytes::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(ack.accepted);
+
+        // 3. Concurrently blast 256 KiB on bulk stream while pinging control plane
+        let bulk_payload = vec![0x7Au8; 256 * 1024];
+        let bulk_writer = tokio::spawn(async move {
+            bulk_stream.write_all(&bulk_payload).await.unwrap();
+            bulk_stream.flush().await.unwrap();
+        });
+
+        write_tcp_mux_frame(
+            &mut ctrl_tls,
+            &prismlink_protocol::TcpMuxFrame::new(
+                ChannelId::PluginBus,
+                Bytes::from_static(b"ping-fast"),
+            ),
+        )
+        .await
+        .unwrap();
+        let pong = read_tcp_mux_frame(&mut ctrl_tls).await.unwrap();
+        assert_eq!(pong.payload.as_ref(), b"pong-fast");
+
+        bulk_writer.await.unwrap();
+        server_task.await.unwrap();
+
+        // Single-use token MUST reject replay
+        assert!(
+            tokens
+                .consume_token(
+                    &token,
+                    client_id,
+                    "core.fileshare",
+                    BulkStreamKindProto::BulkStreamKindFileUpload,
+                    "item-1",
+                )
+                .is_err()
+        );
+        // Empty item_id MUST be refused
+        assert!(
+            tokens
+                .issue_token(
+                    client_id,
+                    "core.fileshare",
+                    BulkStreamKindProto::BulkStreamKindFileUpload,
+                    "   ",
+                    1024,
+                    0,
+                )
+                .is_none()
+        );
+        // Cross-kind token replay MUST be rejected
+        let kind_tok = tokens
+            .issue_token(
+                client_id,
+                "ext.remotefs",
+                BulkStreamKindProto::BulkStreamKindRemoteFsRead,
+                "notes.txt",
+                4096,
+                0,
+            )
+            .unwrap();
+        assert!(
+            tokens
+                .consume_token(
+                    &kind_tok,
+                    client_id,
+                    "ext.remotefs",
+                    BulkStreamKindProto::BulkStreamKindRemoteFsWrite,
+                    "notes.txt",
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn collision_resolution_and_relay_bulk_quota() {
+        let low = prismlink_protocol::NodeId::from_bytes([0x01; 16]);
+        let high = prismlink_protocol::NodeId::from_bytes([0xFF; 16]);
+
+        // Simultaneous dial: high -> low wins; low -> high is rejected as duplicate.
+        assert_eq!(
+            resolve_inbound_collision(high, low, true),
+            PeerCollisionDecision::RejectDuplicateKeepReverse
+        );
+        assert_eq!(
+            resolve_inbound_collision(low, high, true),
+            PeerCollisionDecision::KeepNew
+        );
+        // No pending outbound dial -> always keep inbound.
+        assert_eq!(
+            resolve_inbound_collision(high, low, false),
+            PeerCollisionDecision::KeepNew
+        );
     }
 }

@@ -1,0 +1,185 @@
+package com.crackrammer.prismlink.daemon.compat
+
+import android.os.Build
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.InputEvent
+import android.view.KeyEvent
+import android.view.MotionEvent
+import java.lang.reflect.Method
+
+/**
+ * Isolates Android 12–16 `InputManager` / `InputManagerGlobal` injection with strict
+ * `InputEvent.setDisplayId(displayId)` routing so independent `VirtualDisplay` input never
+ * leaks onto the physical screen.
+ */
+object InputCompat {
+    private const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
+
+    @Volatile
+    private var cachedManager: Any? = null
+
+    @Volatile
+    private var cachedInjectMethod: Method? = null
+
+    @Volatile
+    private var cachedSetDisplayId: Method? = null
+
+    private fun resolveManager(): Pair<Any, Method>? {
+        cachedManager?.let { mgr ->
+            cachedInjectMethod?.let { m -> return mgr to m }
+        }
+        HiddenApiCompat.exemptAll()
+        val classNames = if (Build.VERSION.SDK_INT >= 34) {
+            listOf("android.hardware.input.InputManagerGlobal", "android.hardware.input.InputManager")
+        } else {
+            listOf("android.hardware.input.InputManager", "android.hardware.input.InputManagerGlobal")
+        }
+        for (clsName in classNames) {
+            val pair = runCatching {
+                val cls = Class.forName(clsName)
+                val getInstance = cls.getMethod("getInstance")
+                val mgr = getInstance.invoke(null) ?: return@runCatching null
+                val inject = cls.getMethod(
+                    "injectInputEvent",
+                    InputEvent::class.java,
+                    Int::class.javaPrimitiveType,
+                )
+                mgr to inject
+            }.getOrNull()
+            if (pair != null) {
+                cachedManager = pair.first
+                cachedInjectMethod = pair.second
+                return pair
+            }
+        }
+        return null
+    }
+
+    private fun applyDisplayId(event: InputEvent, displayId: Int) {
+        if (displayId < 0) return
+        val m = cachedSetDisplayId ?: runCatching {
+            InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
+        }.getOrNull().also { cachedSetDisplayId = it }
+        runCatching { m?.invoke(event, displayId) }
+    }
+
+    fun injectKeyEvent(keyCode: Int, action: Int, metaState: Int, displayId: Int): Boolean {
+        val (mgr, inject) = resolveManager() ?: return false
+        val now = SystemClock.uptimeMillis()
+        val event = KeyEvent(
+            now,
+            now,
+            action,
+            keyCode,
+            0,
+            metaState,
+            -1,
+            0,
+            0,
+            InputDevice.SOURCE_KEYBOARD,
+        )
+        applyDisplayId(event, displayId)
+        return runCatching {
+            inject.invoke(mgr, event, INJECT_INPUT_EVENT_MODE_ASYNC) as? Boolean ?: false
+        }.getOrDefault(false)
+    }
+
+    fun injectMotionEvent(
+        action: Int,
+        x: Float,
+        y: Float,
+        buttonState: Int,
+        displayId: Int,
+    ): Boolean {
+        val (mgr, inject) = resolveManager() ?: return false
+        val now = SystemClock.uptimeMillis()
+        val props = arrayOf(
+            MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = MotionEvent.TOOL_TYPE_MOUSE
+            },
+        )
+        val coords = arrayOf(
+            MotionEvent.PointerCoords().apply {
+                this.x = x
+                this.y = y
+                pressure = if (buttonState != 0 || action == MotionEvent.ACTION_DOWN) 1.0f else 0.0f
+                size = 1.0f
+            },
+        )
+        val event = MotionEvent.obtain(
+            now,
+            now,
+            action,
+            1,
+            props,
+            coords,
+            0,
+            buttonState,
+            1.0f,
+            1.0f,
+            0,
+            0,
+            InputDevice.SOURCE_MOUSE,
+            0,
+        )
+        return try {
+            applyDisplayId(event, displayId)
+            runCatching {
+                inject.invoke(mgr, event, INJECT_INPUT_EVENT_MODE_ASYNC) as? Boolean ?: false
+            }.getOrDefault(false)
+        } finally {
+            event.recycle()
+        }
+    }
+
+    fun injectScrollEvent(
+        x: Float,
+        y: Float,
+        hScroll: Float,
+        vScroll: Float,
+        displayId: Int,
+    ): Boolean {
+        val (mgr, inject) = resolveManager() ?: return false
+        val now = SystemClock.uptimeMillis()
+        val props = arrayOf(
+            MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = MotionEvent.TOOL_TYPE_MOUSE
+            },
+        )
+        val coords = arrayOf(
+            MotionEvent.PointerCoords().apply {
+                this.x = x
+                this.y = y
+                setAxisValue(MotionEvent.AXIS_HSCROLL, hScroll)
+                setAxisValue(MotionEvent.AXIS_VSCROLL, vScroll)
+            },
+        )
+        val event = MotionEvent.obtain(
+            now,
+            now,
+            MotionEvent.ACTION_SCROLL,
+            1,
+            props,
+            coords,
+            0,
+            0,
+            1.0f,
+            1.0f,
+            0,
+            0,
+            InputDevice.SOURCE_MOUSE,
+            0,
+        )
+        return try {
+            applyDisplayId(event, displayId)
+            runCatching {
+                inject.invoke(mgr, event, INJECT_INPUT_EVENT_MODE_ASYNC) as? Boolean ?: false
+            }.getOrDefault(false)
+        } finally {
+            event.recycle()
+        }
+    }
+}

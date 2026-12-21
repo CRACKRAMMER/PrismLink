@@ -10,10 +10,13 @@ pub mod packet;
 pub mod pair_uri;
 
 pub mod proto {
-    include!(concat!(env!("OUT_DIR"), "/prismlink.v1.rs"));
+    include!(concat!(env!("OUT_DIR"), "/prismlink.v2.rs"));
 }
 
-pub use channel::{ChannelId, TcpMuxFrame};
+pub use channel::{
+    ALPN_BULK_V2, ALPN_CONTROL_V2, CONTROL_FRAME_MAX_POST_AUTH, CONTROL_FRAME_MAX_PRE_AUTH,
+    ChannelId, PLUGIN_BUS_FRAME_MAX_BYTES, TcpMuxFrame,
+};
 pub use crypto::{
     REKEY_PACKET_THRESHOLD, ReplayWindow, SessionRole, TLS_EKM_CONTEXT, TLS_EKM_LABEL, TLS_EKM_LEN,
     UdpCipherSession, UdpRxCipher, UdpSessionSecrets, UdpTxCipher,
@@ -26,7 +29,7 @@ pub use fec::{
     MAX_DATA_SHARDS_PER_BLOCK, ReassembledVideoFrame, StatefulFecEncoder, VideoFecShard,
     VideoFrameFecDecoder, VideoFrameFecEncoder, compute_parity_shards,
 };
-pub use identity::{IdentityKeypair, NodeId};
+pub use identity::{DeviceId, IdentityKeypair, NodeId, prefers_outbound_over_inbound};
 pub use link::{LinkProfile, LinkProfileKind};
 pub use negotiation::negotiate_capabilities;
 pub use packet::{
@@ -862,5 +865,32 @@ mod tests {
         }
         .encode_padded();
         assert!(ProbeHostInfo::decode_from_pong(&legacy_pong).is_none());
+    }
+
+    #[test]
+    fn v2_protocol_alpn_plugin_bus_and_collision_tiebreaker() {
+        assert_eq!(PROTOCOL_VERSION, 2);
+        assert_eq!(ALPN_CONTROL_V2, b"prismlink-ctrl/2");
+        assert_eq!(ALPN_BULK_V2, b"prismlink-bulk/2");
+        assert_eq!(ChannelId::from_u8(0x0C).unwrap(), ChannelId::PluginBus);
+        assert!(ChannelId::PluginBus.is_reliable_tcp());
+        assert_eq!(ChannelId::PluginBus.tcp_priority(), 1);
+
+        let a = NodeId::from_bytes([0x10; 16]);
+        let b = NodeId::from_bytes([0x20; 16]);
+        assert!(prefers_outbound_over_inbound(b, a));
+        assert!(!prefers_outbound_over_inbound(a, b));
+        assert!(!prefers_outbound_over_inbound(a, a));
+
+        let env = proto::PluginEnvelope {
+            plugin_id: "core.telemetry".into(),
+            msg_type: 1,
+            msg_seq: 42,
+            reply_to_seq: 0,
+            payload: bytes::Bytes::from_static(b"hello-v2"),
+        };
+        let encoded = env.encode_to_vec();
+        let decoded = proto::PluginEnvelope::decode(encoded.as_slice()).unwrap();
+        assert_eq!(decoded, env);
     }
 }

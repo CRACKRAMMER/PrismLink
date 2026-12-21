@@ -1,0 +1,1318 @@
+//! Single-port TLS 1.3 ALPN Control Plane server & outbound dialer (`prismlink-ctrl/2` & `prismlink-bulk/2`).
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use prismlink_net::{
+    AlpnRoute, BulkTokenRegistry, PeerCollisionDecision, PeerTrustPolicy,
+    build_v2_control_client_config, build_v2_server_config, extract_peer_ed25519_identity,
+    negotiated_alpn_route, read_bulk_proto_msg, read_tcp_mux_frame_limited,
+    resolve_inbound_collision, write_bulk_proto_msg, write_tcp_mux_frame,
+};
+use prismlink_plugin_core::{
+    AndroidHostTier, BulkStreamMeta, ConnectedPeerInfo, ControlPlaneSender, DeviceTrustStore,
+    PairedDeviceRecord, PerPeerAcl, PluginBus, PluginError, hex_encode_32, now_unix_secs,
+};
+use prismlink_protocol::proto::{
+    AndroidHostTierProto, BulkStreamAck, BulkStreamHeader, BulkStreamKindProto, ClientAuthClaim,
+    ControlEnvelope, KeepalivePing, KeepalivePong, LinkProfileKind, OpenMediaSessionRequest,
+    OpenMediaSessionResponse, PeerHello, PeerWelcome, PeerWelcomeStatus, PlatformOs,
+    PluginEnvelope, client_auth_claim, control_envelope,
+};
+use prismlink_protocol::{
+    CONTROL_FRAME_MAX_POST_AUTH, CONTROL_FRAME_MAX_PRE_AUTH, ChannelId, DeviceId, IdentityKeypair,
+    PROTOCOL_VERSION, TcpMuxFrame,
+};
+use prost::Message;
+use rand::{Rng, RngCore};
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tracing::{debug, info, warn};
+
+use crate::{DaemonError, MediaSessionBroker};
+
+pub const DEFAULT_PEER_TCP_PORT: u16 = 48990;
+pub const CONTROL_OUTBOUND_QUEUE_CAP: usize = 256;
+pub const PIN_TTL: Duration = Duration::from_secs(60);
+const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_PRE_AUTH: usize = 64;
+const CONTROL_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const CONTROL_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_CONCURRENT_PLUGIN_DISPATCH_PER_PEER: usize = 16;
+const MAX_PIN_FAILURES_PER_IP: u32 = 5;
+const MAX_PIN_FAILURES_GLOBAL: usize = 20;
+const PIN_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+pub struct ActivePairPin {
+    pub pin: String,
+    pub expires_at: Instant,
+    pub failed_attempts: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectPeerOutcome {
+    Connected,
+    DuplicateHandledByReverse,
+}
+
+/// Thread-safe registry of active control-plane connections and in-flight dials.
+pub struct PeerConnectionTable {
+    active: RwLock<HashMap<DeviceId, ActivePeerConn>>,
+    pending_outbound: Mutex<HashMap<DeviceId, usize>>,
+    pending_media_responses:
+        Mutex<HashMap<(DeviceId, u64), oneshot::Sender<OpenMediaSessionResponse>>>,
+    next_request_id: AtomicU64,
+}
+
+#[derive(Clone)]
+struct ActivePeerConn {
+    conn_id: u64,
+    tx: mpsc::Sender<TcpMuxFrame>,
+    shutdown_tx: watch::Sender<bool>,
+    info: ConnectedPeerInfo,
+}
+
+struct PendingOutboundGuard<'a> {
+    map: &'a Mutex<HashMap<DeviceId, usize>>,
+    peer_id: DeviceId,
+}
+
+impl Drop for PendingOutboundGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap();
+        if let Some(cnt) = guard.get_mut(&self.peer_id) {
+            if *cnt <= 1 {
+                guard.remove(&self.peer_id);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+}
+
+struct PendingMediaResponseGuard<'a> {
+    map: &'a Mutex<HashMap<(DeviceId, u64), oneshot::Sender<OpenMediaSessionResponse>>>,
+    key: (DeviceId, u64),
+}
+
+impl Drop for PendingMediaResponseGuard<'_> {
+    fn drop(&mut self) {
+        self.map.lock().unwrap().remove(&self.key);
+    }
+}
+
+impl Default for PeerConnectionTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PeerConnectionTable {
+    pub fn new() -> Self {
+        Self {
+            active: RwLock::new(HashMap::new()),
+            pending_outbound: Mutex::new(HashMap::new()),
+            pending_media_responses: Mutex::new(HashMap::new()),
+            next_request_id: AtomicU64::new(1),
+        }
+    }
+
+    pub fn next_id(&self) -> u64 {
+        self.next_request_id.fetch_add(1, Ordering::AcqRel)
+    }
+
+    pub fn is_connected(&self, peer_id: &DeviceId) -> bool {
+        self.active.read().unwrap().contains_key(peer_id)
+    }
+
+    pub fn connected_count(&self) -> usize {
+        self.active.read().unwrap().len()
+    }
+
+    pub fn connected_peers(&self) -> Vec<ConnectedPeerInfo> {
+        self.active
+            .read()
+            .unwrap()
+            .values()
+            .map(|c| c.info.clone())
+            .collect()
+    }
+
+    fn has_outbound_or_active(&self, peer_id: &DeviceId) -> bool {
+        self.pending_outbound.lock().unwrap().contains_key(peer_id)
+            || self.active.read().unwrap().contains_key(peer_id)
+    }
+
+    fn acquire_pending_outbound(&self, peer_id: DeviceId) -> PendingOutboundGuard<'_> {
+        *self
+            .pending_outbound
+            .lock()
+            .unwrap()
+            .entry(peer_id)
+            .or_insert(0) += 1;
+        PendingOutboundGuard {
+            map: &self.pending_outbound,
+            peer_id,
+        }
+    }
+
+    fn insert_active(&self, peer_id: DeviceId, conn: ActivePeerConn) {
+        let prev = self.active.write().unwrap().insert(peer_id, conn);
+        if let Some(old) = prev {
+            // Immediately signal any superseded connection loop to terminate cleanly
+            let _ = old.shutdown_tx.send(true);
+        }
+    }
+
+    fn remove_if_conn_id(&self, peer_id: &DeviceId, conn_id: u64) -> bool {
+        let mut guard = self.active.write().unwrap();
+        if guard.get(peer_id).is_some_and(|c| c.conn_id == conn_id) {
+            guard.remove(peer_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Forcefully disconnect an active peer control connection (e.g. on peer revocation).
+    pub fn disconnect_peer(&self, peer_id: &DeviceId) -> bool {
+        let removed = self.active.write().unwrap().remove(peer_id);
+        self.fail_pending_media_for_peer(peer_id);
+        if let Some(conn) = removed {
+            let _ = conn.shutdown_tx.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Signal all active peer control connections to shut down (called on daemon teardown).
+    pub fn disconnect_all(&self) {
+        let conns: Vec<ActivePeerConn> = self
+            .active
+            .write()
+            .unwrap()
+            .drain()
+            .map(|(_, c)| c)
+            .collect();
+        self.pending_media_responses.lock().unwrap().clear();
+        for conn in conns {
+            let _ = conn.shutdown_tx.send(true);
+        }
+    }
+
+    fn fail_pending_media_for_peer(&self, peer_id: &DeviceId) {
+        self.pending_media_responses
+            .lock()
+            .unwrap()
+            .retain(|(pid, _), _| pid != peer_id);
+    }
+
+    pub async fn send_control_envelope(
+        &self,
+        peer_id: DeviceId,
+        env: ControlEnvelope,
+    ) -> Result<(), DaemonError> {
+        let tx = self
+            .active
+            .read()
+            .unwrap()
+            .get(&peer_id)
+            .map(|c| c.tx.clone())
+            .ok_or_else(|| DaemonError::Plugin(PluginError::PeerOffline(peer_id.to_string())))?;
+        let frame = TcpMuxFrame::new(
+            ChannelId::ControlSignaling,
+            Bytes::from(env.encode_to_vec()),
+        );
+        tx.send(frame)
+            .await
+            .map_err(|_| DaemonError::Plugin(PluginError::PeerOffline(peer_id.to_string())))
+    }
+
+    /// Send an `OpenMediaSessionRequest` over the persistent control plane and wait for the reply.
+    pub async fn request_open_media_session(
+        &self,
+        peer_id: DeviceId,
+        mut req: OpenMediaSessionRequest,
+        timeout: Duration,
+    ) -> Result<OpenMediaSessionResponse, DaemonError> {
+        if req.request_id == 0 {
+            req.request_id = self.next_id();
+        }
+        let req_id = req.request_id;
+        let (tx, rx) = oneshot::channel();
+        self.pending_media_responses
+            .lock()
+            .unwrap()
+            .insert((peer_id, req_id), tx);
+        let _guard = PendingMediaResponseGuard {
+            map: &self.pending_media_responses,
+            key: (peer_id, req_id),
+        };
+
+        self.send_control_envelope(
+            peer_id,
+            ControlEnvelope {
+                payload: Some(control_envelope::Payload::OpenMediaSession(req)),
+            },
+        )
+        .await?;
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(_)) => Err(DaemonError::Media(
+                "peer closed connection before replying to OpenMediaSession".into(),
+            )),
+            Err(_) => Err(DaemonError::Media(
+                "OpenMediaSession request timed out".into(),
+            )),
+        }
+    }
+
+    fn complete_media_response(&self, peer_id: DeviceId, resp: OpenMediaSessionResponse) {
+        if let Some(tx) = self
+            .pending_media_responses
+            .lock()
+            .unwrap()
+            .remove(&(peer_id, resp.request_id))
+        {
+            let _ = tx.send(resp);
+        }
+    }
+}
+
+#[async_trait]
+impl ControlPlaneSender for PeerConnectionTable {
+    async fn send_plugin_envelope(
+        &self,
+        peer_id: DeviceId,
+        envelope: PluginEnvelope,
+    ) -> Result<(), PluginError> {
+        let tx = self
+            .active
+            .read()
+            .unwrap()
+            .get(&peer_id)
+            .map(|c| c.tx.clone())
+            .ok_or_else(|| PluginError::PeerOffline(peer_id.to_string()))?;
+        let frame = TcpMuxFrame::new(ChannelId::PluginBus, Bytes::from(envelope.encode_to_vec()));
+        tx.send(frame)
+            .await
+            .map_err(|_| PluginError::PeerOffline(peer_id.to_string()))
+    }
+}
+
+pub struct ControlPlaneConfig {
+    pub device_name: String,
+    pub platform: PlatformOs,
+    pub supports_remote_host: bool,
+    pub android_host_tier: AndroidHostTier,
+    pub paired_devices_path: std::path::PathBuf,
+}
+
+/// Shared state driving the single-port TLS 1.3 ALPN listener & outbound dialer.
+pub struct ControlPlaneCore {
+    pub identity: IdentityKeypair,
+    pub config: ControlPlaneConfig,
+    pub trust_store: Arc<RwLock<DeviceTrustStore>>,
+    pub connections: Arc<PeerConnectionTable>,
+    pub plugin_bus: Arc<PluginBus>,
+    pub bulk_tokens: Arc<BulkTokenRegistry>,
+    pub media_broker: Arc<MediaSessionBroker>,
+    listen_port: AtomicU16,
+    active_pin: Mutex<Option<ActivePairPin>>,
+    pin_ip_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    pre_auth_sem: Arc<Semaphore>,
+    inbound_bulk_sems: Mutex<HashMap<(DeviceId, bool), Weak<Semaphore>>>,
+}
+
+impl ControlPlaneCore {
+    pub fn new(
+        identity: IdentityKeypair,
+        config: ControlPlaneConfig,
+        trust_store: Arc<RwLock<DeviceTrustStore>>,
+        connections: Arc<PeerConnectionTable>,
+        plugin_bus: Arc<PluginBus>,
+        bulk_tokens: Arc<BulkTokenRegistry>,
+        media_broker: Arc<MediaSessionBroker>,
+    ) -> Self {
+        Self {
+            identity,
+            config,
+            trust_store,
+            connections,
+            plugin_bus,
+            bulk_tokens,
+            media_broker,
+            listen_port: AtomicU16::new(DEFAULT_PEER_TCP_PORT),
+            active_pin: Mutex::new(None),
+            pin_ip_failures: Mutex::new(HashMap::new()),
+            pre_auth_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PRE_AUTH)),
+            inbound_bulk_sems: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn issue_pairing_pin(&self) -> String {
+        let code: u32 = rand::rngs::OsRng.gen_range(0..1_000_000);
+        let pin = format!("{code:06}");
+        *self.active_pin.lock().unwrap() = Some(ActivePairPin {
+            pin: pin.clone(),
+            expires_at: Instant::now() + PIN_TTL,
+            failed_attempts: 0,
+        });
+        pin
+    }
+
+    fn verify_and_consume_pin(
+        &self,
+        peer_ip: IpAddr,
+        submitted: &str,
+    ) -> Result<(), PeerWelcomeStatus> {
+        let now = Instant::now();
+        {
+            let mut ip_map = self.pin_ip_failures.lock().unwrap();
+            if ip_map.len() > 1024 {
+                ip_map.retain(|_, (_, ts)| now.duration_since(*ts) <= PIN_RATE_LIMIT_WINDOW);
+            }
+            if let Some((fails, first_ts)) = ip_map.get(&peer_ip)
+                && now.duration_since(*first_ts) <= PIN_RATE_LIMIT_WINDOW
+                && *fails >= MAX_PIN_FAILURES_PER_IP
+            {
+                return Err(PeerWelcomeStatus::RateLimited);
+            }
+        }
+
+        let mut guard = self.active_pin.lock().unwrap();
+        let Some(active) = guard.as_mut() else {
+            return Err(PeerWelcomeStatus::PinRequired);
+        };
+        if now > active.expires_at {
+            *guard = None;
+            return Err(PeerWelcomeStatus::PinRequired);
+        }
+        if constant_time_eq_str(submitted.trim(), &active.pin) {
+            *guard = None;
+            self.pin_ip_failures.lock().unwrap().remove(&peer_ip);
+            Ok(())
+        } else {
+            let mut ip_map = self.pin_ip_failures.lock().unwrap();
+            let entry = ip_map.entry(peer_ip).or_insert((0, now));
+            if now.duration_since(entry.1) > PIN_RATE_LIMIT_WINDOW {
+                *entry = (1, now);
+            } else {
+                entry.0 = entry.0.saturating_add(1);
+            }
+            active.failed_attempts += 1;
+            if active.failed_attempts >= MAX_PIN_FAILURES_GLOBAL {
+                *guard = None;
+            }
+            Err(PeerWelcomeStatus::PinInvalid)
+        }
+    }
+
+    fn inbound_bulk_semaphore(&self, peer_id: DeviceId, via_relay: bool) -> Arc<Semaphore> {
+        let mut map = self.inbound_bulk_sems.lock().unwrap();
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(&(peer_id, via_relay)).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let limit = if via_relay { 1 } else { 4 };
+        let sem = Arc::new(Semaphore::new(limit));
+        map.insert((peer_id, via_relay), Arc::downgrade(&sem));
+        sem
+    }
+
+    /// Spawn the single-port TLS 1.3 ALPN listener routing `prismlink-ctrl/2` and `prismlink-bulk/2`.
+    pub async fn bind_and_spawn(
+        self: &Arc<Self>,
+        bind_addr: SocketAddr,
+    ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), DaemonError> {
+        let listener = TcpListener::bind(bind_addr).await?;
+        let local_addr = listener.local_addr()?;
+        self.listen_port.store(local_addr.port(), Ordering::Release);
+        let server_cfg = build_v2_server_config(&self.identity, PeerTrustPolicy::TofuOrAppAuth)?;
+        let acceptor = TlsAcceptor::from(server_cfg);
+        let core = Arc::clone(self);
+
+        let handle = tokio::spawn(async move {
+            info!(%local_addr, "PrismLink 2.0 single-port ALPN server listening");
+            loop {
+                let (tcp, peer_addr) = match listener.accept().await {
+                    Ok(v) => v,
+                    Err(err) => {
+                        warn!(%err, "control plane accept error");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let Ok(pre_auth_permit) = core.pre_auth_sem.clone().try_acquire_owned() else {
+                    debug!(%peer_addr, "dropping inbound connection: pre-auth concurrency limit reached");
+                    drop(tcp);
+                    continue;
+                };
+                let _ = tcp.set_nodelay(true);
+                let acc = acceptor.clone();
+                let core_conn = Arc::clone(&core);
+                tokio::spawn(async move {
+                    if let Err(err) = core_conn
+                        .handle_inbound_tcp(acc, tcp, peer_addr, pre_auth_permit)
+                        .await
+                    {
+                        debug!(%peer_addr, %err, "inbound ALPN connection ended");
+                    }
+                });
+            }
+        });
+        Ok((local_addr, handle))
+    }
+
+    async fn handle_inbound_tcp(
+        self: Arc<Self>,
+        acceptor: TlsAcceptor,
+        tcp: TcpStream,
+        peer_addr: SocketAddr,
+        pre_auth_permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<(), DaemonError> {
+        let tls = tokio::time::timeout(PRE_AUTH_TIMEOUT, acceptor.accept(tcp))
+            .await
+            .map_err(|_| DaemonError::Auth("TLS 1.3 accept timed out".into()))?
+            .map_err(|e| DaemonError::Auth(format!("TLS 1.3 accept failed: {e}")))?;
+        let (_, conn) = tls.get_ref();
+        let route = negotiated_alpn_route(conn.alpn_protocol());
+        let peer_cert = conn
+            .peer_certificates()
+            .and_then(|c| c.first())
+            .ok_or_else(|| {
+                DaemonError::Auth("peer presented no Ed25519 client certificate".into())
+            })?;
+        let (peer_pubkey, peer_id) = extract_peer_ed25519_identity(peer_cert)?;
+
+        match route {
+            AlpnRoute::ControlV2 => {
+                self.handle_inbound_control_v2(
+                    tls,
+                    peer_addr,
+                    peer_id,
+                    peer_pubkey,
+                    pre_auth_permit,
+                )
+                .await
+            }
+            AlpnRoute::BulkV2 => {
+                self.handle_inbound_bulk_v2(tls, peer_id, peer_pubkey, pre_auth_permit)
+                    .await
+            }
+            AlpnRoute::LegacyOrNone => Err(DaemonError::Auth(
+                "client did not negotiate prismlink-ctrl/2 or prismlink-bulk/2 ALPN".into(),
+            )),
+        }
+    }
+
+    async fn handle_inbound_bulk_v2<S>(
+        self: Arc<Self>,
+        mut tls: S,
+        peer_id: DeviceId,
+        peer_pubkey: [u8; 32],
+        pre_auth_permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<(), DaemonError>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        let hdr: BulkStreamHeader =
+            tokio::time::timeout(PRE_AUTH_TIMEOUT, read_bulk_proto_msg(&mut tls))
+                .await
+                .map_err(|_| DaemonError::Auth("BulkStreamHeader read timed out".into()))??;
+
+        let trusted_and_acl_ok = {
+            let store = self.trust_store.read().unwrap();
+            store.is_trusted(&peer_id, &peer_pubkey)
+                && store
+                    .get(&peer_id)
+                    .is_some_and(|r| r.acl.allows_plugin(&hdr.plugin_id))
+        };
+        if !trusted_and_acl_ok {
+            let _ = write_bulk_proto_msg(
+                &mut tls,
+                &BulkStreamAck {
+                    accepted: false,
+                    resume_offset: 0,
+                    total_bytes: 0,
+                    rate_limit_mbps: 0,
+                    reason: format!(
+                        "peer untrusted or plugin '{}' denied by PerPeerAcl",
+                        hdr.plugin_id
+                    ),
+                },
+            )
+            .await;
+            return Err(DaemonError::Plugin(PluginError::AclDenied {
+                plugin_id: hdr.plugin_id,
+            }));
+        }
+
+        let kind = BulkStreamKindProto::try_from(hdr.kind)
+            .ok()
+            .filter(|k| *k != BulkStreamKindProto::BulkStreamKindUnspecified)
+            .ok_or_else(|| DaemonError::Auth("unspecified or unknown bulk stream kind".into()))?;
+
+        let grant = match self.bulk_tokens.consume_token(
+            &hdr.transfer_token,
+            peer_id,
+            &hdr.plugin_id,
+            kind,
+            &hdr.item_id,
+        ) {
+            Ok(g) => g,
+            Err(err) => {
+                let _ = write_bulk_proto_msg(
+                    &mut tls,
+                    &BulkStreamAck {
+                        accepted: false,
+                        resume_offset: 0,
+                        total_bytes: 0,
+                        rate_limit_mbps: 0,
+                        reason: err.to_string(),
+                    },
+                )
+                .await;
+                return Err(DaemonError::Net(err));
+            }
+        };
+
+        if hdr.total_bytes > grant.max_bytes {
+            let _ = write_bulk_proto_msg(
+                &mut tls,
+                &BulkStreamAck {
+                    accepted: false,
+                    resume_offset: 0,
+                    total_bytes: 0,
+                    rate_limit_mbps: 0,
+                    reason: "bulk header total_bytes exceeds granted max_bytes".into(),
+                },
+            )
+            .await;
+            return Err(DaemonError::Auth(
+                "bulk stream total_bytes exceeds granted limit".into(),
+            ));
+        }
+
+        let via_relay = self
+            .plugin_bus
+            .context()
+            .connected_peer(&peer_id)
+            .is_some_and(|p| p.via_relay);
+        let bulk_sem = self.inbound_bulk_semaphore(peer_id, via_relay);
+        let Ok(_bulk_permit) = bulk_sem.try_acquire_owned() else {
+            let _ = write_bulk_proto_msg(
+                &mut tls,
+                &BulkStreamAck {
+                    accepted: false,
+                    resume_offset: 0,
+                    total_bytes: 0,
+                    rate_limit_mbps: 0,
+                    reason: "per-peer inbound parallel bulk stream limit reached".into(),
+                },
+            )
+            .await;
+            return Err(DaemonError::Auth(
+                "per-peer inbound bulk stream limit exceeded".into(),
+            ));
+        };
+
+        tokio::time::timeout(
+            PRE_AUTH_TIMEOUT,
+            write_bulk_proto_msg(
+                &mut tls,
+                &BulkStreamAck {
+                    accepted: true,
+                    resume_offset: hdr.offset,
+                    total_bytes: hdr.total_bytes.min(grant.max_bytes),
+                    rate_limit_mbps: grant.rate_limit_mbps,
+                    reason: String::new(),
+                },
+            ),
+        )
+        .await
+        .map_err(|_| DaemonError::Auth("BulkStreamAck write timed out".into()))??;
+
+        // Release pre-auth slot now that authentication & token check succeeded
+        drop(pre_auth_permit);
+
+        let meta = BulkStreamMeta {
+            plugin_id: hdr.plugin_id,
+            item_id: hdr.item_id,
+            kind: hdr.kind,
+            offset: hdr.offset,
+            total_bytes: hdr.total_bytes,
+            max_bytes: grant.max_bytes,
+            content_hash: hdr.content_hash,
+            rate_limit_mbps: grant.rate_limit_mbps,
+        };
+        self.plugin_bus
+            .dispatch_bulk_stream(peer_id, meta, Box::new(tls))
+            .await?;
+        Ok(())
+    }
+
+    async fn handle_inbound_control_v2<S>(
+        self: Arc<Self>,
+        mut tls: S,
+        peer_addr: SocketAddr,
+        peer_id: DeviceId,
+        peer_pubkey: [u8; 32],
+        pre_auth_permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<(), DaemonError>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        let hello_frame = tokio::time::timeout(
+            PRE_AUTH_TIMEOUT,
+            read_tcp_mux_frame_limited(&mut tls, CONTROL_FRAME_MAX_PRE_AUTH),
+        )
+        .await
+        .map_err(|_| DaemonError::Auth("PeerHello read timed out".into()))??;
+        if hello_frame.channel != ChannelId::ControlSignaling {
+            return Err(DaemonError::Auth(
+                "expected PeerHello on ControlSignaling".into(),
+            ));
+        }
+        let hello = PeerHello::decode(hello_frame.payload.as_ref())
+            .map_err(|e| DaemonError::Auth(format!("invalid PeerHello: {e}")))?;
+
+        let claimed_id = DeviceId::try_from_slice(&hello.device_id)?;
+        if claimed_id != peer_id || hello.ed25519_pubkey.as_ref() != peer_pubkey.as_slice() {
+            return Err(DaemonError::Auth(
+                "PeerHello identity does not match TLS 1.3 Ed25519 certificate".into(),
+            ));
+        }
+
+        let peer_listen_port = u16::try_from(hello.listen_tcp_port)
+            .ok()
+            .filter(|&p| p > 0)
+            .unwrap_or(DEFAULT_PEER_TCP_PORT);
+        let peer_dial_addr = SocketAddr::new(peer_addr.ip(), peer_listen_port);
+
+        // Authenticate peer atomically under a single write lock (eliminates read->write TOCTOU)
+        let trusted_acl = {
+            let mut store = self.trust_store.write().unwrap();
+            if store.is_trusted(&peer_id, &peer_pubkey) {
+                let acl = if let Some(rec) = store.get_mut(&peer_id) {
+                    rec.ed25519_pubkey_hex = hex_encode_32(&peer_pubkey);
+                    rec.last_seen_unix = now_unix_secs();
+                    rec.tcp_port = peer_listen_port;
+                    if !hello.device_name.trim().is_empty() {
+                        rec.display_name = hello.device_name.chars().take(64).collect();
+                    }
+                    rec.acl.clone()
+                } else {
+                    PerPeerAcl::default()
+                };
+                let _ = store.save_to_path(&self.config.paired_devices_path);
+                Some(acl)
+            } else {
+                None
+            }
+        };
+
+        let effective_acl = if let Some(acl) = trusted_acl {
+            acl
+        } else {
+            let pin_claim = hello.auth.as_ref().and_then(|a| match &a.method {
+                Some(client_auth_claim::Method::PairingPin(pin)) => Some(pin.as_str()),
+                _ => None,
+            });
+            match pin_claim {
+                Some(pin) => match self.verify_and_consume_pin(peer_addr.ip(), pin) {
+                    Ok(()) => {
+                        let acl = PerPeerAcl::default();
+                        let now = now_unix_secs();
+                        let mut store = self.trust_store.write().unwrap();
+                        store.upsert(PairedDeviceRecord {
+                            device_id: peer_id,
+                            ed25519_pubkey_hex: hex_encode_32(&peer_pubkey),
+                            display_name: if hello.device_name.trim().is_empty() {
+                                peer_id.short_fingerprint()
+                            } else {
+                                hello.device_name.chars().take(64).collect()
+                            },
+                            platform_os: platform_os_name(hello.platform).to_owned(),
+                            paired_at_unix: now,
+                            last_seen_unix: now,
+                            revoked: false,
+                            trust_source: "pairing_pin".into(),
+                            addresses: vec![peer_addr.ip().to_string()],
+                            tcp_port: peer_listen_port,
+                            acl: acl.clone(),
+                        });
+                        let _ = store.save_to_path(&self.config.paired_devices_path);
+                        acl
+                    }
+                    Err(status) => {
+                        self.send_welcome_status(&mut tls, status, "invalid or missing PIN", None)
+                            .await?;
+                        return Err(DaemonError::Auth("PIN verification failed".into()));
+                    }
+                },
+                None => {
+                    self.send_welcome_status(
+                        &mut tls,
+                        PeerWelcomeStatus::PinRequired,
+                        "device not paired; 6-digit pairing PIN required",
+                        None,
+                    )
+                    .await?;
+                    return Err(DaemonError::Auth("peer requires PIN pairing".into()));
+                }
+            }
+        };
+
+        // Deterministic simultaneous bidirectional dial tie-breaker
+        let has_outbound = self.connections.has_outbound_or_active(&peer_id);
+        if resolve_inbound_collision(self.identity.node_id(), peer_id, has_outbound)
+            == PeerCollisionDecision::RejectDuplicateKeepReverse
+        {
+            self.send_welcome_status(
+                &mut tls,
+                PeerWelcomeStatus::DuplicateKeepReverse,
+                "duplicate simultaneous connection resolved to reverse outbound link",
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let via_relay = matches!(
+            LinkProfileKind::try_from(hello.detected_link_profile),
+            Ok(LinkProfileKind::RelayTunnel | LinkProfileKind::TailscaleDerp)
+        );
+        let max_bulk = if via_relay { 1 } else { 4 };
+        let my_plugins = self.plugin_bus.supported_plugin_ids();
+        let negotiated_plugins: Vec<String> = my_plugins
+            .into_iter()
+            .filter(|p| hello.supported_plugins.is_empty() || hello.supported_plugins.contains(p))
+            .collect();
+
+        let mut resume_token = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut resume_token);
+
+        let welcome = PeerWelcome {
+            protocol_version: u32::from(PROTOCOL_VERSION),
+            device_id: Bytes::copy_from_slice(self.identity.node_id().as_bytes()),
+            device_name: self.config.device_name.clone(),
+            platform: self.config.platform as i32,
+            ed25519_pubkey: Bytes::copy_from_slice(&self.identity.public_key_bytes()),
+            status: PeerWelcomeStatus::Accepted as i32,
+            message: String::new(),
+            negotiated_plugins: negotiated_plugins.clone(),
+            effective_acl: Some(effective_acl.to_proto()),
+            supports_bulk_streams: true,
+            supports_remote_host: self.config.supports_remote_host,
+            android_host_tier: AndroidHostTierProto::from(self.config.android_host_tier) as i32,
+            resume_token: Bytes::copy_from_slice(&resume_token),
+            max_parallel_bulk_streams: max_bulk,
+            listen_tcp_port: u32::from(self.listen_port.load(Ordering::Acquire)),
+        };
+        tokio::time::timeout(
+            PRE_AUTH_TIMEOUT,
+            write_tcp_mux_frame(
+                &mut tls,
+                &TcpMuxFrame::new(
+                    ChannelId::ControlSignaling,
+                    Bytes::from(welcome.encode_to_vec()),
+                ),
+            ),
+        )
+        .await
+        .map_err(|_| DaemonError::Auth("PeerWelcome write timed out".into()))??;
+
+        // Release pre-auth slot before entering long-lived authenticated control loop
+        drop(pre_auth_permit);
+
+        let peer_info = ConnectedPeerInfo {
+            device_id: peer_id,
+            display_name: if hello.device_name.trim().is_empty() {
+                peer_id.short_fingerprint()
+            } else {
+                hello.device_name.chars().take(64).collect()
+            },
+            platform_os: platform_os_name(hello.platform).to_owned(),
+            tcp_addr: peer_dial_addr,
+            via_relay,
+            supported_plugins: negotiated_plugins,
+            conn_id: 0,
+        };
+        self.run_authenticated_control_loop(tls, peer_info).await
+    }
+
+    async fn send_welcome_status<S: AsyncWrite + Unpin>(
+        &self,
+        tls: &mut S,
+        status: PeerWelcomeStatus,
+        msg: &str,
+        acl: Option<PerPeerAcl>,
+    ) -> Result<(), DaemonError> {
+        let welcome = PeerWelcome {
+            protocol_version: u32::from(PROTOCOL_VERSION),
+            device_id: Bytes::copy_from_slice(self.identity.node_id().as_bytes()),
+            device_name: self.config.device_name.clone(),
+            platform: self.config.platform as i32,
+            ed25519_pubkey: Bytes::copy_from_slice(&self.identity.public_key_bytes()),
+            status: status as i32,
+            message: msg.to_owned(),
+            negotiated_plugins: Vec::new(),
+            effective_acl: acl.map(|a| a.to_proto()),
+            supports_bulk_streams: true,
+            supports_remote_host: self.config.supports_remote_host,
+            android_host_tier: AndroidHostTierProto::from(self.config.android_host_tier) as i32,
+            resume_token: Bytes::new(),
+            max_parallel_bulk_streams: 0,
+            listen_tcp_port: u32::from(self.listen_port.load(Ordering::Acquire)),
+        };
+        tokio::time::timeout(
+            PRE_AUTH_TIMEOUT,
+            write_tcp_mux_frame(
+                tls,
+                &TcpMuxFrame::new(
+                    ChannelId::ControlSignaling,
+                    Bytes::from(welcome.encode_to_vec()),
+                ),
+            ),
+        )
+        .await
+        .map_err(|_| DaemonError::Auth("PeerWelcome status write timed out".into()))??;
+        Ok(())
+    }
+
+    /// Dial a peer over `ALPN: "prismlink-ctrl/2"` and join the symmetric persistent control plane.
+    pub async fn connect_to_peer(
+        self: &Arc<Self>,
+        peer_addr: SocketAddr,
+        expected_peer_id: Option<DeviceId>,
+        pairing_pin: Option<String>,
+        via_relay: bool,
+    ) -> Result<(DeviceId, ConnectPeerOutcome), DaemonError> {
+        let _pending_guard =
+            expected_peer_id.map(|pid| self.connections.acquire_pending_outbound(pid));
+        self.dial_control_v2_inner(peer_addr, expected_peer_id, pairing_pin, via_relay)
+            .await
+    }
+
+    async fn dial_control_v2_inner(
+        self: &Arc<Self>,
+        peer_addr: SocketAddr,
+        expected_peer_id: Option<DeviceId>,
+        pairing_pin: Option<String>,
+        via_relay: bool,
+    ) -> Result<(DeviceId, ConnectPeerOutcome), DaemonError> {
+        let policy = match expected_peer_id {
+            Some(pid) => PeerTrustPolicy::Pinned(pid),
+            None => PeerTrustPolicy::TofuOrAppAuth,
+        };
+        let cfg = build_v2_control_client_config(&self.identity, policy)?;
+        let tcp = tokio::time::timeout(PRE_AUTH_TIMEOUT, TcpStream::connect(peer_addr))
+            .await
+            .map_err(|_| DaemonError::Auth("control plane TCP connect timed out".into()))??;
+        let _ = tcp.set_nodelay(true);
+        let server_name = ServerName::try_from("localhost")
+            .map_err(|e| DaemonError::Auth(format!("invalid server name: {e}")))?;
+        let mut tls = tokio::time::timeout(
+            PRE_AUTH_TIMEOUT,
+            TlsConnector::from(cfg).connect(server_name, tcp),
+        )
+        .await
+        .map_err(|_| DaemonError::Auth("control plane TLS handshake timed out".into()))?
+        .map_err(|e| DaemonError::Auth(format!("control plane TLS dial failed: {e}")))?;
+
+        let (_, conn) = tls.get_ref();
+        if negotiated_alpn_route(conn.alpn_protocol()) != AlpnRoute::ControlV2 {
+            return Err(DaemonError::Auth(
+                "peer did not negotiate prismlink-ctrl/2 ALPN".into(),
+            ));
+        }
+        let peer_cert = conn
+            .peer_certificates()
+            .and_then(|c| c.first())
+            .ok_or_else(|| DaemonError::Auth("peer presented no certificate".into()))?;
+        let (peer_pubkey, peer_id) = extract_peer_ed25519_identity(peer_cert)?;
+
+        let explicit_pin_pairing = pairing_pin.is_some();
+        if !explicit_pin_pairing
+            && !self
+                .trust_store
+                .read()
+                .unwrap()
+                .is_trusted(&peer_id, &peer_pubkey)
+        {
+            return Err(DaemonError::Auth(
+                "outbound peer is not trusted or was revoked locally; explicit PIN pairing required"
+                    .into(),
+            ));
+        }
+
+        let auth = match pairing_pin {
+            Some(pin) => ClientAuthClaim {
+                method: Some(client_auth_claim::Method::PairingPin(pin)),
+            },
+            None => ClientAuthClaim {
+                method: Some(client_auth_claim::Method::AlreadyPaired(true)),
+            },
+        };
+        let hello = PeerHello {
+            protocol_version: u32::from(PROTOCOL_VERSION),
+            device_id: Bytes::copy_from_slice(self.identity.node_id().as_bytes()),
+            device_name: self.config.device_name.clone(),
+            platform: self.config.platform as i32,
+            ed25519_pubkey: Bytes::copy_from_slice(&self.identity.public_key_bytes()),
+            auth: Some(auth),
+            supported_plugins: self.plugin_bus.supported_plugin_ids(),
+            supports_bulk_streams: true,
+            supports_remote_host: self.config.supports_remote_host,
+            android_host_tier: AndroidHostTierProto::from(self.config.android_host_tier) as i32,
+            resume_token: Bytes::new(),
+            detected_link_profile: if via_relay {
+                LinkProfileKind::RelayTunnel as i32
+            } else {
+                LinkProfileKind::LanDirect as i32
+            },
+            listen_tcp_port: u32::from(self.listen_port.load(Ordering::Acquire)),
+        };
+        tokio::time::timeout(
+            PRE_AUTH_TIMEOUT,
+            write_tcp_mux_frame(
+                &mut tls,
+                &TcpMuxFrame::new(
+                    ChannelId::ControlSignaling,
+                    Bytes::from(hello.encode_to_vec()),
+                ),
+            ),
+        )
+        .await
+        .map_err(|_| DaemonError::Auth("PeerHello write timed out".into()))??;
+
+        let welcome_frame = tokio::time::timeout(
+            PRE_AUTH_TIMEOUT,
+            read_tcp_mux_frame_limited(&mut tls, CONTROL_FRAME_MAX_PRE_AUTH),
+        )
+        .await
+        .map_err(|_| DaemonError::Auth("PeerWelcome read timed out".into()))??;
+        if welcome_frame.channel != ChannelId::ControlSignaling {
+            return Err(DaemonError::Auth(
+                "expected PeerWelcome on ControlSignaling".into(),
+            ));
+        }
+        let welcome = PeerWelcome::decode(welcome_frame.payload.as_ref())
+            .map_err(|e| DaemonError::Auth(format!("invalid PeerWelcome: {e}")))?;
+
+        let welcome_id = DeviceId::try_from_slice(&welcome.device_id)?;
+        if welcome_id != peer_id || welcome.ed25519_pubkey.as_ref() != peer_pubkey.as_slice() {
+            return Err(DaemonError::Auth(
+                "PeerWelcome identity does not match TLS 1.3 Ed25519 certificate".into(),
+            ));
+        }
+
+        let peer_listen_port = u16::try_from(welcome.listen_tcp_port)
+            .ok()
+            .filter(|&p| p > 0)
+            .unwrap_or(peer_addr.port());
+        let peer_dial_addr = SocketAddr::new(peer_addr.ip(), peer_listen_port);
+
+        let status =
+            PeerWelcomeStatus::try_from(welcome.status).unwrap_or(PeerWelcomeStatus::Rejected);
+        match status {
+            PeerWelcomeStatus::Accepted => {
+                // Persist/refresh peer in our trust store (NEVER auto-trust or un-revoke without explicit PIN!)
+                {
+                    let mut store = self.trust_store.write().unwrap();
+                    let now = now_unix_secs();
+                    if explicit_pin_pairing {
+                        if let Some(existing) = store.get_mut(&peer_id) {
+                            existing.ed25519_pubkey_hex = hex_encode_32(&peer_pubkey);
+                            existing.last_seen_unix = now;
+                            existing.revoked = false;
+                            existing.tcp_port = peer_listen_port;
+                            if !welcome.device_name.trim().is_empty() {
+                                existing.display_name =
+                                    welcome.device_name.chars().take(64).collect();
+                            }
+                        } else {
+                            store.upsert(PairedDeviceRecord {
+                                device_id: peer_id,
+                                ed25519_pubkey_hex: hex_encode_32(&peer_pubkey),
+                                display_name: if welcome.device_name.trim().is_empty() {
+                                    peer_id.short_fingerprint()
+                                } else {
+                                    welcome.device_name.chars().take(64).collect()
+                                },
+                                platform_os: platform_os_name(welcome.platform).to_owned(),
+                                paired_at_unix: now,
+                                last_seen_unix: now,
+                                revoked: false,
+                                trust_source: "pairing_pin".into(),
+                                addresses: vec![peer_addr.ip().to_string()],
+                                tcp_port: peer_listen_port,
+                                acl: PerPeerAcl::default(),
+                            });
+                        }
+                    } else if store.is_trusted(&peer_id, &peer_pubkey) {
+                        if let Some(existing) = store.get_mut(&peer_id) {
+                            existing.ed25519_pubkey_hex = hex_encode_32(&peer_pubkey);
+                            existing.last_seen_unix = now;
+                            existing.tcp_port = peer_listen_port;
+                            if !welcome.device_name.trim().is_empty() {
+                                existing.display_name =
+                                    welcome.device_name.chars().take(64).collect();
+                            }
+                        }
+                    } else {
+                        return Err(DaemonError::Auth(
+                            "peer trust revoked during outbound handshake".into(),
+                        ));
+                    }
+                    let _ = store.save_to_path(&self.config.paired_devices_path);
+                }
+
+                let peer_info = ConnectedPeerInfo {
+                    device_id: peer_id,
+                    display_name: if welcome.device_name.trim().is_empty() {
+                        peer_id.short_fingerprint()
+                    } else {
+                        welcome.device_name.chars().take(64).collect()
+                    },
+                    platform_os: platform_os_name(welcome.platform).to_owned(),
+                    tcp_addr: peer_dial_addr,
+                    via_relay,
+                    supported_plugins: welcome.negotiated_plugins,
+                    conn_id: 0,
+                };
+                let core_loop = Arc::clone(self);
+                tokio::spawn(async move {
+                    let _ = core_loop
+                        .run_authenticated_control_loop(tls, peer_info)
+                        .await;
+                });
+                Ok((peer_id, ConnectPeerOutcome::Connected))
+            }
+            PeerWelcomeStatus::DuplicateKeepReverse => {
+                Ok((peer_id, ConnectPeerOutcome::DuplicateHandledByReverse))
+            }
+            other => Err(DaemonError::Auth(format!(
+                "peer rejected control plane handshake ({other:?}): {}",
+                welcome.message
+            ))),
+        }
+    }
+
+    async fn run_authenticated_control_loop<S>(
+        self: Arc<Self>,
+        tls: S,
+        mut peer_info: ConnectedPeerInfo,
+    ) -> Result<(), DaemonError>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        let peer_id = peer_info.device_id;
+        let conn_id = self.connections.next_id();
+        peer_info.conn_id = conn_id;
+
+        let (mut reader, mut writer) = tokio::io::split(tls);
+        let (tx, mut rx) = mpsc::channel::<TcpMuxFrame>(CONTROL_OUTBOUND_QUEUE_CAP);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        // Spawn writer BEFORE publishing `tx` or notifying plugins so `on_peer_connected` cannot deadlock
+        let write_shutdown_tx = shutdown_tx.clone();
+        let write_task = tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                if write_tcp_mux_frame(&mut writer, &frame).await.is_err() {
+                    let _ = write_shutdown_tx.send(true);
+                    break;
+                }
+            }
+        });
+
+        self.connections.insert_active(
+            peer_id,
+            ActivePeerConn {
+                conn_id,
+                tx: tx.clone(),
+                shutdown_tx: shutdown_tx.clone(),
+                info: peer_info.clone(),
+            },
+        );
+        self.plugin_bus
+            .notify_peer_connected(peer_info.clone())
+            .await;
+
+        let plugin_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PLUGIN_DISPATCH_PER_PEER));
+        let mut ping_interval = tokio::time::interval(CONTROL_KEEPALIVE_INTERVAL);
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping_interval.tick().await; // consume initial immediate tick
+
+        let read_res: Result<(), DaemonError> = loop {
+            if *shutdown_rx.borrow() {
+                break Ok(());
+            }
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break Ok(());
+                    }
+                }
+                _ = ping_interval.tick() => {
+                    let ping = ControlEnvelope {
+                        payload: Some(control_envelope::Payload::Ping(KeepalivePing {
+                            nonce: rand::rngs::OsRng.next_u64(),
+                            sent_at_us: now_unix_secs().saturating_mul(1_000_000),
+                        })),
+                    };
+                    let _ = tx.try_send(TcpMuxFrame::new(
+                        ChannelId::ControlSignaling,
+                        Bytes::from(ping.encode_to_vec()),
+                    ));
+                }
+                frame_res = tokio::time::timeout(
+                    CONTROL_IDLE_READ_TIMEOUT,
+                    read_tcp_mux_frame_limited(&mut reader, CONTROL_FRAME_MAX_POST_AUTH),
+                ) => {
+                    let frame = match frame_res {
+                        Ok(Ok(f)) => f,
+                        Ok(Err(_)) | Err(_) => break Ok(()),
+                    };
+                    match frame.channel {
+                        ChannelId::PluginBus => {
+                            if let Ok(env) = PluginEnvelope::decode(frame.payload.as_ref()) {
+                                let bus = Arc::clone(&self.plugin_bus);
+                                if let Ok(permit) = plugin_sem.clone().try_acquire_owned() {
+                                    tokio::spawn(async move {
+                                        let _permit = permit;
+                                        if let Err(err) = bus.dispatch_message(peer_id, env).await {
+                                            debug!(%peer_id, %err, "plugin message handling returned error");
+                                        }
+                                    });
+                                } else {
+                                    warn!(%peer_id, "dropping inbound plugin message: per-peer dispatch queue saturated");
+                                }
+                            }
+                        }
+                        ChannelId::ControlSignaling => {
+                            if let Ok(ctrl) = ControlEnvelope::decode(frame.payload.as_ref()) {
+                                self.handle_control_message(
+                                    peer_id,
+                                    &peer_info.display_name,
+                                    &tx,
+                                    &shutdown_rx,
+                                    ctrl,
+                                );
+                            }
+                        }
+                        _ => {
+                            debug!(%peer_id, ch = ?frame.channel, "ignoring non-control channel on ctrl/2");
+                        }
+                    }
+                }
+            }
+        };
+
+        let _ = shutdown_tx.send(true);
+        write_task.abort();
+        let removed_active = self.connections.remove_if_conn_id(&peer_id, conn_id);
+        if removed_active {
+            self.connections.fail_pending_media_for_peer(&peer_id);
+            self.media_broker.close_sessions_for_peer(peer_id);
+        }
+        // Always invoke conn_id-guarded plugin disconnect (no-op if a newer conn_id replaced us)
+        self.plugin_bus
+            .notify_peer_disconnected_conn(peer_id, conn_id)
+            .await;
+        read_res
+    }
+
+    fn handle_control_message(
+        self: &Arc<Self>,
+        peer_id: DeviceId,
+        peer_name: &str,
+        tx: &mpsc::Sender<TcpMuxFrame>,
+        shutdown_rx: &watch::Receiver<bool>,
+        ctrl: ControlEnvelope,
+    ) {
+        let Some(payload) = ctrl.payload else {
+            return;
+        };
+        match payload {
+            control_envelope::Payload::Ping(ping) => {
+                let pong = ControlEnvelope {
+                    payload: Some(control_envelope::Payload::Pong(KeepalivePong {
+                        nonce: ping.nonce,
+                        echoed_sent_at_us: ping.sent_at_us,
+                        responder_at_us: now_unix_secs().saturating_mul(1_000_000),
+                    })),
+                };
+                // Never block the read loop on a full outbound channel
+                let _ = tx.try_send(TcpMuxFrame::new(
+                    ChannelId::ControlSignaling,
+                    Bytes::from(pong.encode_to_vec()),
+                ));
+            }
+            control_envelope::Payload::OpenMediaSession(req) => {
+                let broker = Arc::clone(&self.media_broker);
+                let tx_reply = tx.clone();
+                let liveness = shutdown_rx.clone();
+                let name = peer_name.to_owned();
+                tokio::spawn(async move {
+                    let resp = broker
+                        .handle_open_request_with_liveness(peer_id, &name, req, Some(liveness))
+                        .await;
+                    let reply = ControlEnvelope {
+                        payload: Some(control_envelope::Payload::OpenMediaSessionResponse(resp)),
+                    };
+                    let _ = tx_reply
+                        .send(TcpMuxFrame::new(
+                            ChannelId::ControlSignaling,
+                            Bytes::from(reply.encode_to_vec()),
+                        ))
+                        .await;
+                });
+            }
+            control_envelope::Payload::OpenMediaSessionResponse(resp) => {
+                self.connections.complete_media_response(peer_id, resp);
+            }
+            control_envelope::Payload::CloseMediaSession(close) => {
+                self.media_broker
+                    .close_session_for_peer(peer_id, close.media_session_id);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn platform_os_name(proto_os: i32) -> &'static str {
+    match PlatformOs::try_from(proto_os).unwrap_or(PlatformOs::Unspecified) {
+        PlatformOs::Linux => "linux",
+        PlatformOs::Windows => "windows",
+        PlatformOs::Macos => "macos",
+        PlatformOs::Android => "android",
+        PlatformOs::Web => "web",
+        PlatformOs::Unspecified => "unknown",
+    }
+}
+
+fn constant_time_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}

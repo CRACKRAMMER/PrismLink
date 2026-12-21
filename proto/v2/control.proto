@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package prismlink.v1;
+package prismlink.v2;
 
 import "common.proto";
 
@@ -15,9 +15,7 @@ message StartStreamRequest {
   bool enable_camera_uplink = 8;
   string app_id = 9;
   bool quit_app_on_disconnect = 10;
-  // 0 = Bidirectional, 1 = Client -> Host only, 2 = Host -> Client only
   uint32 clipboard_direction = 11;
-  // Client opt-in request to auto-unlock the Host lock screen (requires Host opt-in + paired trust)
   bool request_auto_unlock = 12;
 }
 
@@ -353,7 +351,6 @@ enum DisconnectReason {
   DISCONNECT_REASON_SESSION_REPLACED = 4;
 }
 
-// Host -> Client explicit termination notice so clients disconnect cleanly without reconnect loops.
 message SessionTerminated {
   DisconnectReason reason = 1;
   string detail = 2;
@@ -366,7 +363,6 @@ enum ControlRole {
   CONTROL_ROLE_OBSERVER = 2;
 }
 
-// Host -> All Clients authoritative single-controller & multi-viewer status push.
 message ControlStateUpdate {
   uint64 controller_session_id = 1;
   string controller_name = 2;
@@ -378,7 +374,6 @@ message ControlStateUpdate {
   string pending_requester_name = 8;
 }
 
-// Observer -> Host (request_id = 0) AND forwarded Host -> Current Controller (authoritative fields).
 message ControlHandoffRequest {
   uint64 request_id = 1;
   uint64 requester_session_id = 2;
@@ -387,14 +382,12 @@ message ControlHandoffRequest {
   uint32 timeout_secs = 5;
 }
 
-// Current Controller -> Host approve/deny decision for an active handoff request.
 message ControlHandoffDecision {
   uint64 request_id = 1;
   bool approve = 2;
   string reason = 3;
 }
 
-// Host -> Requester & Controller outcome of a control handoff attempt.
 message ControlHandoffResult {
   uint64 request_id = 1;
   bool approved = 2;
@@ -403,22 +396,67 @@ message ControlHandoffResult {
   string reason = 5;
 }
 
-// Current Controller -> Host voluntary step-down to Observer role.
 message ControlReleaseRequest {
   string reason = 1;
 }
 
-// Host -> All Clients live broadcast of the shared stream's active codec/resolution/audio layout.
 message ActiveStreamConfigUpdate {
   VideoStreamConfig video = 1;
   AudioStreamConfig audio = 2;
 }
 
-// Host -> Controlling Client real-time OS cursor visibility / confinement state for Smart Hybrid mouse.
 message CursorCaptureState {
   bool pointer_locked_or_hidden = 1;
   bool cursor_visible = 2;
   bool cursor_confined = 3;
+}
+
+// PrismLink 2.0 on-demand Media Plane lifecycle signaling over persistent Control Plane.
+enum MediaDisplayModeProto {
+  MEDIA_DISPLAY_MODE_PHYSICAL = 0;
+  MEDIA_DISPLAY_MODE_VIRTUAL = 1;
+}
+
+message OpenMediaSessionRequest {
+  uint64 request_id = 1;
+  MediaDisplayModeProto display_mode = 2;
+  uint32 virtual_width = 3;
+  uint32 virtual_height = 4;
+  uint32 virtual_dpi = 5;
+  // Optional notification key for M4 deep-link launch into virtual display.
+  string notification_key = 6;
+  string target_package = 7;
+  bool request_audio = 8;
+}
+
+enum OpenMediaSessionStatus {
+  OPEN_MEDIA_SESSION_STATUS_UNSPECIFIED = 0;
+  OPEN_MEDIA_SESSION_STATUS_APPROVED = 1;
+  OPEN_MEDIA_SESSION_STATUS_PENDING_APPROVAL = 2;
+  OPEN_MEDIA_SESSION_STATUS_DENIED_BY_ACL = 3;
+  OPEN_MEDIA_SESSION_STATUS_DENIED_BY_USER = 4;
+  OPEN_MEDIA_SESSION_STATUS_HOST_UNAVAILABLE = 5;
+  // Phone is locked with credential encryption; unlock via physical mirror first then auto-jump.
+  OPEN_MEDIA_SESSION_STATUS_LOCKED_NEEDS_PHYSICAL_UNLOCK = 6;
+}
+
+message OpenMediaSessionResponse {
+  uint64 request_id = 1;
+  OpenMediaSessionStatus status = 2;
+  uint64 media_session_id = 3;
+  uint32 host_udp_port = 4;
+  uint32 assigned_display_id = 5;
+  string message = 6;
+  bool audio_degraded = 7;
+}
+
+message CloseMediaSession {
+  uint64 media_session_id = 1;
+  string reason = 2;
+}
+
+message AclUpdateNotice {
+  PerPeerAclProto updated_acl = 1;
 }
 
 message ControlEnvelope {
@@ -469,5 +507,9 @@ message ControlEnvelope {
     ControlReleaseRequest control_release = 44;
     ActiveStreamConfigUpdate active_stream_config = 45;
     CursorCaptureState cursor_capture_state = 46;
+    OpenMediaSessionRequest open_media_session = 47;
+    OpenMediaSessionResponse open_media_session_response = 48;
+    CloseMediaSession close_media_session = 49;
+    AclUpdateNotice acl_update_notice = 50;
   }
 }

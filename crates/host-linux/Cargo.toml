@@ -17,6 +17,7 @@ ksni = { version = "0.3", default-features = false, features = ["tokio"] }
 libc = "0.2"
 prismlink-media-common.workspace = true
 prismlink-protocol.workspace = true
+prismlink-uinput-linux.workspace = true
 reis = { version = "0.7", features = ["tokio"] }
 serde.workspace = true
 tokio.workspace = true

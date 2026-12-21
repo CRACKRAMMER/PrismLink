@@ -1,0 +1,32 @@
+[package]
+name = "prismlink-adb-wireless"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust Android Wireless Debugging (ADB TLS + BoringSSL spake25519 + RSA-2048) client for self-activation and LAN one-click activation"
+
+[dependencies]
+aes-gcm.workspace = true
+base64 = "0.22"
+bytes.workspace = true
+curve25519-dalek = "4"
+mdns-sd.workspace = true
+pkcs8 = "0.10"
+prismlink-protocol.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+rsa = "0.9"
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+sha2.workspace = true
+subtle = "2"
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

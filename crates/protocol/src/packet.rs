@@ -2,7 +2,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::{ChannelId, ProtocolError};
 
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 
 /// Cleartext authenticated outer UDP header (20 bytes, used in full as AES-128-GCM AAD).
 pub const OUTER_HEADER_LEN: usize = 20;

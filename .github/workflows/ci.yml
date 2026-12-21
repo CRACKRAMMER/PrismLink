@@ -41,10 +41,13 @@ jobs:
       - name: Branding & terminology hygiene check
         run: |
           ! rg -n -i "moonlight|sunshine|prismray" \
-            apps/web/src apps/desktop-launcher/src apps/android/app/src crates/client-desktop/src packages/ui/src \
+            apps/web/src apps/desktop-launcher/src apps/android/app/src apps/android/privileged-daemon/src \
+            crates/client-desktop/src crates/host-android/src packages/ui/src \
             .github/workflows/release.yml .github/workflows/arch-repo.yml .github/workflows/homebrew-tap.yml packaging scripts
           ! rg -n "FPS Pro|Sharp Office|Mobile Saver|FPS 竞技|Sharp 办公|移动省流" \
-            apps/web/src apps/desktop-launcher/src apps/android/app/src crates/client-desktop/src packages/ui/src
+            apps/web/src apps/desktop-launcher/src apps/android/app/src apps/android/privileged-daemon/src \
+            crates/client-desktop/src crates/host-android/src packages/ui/src
+          ! rg -n 'MediaProjection|AccessibilityService' apps/android/ crates/host-android/
 
   linux-rust-and-tauri:
     name: Linux (Rust Workspace + Tauri Launcher)
@@ -118,8 +121,8 @@ jobs:
           pnpm --filter @prismlink/web build
       - name: Check & test Windows Host + Core + Relay
         run: |
-          cargo clippy -p prismlink-protocol -p prismlink-net -p prismlink-relay -p prismlink-host-windows --all-targets -- -D warnings
-          cargo test -p prismlink-protocol -p prismlink-net -p prismlink-relay -p prismlink-host-windows
+          cargo clippy -p prismlink-protocol -p prismlink-media-common -p prismlink-net -p prismlink-plugin-core -p prismlink-peer-daemon -p prismlink-adb-wireless -p prismlink-uinput-linux -p prismlink-host-android -p prismlink-relay -p prismlink-host-windows --all-targets -- -D warnings
+          cargo test -p prismlink-protocol -p prismlink-media-common -p prismlink-net -p prismlink-plugin-core -p prismlink-peer-daemon -p prismlink-adb-wireless -p prismlink-uinput-linux -p prismlink-host-android -p prismlink-relay -p prismlink-host-windows
 
       - name: Verify standalone Windows relay and package checks
         shell: pwsh
@@ -161,8 +164,8 @@ jobs:
             -o /tmp/PrismLinkVirtualMic
       - name: Check & test macOS Host + Core + Relay
         run: |
-          cargo clippy -p prismlink-protocol -p prismlink-net -p prismlink-relay -p prismlink-host-macos --all-targets -- -D warnings
-          cargo test -p prismlink-protocol -p prismlink-net -p prismlink-relay -p prismlink-host-macos
+          cargo clippy -p prismlink-protocol -p prismlink-media-common -p prismlink-net -p prismlink-plugin-core -p prismlink-peer-daemon -p prismlink-adb-wireless -p prismlink-uinput-linux -p prismlink-host-android -p prismlink-relay -p prismlink-host-macos --all-targets -- -D warnings
+          cargo test -p prismlink-protocol -p prismlink-media-common -p prismlink-net -p prismlink-plugin-core -p prismlink-peer-daemon -p prismlink-adb-wireless -p prismlink-uinput-linux -p prismlink-host-android -p prismlink-relay -p prismlink-host-macos
       - name: Build and smoke-test self-contained macOS DMG
         env:
           APPLE_SIGNING_MODE: ad-hoc

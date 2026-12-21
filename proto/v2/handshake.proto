@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package prismlink.v1;
+package prismlink.v2;
 
 import "common.proto";
 
@@ -9,11 +9,9 @@ message VideoCodecCapability {
   uint32 max_width = 2;
   uint32 max_height = 3;
   uint32 max_fps = 4;
-  // Hardware-accelerated YUV 4:4:4 support (strictly `hw_444`, NEVER falsely reported).
   bool supports_yuv444 = 5;
   bool supports_hdr10 = 6;
   bool hardware_accelerated = 7;
-  // Explicit software YUV 4:4:4 ("Sharp Text") support (`sw_444`), separated from `hw_444`.
   bool supports_sw_yuv444 = 8;
 }
 
@@ -46,15 +44,10 @@ message Capabilities {
   bool supports_whiteboard = 26;
   bool supports_session_resume = 27;
   bool supports_relay_roaming = 28;
-  // High-resolution v120 scroll deltas (`120` = 1 standard wheel detent).
   bool supports_high_res_scroll = 29;
-  // Explicit Constant Frame Rate (CFR) stream pacing support.
   bool supports_constant_fps = 30;
-  // Graceful Host->Client shutdown / termination signaling (skip auto-reconnect).
   bool supports_graceful_disconnect = 31;
-  // Multi-client authoritative single-controller & observer control handoff.
   bool supports_control_handoff = 32;
-  // Real-time Host cursor visibility / confinement state for Smart Hybrid mouse mode.
   bool supports_cursor_capture_state = 33;
 }
 
@@ -67,6 +60,53 @@ message ClientAuthClaim {
   }
 }
 
+// Persistent Control Plane (ALPN: "prismlink-ctrl/2") symmetric peer handshake.
+message PeerHello {
+  uint32 protocol_version = 1;
+  bytes device_id = 2;
+  string device_name = 3;
+  PlatformOs platform = 4;
+  bytes ed25519_pubkey = 5;
+  ClientAuthClaim auth = 6;
+  repeated string supported_plugins = 7;
+  bool supports_bulk_streams = 8;
+  bool supports_remote_host = 9;
+  AndroidHostTierProto android_host_tier = 10;
+  bytes resume_token = 11;
+  LinkProfileKind detected_link_profile = 12;
+  uint32 listen_tcp_port = 13;
+}
+
+enum PeerWelcomeStatus {
+  PEER_WELCOME_STATUS_UNSPECIFIED = 0;
+  PEER_WELCOME_STATUS_ACCEPTED = 1;
+  PEER_WELCOME_STATUS_PIN_REQUIRED = 2;
+  PEER_WELCOME_STATUS_PIN_INVALID = 3;
+  PEER_WELCOME_STATUS_REJECTED = 4;
+  // Simultaneous bidirectional dial collision resolved deterministically by DeviceId ordering.
+  PEER_WELCOME_STATUS_DUPLICATE_KEEP_REVERSE = 5;
+  PEER_WELCOME_STATUS_RATE_LIMITED = 6;
+}
+
+message PeerWelcome {
+  uint32 protocol_version = 1;
+  bytes device_id = 2;
+  string device_name = 3;
+  PlatformOs platform = 4;
+  bytes ed25519_pubkey = 5;
+  PeerWelcomeStatus status = 6;
+  string message = 7;
+  repeated string negotiated_plugins = 8;
+  PerPeerAclProto effective_acl = 9;
+  bool supports_bulk_streams = 10;
+  bool supports_remote_host = 11;
+  AndroidHostTierProto android_host_tier = 12;
+  bytes resume_token = 13;
+  uint32 max_parallel_bulk_streams = 14;
+  uint32 listen_tcp_port = 15;
+}
+
+// On-demand Media Plane session handshake (invoked ONLY when remote control is requested).
 message ClientHello {
   uint32 protocol_version = 1;
   bytes client_id = 2;
@@ -78,7 +118,6 @@ message ClientHello {
   LinkProfileKind detected_link_profile = 8;
   uint32 probed_mtu_payload = 9;
   string tailscale_derp_region = 10;
-  // Optional mid-session TCP control channel resumption credentials (Phase 10B seamless roaming).
   uint64 resume_session_id = 11;
   bytes resume_token = 12;
 }
@@ -126,8 +165,6 @@ message HostHello {
   AuthStatus auth_status = 6;
   string auth_message = 7;
   NegotiatedSession session = 8;
-  // Pre-auth hint so clients know whether an unattended password may be submitted alongside PIN.
   bool unattended_password_accepted = 9;
-  // 32-byte opaque session resumption token issued on Accepted for seamless roaming TCP recovery.
   bytes resume_token = 10;
 }

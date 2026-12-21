@@ -1,0 +1,324 @@
+syntax = "proto3";
+
+package prismlink.v2;
+
+import "common.proto";
+
+// Unified persistent control-plane PluginBus envelope transported on ChannelId::PluginBus (0x0C).
+message PluginEnvelope {
+  string plugin_id = 1;
+  uint32 msg_type = 2;
+  uint64 msg_seq = 3;
+  uint64 reply_to_seq = 4;
+  bytes payload = 5;
+}
+
+// ---- P0 Plugin 1: core.telemetry ----
+
+enum NetworkTypeProto {
+  NETWORK_TYPE_UNKNOWN = 0;
+  NETWORK_TYPE_ETHERNET = 1;
+  NETWORK_TYPE_WIFI = 2;
+  NETWORK_TYPE_CELLULAR = 3;
+  NETWORK_TYPE_TAILSCALE = 4;
+  NETWORK_TYPE_RELAY = 5;
+}
+
+message TelemetryStatusMsg {
+  bool online = 1;
+  // 0..=100; 255 means no battery / desktop AC.
+  uint32 battery_percent = 2;
+  bool is_charging = 3;
+  NetworkTypeProto network_type = 4;
+  bool remote_host_ready = 5;
+  AndroidHostTierProto android_host_tier = 6;
+  uint64 timestamp_ms = 7;
+  bool screen_locked = 8;
+}
+
+message RingDeviceRequestMsg {
+  uint32 duration_secs = 1;
+  string pattern = 2;
+  bool stop = 3;
+}
+
+message RingDeviceAckMsg {
+  bool accepted = 1;
+  bool silenced_by_user = 2;
+  string detail = 3;
+}
+
+// ---- P0 Plugin 2: core.clipboard (Clipboard V2) ----
+
+enum ClipboardItemKindProto {
+  CLIPBOARD_ITEM_KIND_TEXT = 0;
+  CLIPBOARD_ITEM_KIND_IMAGE = 1;
+  CLIPBOARD_ITEM_KIND_RICH_TEXT = 2;
+}
+
+message ClipboardV2SyncMsg {
+  string item_id = 1;
+  bytes origin_device_id = 2;
+  string origin_device_name = 3;
+  uint64 created_at_ms = 4;
+  // 32-byte BLAKE3 digest of normalized content for 4-platform echo suppression.
+  bytes blake3_hash = 5;
+  ClipboardItemKindProto kind = 6;
+  string mime_type = 7;
+  uint64 byte_len = 8;
+  // Inline UTF-8 payload ONLY when text < 64 KiB; empty for images and >= 64 KiB text.
+  bytes inline_payload = 9;
+  // Optional short text preview (<= 256 chars) for UI history list.
+  string preview_text = 10;
+  // Compact thumbnail (<= 256px, < 15 KiB) for image history display without bulk transfer.
+  bytes thumbnail_bytes = 11;
+  string thumbnail_mime = 12;
+  uint32 image_width = 13;
+  uint32 image_height = 14;
+  // Opaque blob identifier fetched over parallel prismlink-bulk/2 stream on demand.
+  string blob_id = 15;
+}
+
+message ClipboardBlobRequestMsg {
+  string blob_id = 1;
+  string item_id = 2;
+  uint64 max_bytes = 3;
+}
+
+message ClipboardBlobGrantMsg {
+  string blob_id = 1;
+  bool granted = 2;
+  bytes transfer_token = 3;
+  uint64 total_bytes = 4;
+  bytes blake3_hash = 5;
+  string mime_type = 6;
+  string reason = 7;
+}
+
+// ---- P0 Plugin 3: core.fileshare ----
+
+message FileShareOfferMsg {
+  uint64 transfer_id = 1;
+  string filename = 2;
+  string relative_dir = 3;
+  uint64 total_bytes = 4;
+  bytes sha256 = 5;
+  uint64 resume_offset = 6;
+  uint32 batch_total_files = 7;
+  uint32 batch_index = 8;
+}
+
+message FileShareAcceptMsg {
+  uint64 transfer_id = 1;
+  bool accepted = 2;
+  bytes transfer_token = 3;
+  uint64 accepted_resume_offset = 4;
+  uint32 rate_limit_mbps = 5;
+  string reason = 6;
+}
+
+message FileShareProgressMsg {
+  uint64 transfer_id = 1;
+  uint64 bytes_transferred = 2;
+  uint64 total_bytes = 3;
+  bool completed = 4;
+  bool verified = 5;
+  string saved_path = 6;
+  string error = 7;
+}
+
+message ShareUrlOrTextMsg {
+  string share_id = 1;
+  bool is_url = 2;
+  string content = 3;
+  string title = 4;
+  bool auto_open_requested = 5;
+}
+
+message ShareUrlOrTextAckMsg {
+  string share_id = 1;
+  bool accepted = 2;
+  bool opened = 3;
+  string reason = 4;
+}
+
+// ---- P0 Plugin 4: core.notification ----
+
+message NotificationActionProto {
+  string action_id = 1;
+  string title = 2;
+  bool supports_inline_reply = 3;
+  string reply_hint = 4;
+}
+
+message NotificationSyncMsg {
+  string notif_key = 1;
+  string package_name = 2;
+  string app_name = 3;
+  string title = 4;
+  string body = 5;
+  uint64 post_time_ms = 6;
+  bytes icon_hash = 7;
+  // Compact PNG icon bytes omitted if peer already cached icon_hash.
+  bytes icon_png = 8;
+  repeated NotificationActionProto actions = 9;
+  bool has_content_intent = 10;
+  bool is_ongoing = 11;
+  bool is_clearable = 12;
+}
+
+message NotificationDismissMsg {
+  string notif_key = 1;
+}
+
+message NotificationReplyMsg {
+  string notif_key = 1;
+  string action_id = 2;
+  string reply_text = 3;
+}
+
+message NotificationReplyAckMsg {
+  string notif_key = 1;
+  bool ok = 2;
+  string detail = 3;
+}
+
+message NotificationOpenRemoteMsg {
+  string notif_key = 1;
+  string package_name = 2;
+  bool prefer_virtual_display = 3;
+  uint32 virtual_width = 4;
+  uint32 virtual_height = 5;
+  uint32 virtual_dpi = 6;
+}
+
+// ---- P0 Plugin 5: core.media ----
+
+enum MediaPlaybackStateProto {
+  MEDIA_PLAYBACK_STOPPED = 0;
+  MEDIA_PLAYBACK_PLAYING = 1;
+  MEDIA_PLAYBACK_PAUSED = 2;
+}
+
+message MediaStateMsg {
+  string player_name = 1;
+  string title = 2;
+  string artist = 3;
+  string album = 4;
+  MediaPlaybackStateProto playback_state = 5;
+  uint64 position_ms = 6;
+  uint64 duration_ms = 7;
+  uint32 volume_pct = 8;
+  bool muted = 9;
+  bytes cover_hash = 10;
+  bytes cover_thumbnail = 11;
+  string cover_mime = 12;
+  bool can_play_pause = 13;
+  bool can_next = 14;
+  bool can_previous = 15;
+  bool can_seek = 16;
+}
+
+enum MediaControlActionProto {
+  MEDIA_CONTROL_ACTION_UNSPECIFIED = 0;
+  MEDIA_CONTROL_ACTION_PLAY_PAUSE = 1;
+  MEDIA_CONTROL_ACTION_NEXT = 2;
+  MEDIA_CONTROL_ACTION_PREVIOUS = 3;
+  MEDIA_CONTROL_ACTION_SEEK = 4;
+  MEDIA_CONTROL_ACTION_SET_VOLUME = 5;
+  MEDIA_CONTROL_ACTION_TOGGLE_MUTE = 6;
+}
+
+message MediaControlMsg {
+  MediaControlActionProto action = 1;
+  uint64 seek_position_ms = 2;
+  uint32 volume_pct = 3;
+}
+
+// ---- P1 Reserved Extension 6: ext.touchpad ----
+
+enum TouchpadActionProto {
+  TOUCHPAD_ACTION_UNSPECIFIED = 0;
+  TOUCHPAD_ACTION_RELATIVE_MOVE = 1;
+  TOUCHPAD_ACTION_SCROLL = 2;
+  TOUCHPAD_ACTION_MOUSE_BUTTON = 3;
+  TOUCHPAD_ACTION_KEY_EVENT = 4;
+  TOUCHPAD_ACTION_TEXT_COMMIT = 5;
+  TOUCHPAD_ACTION_PRESENTER_NEXT = 6;
+  TOUCHPAD_ACTION_PRESENTER_PREV = 7;
+  TOUCHPAD_ACTION_PRESENTER_BLACKOUT = 8;
+  TOUCHPAD_ACTION_PRESENTER_LASER = 9;
+}
+
+message TouchpadEventMsg {
+  TouchpadActionProto action = 1;
+  float dx = 2;
+  float dy = 3;
+  uint32 button_or_hid = 4;
+  bool pressed = 5;
+  string utf8_text = 6;
+}
+
+// ---- P1 Reserved Extension 7: ext.remotefs ----
+
+enum RemoteFsOpProto {
+  REMOTE_FS_OP_UNSPECIFIED = 0;
+  REMOTE_FS_OP_LIST = 1;
+  REMOTE_FS_OP_STAT = 2;
+  REMOTE_FS_OP_OPEN_READ = 3;
+  REMOTE_FS_OP_OPEN_WRITE = 4;
+  REMOTE_FS_OP_MKDIR = 5;
+  REMOTE_FS_OP_DELETE = 6;
+}
+
+message RemoteFsEntryProto {
+  string name = 1;
+  string rel_path = 2;
+  bool is_dir = 3;
+  uint64 size_bytes = 4;
+  uint64 modified_unix_secs = 5;
+  string etag = 6;
+}
+
+message RemoteFsRequestMsg {
+  uint64 request_id = 1;
+  RemoteFsOpProto op = 2;
+  string rel_path = 3;
+  string expected_etag = 4;
+  uint64 write_size_bytes = 5;
+}
+
+message RemoteFsResponseMsg {
+  uint64 request_id = 1;
+  bool ok = 2;
+  string error = 3;
+  repeated RemoteFsEntryProto entries = 4;
+  bytes bulk_transfer_token = 5;
+  string etag = 6;
+}
+
+// ---- P1 Reserved Extension 8: ext.commands ----
+
+message RemoteCommandEntryProto {
+  string command_id = 1;
+  string label = 2;
+  string description = 3;
+}
+
+message RemoteCommandListMsg {
+  repeated RemoteCommandEntryProto commands = 1;
+}
+
+message RemoteCommandInvokeMsg {
+  uint64 request_id = 1;
+  // Strictly whitelisted command_id from local commands.toml; raw shell strings are NEVER accepted.
+  string command_id = 2;
+  bool dry_run = 3;
+}
+
+message RemoteCommandResultMsg {
+  uint64 request_id = 1;
+  bool accepted = 2;
+  int32 exit_code = 3;
+  string summary = 4;
+}

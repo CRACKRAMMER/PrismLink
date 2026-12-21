@@ -3,6 +3,7 @@ pub mod aec3;
 pub mod asr;
 pub mod audio;
 pub mod clipboard;
+pub mod clipboard_v2;
 pub mod file_transfer;
 pub mod input;
 pub mod opus;
@@ -25,6 +26,14 @@ pub use audio::{
 pub use clipboard::{
     ClipboardFormatMeta, ClipboardOfferMeta, ClipboardSyncEngine, LocalClipboardDecision,
     sha256_bytes,
+};
+pub use clipboard_v2::{
+    CLIPBOARD_DEFAULT_LRU_MAX_BYTES, CLIPBOARD_HISTORY_MAX_ITEMS, CLIPBOARD_INLINE_TEXT_MAX_BYTES,
+    CLIPBOARD_THUMBNAIL_MAX_BYTES, CLIPBOARD_THUMBNAIL_MAX_EDGE, ClipboardHistoryItem,
+    ClipboardImageLruCache, ClipboardItemKind, ClipboardOsMetadata, ClipboardV2History,
+    LocalClipboardV2Ingest, NormalizedClipboardImage, RemoteClipboardApplyAction,
+    blake3_hash_bytes, decide_remote_clipboard_action, is_sensitive_clipboard_metadata,
+    normalize_clipboard_image, validate_blob_id,
 };
 pub use file_transfer::{
     FILE_TRANSFER_CHUNK_BYTES, FileRatePacer, IncomingFileReceiver, allocate_non_clobbering_path,

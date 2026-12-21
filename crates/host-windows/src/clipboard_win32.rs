@@ -8,14 +8,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use prismlink_host_core::{ClipboardBackend, ClipboardLazyFetcher, HostError};
-use prismlink_media_common::{ClipboardFormatMeta, ClipboardOfferMeta, sha256_bytes};
+use prismlink_media_common::{
+    ClipboardFormatMeta, ClipboardOfferMeta, ClipboardOsMetadata, is_sensitive_clipboard_metadata,
+    sha256_bytes,
+};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
-    GetClipboardOwner, OpenClipboard, RegisterClipboardFormatW, RemoveClipboardFormatListener,
-    SetClipboardData,
+    GetClipboardOwner, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+    RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -36,6 +39,10 @@ struct SharedClipboardState {
     active_remote: Mutex<Option<(ClipboardOfferMeta, Arc<dyn ClipboardLazyFetcher>)>>,
     rt_handle: Option<tokio::runtime::Handle>,
     cf_png: u32,
+    cf_exclude_monitor: u32,
+    cf_can_include_history: u32,
+    cf_can_upload_cloud: u32,
+    cf_viewer_ignore: u32,
     next_offer_id: std::sync::atomic::AtomicU64,
 }
 
@@ -186,6 +193,68 @@ unsafe fn capture_local_win32_clipboard(hwnd: HWND, st: &SharedClipboardState) {
     if unsafe { OpenClipboard(Some(hwnd)) }.is_err() {
         return;
     }
+    // Mandatory sensitive clipboard filter (Windows password managers / cloud clipboard exclusion):
+    // never read, sync, queue, or cache sensitive items.
+    let mut format_names = Vec::new();
+    let mut can_include_in_history: Option<bool> = None;
+    if st.cf_exclude_monitor != 0
+        && unsafe { IsClipboardFormatAvailable(st.cf_exclude_monitor) }.is_ok()
+    {
+        format_names.push("ExcludeClipboardContentFromMonitorProcessing".to_owned());
+    }
+    if st.cf_viewer_ignore != 0
+        && unsafe { IsClipboardFormatAvailable(st.cf_viewer_ignore) }.is_ok()
+    {
+        format_names.push("Clipboard Viewer Ignore".to_owned());
+    }
+    if st.cf_can_upload_cloud != 0
+        && unsafe { IsClipboardFormatAvailable(st.cf_can_upload_cloud) }.is_ok()
+    {
+        let mut cloud_allowed = false;
+        if let Ok(h) = unsafe { GetClipboardData(st.cf_can_upload_cloud) }
+            && !h.is_invalid()
+        {
+            let hmem = windows::Win32::Foundation::HGLOBAL(h.0);
+            if unsafe { GlobalSize(hmem) } >= 4 {
+                let ptr = unsafe { GlobalLock(hmem) };
+                if !ptr.is_null() {
+                    let dword = unsafe { std::ptr::read_unaligned(ptr.cast::<u32>()) };
+                    cloud_allowed = dword != 0;
+                    let _ = unsafe { GlobalUnlock(hmem) };
+                }
+            }
+        }
+        if !cloud_allowed {
+            format_names.push("CanUploadToCloudClipboard".to_owned());
+        }
+    }
+    if st.cf_can_include_history != 0
+        && unsafe { IsClipboardFormatAvailable(st.cf_can_include_history) }.is_ok()
+    {
+        format_names.push("CanIncludeInClipboardHistory".to_owned());
+        if let Ok(h) = unsafe { GetClipboardData(st.cf_can_include_history) }
+            && !h.is_invalid()
+        {
+            let hmem = windows::Win32::Foundation::HGLOBAL(h.0);
+            if unsafe { GlobalSize(hmem) } >= 4 {
+                let ptr = unsafe { GlobalLock(hmem) };
+                if !ptr.is_null() {
+                    let dword = unsafe { std::ptr::read_unaligned(ptr.cast::<u32>()) };
+                    can_include_in_history = Some(dword != 0);
+                    let _ = unsafe { GlobalUnlock(hmem) };
+                }
+            }
+        }
+    }
+    if is_sensitive_clipboard_metadata(&ClipboardOsMetadata {
+        format_names,
+        android_is_sensitive: false,
+        windows_can_include_in_history: can_include_in_history,
+    }) {
+        let _ = unsafe { CloseClipboard() };
+        debug!("skipping sensitive Windows clipboard selection");
+        return;
+    }
     let mut captured: Option<(String, Bytes)> = None;
     if st.cf_png != 0
         && let Ok(h) = unsafe { GetClipboardData(st.cf_png) }
@@ -263,12 +332,27 @@ impl Win32DelayedClipboard {
         let (local_changes_tx, _) = broadcast::channel(32);
         let png_name: Vec<u16> = "PNG\0".encode_utf16().collect();
         let cf_png = unsafe { RegisterClipboardFormatW(PCWSTR(png_name.as_ptr())) };
+        let exclude_name: Vec<u16> = "ExcludeClipboardContentFromMonitorProcessing\0"
+            .encode_utf16()
+            .collect();
+        let cf_exclude_monitor = unsafe { RegisterClipboardFormatW(PCWSTR(exclude_name.as_ptr())) };
+        let history_name: Vec<u16> = "CanIncludeInClipboardHistory\0".encode_utf16().collect();
+        let cf_can_include_history =
+            unsafe { RegisterClipboardFormatW(PCWSTR(history_name.as_ptr())) };
+        let cloud_name: Vec<u16> = "CanUploadToCloudClipboard\0".encode_utf16().collect();
+        let cf_can_upload_cloud = unsafe { RegisterClipboardFormatW(PCWSTR(cloud_name.as_ptr())) };
+        let ignore_name: Vec<u16> = "Clipboard Viewer Ignore\0".encode_utf16().collect();
+        let cf_viewer_ignore = unsafe { RegisterClipboardFormatW(PCWSTR(ignore_name.as_ptr())) };
         let state = Arc::new(SharedClipboardState {
             local_changes_tx,
             local_cache: Mutex::new(HashMap::new()),
             active_remote: Mutex::new(None),
             rt_handle: tokio::runtime::Handle::try_current().ok(),
             cf_png,
+            cf_exclude_monitor,
+            cf_can_include_history,
+            cf_can_upload_cloud,
+            cf_viewer_ignore,
             next_offer_id: std::sync::atomic::AtomicU64::new(1),
         });
         *GLOBAL_CLIP_STATE.lock().unwrap() = Some(Arc::downgrade(&state));
