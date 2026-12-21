@@ -2,6 +2,35 @@
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub mod native;
 
+/// Resolve the executable for a new launcher, host or stream process. On
+/// Linux a package upgrade can unlink the running image while it stays alive.
+pub fn current_executable() -> std::io::Result<std::path::PathBuf> {
+    let path = std::env::current_exe()?;
+    #[cfg(target_os = "linux")]
+    if let Some(replacement) = updated_launcher(&path) {
+        return Ok(replacement);
+    }
+    Ok(path)
+}
+
+#[cfg(target_os = "linux")]
+fn updated_launcher(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    // Match only the kernel's deleted marker on our unified binary. Never
+    // search PATH or reinterpret the standalone prismlink-host as a launcher.
+    if !path.is_absolute() || path.file_name()? != "prismlink (deleted)" {
+        return None;
+    }
+    let candidate = path.with_file_name("prismlink");
+    let file = candidate.symlink_metadata().ok()?;
+    let owner = std::fs::metadata("/proc/self/exe").ok()?.uid();
+    (file.is_file()
+        && (file.uid() == owner || file.uid() == 0)
+        && file.mode() & 0o111 != 0
+        && file.mode() & 0o022 == 0)
+        .then_some(candidate)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayLocale {
     En,
@@ -61,6 +90,34 @@ impl TrayLocale {
 #[cfg(test)]
 mod tests {
     use super::TrayLocale::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tray_only_reopens_a_local_unified_replacement_after_upgrade() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir =
+            std::env::temp_dir().join(format!("prismlink-tray-upgrade-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("prismlink");
+        let old = dir.join("prismlink (deleted)");
+        assert_eq!(super::updated_launcher(&old), None);
+        std::fs::write(&exe, b"").unwrap();
+        for mode in [0o644, 0o777, 0o755] {
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                super::updated_launcher(&old).as_ref(),
+                (mode == 0o755).then_some(&exe)
+            );
+        }
+        for name in ["prismlink", "prismlink-host (deleted)", "other (deleted)"] {
+            assert_eq!(super::updated_launcher(&dir.join(name)), None);
+        }
+        std::fs::remove_file(&exe).unwrap();
+        symlink("/proc/self/exe", &exe).unwrap();
+        assert_eq!(super::updated_launcher(&old), None);
+        std::fs::remove_file(exe).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn tray_respects_explicit_and_system_preferences() {

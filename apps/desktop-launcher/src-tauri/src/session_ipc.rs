@@ -313,7 +313,7 @@ pub fn resolve_stream_command() -> (PathBuf, Vec<&'static str>) {
         }
     }
 
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = prismlink_host_core::tray::current_executable() {
         return (exe, vec!["stream"]);
     }
 

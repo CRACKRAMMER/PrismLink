@@ -100,36 +100,43 @@ struct PrismLinkLinuxTray {
     snap: TraySnapshot,
 }
 
+pub(crate) fn launch_desktop() -> bool {
+    let Ok(exe) = prismlink_host_core::tray::current_executable() else {
+        return false;
+    };
+    if exe.file_name().is_none_or(|name| name != "prismlink") {
+        return false;
+    }
+    match tokio::process::Command::new(&exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+            true
+        }
+        Err(error) => {
+            warn!(%error, exe = %exe.display(), "Failed to launch PrismLink GUI");
+            false
+        }
+    }
+}
+
 impl PrismLinkLinuxTray {
     fn open_url(url: &str) {
         if let Err(e) = Command::new("xdg-open").arg(url).spawn() {
-            warn!(error = %e, %url, "Failed to launch default browser via xdg-open");
+            warn!(error = %e, "Failed to launch default browser via xdg-open");
         }
     }
 
-    /// Open the unified `prismlink` desktop workbench when running from the unified binary;
-    /// falls back to opening the local web admin console if running standalone `prismlink-host`.
-    fn open_desktop_app_or_admin(&self, admin_anchor: Option<&str>) {
-        let unified_exe = std::env::current_exe().ok().filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| name == "prismlink")
-        });
-        if let Some(exe) = unified_exe {
-            match Command::new(&exe)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(_) => return,
-                Err(e) => {
-                    warn!(error = %e, exe = %exe.display(), "Failed to launch PrismLink GUI; falling back to /admin");
-                }
-            }
+    fn open_desktop_app_or_admin(admin: &HostAdminHandle, admin_anchor: Option<&str>) {
+        if !launch_desktop() {
+            Self::open_url(&admin.build_tray_admin_url(admin_anchor));
         }
-        let url = self.admin.build_tray_admin_url(admin_anchor);
-        Self::open_url(&url);
     }
 }
 
@@ -165,7 +172,7 @@ impl Tray for PrismLinkLinuxTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        self.open_desktop_app_or_admin(None);
+        Self::open_desktop_app_or_admin(&self.admin, None);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -224,7 +231,7 @@ impl Tray for PrismLinkLinuxTray {
             MenuItem::Standard(StandardItem {
                 label: lang.open().to_owned(),
                 activate: Box::new(|tray: &mut Self| {
-                    tray.open_desktop_app_or_admin(None);
+                    Self::open_desktop_app_or_admin(&tray.admin, None);
                 }),
                 ..Default::default()
             }),
@@ -235,23 +242,7 @@ impl Tray for PrismLinkLinuxTray {
                     let admin = tray.admin.clone();
                     tray.rt.spawn(async move {
                         let _ = admin.issue_pin().await;
-                        let unified_exe = std::env::current_exe().ok().filter(|p| {
-                            p.file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|name| name == "prismlink")
-                        });
-                        if let Some(exe) = unified_exe
-                            && Command::new(&exe)
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .spawn()
-                                .is_ok()
-                        {
-                            return;
-                        }
-                        let url = admin.build_tray_admin_url(Some("pair"));
-                        PrismLinkLinuxTray::open_url(&url);
+                        Self::open_desktop_app_or_admin(&admin, Some("pair"));
                     });
                 }),
                 ..Default::default()

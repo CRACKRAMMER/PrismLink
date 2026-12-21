@@ -1,6 +1,6 @@
 [package]
 name = "prismlink-launcher"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 license = "MPL-2.0"
 default-run = "prismlink"
@@ -33,6 +33,8 @@ libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libloading = "0.8"
+gio = "0.18"
+tauri-plugin-single-instance = "2.4.5"
 
 [features]
 # Embed `../dist` by default so plain `cargo build --release` produces a standalone binary

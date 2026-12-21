@@ -31,8 +31,8 @@ impl LocalHostManager {
         self.running_flag.store(running, Ordering::Release);
     }
 
-    /// Gracefully terminate a GUI-spawned child `prismlink host` when the user explicitly selects
-    /// "Quit PrismLink" from the unified tray (leaves `systemd --user` services untouched).
+    /// Gracefully terminate a GUI-owned child unless it was detached on exit.
+    /// This leaves `systemd --user` services untouched.
     /// Sends `/admin/api/shutdown` first and polls up to 1.5s so the Host can broadcast
     /// `SessionTerminated` + RFC 6762 mDNS Goodbye before forcing `kill()`.
     pub fn shutdown_managed_child(&self) {
@@ -156,7 +156,7 @@ pub fn resolve_host_command() -> (PathBuf, Vec<&'static str>) {
             };
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = prismlink_host_core::tray::current_executable() {
         return (exe, vec!["host"]);
     }
     let bin_name = if cfg!(target_os = "windows") {
@@ -651,8 +651,8 @@ pub async fn start_local_host_inner(
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;
-            // Put the spawned Linux host daemon in its own process group so closing the GUI
-            // window cleanly detaches it and hands tray ownership back to its lightweight ksni tray.
+            // Put the spawned Linux host daemon in its own process group so it can take over
+            // the tray when the user exits the launcher with remote access enabled.
             cmd.process_group(0);
         }
         #[cfg(target_os = "windows")]

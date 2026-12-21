@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 pkgname=prismlink-relay
-pkgver=0.2.1
-_sourcever=0.2.1
+pkgver=0.2.2
+_sourcever=0.2.2
 pkgrel=1
 pkgdesc='Zero-knowledge rendezvous and encrypted UDP/TCP relay server for PrismLink'
 arch=('x86_64' 'aarch64')

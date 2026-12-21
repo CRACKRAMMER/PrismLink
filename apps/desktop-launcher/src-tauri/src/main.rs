@@ -110,7 +110,88 @@ fn release_linux_gui_tray_lock(app: &tauri::AppHandle) {
 
 struct TrayAvailable(std::sync::atomic::AtomicBool);
 
-struct DetachHostOnExit(std::sync::atomic::AtomicBool);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseAction {
+    Hide,
+    Minimize,
+    Exit,
+}
+
+fn close_action(host: bool, streams: bool, to_tray: bool, tray_available: bool) -> CloseAction {
+    if (host || streams) && to_tray && tray_available {
+        CloseAction::Hide
+    } else if streams || (cfg!(target_os = "linux") && host && to_tray) {
+        // With no usable tray, leave a taskbar entry to restore the window.
+        CloseAction::Minimize
+    } else {
+        CloseAction::Exit
+    }
+}
+
+fn minimize_on_close() -> bool {
+    settings::get_client_settings()
+        .map(|s| s.ui.minimize_to_tray_on_close)
+        .unwrap_or(true)
+}
+
+fn defer_window_change(app: &tauri::AppHandle, action: CloseAction) {
+    let handle = app.clone();
+    let change = move || {
+        let Some(window) = handle.get_webview_window("main") else {
+            return;
+        };
+        if action == CloseAction::Hide
+            && handle
+                .state::<TrayAvailable>()
+                .0
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if window.is_fullscreen().unwrap_or(false) {
+                let _ = window.set_fullscreen(false);
+            }
+            if window.hide().is_ok() {
+                return;
+            }
+        }
+        let _ = window.minimize();
+    };
+    // run_on_main_thread can run inline from a GTK close callback. Wait until
+    // GTK has finished processing the close before hiding a Wayland surface.
+    #[cfg(target_os = "linux")]
+    gio::glib::idle_add_once(change);
+    #[cfg(not(target_os = "linux"))]
+    let _ = app.run_on_main_thread(change);
+}
+
+// The indicator library can load even when the desktop has no tray host.
+#[cfg(target_os = "linux")]
+fn watch_linux_tray(app: tauri::AppHandle) {
+    use std::sync::atomic::Ordering;
+    gio::bus_get(gio::BusType::Session, gio::Cancellable::NONE, move |bus| {
+        let Ok(bus) = bus else { return };
+        let available = app.clone();
+        gio::bus_watch_name_on_connection(
+            &bus,
+            "org.kde.StatusNotifierWatcher",
+            gio::BusNameWatcherFlags::NONE,
+            move |_, _, _| {
+                available
+                    .state::<TrayAvailable>()
+                    .0
+                    .store(true, Ordering::Release)
+            },
+            move |_, _| {
+                if app.state::<TrayAvailable>().0.swap(false, Ordering::AcqRel)
+                    && let Some(window) = app.get_webview_window("main")
+                    && matches!(window.is_visible(), Ok(false))
+                {
+                    let _ = window.show();
+                    let _ = window.minimize();
+                }
+            },
+        );
+    });
+}
 
 #[cfg(target_os = "linux")]
 fn acquire_linux_gui_tray_lock() -> Option<std::fs::File> {
@@ -171,6 +252,9 @@ fn launcher_tray_labels(lang: TrayLocale) -> [&'static str; 4] {
         lang.open(),
         lang.text("Toggle Remote Control", "切换远程控制"),
         lang.text("Generate 6-Digit PIN && QR", "生成 6 位配对码和二维码"),
+        #[cfg(target_os = "linux")]
+        lang.text("Quit PrismLink Launcher", "退出 PrismLink 界面"),
+        #[cfg(not(target_os = "linux"))]
         lang.text("Quit PrismLink", "退出 PrismLink"),
     ]
 }
@@ -219,14 +303,13 @@ fn setup_unified_tray(
                 let _ = app.emit("prismlink-tray-action", "pin_qr");
             }
             "quit" => {
-                app.state::<DetachHostOnExit>()
-                    .0
-                    .store(false, std::sync::atomic::Ordering::Release);
-                app.state::<session_ipc::SessionIpcState>().kill_all();
-                app.state::<local_host::LocalHostManager>()
-                    .shutdown_managed_child();
+                // A Linux host owns its own tray and can outlive the launcher.
+                // Detach it before Exit performs the usual child cleanup.
                 #[cfg(target_os = "linux")]
-                release_linux_gui_tray_lock(app);
+                if minimize_on_close() {
+                    app.state::<local_host::LocalHostManager>()
+                        .detach_managed_child();
+                }
                 app.exit(0);
             }
             _ => {}
@@ -305,7 +388,14 @@ fn main() {
         )
         .try_init();
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Only the launcher is single-instance. Host and stream subcommands have
+    // already returned above and must be able to run independently.
+    #[cfg(target_os = "linux")]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        show_main_window(app);
+    }));
+    builder
         .setup(|app| {
             desktop_integration::ensure_linux_desktop_integration();
             if let Some(win) = app.get_webview_window("main")
@@ -318,6 +408,9 @@ fn main() {
             let lang = TrayLocale::resolve(settings.as_ref().map_or("system", |s| s.ui.locale.as_str()));
             match setup_unified_tray(app, lang) {
                 Ok(()) => {
+                    #[cfg(target_os = "linux")]
+                    watch_linux_tray(app.handle().clone());
+                    #[cfg(not(target_os = "linux"))]
                     app.state::<TrayAvailable>()
                         .0
                         .store(true, std::sync::atomic::Ordering::Release);
@@ -344,7 +437,6 @@ fn main() {
         .manage(session_ipc::SessionIpcState::default())
         .manage(local_host::LocalHostManager::default())
         .manage(TrayAvailable(std::sync::atomic::AtomicBool::new(false)))
-        .manage(DetachHostOnExit(std::sync::atomic::AtomicBool::new(false)))
         .invoke_handler(tauri::generate_handler![
             discovery::list_hosts,
             discovery::update_known_host,
@@ -381,86 +473,18 @@ fn main() {
         ])
         .on_window_event(|win, ev| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
-                let host_running = win
-                    .state::<local_host::LocalHostManager>()
-                    .is_host_running();
-                let hide_to_tray = settings::get_client_settings()
-                    .map(|s| s.ui.minimize_to_tray_on_close)
-                    .unwrap_or(true);
-                #[cfg(target_os = "linux")]
-                {
-                    let has_active_streams = !win
-                        .state::<session_ipc::SessionIpcState>()
-                        .list_active()
-                        .is_empty();
-                    if has_active_streams && hide_to_tray {
-                        // Do not kill an active remote stream window when minimizing the Launcher.
+                let action = close_action(
+                    win.state::<local_host::LocalHostManager>().is_host_running(),
+                    !win.state::<session_ipc::SessionIpcState>().list_active().is_empty(),
+                    minimize_on_close(),
+                    win.state::<TrayAvailable>().0.load(std::sync::atomic::Ordering::Acquire),
+                );
+                match action {
+                    CloseAction::Hide | CloseAction::Minimize => {
                         api.prevent_close();
-                        let app_handle = win.app_handle().clone();
-                        let _ = win.app_handle().run_on_main_thread(move || {
-                            if let Some(w) = app_handle.get_webview_window("main") {
-                                let _ = w.minimize();
-                            }
-                        });
-                    } else {
-                        // On Linux, `prismlink host` runs independently (via systemd --user or
-                        // detached process group) with its own lightweight pure-D-Bus `ksni` tray.
-                        // Never block closing the GTK/WebKitGTK window on Wayland with synchronous
-                        // `api.prevent_close() + win.hide()`: release the GUI tray lock so the host
-                        // tray seamlessly takes over and exit the GUI process cleanly with zero CPU.
-                        win.state::<session_ipc::SessionIpcState>().kill_all();
-                        if host_running && hide_to_tray {
-                            win.state::<DetachHostOnExit>()
-                                .0
-                                .store(true, std::sync::atomic::Ordering::Release);
-                            win.state::<local_host::LocalHostManager>()
-                                .detach_managed_child();
-                        } else {
-                            win.state::<local_host::LocalHostManager>()
-                                .shutdown_managed_child();
-                        }
-                        release_linux_gui_tray_lock(win.app_handle());
-                        win.app_handle().exit(0);
+                        defer_window_change(win.app_handle(), action);
                     }
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let has_active_streams = !win
-                        .state::<session_ipc::SessionIpcState>()
-                        .list_active()
-                        .is_empty();
-                    let tray_available = win
-                        .state::<TrayAvailable>()
-                        .0
-                        .load(std::sync::atomic::Ordering::Acquire);
-                    if (host_running || has_active_streams) && hide_to_tray && tray_available {
-                        // Keep incoming remote control or active remote streams alive silently in tray.
-                        // Defer `hide()` onto the next main-thread turn so OS close callbacks finish cleanly.
-                        api.prevent_close();
-                        let app_handle = win.app_handle().clone();
-                        let _ = win.app_handle().run_on_main_thread(move || {
-                            if let Some(w) = app_handle.get_webview_window("main") {
-                                if w.is_fullscreen().unwrap_or(false) {
-                                    let _ = w.set_fullscreen(false);
-                                }
-                                let _ = w.hide();
-                            }
-                        });
-                    } else if has_active_streams {
-                        // Never silently kill active remote streams when closing the Launcher window.
-                        api.prevent_close();
-                        let app_handle = win.app_handle().clone();
-                        let _ = win.app_handle().run_on_main_thread(move || {
-                            if let Some(w) = app_handle.get_webview_window("main") {
-                                let _ = w.minimize();
-                            }
-                        });
-                    } else {
-                        win.state::<session_ipc::SessionIpcState>().kill_all();
-                        win.state::<local_host::LocalHostManager>()
-                            .shutdown_managed_child();
-                        win.app_handle().exit(0);
-                    }
+                    CloseAction::Exit => win.app_handle().exit(0),
                 }
             }
         })
@@ -476,15 +500,9 @@ fn main() {
             }
             tauri::RunEvent::Exit => {
                 app_handle.state::<session_ipc::SessionIpcState>().kill_all();
-                let detach = app_handle
-                    .state::<DetachHostOnExit>()
-                    .0
-                    .load(std::sync::atomic::Ordering::Acquire);
-                if !detach {
-                    app_handle
-                        .state::<local_host::LocalHostManager>()
-                        .shutdown_managed_child();
-                }
+                app_handle
+                    .state::<local_host::LocalHostManager>()
+                    .shutdown_managed_child();
                 #[cfg(target_os = "linux")]
                 release_linux_gui_tray_lock(app_handle);
             }
@@ -514,6 +532,20 @@ fn configure_linux_webkit_compat_before_threads() {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn close_keeps_the_launcher_for_an_enabled_host_or_active_stream() {
+        use CloseAction::*;
+        assert_eq!(close_action(true, false, true, true), Hide);
+        assert_eq!(close_action(false, true, true, true), Hide);
+        assert_eq!(close_action(true, true, true, true), Hide);
+        assert_eq!(close_action(false, false, true, true), Exit);
+        assert_eq!(close_action(true, false, false, true), Exit);
+        assert_eq!(close_action(true, true, false, true), Minimize);
+        assert_eq!(close_action(false, true, true, false), Minimize);
+        #[cfg(target_os = "linux")]
+        assert_eq!(close_action(true, false, true, false), Minimize);
+    }
+
+    #[test]
     fn launcher_tray_localizes_each_action_in_menu_order() {
         assert_eq!(
             super::launcher_tray_labels(super::TrayLocale::Zh),
@@ -521,7 +553,10 @@ mod tests {
                 "打开 PrismLink",
                 "切换远程控制",
                 "生成 6 位配对码和二维码",
-                "退出 PrismLink"
+                #[cfg(target_os = "linux")]
+                "退出 PrismLink 界面",
+                #[cfg(not(target_os = "linux"))]
+                "退出 PrismLink",
             ]
         );
         assert_eq!(

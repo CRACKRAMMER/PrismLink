@@ -731,18 +731,7 @@ pub mod linux_impl {
                             if let Ok((id, _action)) = msg.body().deserialize::<(u32, String)>()
                                 && id == notif_id
                             {
-                                if let Ok(exe) = std::env::current_exe()
-                                    && exe
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .is_some_and(|n| n == "prismlink")
-                                {
-                                    let _ = std::process::Command::new(exe)
-                                        .stdin(std::process::Stdio::null())
-                                        .stdout(std::process::Stdio::null())
-                                        .stderr(std::process::Stdio::null())
-                                        .spawn();
-                                }
+                                crate::tray::launch_desktop();
                                 break;
                             }
                         }
