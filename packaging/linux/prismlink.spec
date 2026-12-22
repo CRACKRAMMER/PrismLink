@@ -39,9 +39,13 @@ cargo build --release --locked --manifest-path apps/desktop-launcher/src-tauri/C
 install -Dm755 %{prebuilt_dir}/bin/prismlink %{buildroot}%{_bindir}/prismlink
 install -Dm755 %{prebuilt_dir}/bin/prismlink-relay %{buildroot}%{_bindir}/prismlink-relay
 install -Dm644 %{prebuilt_dir}/packaging/linux/com.crackrammer.prismlink.desktop %{buildroot}%{_datadir}/applications/com.crackrammer.prismlink.desktop
+install -Dm644 %{prebuilt_dir}/packaging/linux/com.crackrammer.prismlink.stream.desktop %{buildroot}%{_datadir}/applications/com.crackrammer.prismlink.stream.desktop
 install -Dm644 %{prebuilt_dir}/icons/128x128.png %{buildroot}%{_datadir}/icons/hicolor/128x128/apps/com.crackrammer.prismlink.png
 install -Dm644 %{prebuilt_dir}/icons/512x512.png %{buildroot}%{_datadir}/icons/hicolor/512x512/apps/com.crackrammer.prismlink.png
 install -Dm644 %{prebuilt_dir}/icons/com.crackrammer.prismlink.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/com.crackrammer.prismlink.svg
+install -Dm644 %{prebuilt_dir}/icons/stream-128x128.png %{buildroot}%{_datadir}/icons/hicolor/128x128/apps/com.crackrammer.prismlink.stream.png
+install -Dm644 %{prebuilt_dir}/icons/stream-512x512.png %{buildroot}%{_datadir}/icons/hicolor/512x512/apps/com.crackrammer.prismlink.stream.png
+install -Dm644 %{prebuilt_dir}/icons/com.crackrammer.prismlink.stream.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/com.crackrammer.prismlink.stream.svg
 install -Dm644 %{prebuilt_dir}/packaging/linux/prismlink.service %{buildroot}%{_userunitdir}/prismlink.service
 install -Dm644 %{prebuilt_dir}/packaging/linux/prismlink-greeter.service %{buildroot}%{_unitdir}/prismlink-greeter.service
 install -Dm644 %{prebuilt_dir}/packaging/linux/50-prismlink-unlock.rules %{buildroot}%{_datadir}/polkit-1/rules.d/50-prismlink-unlock.rules
@@ -53,9 +57,13 @@ install -Dm644 %{prebuilt_dir}/packaging/linux/99-prismlink.conf %{buildroot}%{_
 install -Dm755 apps/desktop-launcher/src-tauri/target/release/prismlink %{buildroot}%{_bindir}/prismlink
 install -Dm755 target/release/prismlink-relay %{buildroot}%{_bindir}/prismlink-relay
 install -Dm644 packaging/linux/com.crackrammer.prismlink.desktop %{buildroot}%{_datadir}/applications/com.crackrammer.prismlink.desktop
+install -Dm644 packaging/linux/com.crackrammer.prismlink.stream.desktop %{buildroot}%{_datadir}/applications/com.crackrammer.prismlink.stream.desktop
 install -Dm644 apps/desktop-launcher/src-tauri/icons/128x128.png %{buildroot}%{_datadir}/icons/hicolor/128x128/apps/com.crackrammer.prismlink.png
 install -Dm644 apps/desktop-launcher/src-tauri/icons/icon.png %{buildroot}%{_datadir}/icons/hicolor/512x512/apps/com.crackrammer.prismlink.png
 install -Dm644 apps/desktop-launcher/public/favicon.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/com.crackrammer.prismlink.svg
+install -Dm644 crates/client-desktop/assets/stream-window-icon-128.png %{buildroot}%{_datadir}/icons/hicolor/128x128/apps/com.crackrammer.prismlink.stream.png
+install -Dm644 crates/client-desktop/assets/stream-window-icon-512.png %{buildroot}%{_datadir}/icons/hicolor/512x512/apps/com.crackrammer.prismlink.stream.png
+install -Dm644 crates/client-desktop/assets/stream-window-icon.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/com.crackrammer.prismlink.stream.svg
 install -Dm644 packaging/linux/prismlink.service %{buildroot}%{_userunitdir}/prismlink.service
 install -Dm644 packaging/linux/prismlink-greeter.service %{buildroot}%{_unitdir}/prismlink-greeter.service
 install -Dm644 packaging/linux/50-prismlink-unlock.rules %{buildroot}%{_datadir}/polkit-1/rules.d/50-prismlink-unlock.rules
@@ -69,9 +77,13 @@ install -Dm644 packaging/linux/99-prismlink.conf %{buildroot}%{_sysctldir}/99-pr
 %{_bindir}/prismlink
 %{_bindir}/prismlink-relay
 %{_datadir}/applications/com.crackrammer.prismlink.desktop
+%{_datadir}/applications/com.crackrammer.prismlink.stream.desktop
 %{_datadir}/icons/hicolor/128x128/apps/com.crackrammer.prismlink.png
 %{_datadir}/icons/hicolor/512x512/apps/com.crackrammer.prismlink.png
 %{_datadir}/icons/hicolor/scalable/apps/com.crackrammer.prismlink.svg
+%{_datadir}/icons/hicolor/128x128/apps/com.crackrammer.prismlink.stream.png
+%{_datadir}/icons/hicolor/512x512/apps/com.crackrammer.prismlink.stream.png
+%{_datadir}/icons/hicolor/scalable/apps/com.crackrammer.prismlink.stream.svg
 %{_userunitdir}/prismlink.service
 %{_unitdir}/prismlink-greeter.service
 %{_unitdir}/prismlink-relay.service

@@ -12,6 +12,7 @@ import com.crackrammer.prismlink.daemon.compat.DisplayCompat
 import com.crackrammer.prismlink.daemon.compat.HiddenApiCompat
 import com.crackrammer.prismlink.daemon.compat.InputCompat
 import com.crackrammer.prismlink.daemon.compat.PowerCompat
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.system.exitProcess
 
 /**
@@ -28,6 +29,14 @@ class PrismLinkPrivilegedService(
     private val allowedCallerUid: Int = -1,
     private val callingUidProvider: () -> Int = { Binder.getCallingUid() },
 ) : IPrismLinkPrivileged.Stub() {
+
+    private val physicalScreenDimmed = AtomicBoolean(false)
+
+    internal fun restorePhysicalDisplayIfDimmed() {
+        if (physicalScreenDimmed.getAndSet(false)) {
+            runCatching { PowerCompat.setPhysicalDisplayPowerMode(PowerCompat.POWER_MODE_NORMAL) }
+        }
+    }
 
     internal fun requireAuthorizedCaller() {
         if (allowedCallerUid >= 0) {
@@ -85,7 +94,11 @@ class PrismLinkPrivilegedService(
     override fun setPhysicalDisplayPowerMode(mode: Int): Boolean {
         requireAuthorizedCaller()
         if (classifyPrivilegeTier(uidProvider()) <= 0) return false
-        return PowerCompat.setPhysicalDisplayPowerMode(mode)
+        val ok = PowerCompat.setPhysicalDisplayPowerMode(mode)
+        if (ok) {
+            physicalScreenDimmed.set(mode == PowerCompat.POWER_MODE_OFF)
+        }
+        return ok
     }
 
     override fun injectKeyEvent(keyCode: Int, action: Int, metaState: Int, displayId: Int): Boolean {
@@ -143,15 +156,22 @@ class PrismLinkPrivilegedService(
 
     override fun shutdown() {
         requireAuthorizedCaller()
-        AudioCaptureCompat.stop()
-        DisplayCompat.releaseAll()
+        cleanupAndRestore()
         onShutdown()
     }
 
+    internal fun cleanupAndRestore() {
+        runCatching { AudioCaptureCompat.stop() }
+        runCatching { DisplayCompat.releaseAll() }
+        restorePhysicalDisplayIfDimmed()
+    }
+
     companion object {
+        const val ALLOWED_PACKAGE_NAME = "com.crackrammer.prismlink"
         const val BINDER_METHOD_REGISTER = "register_privileged_binder"
         const val BINDER_EXTRA_SERVICE = "privileged_binder"
         const val BINDER_EXTRA_UID = "privileged_uid"
+        const val BINDER_EXTRA_CLIENT_TOKEN = "client_liveness_binder"
 
         /**
          * Strictly classify UID into supported privileged tiers:
@@ -175,8 +195,14 @@ object PrivilegedMain {
     @JvmStatic
     fun main(args: Array<String>) {
         val parsed = parseArgs(args)
-        val packageName = parsed["package"] ?: "com.crackrammer.prismlink"
+        val packageName = parsed["package"] ?: PrismLinkPrivilegedService.ALLOWED_PACKAGE_NAME
         val token = parsed["token"] ?: ""
+
+        // Strictly refuse binding to any third-party package name even if invoked with custom args.
+        if (packageName != PrismLinkPrivilegedService.ALLOWED_PACKAGE_NAME) {
+            System.err.println("PrismLink PrivilegedMain rejected unsupported package=$packageName")
+            exitProcess(4)
+        }
 
         HiddenApiCompat.exemptAll()
         if (Looper.getMainLooper() == null) {
@@ -197,10 +223,24 @@ object PrivilegedMain {
         }
         val service = PrismLinkPrivilegedService(allowedCallerUid = allowedAppUid)
 
-        val delivered = deliverBinderToApp(packageName, token, service.asBinder(), myUid)
-        if (!delivered) {
+        val delivery = deliverBinderToApp(packageName, token, service.asBinder(), myUid)
+        if (!delivery.accepted) {
             System.err.println("PrismLink PrivilegedMain failed to deliver Binder to $packageName")
             exitProcess(2)
+        }
+        // Register kernel Binder death recipient on the app's liveness token so if the PrismLink
+        // app ever crashes, OOMs, or is force-stopped while physical screen-off mode is active,
+        // the physical display is IMMEDIATELY restored to POWER_MODE_NORMAL and resources freed!
+        delivery.clientLivenessToken?.let { clientToken ->
+            runCatching {
+                clientToken.linkToDeath(
+                    {
+                        service.cleanupAndRestore()
+                        exitProcess(0)
+                    },
+                    0,
+                )
+            }
         }
         println("PRISMLINK_PRIVILEGED_READY uid=$myUid tier=$myTier appUid=$allowedAppUid")
         Looper.loop()
@@ -260,22 +300,29 @@ object PrivilegedMain {
         }.getOrDefault(-1)
     }
 
+    private data class BinderDeliveryResult(
+        val accepted: Boolean,
+        val clientLivenessToken: IBinder? = null,
+    )
+
     private fun deliverBinderToApp(
         packageName: String,
         token: String,
         binder: IBinder,
         uid: Int,
-    ): Boolean {
+    ): BinderDeliveryResult {
         return runCatching {
             val amClass = Class.forName("android.app.ActivityManager")
             val getService = amClass.getMethod("getService")
-            val am = getService.invoke(null) ?: return@runCatching false
+            val am = getService.invoke(null) ?: return@runCatching BinderDeliveryResult(false)
 
             val authority = "$packageName.binder"
             val dummyToken = Binder()
-            val holder = invokeGetContentProviderExternal(am, authority, dummyToken) ?: return@runCatching false
+            val holder = invokeGetContentProviderExternal(am, authority, dummyToken)
+                ?: return@runCatching BinderDeliveryResult(false)
             try {
-                val provider = holder.javaClass.getField("provider").get(holder) ?: return@runCatching false
+                val provider = holder.javaClass.getField("provider").get(holder)
+                    ?: return@runCatching BinderDeliveryResult(false)
 
                 val extras = Bundle().apply {
                     putBinder(PrismLinkPrivilegedService.BINDER_EXTRA_SERVICE, binder)
@@ -325,14 +372,16 @@ object PrivilegedMain {
                             extras,
                         )
                     }
-                    else -> return@runCatching false
+                    else -> return@runCatching BinderDeliveryResult(false)
                 }
                 val replyBundle = reply as? Bundle
-                replyBundle?.getBoolean("accepted", false) == true
+                val accepted = replyBundle?.getBoolean("accepted", false) == true
+                val clientToken = replyBundle?.getBinder(PrismLinkPrivilegedService.BINDER_EXTRA_CLIENT_TOKEN)
+                BinderDeliveryResult(accepted = accepted, clientLivenessToken = clientToken)
             } finally {
                 invokeRemoveContentProviderExternal(am, authority, dummyToken)
             }
-        }.getOrDefault(false)
+        }.getOrDefault(BinderDeliveryResult(false))
     }
 
     private fun invokeGetContentProviderExternal(am: Any, authority: String, token: IBinder): Any? {

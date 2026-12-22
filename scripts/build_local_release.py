@@ -333,13 +333,29 @@ def build_arch_packages(
             if pkgname == 'prismlink':
                 unified_bin = _resolve_unified_linux_binary(root)
                 icon_file = root / 'apps' / 'desktop-launcher' / 'src-tauri' / 'icons' / '128x128.png'
+                icon_file_512 = root / 'apps' / 'desktop-launcher' / 'src-tauri' / 'icons' / 'icon.png'
+                icon_file_svg = root / 'apps' / 'desktop-launcher' / 'public' / 'favicon.svg'
+                stream_icon_128 = root / 'crates' / 'client-desktop' / 'assets' / 'stream-window-icon-128.png'
+                stream_icon_512 = root / 'crates' / 'client-desktop' / 'assets' / 'stream-window-icon-512.png'
+                stream_icon_svg = root / 'crates' / 'client-desktop' / 'assets' / 'stream-window-icon.svg'
                 icon_install = ''
                 if icon_file.is_file():
-                    icon_install = f'  install -Dm644 "{icon_file}" "$pkgdir/usr/share/icons/hicolor/128x128/apps/com.crackrammer.prismlink.png"\n'
+                    icon_install += f'  install -Dm644 "{icon_file}" "$pkgdir/usr/share/icons/hicolor/128x128/apps/com.crackrammer.prismlink.png"\n'
+                if icon_file_512.is_file():
+                    icon_install += f'  install -Dm644 "{icon_file_512}" "$pkgdir/usr/share/icons/hicolor/512x512/apps/com.crackrammer.prismlink.png"\n'
+                if icon_file_svg.is_file():
+                    icon_install += f'  install -Dm644 "{icon_file_svg}" "$pkgdir/usr/share/icons/hicolor/scalable/apps/com.crackrammer.prismlink.svg"\n'
+                if stream_icon_128.is_file():
+                    icon_install += f'  install -Dm644 "{stream_icon_128}" "$pkgdir/usr/share/icons/hicolor/128x128/apps/com.crackrammer.prismlink.stream.png"\n'
+                if stream_icon_512.is_file():
+                    icon_install += f'  install -Dm644 "{stream_icon_512}" "$pkgdir/usr/share/icons/hicolor/512x512/apps/com.crackrammer.prismlink.stream.png"\n'
+                if stream_icon_svg.is_file():
+                    icon_install += f'  install -Dm644 "{stream_icon_svg}" "$pkgdir/usr/share/icons/hicolor/scalable/apps/com.crackrammer.prismlink.stream.svg"\n'
                 pkg_body = (
                     'package() {\n'
                     f'  install -Dm755 "{unified_bin}" "$pkgdir/usr/bin/prismlink"\n'
                     f'  install -Dm644 "{root}/packaging/linux/com.crackrammer.prismlink.desktop" "$pkgdir/usr/share/applications/com.crackrammer.prismlink.desktop"\n'
+                    f'  install -Dm644 "{root}/packaging/linux/com.crackrammer.prismlink.stream.desktop" "$pkgdir/usr/share/applications/com.crackrammer.prismlink.stream.desktop"\n'
                     f'  install -Dm644 "{root}/packaging/linux/prismlink.service" "$pkgdir/usr/lib/systemd/user/prismlink.service"\n'
                     f'  install -Dm644 "{root}/packaging/linux/prismlink-greeter.service" "$pkgdir/usr/lib/systemd/system/prismlink-greeter.service"\n'
                     f'  install -Dm644 "{root}/packaging/linux/50-prismlink-unlock.rules" "$pkgdir/usr/share/polkit-1/rules.d/50-prismlink-unlock.rules"\n'
@@ -411,6 +427,8 @@ def build_linux_tarball(
         (stage / 'bin').mkdir(parents=True, exist_ok=True)
         (stage / 'share' / 'applications').mkdir(parents=True, exist_ok=True)
         (stage / 'share' / 'icons' / 'hicolor' / '128x128' / 'apps').mkdir(parents=True, exist_ok=True)
+        (stage / 'share' / 'icons' / 'hicolor' / '512x512' / 'apps').mkdir(parents=True, exist_ok=True)
+        (stage / 'share' / 'icons' / 'hicolor' / 'scalable' / 'apps').mkdir(parents=True, exist_ok=True)
         (stage / 'share' / 'polkit-1' / 'rules.d').mkdir(parents=True, exist_ok=True)
         (stage / 'share' / 'prismlink').mkdir(parents=True, exist_ok=True)
         (stage / 'lib' / 'systemd' / 'user').mkdir(parents=True, exist_ok=True)
@@ -422,6 +440,7 @@ def build_linux_tarball(
         _copy_atomic(root / 'target' / 'release' / 'prismlink-relay', stage / 'bin' / 'prismlink-relay', mode=0o755)
 
         shutil.copy2(root / 'packaging' / 'linux' / 'com.crackrammer.prismlink.desktop', stage / 'share' / 'applications' / 'com.crackrammer.prismlink.desktop')
+        shutil.copy2(root / 'packaging' / 'linux' / 'com.crackrammer.prismlink.stream.desktop', stage / 'share' / 'applications' / 'com.crackrammer.prismlink.stream.desktop')
         shutil.copy2(root / 'packaging' / 'linux' / 'prismlink.service', stage / 'lib' / 'systemd' / 'user' / 'prismlink.service')
         shutil.copy2(root / 'packaging' / 'linux' / 'prismlink-greeter.service', stage / 'lib' / 'systemd' / 'system' / 'prismlink-greeter.service')
         shutil.copy2(root / 'packaging' / 'linux' / '50-prismlink-unlock.rules', stage / 'share' / 'polkit-1' / 'rules.d' / '50-prismlink-unlock.rules')
@@ -433,6 +452,21 @@ def build_linux_tarball(
         icon = root / 'apps' / 'desktop-launcher' / 'src-tauri' / 'icons' / '128x128.png'
         if icon.is_file():
             shutil.copy2(icon, stage / 'share' / 'icons' / 'hicolor' / '128x128' / 'apps' / 'com.crackrammer.prismlink.png')
+        icon_512 = root / 'apps' / 'desktop-launcher' / 'src-tauri' / 'icons' / 'icon.png'
+        if icon_512.is_file():
+            shutil.copy2(icon_512, stage / 'share' / 'icons' / 'hicolor' / '512x512' / 'apps' / 'com.crackrammer.prismlink.png')
+        icon_svg = root / 'apps' / 'desktop-launcher' / 'public' / 'favicon.svg'
+        if icon_svg.is_file():
+            shutil.copy2(icon_svg, stage / 'share' / 'icons' / 'hicolor' / 'scalable' / 'apps' / 'com.crackrammer.prismlink.svg')
+        stream_icon = root / 'crates' / 'client-desktop' / 'assets' / 'stream-window-icon-128.png'
+        if stream_icon.is_file():
+            shutil.copy2(stream_icon, stage / 'share' / 'icons' / 'hicolor' / '128x128' / 'apps' / 'com.crackrammer.prismlink.stream.png')
+        stream_icon_512 = root / 'crates' / 'client-desktop' / 'assets' / 'stream-window-icon-512.png'
+        if stream_icon_512.is_file():
+            shutil.copy2(stream_icon_512, stage / 'share' / 'icons' / 'hicolor' / '512x512' / 'apps' / 'com.crackrammer.prismlink.stream.png')
+        stream_icon_svg = root / 'crates' / 'client-desktop' / 'assets' / 'stream-window-icon.svg'
+        if stream_icon_svg.is_file():
+            shutil.copy2(stream_icon_svg, stage / 'share' / 'icons' / 'hicolor' / 'scalable' / 'apps' / 'com.crackrammer.prismlink.stream.svg')
         for doc in ('README.md', 'LICENSE'):
             doc_path = root / doc
             if doc_path.is_file():

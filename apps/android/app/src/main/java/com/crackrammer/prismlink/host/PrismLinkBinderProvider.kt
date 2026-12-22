@@ -39,7 +39,12 @@ class PrismLinkBinderProvider : ContentProvider() {
         }
 
         PrivilegeManager.onPrivilegedBinderRegistered(service, callingUid)
-        return Bundle().apply { putBoolean("accepted", true) }
+        return Bundle().apply {
+            putBoolean("accepted", true)
+            // Return an app-process Binder token so `privileged-daemon` can linkToDeath() on our
+            // process and immediately restore physical screen power + release displays on crash!
+            putBinder(PrismLinkPrivilegedService.BINDER_EXTRA_CLIENT_TOKEN, clientLivenessToken)
+        }
     }
 
     override fun query(
@@ -62,6 +67,7 @@ class PrismLinkBinderProvider : ContentProvider() {
 
     companion object {
         const val TOKEN_TTL_MS: Long = 15_000L
+        private val clientLivenessToken = Binder()
 
         internal data class ArmedToken(
             val token: String,

@@ -385,6 +385,7 @@ impl HostServer {
             proto::PlatformOs::Linux => "linux",
             proto::PlatformOs::Windows => "windows",
             proto::PlatformOs::Macos => "macos",
+            proto::PlatformOs::Android => "android",
             _ => "unknown",
         };
         let wol_mac = detect_primary_lan_mac();
@@ -4858,6 +4859,10 @@ async fn handle_client_connection(
                     }
                     Some(control_envelope::Payload::AsrTextInject(asr)) => {
                         let perms = *permissions_rx.borrow();
+                        let is_controller = shared
+                            .admin_state
+                            .control_arbiter
+                            .is_controller(session_id);
                         let allow_km = shared
                             .admin_state
                             .settings
@@ -4865,7 +4870,8 @@ async fn handle_client_connection(
                             .unwrap()
                             .allow_keyboard_mouse
                             && perms.allow_keyboard_mouse
-                            && !perms.view_only;
+                            && !perms.view_only
+                            && is_controller;
                         if allow_km
                             && asr.commit_final
                             && !asr.utf8_text.is_empty()

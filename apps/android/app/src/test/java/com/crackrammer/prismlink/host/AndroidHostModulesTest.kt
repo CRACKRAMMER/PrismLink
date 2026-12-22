@@ -200,4 +200,28 @@ class AndroidHostModulesTest {
             ),
         )
     }
+
+    @Test
+    fun extractsLeadingCodecConfigNalusFromCombinedIdrBuffers() {
+        // H.264: SPS (0x67) + PPS (0x68) + IDR (0x65)
+        val h264Combined = byteArrayOf(
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xCE.toByte(), 0x38, 0x80.toByte(),
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88.toByte(), 0x84.toByte(),
+        )
+        val h264Csd = AndroidHostPipeline.extractLeadingConfigNalus(h264Combined, isHevc = false)
+        assertNotNull(h264Csd)
+        assertEquals(16, h264Csd!!.size)
+
+        // HEVC: VPS (32 -> 0x40) + SPS (33 -> 0x42) + PPS (34 -> 0x44) + IDR (19 -> 0x26)
+        val hevcCombined = byteArrayOf(
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C,
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01,
+            0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC0.toByte(),
+            0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF.toByte(),
+        )
+        val hevcCsd = AndroidHostPipeline.extractLeadingConfigNalus(hevcCombined, isHevc = true)
+        assertNotNull(hevcCsd)
+        assertEquals(21, hevcCsd!!.size)
+    }
 }

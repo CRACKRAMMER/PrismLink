@@ -2,6 +2,7 @@
 //! on physical screen + `InputManager(displayId)` on independent VirtualDisplay) input router,
 //! plus unified UTF-8 / Chinese text injection bridge (clipboard sync + paste shortcut + IME hook).
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -68,6 +69,10 @@ pub trait AndroidPrivilegedInputSink: Send + Sync {
     fn ime_commit_text(&self, _utf8_text: &str) -> Result<bool, String> {
         Ok(false)
     }
+    /// Atomically release all currently held keys & active touch gestures on disconnect/handoff.
+    fn release_all_inputs(&self, _display_id: u32) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Thread-safe Android Host `InputInjector` bridging `host-core` to Tier 1 Binder / Tier 2 Root uinput.
@@ -78,6 +83,9 @@ pub struct AndroidInputRouter {
     binder_sink: Arc<dyn AndroidPrivilegedInputSink>,
     root_uinput: Option<Arc<dyn InputInjector>>,
     cursor_norm: Mutex<(f32, f32)>,
+    display_dims: Mutex<(f32, f32)>,
+    held_keys: Mutex<HashSet<u16>>,
+    held_buttons: Mutex<HashSet<MouseButton>>,
 }
 
 impl AndroidInputRouter {
@@ -94,6 +102,15 @@ impl AndroidInputRouter {
             binder_sink,
             root_uinput,
             cursor_norm: Mutex::new((0.5, 0.5)),
+            display_dims: Mutex::new((1080.0, 2400.0)),
+            held_keys: Mutex::new(HashSet::new()),
+            held_buttons: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub fn set_display_dimensions(&self, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            *self.display_dims.lock().unwrap() = (width as f32, height as f32);
         }
     }
 
@@ -137,6 +154,7 @@ impl InputInjector for AndroidInputRouter {
                 }
             }
             InputRouteTarget::BinderInputManager { display_id } => {
+                let (dw, dh) = *self.display_dims.lock().unwrap();
                 let (nx, ny) = {
                     let mut pos = self.cursor_norm.lock().unwrap();
                     if !pos.0.is_finite() {
@@ -145,8 +163,8 @@ impl InputInjector for AndroidInputRouter {
                     if !pos.1.is_finite() {
                         pos.1 = 0.5;
                     }
-                    pos.0 = (pos.0 + dx / 1080.0).clamp(0.0, 1.0);
-                    pos.1 = (pos.1 + dy / 2400.0).clamp(0.0, 1.0);
+                    pos.0 = (pos.0 + dx / dw.max(1.0)).clamp(0.0, 1.0);
+                    pos.1 = (pos.1 + dy / dh.max(1.0)).clamp(0.0, 1.0);
                     *pos
                 };
                 self.binder_sink
@@ -191,6 +209,14 @@ impl InputInjector for AndroidInputRouter {
     }
 
     fn mouse_button(&self, button: MouseButton, pressed: bool) -> Result<(), HostError> {
+        {
+            let mut held = self.held_buttons.lock().unwrap();
+            if pressed {
+                held.insert(button);
+            } else {
+                held.remove(&button);
+            }
+        }
         let did = self.active_display_id();
         match self.current_route(did) {
             InputRouteTarget::RootUinputPhysical => {
@@ -225,6 +251,14 @@ impl InputInjector for AndroidInputRouter {
     }
 
     fn key_event(&self, hid_usage: u16, pressed: bool) -> Result<(), HostError> {
+        {
+            let mut held = self.held_keys.lock().unwrap();
+            if pressed {
+                held.insert(hid_usage);
+            } else {
+                held.remove(&hid_usage);
+            }
+        }
         let did = self.active_display_id();
         match self.current_route(did) {
             InputRouteTarget::RootUinputPhysical => {
@@ -238,6 +272,32 @@ impl InputInjector for AndroidInputRouter {
                     .map_err(HostError::Input)?;
             }
         }
+        Ok(())
+    }
+
+    fn release_all_keys(&self) -> Result<(), HostError> {
+        let keys: Vec<u16> = self.held_keys.lock().unwrap().drain().collect();
+        let did = self.active_display_id();
+        if let Some(ref u) = self.root_uinput {
+            let _ = u.release_all_keys();
+        }
+        for hid in keys {
+            let _ = self.binder_sink.inject_key(hid, false, did);
+        }
+        let _ = self.binder_sink.release_all_inputs(did);
+        Ok(())
+    }
+
+    fn release_all_mouse_buttons(&self) -> Result<(), HostError> {
+        let buttons: Vec<MouseButton> = self.held_buttons.lock().unwrap().drain().collect();
+        let did = self.active_display_id();
+        if let Some(ref u) = self.root_uinput {
+            let _ = u.release_all_mouse_buttons();
+        }
+        for btn in buttons {
+            let _ = self.binder_sink.inject_pointer_button(btn, false, did);
+        }
+        let _ = self.binder_sink.release_all_inputs(did);
         Ok(())
     }
 

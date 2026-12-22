@@ -77,6 +77,8 @@ package() {
   fi
   install -Dm644 packaging/linux/com.crackrammer.prismlink.desktop \
     "$pkgdir/usr/share/applications/com.crackrammer.prismlink.desktop"
+  install -Dm644 packaging/linux/com.crackrammer.prismlink.stream.desktop \
+    "$pkgdir/usr/share/applications/com.crackrammer.prismlink.stream.desktop"
   install -Dm644 packaging/linux/prismlink.service \
     "$pkgdir/usr/lib/systemd/user/prismlink.service"
   install -Dm644 packaging/linux/prismlink-greeter.service \
@@ -100,6 +102,18 @@ package() {
   if [ -f apps/desktop-launcher/public/favicon.svg ]; then
     install -Dm644 apps/desktop-launcher/public/favicon.svg \
       "$pkgdir/usr/share/icons/hicolor/scalable/apps/com.crackrammer.prismlink.svg"
+  fi
+  if [ -f crates/client-desktop/assets/stream-window-icon-128.png ]; then
+    install -Dm644 crates/client-desktop/assets/stream-window-icon-128.png \
+      "$pkgdir/usr/share/icons/hicolor/128x128/apps/com.crackrammer.prismlink.stream.png"
+  fi
+  if [ -f crates/client-desktop/assets/stream-window-icon-512.png ]; then
+    install -Dm644 crates/client-desktop/assets/stream-window-icon-512.png \
+      "$pkgdir/usr/share/icons/hicolor/512x512/apps/com.crackrammer.prismlink.stream.png"
+  fi
+  if [ -f crates/client-desktop/assets/stream-window-icon.svg ]; then
+    install -Dm644 crates/client-desktop/assets/stream-window-icon.svg \
+      "$pkgdir/usr/share/icons/hicolor/scalable/apps/com.crackrammer.prismlink.stream.svg"
   fi
   if [ -f LICENSE ]; then
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

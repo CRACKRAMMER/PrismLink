@@ -7,6 +7,15 @@ const ICON_SVG_BYTES: &[u8] = include_bytes!("../../public/favicon.svg");
 const ICON_PNG_512_BYTES: &[u8] = include_bytes!("../icons/icon.png");
 #[cfg(target_os = "linux")]
 const ICON_PNG_128_BYTES: &[u8] = include_bytes!("../icons/128x128.png");
+#[cfg(target_os = "linux")]
+const STREAM_ICON_SVG_BYTES: &[u8] =
+    include_bytes!("../../../../crates/client-desktop/assets/stream-window-icon.svg");
+#[cfg(target_os = "linux")]
+const STREAM_ICON_PNG_512_BYTES: &[u8] =
+    include_bytes!("../../../../crates/client-desktop/assets/stream-window-icon-512.png");
+#[cfg(target_os = "linux")]
+const STREAM_ICON_PNG_128_BYTES: &[u8] =
+    include_bytes!("../../../../crates/client-desktop/assets/stream-window-icon-128.png");
 
 /// Ensure user-space Linux desktop entries and hicolor icons are installed so KDE Plasma 6 / GNOME
 /// Wayland resolve the exact `app_id` icon instead of falling back to the generic Wayland "W".
@@ -70,22 +79,59 @@ fn xdg_data_home() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
         && !xdg.is_empty()
     {
-        return Some(PathBuf::from(xdg));
+        let p = PathBuf::from(xdg);
+        // XDG Base Directory Specification mandates ignoring relative paths.
+        if p.is_absolute() {
+            return Some(p);
+        }
     }
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
 }
 
 #[cfg(target_os = "linux")]
 fn write_if_changed(path: &Path, desired: &[u8]) -> std::io::Result<bool> {
-    if let Ok(existing) = std::fs::read(path)
-        && existing == desired
-    {
-        return Ok(false);
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to write through symlink '{}'", path.display()),
+            ));
+        }
+        if meta.is_file()
+            && let Ok(existing) = std::fs::read(path)
+            && existing == desired
+        {
+            return Ok(false);
+        }
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, desired)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{base}.{}.{nanos:x}.tmp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    let write_res = file.write_all(desired).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(true)
 }
 
@@ -174,9 +220,11 @@ fn sync_desktop_entries_with_system_check(
     let apps_dir = data_home.join("applications");
 
     let primary_svg = scalable_dir.join("prismlink.svg");
+    let stream_svg = scalable_dir.join("com.crackrammer.prismlink.stream.svg");
     let mut changed = false;
 
-    // 1. Install SVG & PNG hicolor icons matching our unified Wayland app_id.
+    // 1. Install SVG & PNG hicolor icons for BOTH the Control Panel (`com.crackrammer.prismlink`)
+    //    and the distinct Remote Stream Window (`com.crackrammer.prismlink.stream`).
     for (p, bytes) in [
         (primary_svg.clone(), ICON_SVG_BYTES),
         (
@@ -192,6 +240,15 @@ fn sync_desktop_entries_with_system_check(
         (
             png128_dir.join("com.crackrammer.prismlink.png"),
             ICON_PNG_128_BYTES,
+        ),
+        (stream_svg.clone(), STREAM_ICON_SVG_BYTES),
+        (
+            png512_dir.join("com.crackrammer.prismlink.stream.png"),
+            STREAM_ICON_PNG_512_BYTES,
+        ),
+        (
+            png128_dir.join("com.crackrammer.prismlink.stream.png"),
+            STREAM_ICON_PNG_128_BYTES,
         ),
     ] {
         if write_if_changed(&p, bytes)? {
@@ -212,14 +269,36 @@ fn sync_desktop_entries_with_system_check(
     // CRITICAL FOR KDE PLASMA 6 KWin SECURITY POLICY:
     // KWin ONLY honors `X-KDE-Wayland-Interfaces` (prompt-free ScreenCast + KWin Virtual Display)
     // and `X-KDE-DBUS-Restricted-Interfaces` (EIS RemoteDesktop) from system-level
-    // `/usr/share/applications/*.desktop`. If a user-local copy exists in
-    // `~/.local/share/applications/com.crackrammer.prismlink.desktop`, XDG/KService precedence
-    // shadows the system entry and strips KWin's restricted interface grant!
-    let system_installed = system_desktop.is_file()
-        && matches!(
-            app_exe.to_str(),
-            Some("/usr/bin/prismlink") | Some("/usr/local/bin/prismlink")
-        );
+    // `/usr/share/applications/*.desktop`. Whenever the system `.desktop` is present (even if a
+    // user runs a dev binary, AppImage, or `/bin/prismlink` symlink), NEVER write a user-local
+    // `~/.local/share/applications/com.crackrammer.prismlink.desktop` that would shadow it and
+    // strip KWin's restricted interface grant from `systemd --user` `prismlink host`!
+    let system_installed = system_desktop.is_file();
+    let system_stream_desktop = system_desktop
+        .parent()
+        .map(|p| p.join("com.crackrammer.prismlink.stream.desktop"));
+    let system_stream_installed =
+        system_installed && system_stream_desktop.as_deref().is_some_and(Path::is_file);
+    if system_stream_installed {
+        let user_stream = apps_dir.join("com.crackrammer.prismlink.stream.desktop");
+        if user_stream.exists() && std::fs::remove_file(&user_stream).is_ok() {
+            changed = true;
+        }
+    } else {
+        let stream_content = render_desktop_entry(
+            "PrismLink Remote Stream",
+            app_exe,
+            &stream_svg,
+            "com.crackrammer.prismlink.stream",
+            true,
+        )?;
+        if write_if_changed(
+            &apps_dir.join("com.crackrammer.prismlink.stream.desktop"),
+            stream_content.as_bytes(),
+        )? {
+            changed = true;
+        }
+    }
     if system_installed {
         for shadowing in [
             apps_dir.join("com.crackrammer.prismlink.desktop"),
@@ -282,6 +361,16 @@ mod tests {
             tmp.join("icons/hicolor/scalable/apps/prismlink.svg")
                 .is_file()
         );
+        assert!(
+            tmp.join("icons/hicolor/scalable/apps/com.crackrammer.prismlink.stream.svg")
+                .is_file()
+        );
+        let stream_desktop = std::fs::read_to_string(
+            tmp.join("applications/com.crackrammer.prismlink.stream.desktop"),
+        )
+        .unwrap();
+        assert!(stream_desktop.contains("StartupWMClass=com.crackrammer.prismlink.stream"));
+        assert!(stream_desktop.contains("NoDisplay=true"));
         assert!(tmp.join("applications/prismlink.desktop").is_file());
 
         // Second call with identical paths MUST be a strict no-op (changed = false)
@@ -294,13 +383,15 @@ mod tests {
         assert!(third, "moved executable path must trigger update");
 
         // When system-level `/usr/share/applications/com.crackrammer.prismlink.desktop` is installed
-        // and we run `/usr/bin/prismlink`, any shadowing user `.desktop` MUST be removed so KWin
-        // retains restricted Wayland/EIS interface permissions!
-        let fake_sys = tmp.join("system-com.crackrammer.prismlink.desktop");
+        // (even if invoked via a dev binary or symlink), any shadowing user `.desktop` MUST be
+        // removed so KWin retains restricted Wayland/EIS interface permissions!
+        let fake_sys_dir = tmp.join("fake-sys-apps");
+        std::fs::create_dir_all(&fake_sys_dir).unwrap();
+        let fake_sys = fake_sys_dir.join("com.crackrammer.prismlink.desktop");
         std::fs::write(&fake_sys, "[Desktop Entry]\nName=PrismLink\n").unwrap();
         let sys_cleaned = sync_desktop_entries_with_system_check(
             &tmp,
-            Path::new("/usr/bin/prismlink"),
+            Path::new("/opt/dev/prismlink"),
             &fake_sys,
         )
         .unwrap();
@@ -310,6 +401,41 @@ mod tests {
                 .exists()
         );
         assert!(!tmp.join("applications/prismlink.desktop").exists());
+        // Sibling stream .desktop not in system dir yet -> user-space stream .desktop kept
+        assert!(
+            tmp.join("applications/com.crackrammer.prismlink.stream.desktop")
+                .is_file()
+        );
+
+        // Once system-level `com.crackrammer.prismlink.stream.desktop` is also present,
+        // user-space stream `.desktop` must be cleaned up cleanly.
+        std::fs::write(
+            fake_sys_dir.join("com.crackrammer.prismlink.stream.desktop"),
+            "[Desktop Entry]\nName=PrismLink Remote Stream\nNoDisplay=true\n",
+        )
+        .unwrap();
+        let stream_cleaned = sync_desktop_entries_with_system_check(
+            &tmp,
+            Path::new("/usr/bin/prismlink"),
+            &fake_sys,
+        )
+        .unwrap();
+        assert!(
+            stream_cleaned,
+            "user stream .desktop must be removed when system stream .desktop exists"
+        );
+        assert!(
+            !tmp.join("applications/com.crackrammer.prismlink.stream.desktop")
+                .exists()
+        );
+
+        // Reject writing through symlinks in write_if_changed (Sec P1-5)
+        let victim = tmp.join("victim.txt");
+        std::fs::write(&victim, "original").unwrap();
+        let link = tmp.join("evil-link.desktop");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(write_if_changed(&link, b"overwritten").is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original");
 
         // Reject newline/control-char injection and escape `%` / `$` in Exec (R2-M2)
         let injected = PathBuf::from("/tmp/evil\nExec=/bin/sh");

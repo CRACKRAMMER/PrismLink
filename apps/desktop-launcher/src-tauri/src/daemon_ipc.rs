@@ -43,7 +43,15 @@ fn default_daemon_data_dir() -> PathBuf {
     {
         return PathBuf::from(home).join(".config").join("prismlink");
     }
-    std::env::temp_dir().join("prismlink")
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir().join(format!("prismlink-{uid}"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("prismlink")
+    }
 }
 
 fn default_device_name() -> String {
@@ -162,6 +170,9 @@ fn daemon_spawn_lock() -> &'static tokio::sync::Mutex<()> {
 }
 
 fn parse_host_port(host: &str, port: u16) -> Result<SocketAddr, String> {
+    if port == 0 {
+        return Err("ADB port must be between 1 and 65535".into());
+    }
     let trimmed = host.trim();
     let unbracketed = trimmed
         .strip_prefix('[')
@@ -170,6 +181,11 @@ fn parse_host_port(host: &str, port: u16) -> Result<SocketAddr, String> {
     let ip: IpAddr = unbracketed
         .parse()
         .map_err(|e| format!("invalid IP address '{host}': {e}"))?;
+    if !prismlink_adb_wireless::is_safe_adb_target_ip(ip, false) {
+        return Err(format!(
+            "refused non-LAN ADB target '{ip}' (only private RFC1918/CGNAT/ULA LAN addresses are allowed)"
+        ));
+    }
     Ok(SocketAddr::new(ip, port))
 }
 
@@ -369,8 +385,12 @@ pub async fn adb_activate_android_host(
         parse_host_port(&host, port).map_err(|e| format!("invalid ADB connect address: {e}"))?;
     let pkg = package_name
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("com.crackrammer.prismlink");
+    if pkg != "com.crackrammer.prismlink" {
+        return Err("unsupported package_name: only com.crackrammer.prismlink is permitted".into());
+    }
     let launch_cmd =
         prismlink_adb_wireless::build_privileged_daemon_launch_cmd(&apk_path, pkg, &binder_token)
             .map_err(|e| e.to_string())?;

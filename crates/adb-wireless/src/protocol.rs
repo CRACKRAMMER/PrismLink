@@ -437,23 +437,24 @@ pub fn build_privileged_daemon_launch_cmd(
             "binder_token must be non-empty alphanumeric/dash/underscore".into(),
         ));
     }
-    let valid_pkg = !package_name.is_empty()
-        && package_name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_');
+    let valid_pkg = package_name == "com.crackrammer.prismlink";
     if !valid_pkg {
-        return Err(AdbError::Protocol("invalid Android package_name".into()));
+        return Err(AdbError::Protocol(
+            "invalid Android package_name (must be com.crackrammer.prismlink)".into(),
+        ));
     }
     // Android 11–16 randomized APK paths look like `/data/app/~~abc==/com.pkg-xyz==/base.apk`.
-    // Requiring leading `/` and forbidding `:` guarantees `~` is strictly literal with zero POSIX expansion.
-    let valid_apk = apk_path.starts_with('/')
+    // Restrict strictly to installed `/data/app/.../*.apk` paths (forbidding `/data/local/tmp/...`,
+    // `..`, and `:` so `~` is strictly literal with zero POSIX expansion).
+    let valid_apk = apk_path.starts_with("/data/app/")
+        && apk_path.ends_with(".apk")
         && !apk_path.contains("..")
         && apk_path
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | '=' | '~'));
     if !valid_apk {
         return Err(AdbError::Protocol(
-            "invalid APK path characters for app_process launch".into(),
+            "invalid APK path for app_process launch (must be /data/app/.../*.apk)".into(),
         ));
     }
     Ok(format!(

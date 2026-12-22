@@ -295,6 +295,7 @@ pub async fn list_hosts(
                 s if s.contains("linux") => "linux",
                 s if s.contains("win") => "windows",
                 s if s.contains("mac") || s.contains("darwin") => "macos",
+                s if s.contains("android") => "android",
                 _ => "unknown",
             };
             let _ = LinkProfileKind::LanDirect;

@@ -910,6 +910,11 @@ export async function daemonGetStatus(): Promise<Record<string, unknown>> {
   return tauriInvoke("daemon_get_status");
 }
 
+export async function daemonIssuePin(): Promise<{ pin?: string }> {
+  if (!isTauriRuntime()) return { pin: "000000" };
+  return tauriInvoke("daemon_issue_pin");
+}
+
 export async function daemonListPairedDevices(): Promise<
   Array<{
     record: {

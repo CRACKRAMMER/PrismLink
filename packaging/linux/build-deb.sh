@@ -39,6 +39,8 @@ install -Dm755 "$UNIFIED_BIN" "$STAGE/usr/bin/prismlink"
 install -Dm755 "$ROOT_DIR/target/release/prismlink-relay" "$STAGE/usr/bin/prismlink-relay"
 install -Dm644 "$ROOT_DIR/packaging/linux/com.crackrammer.prismlink.desktop" \
   "$STAGE/usr/share/applications/com.crackrammer.prismlink.desktop"
+install -Dm644 "$ROOT_DIR/packaging/linux/com.crackrammer.prismlink.stream.desktop" \
+  "$STAGE/usr/share/applications/com.crackrammer.prismlink.stream.desktop"
 install -Dm644 "$ROOT_DIR/packaging/linux/prismlink.service" \
   "$STAGE/usr/lib/systemd/user/prismlink.service"
 install -Dm644 "$ROOT_DIR/packaging/linux/prismlink-greeter.service" \
@@ -64,6 +66,18 @@ fi
 if [ -f "$ROOT_DIR/apps/desktop-launcher/public/favicon.svg" ]; then
   install -Dm644 "$ROOT_DIR/apps/desktop-launcher/public/favicon.svg" \
     "$STAGE/usr/share/icons/hicolor/scalable/apps/com.crackrammer.prismlink.svg"
+fi
+if [ -f "$ROOT_DIR/crates/client-desktop/assets/stream-window-icon-128.png" ]; then
+  install -Dm644 "$ROOT_DIR/crates/client-desktop/assets/stream-window-icon-128.png" \
+    "$STAGE/usr/share/icons/hicolor/128x128/apps/com.crackrammer.prismlink.stream.png"
+fi
+if [ -f "$ROOT_DIR/crates/client-desktop/assets/stream-window-icon-512.png" ]; then
+  install -Dm644 "$ROOT_DIR/crates/client-desktop/assets/stream-window-icon-512.png" \
+    "$STAGE/usr/share/icons/hicolor/512x512/apps/com.crackrammer.prismlink.stream.png"
+fi
+if [ -f "$ROOT_DIR/crates/client-desktop/assets/stream-window-icon.svg" ]; then
+  install -Dm644 "$ROOT_DIR/crates/client-desktop/assets/stream-window-icon.svg" \
+    "$STAGE/usr/share/icons/hicolor/scalable/apps/com.crackrammer.prismlink.stream.svg"
 fi
 
 # Use both binaries' actual runtime dependencies, including the FFmpeg ABI

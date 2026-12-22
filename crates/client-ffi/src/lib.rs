@@ -24,8 +24,10 @@ use prismlink_protocol::{
 };
 
 mod adb_host_ffi;
+mod android_host_server_ffi;
 mod peer_daemon_ffi;
 pub use adb_host_ffi::*;
+pub use android_host_server_ffi::*;
 pub use peer_daemon_ffi::*;
 
 uniffi::setup_scaffolding!();

@@ -3,58 +3,202 @@ package com.crackrammer.prismlink.host
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
+import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
+import android.media.MediaFormat
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PersistableBundle
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.DisplayMetrics
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.crackrammer.prismlink.MainActivity
+import org.json.JSONObject
+import uniffi.prismlink_client_ffi.AndroidClipboardHistoryItem
+import uniffi.prismlink_client_ffi.AndroidHostAuthorizedClient
+import uniffi.prismlink_client_ffi.AndroidHostControlCallback
+import uniffi.prismlink_client_ffi.AndroidHostInputCallback
+import uniffi.prismlink_client_ffi.AndroidHostPendingApproval
+import uniffi.prismlink_client_ffi.AndroidPairedPeer
+import uniffi.prismlink_client_ffi.PrismLinkAndroidHostServer
 import uniffi.prismlink_client_ffi.PrismLinkPeerDaemon
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.security.MessageDigest
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+data class AndroidHostRuntimePrefs(
+    val hostEnabled: Boolean = false,
+    val independentVirtualDisplay: Boolean = false,
+    val turnOffPhysicalScreen: Boolean = false,
+    val enableAudioCapture: Boolean = true,
+    val allowPairedUnattended: Boolean = false,
+)
+
+data class AndroidHostServiceSnapshot(
+    val serviceRunning: Boolean = false,
+    val hostDesiredEnabled: Boolean = false,
+    val hostServerRunning: Boolean = false,
+    val capturing: Boolean = false,
+    val hostId: String = "",
+    val shortFingerprint: String = "",
+    val peerDeviceId: String = "",
+    val hostTcpPort: Int = 48989,
+    val hostUdpPort: Int = 48989,
+    val peerTcpPort: Int = 48990,
+    val lanIp: String = "",
+    val pin: String = "",
+    val pinExpiresUnixSecs: Long = 0L,
+    val pairingUri: String = "",
+    val activeSessionCount: Int = 0,
+    val activeDisplayId: Int = 0,
+    val audioDegraded: Boolean = false,
+    val audioDegradedReason: String? = null,
+    val lastError: String? = null,
+    val privilegeStatus: PrivilegeStatus = PrivilegeManager.status(),
+    val pendingApprovals: List<AndroidHostPendingApproval> = emptyList(),
+    val authorizedClients: List<AndroidHostAuthorizedClient> = emptyList(),
+    val pairedPeers: List<AndroidPairedPeer> = emptyList(),
+    val clipboardHistory: List<AndroidClipboardHistoryItem> = emptyList(),
+)
 
 /**
- * Always-on low-power Android ForegroundService hosting the Rust `PrismLinkPeerDaemon`:
- * - Maintains persistent TLS 1.3 Control Plane & P0 collaboration plugins at zero GPU/encoder cost.
- * - Enforces mandatory `ClipDescription.EXTRA_IS_SENSITIVE` password-manager filtering.
- * - Publishes low-frequency battery/charging/network telemetry & executes Find-My-Device ringing.
+ * Always-on low-power Android ForegroundService hosting:
+ * 1. Rust `PrismLinkPeerDaemon` (TCP 48990): persistent TLS 1.3 Control Plane & P0 collaboration
+ *    plugins (clipboard with `EXTRA_IS_SENSITIVE` filter, file/URL share, notification sync, media).
+ * 2. On-demand Rust `PrismLinkAndroidHostServer` (TCP/UDP 48989, mDNS `_prismlink._tcp`):
+ *    starts automatically when Host mode is enabled & Tier 1/Tier 2 privilege is active; allocates
+ *    hardware `MediaCodec` + Binder `VirtualDisplay` + `socketpair` audio strictly on demand when
+ *    a desktop/mobile client connects, releasing everything immediately on disconnect.
+ *
+ * Security invariants:
+ * - Never auto-issues or auto-rotates 6-digit PINs in the background; operator-initiated only.
+ * - `require_session_approval = true` (`Ask`-by-default) unless paired unattended is opted in.
+ * - `EXTRA_IS_SENSITIVE` + SHA-256 content-hash anti-loop protects passwords, PINs, and paste ops.
+ * - Unified revocation removes trust across BOTH `HostServer` and `PeerDaemon`.
  */
 class PrismLinkPeerService : Service() {
+    private val lifecycleLock = Any()
+    private val destroyed = AtomicBoolean(false)
+
     private var clipboardManager: ClipboardManager? = null
     private var scheduler: ScheduledExecutorService? = null
+    private var captureExecutor: ExecutorService? = null
+    private var inputExecutor: ExecutorService? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var multicastLock: WifiManager.MulticastLock? = null
+
     @Volatile
     private var activeRingtone: Ringtone? = null
+
     @Volatile
     private var ringStopFuture: ScheduledFuture<*>? = null
 
+    @Volatile
+    private var activeHostServer: PrismLinkAndroidHostServer? = null
+
+    @Volatile
+    private var activeHostPipeline: AndroidHostPipeline? = null
+
+    @Volatile
+    private var currentPin: String = ""
+
+    @Volatile
+    private var currentPinExpiresUnixSecs: Long = 0L
+
+    @Volatile
+    private var currentPairingUri: String = ""
+
+    @Volatile
+    private var lastHostError: String? = null
+
+    // Strictly separate physical screen metrics from active encoded stream dimensions (Conc P0-1)
+    @Volatile
+    private var physicalWidth: Int = 1080
+
+    @Volatile
+    private var physicalHeight: Int = 2400
+
+    @Volatile
+    private var physicalDpi: Int = 420
+
+    @Volatile
+    private var activeStreamWidth: Int = 1080
+
+    @Volatile
+    private var activeStreamHeight: Int = 2400
+
+    // Input state strictly accessed on single-thread `inputExecutor`
+    private var cursorPxX: Float = 540f
+    private var cursorPxY: Float = 1200f
+    private var leftButtonHeld: Boolean = false
+    private val heldModifierHids = LinkedHashSet<Int>()
+    private val heldKeyCodes = LinkedHashSet<Int>()
+    private var modifierMetaState: Int = 0
+
+    private val privListener: (PrivilegeStatus) -> Unit = { st ->
+        scheduler?.execute {
+            if (destroyed.get()) return@execute
+            if (st.active && loadPrefs(applicationContext).hostEnabled) {
+                ensureHostServerStarted()
+            } else if (!st.active) {
+                stopHostServerInternal()
+            }
+            publishTelemetrySnapshot()
+            publishServiceSnapshot()
+        }
+    }
+
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
+        if (destroyed.get()) return@OnPrimaryClipChangedListener
         val cm = clipboardManager ?: return@OnPrimaryClipChangedListener
         val clip = runCatching { cm.primaryClip }.getOrNull() ?: return@OnPrimaryClipChangedListener
         if (clip.itemCount <= 0) return@OnPrimaryClipChangedListener
-        // Check sensitivity BEFORE coerceToText() so password managers never get queried or copied into JVM heap
+        // Check sensitivity BEFORE reading text so password managers / PINs never enter JVM heap
         val desc = clip.description ?: return@OnPrimaryClipChangedListener
         if (isSensitiveClipDescription(desc)) return@OnPrimaryClipChangedListener
-        val text = clip.getItemAt(0).coerceToText(this)?.toString().orEmpty()
+        // Use direct `.text` instead of `coerceToText()` to avoid dereferencing `content://` URIs
+        val text = clip.getItemAt(0)?.text?.toString().orEmpty()
         if (text.isEmpty()) return@OnPrimaryClipChangedListener
-        // Push over background executor to keep the Android main thread strictly ANR-free
+        if (isSuppressedClipboardText(text)) return@OnPrimaryClipChangedListener
         scheduler?.execute {
+            if (destroyed.get()) return@execute
             runCatching { activeDaemon?.pushLocalClipboardText(text, false) }
+            publishServiceSnapshot()
         }
     }
 
@@ -69,7 +213,7 @@ class PrismLinkPeerService : Service() {
             ServiceCompat.startForeground(
                 this,
                 SERVICE_NOTIFICATION_ID,
-                buildForegroundNotification(),
+                buildForegroundNotification("Control plane active"),
                 fgsType,
             )
             true
@@ -79,30 +223,114 @@ class PrismLinkPeerService : Service() {
             return
         }
 
+        destroyed.set(false)
+        instance = this
+        serviceRunningFlag.set(true)
+        detectPhysicalDisplayMetrics()
+
+        val exec = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "prismlink-peer-svc").apply { isDaemon = true }
+        }
+        scheduler = exec
+        captureExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "prismlink-host-cap").apply { isDaemon = true }
+        }
+        inputExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "prismlink-host-input").apply { isDaemon = true }
+        }
+
         val storageDir = filesDir.absolutePath
         val deviceName = Build.MODEL ?: "PrismLink Android"
-        val exec = Executors.newSingleThreadScheduledExecutor()
-        scheduler = exec
         exec.execute {
+            if (destroyed.get()) return@execute
             val daemon = runCatching {
                 PrismLinkPeerDaemon.start(
                     storageDir = storageDir,
                     deviceName = deviceName,
                     tcpPort = 48990u,
                 )
+            }.onFailure { err ->
+                lastHostError = "Peer daemon start failed: ${err.message}"
             }.getOrNull()
-            activeDaemon = daemon
+            if (destroyed.get()) {
+                runCatching { daemon?.close() }
+                return@execute
+            }
+            synchronized(lifecycleLock) {
+                if (destroyed.get()) {
+                    runCatching { daemon?.close() }
+                    return@execute
+                }
+                activeDaemon = daemon
+            }
+            if (loadPrefs(applicationContext).hostEnabled && PrivilegeManager.status().active) {
+                ensureHostServerStarted()
+            }
+            publishTelemetrySnapshot()
+            publishServiceSnapshot()
         }
-        exec.scheduleWithFixedDelay({ publishTelemetrySnapshot() }, 3, 30, TimeUnit.SECONDS)
+        exec.scheduleWithFixedDelay({
+            if (destroyed.get()) return@scheduleWithFixedDelay
+            drainDaemonUiEvents()
+            publishTelemetrySnapshot()
+            publishServiceSnapshot()
+        }, 2, 3, TimeUnit.SECONDS)
 
+        PrivilegeManager.addStatusListener(privListener)
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         clipboardManager?.addPrimaryClipChangedListener(clipboardListener)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        detectPhysicalDisplayMetrics()
+        scheduler?.execute {
+            if (destroyed.get()) return@execute
+            runCatching {
+                activeHostServer?.updateDisplayMetrics(
+                    physicalWidth.toUInt(),
+                    physicalHeight.toUInt(),
+                    60u,
+                )
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_RING_DEVICE -> triggerFindDeviceRing()
             ACTION_STOP_RING -> stopFindDeviceRing()
+            ACTION_SYNC_HOST_STATE -> {
+                scheduler?.execute {
+                    if (destroyed.get()) return@execute
+                    val prefs = loadPrefs(applicationContext)
+                    if (prefs.hostEnabled) {
+                        if (PrivilegeManager.status().active) {
+                            ensureHostServerStarted()
+                            runCatching {
+                                activeHostServer?.setAllowPairedUnattended(prefs.allowPairedUnattended)
+                            }
+                        } else {
+                            lastHostError = null
+                        }
+                    } else {
+                        stopHostServerInternal()
+                    }
+                    publishTelemetrySnapshot()
+                    publishServiceSnapshot()
+                }
+            }
+            ACTION_REFRESH_PIN -> {
+                scheduler?.execute {
+                    if (destroyed.get()) return@execute
+                    refreshPinInternal()
+                    publishServiceSnapshot()
+                }
+            }
+            ACTION_STOP_SERVICE -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
         }
         return START_STICKY
     }
@@ -113,16 +341,567 @@ class PrismLinkPeerService : Service() {
     }
 
     override fun onDestroy() {
+        destroyed.set(true)
+        PrivilegeManager.removeStatusListener(privListener)
         stopFindDeviceRing()
         clipboardManager?.removePrimaryClipChangedListener(clipboardListener)
-        scheduler?.shutdownNow()
+        serviceRunningFlag.set(false)
+        if (instance === this) {
+            instance = null
+        }
+
+        val schedToStop = scheduler
         scheduler = null
-        runCatching { activeDaemon?.close() }
-        activeDaemon = null
+        val capToStop = captureExecutor
+        captureExecutor = null
+        val inToStop = inputExecutor
+        inputExecutor = null
+
+        // Run blocking pipeline/HostServer/Tokio teardown off Android Main Thread to prevent ANR
+        // while still guaranteeing deterministic release & close() of all native resources.
+        Thread({
+            runCatching { schedToStop?.shutdownNow() }
+            runCatching { capToStop?.shutdownNow() }
+            runCatching { inToStop?.shutdownNow() }
+            stopHostServerInternal()
+            val daemonToClose = synchronized(lifecycleLock) {
+                val d = activeDaemon
+                activeDaemon = null
+                d
+            }
+            runCatching { daemonToClose?.close() }
+            publishServiceSnapshot()
+        }, "prismlink-svc-teardown").apply {
+            isDaemon = false
+            start()
+        }
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun detectPhysicalDisplayMetrics() {
+        runCatching {
+            val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
+                val bounds = wm.maximumWindowMetrics.bounds
+                if (bounds.width() > 0 && bounds.height() > 0) {
+                    physicalWidth = bounds.width()
+                    physicalHeight = bounds.height()
+                }
+                physicalDpi = resources.displayMetrics.densityDpi.coerceIn(160, 640)
+            } else {
+                val dm: DisplayMetrics = resources.displayMetrics
+                if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                    physicalWidth = dm.widthPixels
+                    physicalHeight = dm.heightPixels
+                    physicalDpi = dm.densityDpi.coerceIn(160, 640)
+                }
+            }
+        }
+    }
+
+    private fun acquireHostMulticastLock() {
+        if (multicastLock?.isHeld == true) return
+        runCatching {
+            val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val lock = wifi?.createMulticastLock("prismlink-host-mdns")
+            lock?.setReferenceCounted(false)
+            lock?.acquire()
+            multicastLock = lock
+        }
+    }
+
+    private fun releaseHostMulticastLock() {
+        val lock = multicastLock
+        multicastLock = null
+        runCatching {
+            if (lock?.isHeld == true) {
+                lock.release()
+            }
+        }
+    }
+
+    private fun ensureHostServerStarted() {
+        synchronized(lifecycleLock) {
+            if (destroyed.get() || activeHostServer != null) return
+        }
+        val priv = PrivilegeManager.status()
+        if (!priv.active || PrivilegeManager.activeBinder() == null) {
+            return
+        }
+        detectPhysicalDisplayMetrics()
+        acquireHostMulticastLock()
+        val hostName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "PrismLink Android"
+        val controlCb = object : AndroidHostControlCallback {
+            override fun onStartCapture(
+                width: UInt,
+                height: UInt,
+                fps: UInt,
+                bitrateKbps: UInt,
+                codec: String,
+            ) {
+                captureExecutor?.execute {
+                    if (destroyed.get()) return@execute
+                    startCaptureInternal(
+                        reqW = width.toInt(),
+                        reqH = height.toInt(),
+                        reqFps = fps.toInt(),
+                        reqBitrateKbps = bitrateKbps.toInt(),
+                        codecWire = codec,
+                    )
+                }
+            }
+
+            override fun onReconfigureCapture(
+                width: UInt,
+                height: UInt,
+                fps: UInt,
+                bitrateKbps: UInt,
+                codec: String,
+            ) {
+                captureExecutor?.execute {
+                    if (destroyed.get()) return@execute
+                    startCaptureInternal(
+                        reqW = width.toInt(),
+                        reqH = height.toInt(),
+                        reqFps = fps.toInt(),
+                        reqBitrateKbps = bitrateKbps.toInt(),
+                        codecWire = codec,
+                    )
+                }
+            }
+
+            override fun onRequestSyncFrame() {
+                // Intentionally handled exclusively on `AndroidHostPipeline`'s single video thread via
+                // `takeIdrRequested()` (<=10ms) to avoid concurrent `MediaCodec.setParameters` vs `release()`.
+            }
+
+            override fun onSetBitrate(bitrateKbps: UInt) {
+                // Intentionally handled exclusively on `AndroidHostPipeline`'s single video thread via
+                // `targetBitrateKbps()` to avoid concurrent `MediaCodec.setParameters` vs `release()`.
+            }
+
+            override fun onStopCapture() {
+                captureExecutor?.execute {
+                    stopCaptureInternal()
+                }
+            }
+        }
+
+        val inputCb = object : AndroidHostInputCallback {
+            override fun onKeyEvent(hidUsage: UShort, pressed: Boolean, displayId: UInt) {
+                inputExecutor?.execute {
+                    handleRemoteKey(hidUsage.toInt(), pressed, displayId.toInt())
+                }
+            }
+
+            override fun onPointerMove(normX: Float, normY: Float, displayId: UInt) {
+                inputExecutor?.execute {
+                    handleRemotePointerMove(normX, normY, displayId.toInt())
+                }
+            }
+
+            override fun onPointerButton(button: String, pressed: Boolean, displayId: UInt) {
+                inputExecutor?.execute {
+                    handleRemotePointerButton(button, pressed, displayId.toInt())
+                }
+            }
+
+            override fun onScroll(dx: Float, dy: Float, displayId: UInt) {
+                inputExecutor?.execute {
+                    handleRemoteScroll(dx, dy, displayId.toInt())
+                }
+            }
+
+            override fun onTextPaste(utf8Text: String, displayId: UInt) {
+                inputExecutor?.execute {
+                    handleRemoteTextPaste(utf8Text, displayId.toInt())
+                }
+            }
+
+            override fun onReleaseAllInputs(displayId: UInt) {
+                inputExecutor?.execute {
+                    releaseAllHeldInputsLocked(displayId.toInt())
+                }
+            }
+        }
+
+        val started = runCatching {
+            PrismLinkAndroidHostServer.start(
+                storageDir = filesDir.absolutePath,
+                hostName = hostName,
+                tcpPort = 48989u,
+                udpPort = 48989u,
+                displayWidth = physicalWidth.toUInt(),
+                displayHeight = physicalHeight.toUInt(),
+                displayFps = 60u,
+                privilegeTier = priv.tier.rustWireName,
+                controlCb = controlCb,
+                inputCb = inputCb,
+            )
+        }
+        val srv = started.getOrNull()
+        if (srv != null) {
+            val prefs = loadPrefs(applicationContext)
+            runCatching { srv.setAllowPairedUnattended(prefs.allowPairedUnattended) }
+            val accepted = synchronized(lifecycleLock) {
+                if (destroyed.get() || activeHostServer != null) {
+                    false
+                } else {
+                    activeHostServer = srv
+                    true
+                }
+            }
+            if (!accepted) {
+                runCatching { srv.stop() }
+                runCatching { srv.close() }
+                releaseHostMulticastLock()
+                return
+            }
+            lastHostError = null
+            // Security (P0-1): NEVER auto-mint a PIN on startup; operator mints on demand in UI.
+            updateForegroundNotification("Host active on LAN (${resolveLanIpv4()}:48989)")
+        } else {
+            releaseHostMulticastLock()
+            lastHostError = "Host start failed: ${started.exceptionOrNull()?.message}"
+        }
+    }
+
+    private fun stopHostServerInternal() {
+        stopCaptureInternal()
+        val srv = synchronized(lifecycleLock) {
+            val s = activeHostServer
+            activeHostServer = null
+            s
+        }
+        currentPin = ""
+        currentPinExpiresUnixSecs = 0L
+        currentPairingUri = ""
+        if (srv != null) {
+            runCatching { srv.stop() }
+            runCatching { srv.close() }
+        }
+        releaseHostMulticastLock()
+        if (!destroyed.get()) {
+            updateForegroundNotification("Control plane active")
+        }
+    }
+
+    private fun startCaptureInternal(
+        reqW: Int,
+        reqH: Int,
+        reqFps: Int,
+        reqBitrateKbps: Int,
+        codecWire: String,
+    ) {
+        val srv = activeHostServer ?: return
+        val binder = PrivilegeManager.activeBinder() ?: run {
+            srv.notifyCaptureFailed("Privileged daemon is not active")
+            return
+        }
+        val prefs = loadPrefs(applicationContext)
+        // Always refresh live physical screen metrics (handles portrait <-> landscape rotations)
+        detectPhysicalDisplayMetrics()
+
+        // Preserve Android display aspect ratio when mirroring physical screen
+        val (targetW, targetH) = if (prefs.independentVirtualDisplay) {
+            reqW.coerceIn(480, 2560) to reqH.coerceIn(480, 2560)
+        } else {
+            val baseW = physicalWidth.coerceAtLeast(360)
+            val baseH = physicalHeight.coerceAtLeast(360)
+            val maxEdge = maxOf(reqW, reqH).coerceIn(720, 2560)
+            val curMax = maxOf(baseW, baseH)
+            if (curMax > maxEdge) {
+                val scale = maxEdge.toFloat() / curMax.toFloat()
+                ((baseW * scale).toInt() and 15.inv()).coerceAtLeast(360) to
+                    ((baseH * scale).toInt() and 15.inv()).coerceAtLeast(360)
+            } else {
+                (baseW and 15.inv()).coerceAtLeast(360) to (baseH and 15.inv()).coerceAtLeast(360)
+            }
+        }
+
+        val codecMime = when (codecWire.lowercase()) {
+            "hevc", "h265" -> MediaFormat.MIMETYPE_VIDEO_HEVC
+            else -> MediaFormat.MIMETYPE_VIDEO_AVC
+        }
+        val config = AndroidHostSessionConfig(
+            width = targetW.coerceAtLeast(360),
+            height = targetH.coerceAtLeast(360),
+            densityDpi = physicalDpi,
+            fps = reqFps.coerceIn(24, 120),
+            bitrateKbps = reqBitrateKbps.coerceIn(1_500, 60_000),
+            codecMime = codecMime,
+            independentVirtualDisplay = prefs.independentVirtualDisplay,
+            turnOffPhysicalScreen = prefs.independentVirtualDisplay && prefs.turnOffPhysicalScreen,
+            enableAudioCapture = prefs.enableAudioCapture,
+            audioFrameDurationMs = 10,
+        )
+
+        synchronized(lifecycleLock) {
+            activeHostPipeline?.stop()
+            activeHostPipeline = null
+        }
+        if (destroyed.get()) return
+
+        val pipeline = AndroidHostPipeline(binder, srv.asFrameSink())
+        val outcome = pipeline.start(config)
+        if (outcome.started) {
+            val accepted = synchronized(lifecycleLock) {
+                if (destroyed.get() || activeHostServer == null) {
+                    false
+                } else {
+                    activeHostPipeline = pipeline
+                    true
+                }
+            }
+            if (!accepted) {
+                runCatching { pipeline.stop() }
+                return
+            }
+            val actualW = if (outcome.actualWidth > 0) outcome.actualWidth else config.width
+            val actualH = if (outcome.actualHeight > 0) outcome.actualHeight else config.height
+            activeStreamWidth = actualW
+            activeStreamHeight = actualH
+            // CRITICAL (Conc P0-1): On Android 14+, mirroring physical screen creates a mirror
+            // VirtualDisplay with `displayId > 0`, which owns zero windows; ALL input for physical
+            // mirror MUST target `displayId = 0`, while independent VirtualDisplay targets `outcome.displayId`.
+            val inputDisplayId = if (prefs.independentVirtualDisplay) {
+                outcome.displayId.coerceAtLeast(0)
+            } else {
+                0
+            }
+            srv.setActiveDisplayId(inputDisplayId.toUInt())
+            val inputDimW = if (inputDisplayId == 0) physicalWidth else actualW
+            val inputDimH = if (inputDisplayId == 0) physicalHeight else actualH
+            srv.updateDisplayMetrics(inputDimW.toUInt(), inputDimH.toUInt(), config.fps.toUInt())
+            lastHostError = null
+            updateForegroundNotification(
+                if (prefs.independentVirtualDisplay) {
+                    "Streaming independent virtual display (ID ${outcome.displayId})"
+                } else {
+                    "Streaming Android screen (${actualW}x${actualH})"
+                },
+            )
+        } else {
+            val errMsg = outcome.audioDegradedReason ?: "Capture pipeline start failed"
+            runCatching { pipeline.stop() }
+            runCatching { srv.notifyCaptureFailed(errMsg) }
+            lastHostError = errMsg
+        }
+        publishServiceSnapshot()
+    }
+
+    private fun stopCaptureInternal() {
+        val currentDisplayId = activeHostServer?.status()?.activeDisplayId?.toInt() ?: 0
+        // Atomically release any held keys/touches on `inputExecutor` BEFORE releasing VirtualDisplay
+        val inExec = inputExecutor
+        if (inExec != null && !inExec.isShutdown) {
+            val latch = CountDownLatch(1)
+            runCatching {
+                inExec.execute {
+                    try {
+                        releaseAllHeldInputsLocked(currentDisplayId)
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                latch.await(200L, TimeUnit.MILLISECONDS)
+            }
+        }
+
+        val pipeline = synchronized(lifecycleLock) {
+            val p = activeHostPipeline
+            activeHostPipeline = null
+            p
+        }
+        if (pipeline != null) {
+            runCatching { pipeline.stop() }
+        }
+        runCatching { activeHostServer?.setActiveDisplayId(0u) }
+        if (!destroyed.get() && activeHostServer != null) {
+            updateForegroundNotification("Host active on LAN (${resolveLanIpv4()}:48989)")
+        }
+        publishServiceSnapshot()
+    }
+
+    private fun recomputeModifierMetaState(): Int {
+        var meta = 0
+        for (hid in heldModifierHids) {
+            meta = meta or AndroidHidToKeycode.modifierMaskForHid(hid)
+        }
+        return meta
+    }
+
+    private fun releaseAllHeldInputsLocked(displayId: Int) {
+        val binder = PrivilegeManager.activeBinder()
+        if (leftButtonHeld) {
+            leftButtonHeld = false
+            if (binder != null) {
+                runCatching {
+                    binder.injectMotionEvent(MotionEvent.ACTION_CANCEL, cursorPxX, cursorPxY, 0, displayId)
+                }
+            }
+        }
+        if (heldKeyCodes.isNotEmpty() && binder != null) {
+            for (kc in heldKeyCodes.toList()) {
+                runCatching { binder.injectKeyEvent(kc, KeyEvent.ACTION_UP, 0, displayId) }
+            }
+        }
+        heldKeyCodes.clear()
+        heldModifierHids.clear()
+        modifierMetaState = 0
+    }
+
+    private fun handleRemoteKey(hidUsage: Int, pressed: Boolean, displayId: Int) {
+        val binder = PrivilegeManager.activeBinder() ?: return
+        val modBit = AndroidHidToKeycode.modifierMaskForHid(hidUsage)
+        if (modBit != 0) {
+            if (pressed) {
+                heldModifierHids.add(hidUsage)
+            } else {
+                heldModifierHids.remove(hidUsage)
+            }
+            modifierMetaState = recomputeModifierMetaState()
+        }
+        val keyCode = AndroidHidToKeycode.hidUsageToAndroidKeyCode(hidUsage)
+        if (keyCode == KeyEvent.KEYCODE_UNKNOWN) return
+        if (pressed) {
+            heldKeyCodes.add(keyCode)
+        } else {
+            heldKeyCodes.remove(keyCode)
+        }
+        val action = if (pressed) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP
+        runCatching {
+            binder.injectKeyEvent(keyCode, action, modifierMetaState, displayId)
+        }
+    }
+
+    private fun handleRemotePointerMove(normX: Float, normY: Float, displayId: Int) {
+        val binder = PrivilegeManager.activeBinder() ?: return
+        if (!normX.isFinite() || !normY.isFinite()) return
+        // CRITICAL (Conc P0-1): Physical mirror (`displayId == 0`) injects onto the full physical
+        // display coordinate space; independent VirtualDisplay (`displayId > 0`) uses its own bounds.
+        val w = (if (displayId == 0) physicalWidth else activeStreamWidth).coerceAtLeast(1).toFloat()
+        val h = (if (displayId == 0) physicalHeight else activeStreamHeight).coerceAtLeast(1).toFloat()
+        cursorPxX = (normX.coerceIn(0f, 1f) * (w - 1f)).coerceIn(0f, w - 1f)
+        cursorPxY = (normY.coerceIn(0f, 1f) * (h - 1f)).coerceIn(0f, h - 1f)
+        val action = if (leftButtonHeld) MotionEvent.ACTION_MOVE else MotionEvent.ACTION_HOVER_MOVE
+        val btnState = if (leftButtonHeld) MotionEvent.BUTTON_PRIMARY else 0
+        runCatching {
+            binder.injectMotionEvent(action, cursorPxX, cursorPxY, btnState, displayId)
+        }
+    }
+
+    private fun handleRemotePointerButton(button: String, pressed: Boolean, displayId: Int) {
+        val binder = PrivilegeManager.activeBinder() ?: return
+        when (button) {
+            "left" -> {
+                leftButtonHeld = pressed
+                val action = if (pressed) MotionEvent.ACTION_DOWN else MotionEvent.ACTION_UP
+                val btnState = if (pressed) MotionEvent.BUTTON_PRIMARY else 0
+                runCatching {
+                    binder.injectMotionEvent(action, cursorPxX, cursorPxY, btnState, displayId)
+                }
+            }
+            "right", "back" -> {
+                val action = if (pressed) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP
+                runCatching { binder.injectKeyEvent(KeyEvent.KEYCODE_BACK, action, 0, displayId) }
+            }
+            "middle" -> {
+                val action = if (pressed) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP
+                runCatching { binder.injectKeyEvent(KeyEvent.KEYCODE_HOME, action, 0, displayId) }
+            }
+            "forward" -> {
+                val action = if (pressed) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP
+                runCatching { binder.injectKeyEvent(KeyEvent.KEYCODE_APP_SWITCH, action, 0, displayId) }
+            }
+        }
+    }
+
+    private fun handleRemoteScroll(dx: Float, dy: Float, displayId: Int) {
+        val binder = PrivilegeManager.activeBinder() ?: return
+        if (!dx.isFinite() || !dy.isFinite()) return
+        runCatching {
+            binder.injectScrollEvent(cursorPxX, cursorPxY, dx.coerceIn(-12f, 12f), dy.coerceIn(-12f, 12f), displayId)
+        }
+    }
+
+    private fun handleRemoteTextPaste(utf8Text: String, displayId: Int) {
+        val binder = PrivilegeManager.activeBinder() ?: return
+        if (utf8Text.isEmpty()) return
+        // Security (P1-1):
+        // 1. Tag ClipData EXTRA_IS_SENSITIVE=true + SHA-256 suppress hash so clipboardListener NEVER
+        //    re-broadcasts remotely typed text to paired peers or exposes it in Android 13+ overlay.
+        // 2. Synchronously wait for setPrimaryClip() via CountDownLatch; ABORT Ctrl+V if clipboard
+        //    update failed so we NEVER accidentally paste a pre-existing password/OTP from the phone!
+        suppressNextClipboardHash(utf8Text)
+        val latch = CountDownLatch(1)
+        val clipApplied = AtomicBoolean(false)
+        mainHandler.post {
+            try {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                if (cm != null) {
+                    val clip = ClipData.newPlainText("PrismLink Input", utf8Text).apply {
+                        description.extras = PersistableBundle().apply {
+                            putBoolean(ANDROID_EXTRA_IS_SENSITIVE, true)
+                        }
+                    }
+                    cm.setPrimaryClip(clip)
+                    clipApplied.set(true)
+                }
+            } catch (_: Throwable) {
+                clipApplied.set(false)
+            } finally {
+                latch.countDown()
+            }
+        }
+        val completed = runCatching { latch.await(250L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        if (!completed || !clipApplied.get()) {
+            return
+        }
+        val ctrlMeta = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+        runCatching {
+            binder.injectKeyEvent(KeyEvent.KEYCODE_V, KeyEvent.ACTION_DOWN, ctrlMeta, displayId)
+            binder.injectKeyEvent(KeyEvent.KEYCODE_V, KeyEvent.ACTION_UP, ctrlMeta, displayId)
+        }
+    }
+
+    private fun refreshPinInternal() {
+        val srv = activeHostServer ?: return
+        runCatching { srv.issuePairingPin() }.onSuccess { pinInfo ->
+            currentPin = pinInfo.pin
+            currentPinExpiresUnixSecs = pinInfo.expiresUnixSecs.toLong()
+            currentPairingUri = pinInfo.pairingUri
+        }
+    }
+
+    private fun drainDaemonUiEvents() {
+        val daemon = activeDaemon ?: return
+        for (i in 0 until 16) {
+            val ev = runCatching { daemon.pollUiEvent() }.getOrNull() ?: break
+            runCatching {
+                val obj = JSONObject(ev.eventJson)
+                when {
+                    obj.has("FindDeviceRing") -> {
+                        val ring = obj.getJSONObject("FindDeviceRing")
+                        if (ring.optBoolean("stop", false)) {
+                            stopFindDeviceRing()
+                        } else {
+                            triggerFindDeviceRing()
+                        }
+                    }
+                    obj.optString("type") == "find_device_ring" -> {
+                        if (obj.optBoolean("stop", false)) {
+                            stopFindDeviceRing()
+                        } else {
+                            triggerFindDeviceRing()
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     private fun publishTelemetrySnapshot() {
         val daemon = activeDaemon ?: return
@@ -152,16 +931,62 @@ class PrismLinkPeerService : Service() {
         }
         val km = getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
         val locked = km?.isDeviceLocked == true
+        val hostReady = activeHostServer?.status()?.running == true
         runCatching {
             daemon.updateLocalTelemetry(
                 batteryPercent = pctByte,
                 isCharging = charging,
                 networkType = networkType,
-                remoteHostReady = privStatus.active,
+                remoteHostReady = hostReady,
                 androidHostTier = tierWire,
                 screenLocked = locked,
             )
         }
+    }
+
+    private fun publishServiceSnapshot() {
+        val srv = activeHostServer
+        val srvStatus = runCatching { srv?.status() }.getOrNull()
+        val daemon = activeDaemon
+        val daemonStatus = runCatching { daemon?.status() }.getOrNull()
+        val nowUnix = System.currentTimeMillis() / 1000L
+        // Security (P0-1) & UX (P1-1): NEVER auto-mint a new PIN in the background; immediately
+        // clear any expired or already-consumed one-time PIN so UI never displays stale credentials.
+        if (srv == null || srvStatus?.activePinValid != true ||
+            (currentPinExpiresUnixSecs in 1L..nowUnix)
+        ) {
+            currentPin = ""
+            currentPinExpiresUnixSecs = 0L
+            currentPairingUri = ""
+        }
+        val snap = AndroidHostServiceSnapshot(
+            serviceRunning = serviceRunningFlag.get(),
+            hostDesiredEnabled = loadPrefs(applicationContext).hostEnabled,
+            hostServerRunning = srvStatus?.running == true,
+            capturing = runCatching { srv?.isCapturing() }.getOrNull() == true,
+            hostId = srvStatus?.hostId.orEmpty(),
+            shortFingerprint = srvStatus?.shortFingerprint.orEmpty(),
+            peerDeviceId = daemonStatus?.deviceId.orEmpty(),
+            hostTcpPort = srvStatus?.tcpPort?.toInt() ?: 48989,
+            hostUdpPort = srvStatus?.udpPort?.toInt() ?: 48989,
+            peerTcpPort = daemonStatus?.listenPort?.toInt() ?: 48990,
+            lanIp = resolveLanIpv4(),
+            pin = currentPin,
+            pinExpiresUnixSecs = currentPinExpiresUnixSecs,
+            pairingUri = currentPairingUri,
+            activeSessionCount = srvStatus?.activeSessionCount?.toInt() ?: 0,
+            activeDisplayId = srvStatus?.activeDisplayId?.toInt() ?: 0,
+            audioDegraded = srvStatus?.audioDegraded == true,
+            audioDegradedReason = srvStatus?.audioDegradedReason,
+            lastError = lastHostError,
+            privilegeStatus = PrivilegeManager.status(),
+            pendingApprovals = runCatching { srv?.listPendingApprovals() }.getOrNull().orEmpty(),
+            authorizedClients = runCatching { srv?.listAuthorizedClients() }.getOrNull().orEmpty(),
+            pairedPeers = runCatching { daemon?.listPairedDevices() }.getOrNull().orEmpty(),
+            clipboardHistory = runCatching { daemon?.listClipboardHistory() }.getOrNull().orEmpty(),
+        )
+        latestSnapshot = snap
+        snapshotListeners.forEach { listener -> runCatching { listener(snap) } }
     }
 
     private fun triggerFindDeviceRing() {
@@ -194,18 +1019,35 @@ class PrismLinkPeerService : Service() {
         activeRingtone = null
     }
 
-    private fun buildForegroundNotification(): Notification {
+    private fun updateForegroundNotification(text: String) {
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            nm?.notify(SERVICE_NOTIFICATION_ID, buildForegroundNotification(text))
+        }
+    }
+
+    private fun buildForegroundNotification(text: String): Notification {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             SERVICE_CHANNEL_ID,
-            "PrismLink Background Sync",
+            "PrismLink Background Sync & Host",
             NotificationManager.IMPORTANCE_LOW,
         )
         nm.createNotificationChannel(channel)
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPi = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         return NotificationCompat.Builder(this, SERVICE_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle("PrismLink Connected")
-            .setContentText("Control plane active (clipboard, files, notifications, media)")
+            .setContentTitle("PrismLink Host & Sync")
+            .setContentText(text)
+            .setContentIntent(contentPi)
             .setOngoing(true)
             .build()
     }
@@ -215,11 +1057,185 @@ class PrismLinkPeerService : Service() {
         const val SERVICE_NOTIFICATION_ID = 48990
         const val ACTION_RING_DEVICE = "com.crackrammer.prismlink.ACTION_RING_DEVICE"
         const val ACTION_STOP_RING = "com.crackrammer.prismlink.ACTION_STOP_RING"
+        const val ACTION_SYNC_HOST_STATE = "com.crackrammer.prismlink.ACTION_SYNC_HOST_STATE"
+        const val ACTION_REFRESH_PIN = "com.crackrammer.prismlink.ACTION_REFRESH_PIN"
+        const val ACTION_STOP_SERVICE = "com.crackrammer.prismlink.ACTION_STOP_SERVICE"
         const val ANDROID_EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
+        private const val PREFS_NAME = "prismlink_android_host_prefs"
+        private const val CLIPBOARD_SUPPRESS_TTL_MS = 2_500L
+
+        private data class SuppressedClip(
+            val sha256Hex: String,
+            val expiresAtMs: Long,
+        )
+
+        private val suppressedClip = AtomicReference<SuppressedClip?>(null)
+
+        @Volatile
+        private var instance: PrismLinkPeerService? = null
+
+        private val serviceRunningFlag = AtomicBoolean(false)
 
         @Volatile
         var activeDaemon: PrismLinkPeerDaemon? = null
             private set
+
+        @Volatile
+        private var latestSnapshot: AndroidHostServiceSnapshot = AndroidHostServiceSnapshot()
+
+        private val snapshotListeners = CopyOnWriteArrayList<(AndroidHostServiceSnapshot) -> Unit>()
+
+        private fun sha256Hex(text: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
+
+        /**
+         * Register a content-hash anti-loop suppression entry before programmatically writing
+         * to Android's clipboard (e.g. PIN/URI copy, clipboard history write-back, or remote paste).
+         */
+        fun suppressNextClipboardHash(text: String) {
+            if (text.isEmpty()) return
+            suppressedClip.set(
+                SuppressedClip(
+                    sha256Hex = sha256Hex(text),
+                    expiresAtMs = SystemClock.elapsedRealtime() + CLIPBOARD_SUPPRESS_TTL_MS,
+                ),
+            )
+        }
+
+        internal fun isSuppressedClipboardText(text: String): Boolean {
+            val cur = suppressedClip.get() ?: return false
+            val now = SystemClock.elapsedRealtime()
+            if (now > cur.expiresAtMs) {
+                suppressedClip.compareAndSet(cur, null)
+                return false
+            }
+            if (cur.sha256Hex == sha256Hex(text)) {
+                suppressedClip.compareAndSet(cur, null)
+                return true
+            }
+            return false
+        }
+
+        fun currentSnapshot(): AndroidHostServiceSnapshot = latestSnapshot.copy(
+            privilegeStatus = PrivilegeManager.status(),
+        )
+
+        fun addSnapshotListener(listener: (AndroidHostServiceSnapshot) -> Unit) {
+            snapshotListeners.add(listener)
+            listener(currentSnapshot())
+        }
+
+        fun removeSnapshotListener(listener: (AndroidHostServiceSnapshot) -> Unit) {
+            snapshotListeners.remove(listener)
+        }
+
+        fun loadPrefs(context: Context): AndroidHostRuntimePrefs {
+            val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            return AndroidHostRuntimePrefs(
+                hostEnabled = sp.getBoolean("host_enabled", false),
+                independentVirtualDisplay = sp.getBoolean("independent_virtual_display", false),
+                turnOffPhysicalScreen = sp.getBoolean("turn_off_physical_screen", false),
+                enableAudioCapture = sp.getBoolean("enable_audio_capture", true),
+                allowPairedUnattended = sp.getBoolean("allow_paired_unattended", false),
+            )
+        }
+
+        fun savePrefs(context: Context, prefs: AndroidHostRuntimePrefs) {
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("host_enabled", prefs.hostEnabled)
+                .putBoolean("independent_virtual_display", prefs.independentVirtualDisplay)
+                .putBoolean("turn_off_physical_screen", prefs.turnOffPhysicalScreen)
+                .putBoolean("enable_audio_capture", prefs.enableAudioCapture)
+                .putBoolean("allow_paired_unattended", prefs.allowPairedUnattended)
+                .apply()
+            val svc = instance
+            if (svc != null && !svc.destroyed.get()) {
+                svc.scheduler?.execute {
+                    runCatching {
+                        svc.activeHostServer?.setAllowPairedUnattended(prefs.allowPairedUnattended)
+                    }
+                }
+            }
+        }
+
+        fun startAndSyncHost(context: Context, enableHost: Boolean) {
+            val cur = loadPrefs(context)
+            savePrefs(context, cur.copy(hostEnabled = enableHost))
+            val intent = Intent(context.applicationContext, PrismLinkPeerService::class.java).apply {
+                action = ACTION_SYNC_HOST_STATE
+            }
+            ContextCompat.startForegroundService(context.applicationContext, intent)
+        }
+
+        fun stopAll(context: Context) {
+            val cur = loadPrefs(context)
+            savePrefs(context, cur.copy(hostEnabled = false))
+            context.applicationContext.stopService(
+                Intent(context.applicationContext, PrismLinkPeerService::class.java),
+            )
+        }
+
+        fun refreshPairingPin() {
+            val svc = instance ?: return
+            svc.scheduler?.execute {
+                if (svc.destroyed.get()) return@execute
+                svc.refreshPinInternal()
+                svc.publishServiceSnapshot()
+            }
+        }
+
+        fun decidePendingApproval(requestId: String, approve: Boolean) {
+            val svc = instance ?: return
+            svc.scheduler?.execute {
+                if (svc.destroyed.get()) return@execute
+                runCatching { svc.activeHostServer?.decidePendingApproval(requestId, approve) }
+                svc.publishServiceSnapshot()
+            }
+        }
+
+        /**
+         * Unified revocation (Sec P0-3): revokes device trust & active sessions across BOTH
+         * `PrismLinkAndroidHostServer` (port 48989) AND `PrismLinkPeerDaemon` (port 48990).
+         */
+        fun revokeAuthorizedClient(clientId: String) {
+            val svc = instance ?: return
+            svc.scheduler?.execute {
+                if (svc.destroyed.get()) return@execute
+                runCatching { svc.activeHostServer?.revokeAuthorizedClient(clientId) }
+                runCatching { activeDaemon?.revokePeer(clientId) }
+                svc.publishServiceSnapshot()
+            }
+        }
+
+        fun disconnectAllRemoteSessions() {
+            val svc = instance ?: return
+            svc.scheduler?.execute {
+                if (svc.destroyed.get()) return@execute
+                runCatching { svc.activeHostServer?.disconnectAllSessions() }
+                svc.publishServiceSnapshot()
+            }
+        }
+
+        fun resolveLanIpv4(): String {
+            runCatching {
+                val ifaces = NetworkInterface.getNetworkInterfaces() ?: return ""
+                while (ifaces.hasMoreElements()) {
+                    val nif = ifaces.nextElement()
+                    if (!nif.isUp || nif.isLoopback) continue
+                    val addrs = nif.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val a = addrs.nextElement()
+                        if (a is Inet4Address && !a.isLoopbackAddress && !a.isLinkLocalAddress) {
+                            return a.hostAddress.orEmpty()
+                        }
+                    }
+                }
+            }
+            return ""
+        }
 
         /**
          * Mandatory Android password-manager / OTP sensitive clipboard filter (RFC Decision 2/5).

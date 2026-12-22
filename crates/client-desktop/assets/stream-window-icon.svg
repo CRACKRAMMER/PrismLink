@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="pls-bg" x1="120" y1="64" x2="904" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B2D2C" />
+      <stop offset="52%" stop-color="#071E22" />
+      <stop offset="100%" stop-color="#041014" />
+    </linearGradient>
+    <radialGradient id="pls-glow" cx="512" cy="460" r="430" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.38" />
+      <stop offset="58%" stop-color="#06B6D4" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#041014" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="pls-border" x1="120" y1="80" x2="900" y2="940" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.72" />
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0.35" />
+    </linearGradient>
+    <linearGradient id="pls-frame" x1="176" y1="210" x2="848" y2="700" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ECFDF5" />
+      <stop offset="55%" stop-color="#6EE7B7" />
+      <stop offset="100%" stop-color="#22D3EE" />
+    </linearGradient>
+    <linearGradient id="pls-play" x1="420" y1="320" x2="660" y2="580" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#A7F3D0" />
+    </linearGradient>
+  </defs>
+  <rect x="24" y="24" width="976" height="976" rx="232" fill="url(#pls-bg)" stroke="url(#pls-border)" stroke-width="26" />
+  <rect x="24" y="24" width="976" height="976" rx="232" fill="url(#pls-glow)" />
+  <!-- Crisp display frame -->
+  <rect x="172" y="220" width="680" height="452" rx="76" fill="#10B981" fill-opacity="0.14" stroke="url(#pls-frame)" stroke-width="58" />
+  <!-- Monitor stand -->
+  <path d="M512 672 L512 790 M348 796 L676 796" stroke="url(#pls-frame)" stroke-width="58" stroke-linecap="round" />
+  <!-- Centered live stream play triangle -->
+  <path d="M442 350 L642 446 L442 542 Z" fill="url(#pls-play)" stroke="url(#pls-play)" stroke-width="26" stroke-linejoin="round" />
+  <!-- Vibrant live streaming indicator dot in top-right -->
+  <circle cx="808" cy="212" r="78" fill="#071E22" />
+  <circle cx="808" cy="212" r="52" fill="#34D399" />
+  <circle cx="808" cy="212" r="24" fill="#ECFDF5" />
+</svg>

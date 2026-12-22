@@ -26,6 +26,7 @@ packages/ui/dist/
 
 # Android build outputs & prebuilt Rust JNI libraries (rebuild via ./scripts/build-android.sh)
 apps/android/.gradle/
+apps/android/.kotlin/
 apps/android/build/
 apps/android/app/build/
 apps/android/privileged-daemon/build/

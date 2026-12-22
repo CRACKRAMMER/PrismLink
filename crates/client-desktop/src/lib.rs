@@ -1459,9 +1459,42 @@ fn send_client_os_notification(title: &str, body: &str) {
     let _ = tx.try_send((title.to_owned(), body.to_owned()));
 }
 
+const STREAM_WINDOW_APP_ID: &str = "com.crackrammer.prismlink.stream";
+
+#[cfg(target_os = "windows")]
+fn set_windows_stream_app_user_model_id() {
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+    }
+    let wide: Vec<u16> = STREAM_WINDOW_APP_ID
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(wide.as_ptr());
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_stream_dock_icon() {
+    const STREAM_ICON_PNG_512: &[u8] = include_bytes!("../assets/stream-window-icon-512.png");
+    unsafe extern "C" {
+        fn prismlink_macos_set_stream_app_icon(png_bytes: *const u8, png_len: usize);
+    }
+    unsafe {
+        prismlink_macos_set_stream_app_icon(
+            STREAM_ICON_PNG_512.as_ptr(),
+            STREAM_ICON_PNG_512.len(),
+        );
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn set_sdl_window_icon(window: &mut sdl3::video::Window) {
-    const ICON_PNG: &[u8] =
-        include_bytes!("../../../apps/desktop-launcher/src-tauri/icons/128x128.png");
+    // Distinct emerald live-stream monitor icon so remote stream windows are visually
+    // unmistakable from the PrismLink control panel across Linux/Windows taskbars.
+    const ICON_PNG: &[u8] = include_bytes!("../assets/stream-window-icon-128.png");
     let mut decoder = png::Decoder::new(std::io::Cursor::new(ICON_PNG));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
     let Ok(mut reader) = decoder.read_info() else {
@@ -1487,6 +1520,12 @@ fn set_sdl_window_icon(window: &mut sdl3::video::Window) {
     ) {
         let _ = window.set_icon(&surf);
     }
+}
+
+#[cfg(target_os = "macos")]
+fn set_sdl_window_icon(_window: &mut sdl3::video::Window) {
+    // macOS Dock / Cmd-Tab icon is set at crisp 512x512 Retina resolution via
+    // `set_macos_stream_dock_icon()`; avoid downgrading it to 128x128 via SDL_SetWindowIcon.
 }
 
 /// Low-latency SDL3 multi-channel (`2.0`/`5.1`/`7.1`, 48kHz F32) speaker output.
@@ -3461,12 +3500,17 @@ where
         ipc_bridge = Some(bridge);
     }
 
-    // Set SDL3 app metadata BEFORE sdl3::init() so Wayland `app_id` strictly matches
-    // `com.crackrammer.prismlink.desktop` (case-sensitive under KDE Plasma 6 KWin!).
+    // Separate Windows taskbar grouping & distinct icon from the PrismLink control panel.
+    #[cfg(target_os = "windows")]
+    set_windows_stream_app_user_model_id();
+
+    // Set SDL3 app metadata BEFORE sdl3::init() so Wayland `app_id` matches the distinct
+    // `com.crackrammer.prismlink.stream.desktop` stream window icon (case-sensitive under KDE KWin!).
+    let _ = sdl3::hint::set("SDL_APP_ID", STREAM_WINDOW_APP_ID);
     let _ = sdl3::set_app_metadata(
-        Some("PrismLink"),
+        Some("PrismLink Remote Stream"),
         Some(env!("CARGO_PKG_VERSION")),
-        Some("com.crackrammer.prismlink"),
+        Some(STREAM_WINDOW_APP_ID),
     );
 
     if let Some(td) = cli.target_display.as_deref().map(str::trim)
@@ -3488,6 +3532,8 @@ where
     // Initialize SDL3 (Video + Multi-Channel Audio + Mic + Multi-Gamepad) + zero-queue wgpu/Vulkan + egui
     let sdl = sdl3::init()?;
     let video = sdl.video()?;
+    #[cfg(target_os = "macos")]
+    set_macos_stream_dock_icon();
     if client_settings.session.keep_awake {
         let _ = video.disable_screen_saver();
     }

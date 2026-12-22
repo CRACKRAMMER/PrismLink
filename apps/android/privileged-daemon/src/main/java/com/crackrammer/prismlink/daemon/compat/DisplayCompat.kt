@@ -94,6 +94,10 @@ object DisplayCompat {
         }
 
         // Android 12–13 fallback for physical screen mirror via SurfaceControl.createDisplay.
+        // Release any stale SurfaceControl display token at slot 0 before replacing it.
+        if (activeDisplays.containsKey(0)) {
+            releaseDisplay(0)
+        }
         val token = createViaSurfaceControl(name, safeW, safeH, surface, isRootUid)
         if (token != null) {
             val handle = ActiveDisplayHandle(
@@ -168,7 +172,8 @@ object DisplayCompat {
             if (staticMirror != null) return staticMirror
         }
 
-        // Path 2: DisplayManagerGlobal.getInstance().createVirtualDisplay(..., VirtualDisplayConfig, ...)
+        // Path 2: DisplayManagerGlobal.getInstance().createVirtualDisplay(Context, projection?, VirtualDisplayConfig, ...)
+        // Requires a real non-null Context with matching UID package/AttributionSource inside app_process!
         return runCatching {
             val flags = computeVirtualDisplayFlags(independentVirtual, isRootUid)
             val cfgBuilderClass = Class.forName("android.hardware.display.VirtualDisplayConfig\$Builder")
@@ -185,15 +190,37 @@ object DisplayCompat {
             val dmgClass = Class.forName("android.hardware.display.DisplayManagerGlobal")
             val dmg = dmgClass.getMethod("getInstance").invoke(null) ?: return@runCatching null
             val cfgClass = Class.forName("android.hardware.display.VirtualDisplayConfig")
-            val method = dmgClass.methods.firstOrNull { m ->
-                m.name == "createVirtualDisplay" && m.parameterTypes.any { it == cfgClass }
-            } ?: return@runCatching null
+            val shellCtx = PrivilegedContextCompat.getOrCreateShellContext() ?: return@runCatching null
 
-            val invokeArgs = method.parameterTypes.map { pt ->
-                if (pt == cfgClass) cfg else null
-            }.toTypedArray()
-            val vd = method.invoke(dmg, *invokeArgs) as? VirtualDisplay ?: return@runCatching null
-            val displayId = vd.display?.displayId ?: return@runCatching null
+            // Select only reference-typed overloads accepting (Context, ..., VirtualDisplayConfig, ...)
+            // so we never pass `null` into primitive int/boolean parameters.
+            val candidateMethods = dmgClass.methods.filter { m ->
+                m.name == "createVirtualDisplay" &&
+                    m.parameterTypes.any { it == cfgClass } &&
+                    m.parameterTypes.none { it.isPrimitive }
+            }
+            var createdVd: VirtualDisplay? = null
+            for (method in candidateMethods) {
+                val invokeArgs = method.parameterTypes.map { pt ->
+                    when {
+                        pt == cfgClass -> cfg
+                        pt.isAssignableFrom(shellCtx.javaClass) -> shellCtx
+                        else -> null
+                    }
+                }.toTypedArray()
+                val attempt = runCatching {
+                    method.invoke(dmg, *invokeArgs) as? VirtualDisplay
+                }.getOrNull()
+                if (attempt != null) {
+                    createdVd = attempt
+                    break
+                }
+            }
+            val vd = createdVd ?: return@runCatching null
+            val displayId = vd.display?.displayId ?: run {
+                runCatching { vd.release() }
+                return@runCatching null
+            }
             if (independentVirtual && displayId <= 0) {
                 runCatching { vd.release() }
                 return@runCatching null

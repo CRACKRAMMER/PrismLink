@@ -1,7 +1,7 @@
 //! mDNS discovery for Android Wireless Debugging (`_adb-tls-pairing._tcp` & `_adb-tls-connect._tcp`)
 //! plus optional external `adb` USB wired fallback detection (Desktop only, zero USB driver stack).
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::process::Command;
 use std::time::Duration;
 
@@ -12,6 +12,44 @@ use crate::AdbError;
 
 pub const MDNS_ADB_TLS_PAIRING: &str = "_adb-tls-pairing._tcp.local.";
 pub const MDNS_ADB_TLS_CONNECT: &str = "_adb-tls-connect._tcp.local.";
+
+/// Return `true` only for loopback or private/RFC1918/CGNAT/ULA LAN addresses.
+/// Rejects unspecified, multicast, broadcast, link-local (including `169.254.169.254` metadata),
+/// and public Internet IPs to prevent mDNS SSRF tricks.
+pub fn is_safe_adb_target_ip(ip: IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback() {
+                return allow_loopback;
+            }
+            if v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_link_local()
+                || v4.is_documentation()
+            {
+                return false;
+            }
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+            v4.is_private() || is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_safe_adb_target_ip(IpAddr::V4(mapped), allow_loopback);
+            }
+            if v6.is_loopback() {
+                return allow_loopback;
+            }
+            if v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            let first = v6.segments()[0];
+            // Allow Unique Local Addresses (`fc00::/7`); reject link-local (`fe80::/10`) and global unicast.
+            (first & 0xfe00) == 0xfc00
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredAdbService {
@@ -39,10 +77,15 @@ pub fn discover_adb_services(
         match receiver.recv_timeout(rem.min(Duration::from_millis(100))) {
             Ok(ServiceEvent::ServiceResolved(info)) => {
                 let port = info.get_port();
+                if port == 0 {
+                    continue;
+                }
                 let addrs: Vec<SocketAddr> = info
                     .get_addresses()
                     .iter()
-                    .map(|ip| SocketAddr::new(*ip, port))
+                    .copied()
+                    .filter(|ip| is_safe_adb_target_ip(*ip, true))
+                    .map(|ip| SocketAddr::new(ip, port))
                     .collect();
                 if !addrs.is_empty() {
                     found.push(DiscoveredAdbService {

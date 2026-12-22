@@ -8,9 +8,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
@@ -26,6 +28,7 @@ import java.security.SecureRandom
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Strictly privileged Android Host tier model (Tier 1 Shell/ADB/Shizuku & Tier 2 Root/KernelSU only).
@@ -54,14 +57,26 @@ object PrivilegeManager {
     const val PAIRING_NOTIFICATION_CHANNEL = "prismlink_wireless_adb_pairing"
     const val PAIRING_NOTIFICATION_ID = 48991
     const val KEY_PAIRING_CODE_REPLY = "adb_pairing_code"
-    const val EXTRA_PAIRING_HOST = "adb_pairing_host"
-    const val EXTRA_PAIRING_PORT = "adb_pairing_port"
     private const val SHIZUKU_PROVIDER_AUTHORITY = "moe.shizuku.privileged.api.shizuku"
+    private const val PAIRING_TARGET_TTL_MS = 180_000L
 
     private val listeners = CopyOnWriteArrayList<(PrivilegeStatus) -> Unit>()
+    private val activationLock = Any()
+    private val binderLock = Any()
 
     @Volatile
     private var activeService: IPrismLinkPrivileged? = null
+    private var activeDeathRecipient: IBinder.DeathRecipient? = null
+
+    private data class PendingPairingTarget(
+        val host: String,
+        val port: Int,
+        val expiresAtMs: Long,
+    )
+
+    // In-memory trusted pairing target so mutable PendingIntent fillIn() extras can NEVER redirect
+    // direct-reply pairing codes to an attacker-controlled host/port (Sec P1-3).
+    private val pendingPairingTarget = AtomicReference<PendingPairingTarget?>(null)
 
     @Volatile
     private var currentStatus: PrivilegeStatus = PrivilegeStatus(
@@ -164,7 +179,7 @@ object PrivilegeManager {
      * Tier 2 Root / KernelSU activation: launches the exact same `:privileged-daemon` DEX
      * under UID 0 via `su`, reusing Binder `Surface` zero-copy and unlocking `FLAG_SECURE` + `/dev/uinput`.
      */
-    fun activateViaRoot(context: Context, timeoutMs: Long = 5_000): PrivilegeStatus {
+    fun activateViaRoot(context: Context, timeoutMs: Long = 5_000): PrivilegeStatus = synchronized(activationLock) {
         val suBin = findSuBinary() ?: "su"
         val token = issueBinderToken()
         val apkPath = context.applicationInfo.sourceDir
@@ -172,7 +187,7 @@ object PrivilegeManager {
         val cmd = buildSafeRootLaunchCmd(apkPath, pkg, token)
         if (cmd == null) {
             PrismLinkBinderProvider.clearExpectedToken()
-            return updateStatus(
+            return@synchronized updateStatus(
                 PrivilegeStatus(
                     active = false,
                     tier = PrivilegeTier.NONE,
@@ -189,7 +204,6 @@ object PrivilegeManager {
             val proc = ProcessBuilder(suBin, "-c", cmd)
                 .redirectErrorStream(true)
                 .start()
-            // Drain combined stdout/stderr on a daemon thread to prevent pipe buffer stalls
             Thread({
                 runCatching { proc.inputStream.use { it.readBytes() } }
             }, "prismlink-su-drain").apply {
@@ -202,7 +216,8 @@ object PrivilegeManager {
 
         if (!launched || !latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
             PrismLinkBinderProvider.clearExpectedToken()
-            return updateStatus(
+            pendingLatch = null
+            return@synchronized updateStatus(
                 PrivilegeStatus(
                     active = false,
                     tier = PrivilegeTier.NONE,
@@ -211,18 +226,30 @@ object PrivilegeManager {
                 ),
             )
         }
-        return currentStatus
+        pendingLatch = null
+        currentStatus
     }
 
     /**
-     * Tier 1 Wireless ADB self-activation (loopback `_adb-tls-connect._tcp`) via pure-Rust UniFFI.
+     * Tier 1 Wireless ADB self-activation (strictly local device IP + valid port 1..65535) via pure-Rust UniFFI.
      */
     fun activateViaWirelessAdb(
         context: Context,
         host: String,
         connectPort: Int,
         timeoutMs: Long = 6_000,
-    ): PrivilegeStatus {
+    ): PrivilegeStatus = synchronized(activationLock) {
+        val localIps = collectLocalDeviceIps()
+        if (!isLocalDeviceHost(host, localIps) || connectPort !in 1..65535) {
+            return@synchronized updateStatus(
+                PrivilegeStatus(
+                    active = false,
+                    tier = PrivilegeTier.NONE,
+                    uid = -1,
+                    detail = "Wireless ADB activation rejected: non-local host or invalid port",
+                ),
+            )
+        }
         val token = issueBinderToken()
         val apkPath = context.applicationInfo.sourceDir
         val pkg = context.packageName
@@ -242,7 +269,8 @@ object PrivilegeManager {
         }
         if (res.isFailure || !latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
             PrismLinkBinderProvider.clearExpectedToken()
-            return updateStatus(
+            pendingLatch = null
+            return@synchronized updateStatus(
                 PrivilegeStatus(
                     active = false,
                     tier = PrivilegeTier.NONE,
@@ -251,39 +279,91 @@ object PrivilegeManager {
                 ),
             )
         }
-        return currentStatus
+        pendingLatch = null
+        currentStatus
     }
 
     /**
-     * Discover on-device `_adb-tls-connect._tcp` (strictly filtered to loopback or local device IPs
-     * so we never activate or leak our binder token to another phone on the same Wi-Fi network)
-     * and silently reconnect after reboot when Wireless Debugging is enabled.
+     * Discover all on-device `_adb-tls-connect._tcp` candidates (strictly filtered to local device IPs
+     * with a scoped `MulticastLock`) and try each candidate so forged LAN mDNS records cannot DoS auto-reconnect.
      */
     fun tryAutoReconnectWirelessAdb(context: Context): PrivilegeStatus {
-        val localIps = collectLocalDeviceIps()
-        val services = runCatching { adbDiscoverWirelessServices(1_500uL) }.getOrDefault(emptyList())
-        for (svc in services) {
-            if (svc.isPairing) continue
-            for (addr in svc.addrs) {
-                val (host, port) = parseHostPort(addr) ?: continue
-                if (isLocalDeviceHost(host, localIps)) {
-                    return activateViaWirelessAdb(context, host, port)
-                }
+        val candidates = discoverLocalAdbServices(context, isPairing = false)
+        for ((host, port) in candidates) {
+            val st = activateViaWirelessAdb(context, host, port)
+            if (st.active) {
+                return st
             }
         }
         return currentStatus
     }
 
+    /**
+     * Discover deduplicated on-device `_adb-tls-pairing._tcp` (`isPairing = true`) or
+     * `_adb-tls-connect._tcp` (`isPairing = false`) endpoints strictly matching loopback / local IPs.
+     */
+    fun discoverLocalAdbServices(
+        context: Context,
+        isPairing: Boolean,
+        timeoutMs: Long = 2_000L,
+    ): List<Pair<String, Int>> {
+        val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val mlock = runCatching {
+            wifi?.createMulticastLock("prismlink-adb-mdns")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }.getOrNull()
+        try {
+            val localIps = collectLocalDeviceIps()
+            val services = runCatching { adbDiscoverWirelessServices(timeoutMs.toULong()) }.getOrDefault(emptyList())
+            val out = LinkedHashSet<Pair<String, Int>>()
+            for (svc in services) {
+                if (svc.isPairing != isPairing) continue
+                for (addr in svc.addrs) {
+                    val (host, port) = parseHostPort(addr) ?: continue
+                    if (port in 1..65535 && isLocalDeviceHost(host, localIps)) {
+                        out.add(host to port)
+                    }
+                }
+            }
+            return out.toList()
+        } finally {
+            runCatching {
+                if (mlock?.isHeld == true) {
+                    mlock.release()
+                }
+            }
+        }
+    }
+
+    fun discoverLocalAdbService(
+        context: Context,
+        isPairing: Boolean,
+        timeoutMs: Long = 2_000L,
+    ): Pair<String, Int>? = discoverLocalAdbServices(context, isPairing, timeoutMs).firstOrNull()
+
+    private fun canonicalizeIp(host: String): String {
+        val stripped = host.trim().removePrefix("[").removeSuffix("]").substringBefore('%').lowercase()
+        if (stripped == "localhost") return "127.0.0.1"
+        return runCatching { InetAddress.getByName(stripped).hostAddress?.lowercase() ?: stripped }
+            .getOrDefault(stripped)
+    }
+
     internal fun isLocalDeviceHost(host: String, localIps: Set<String>): Boolean {
-        val normalized = host.substringBefore('%').lowercase()
-        if (normalized == "127.0.0.1" || normalized == "::1" || normalized == "localhost") {
+        val raw = host.trim().removePrefix("[").removeSuffix("]").substringBefore('%').lowercase()
+        if (raw == "127.0.0.1" || raw == "::1" || raw == "localhost") {
             return true
         }
-        return normalized in localIps
+        if (raw in localIps) {
+            return true
+        }
+        val canon = canonicalizeIp(raw)
+        return canon == "127.0.0.1" || canon == "::1" || canon == "0:0:0:0:0:0:0:1" || canon in localIps
     }
 
     private fun collectLocalDeviceIps(): Set<String> {
-        val out = mutableSetOf("127.0.0.1", "::1")
+        val out = mutableSetOf("127.0.0.1", "::1", "0:0:0:0:0:0:0:1")
         runCatching {
             val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
             while (ifaces.hasMoreElements()) {
@@ -302,8 +382,7 @@ object PrivilegeManager {
     }
 
     /**
-     * Pair with on-device Wireless Debugging using the 6-digit pairing code entered in the
-     * notification direct-reply action.
+     * Pair with on-device Wireless Debugging (strictly validating local device host & port 1..65535).
      */
     fun completeWirelessAdbPairing(
         context: Context,
@@ -311,30 +390,52 @@ object PrivilegeManager {
         pairingPort: Int,
         pairingCode: String,
     ): Result<String> {
+        val localIps = collectLocalDeviceIps()
+        if (!isLocalDeviceHost(host, localIps) || pairingPort !in 1..65535) {
+            return Result.failure(IllegalArgumentException("Refused non-local ADB pairing host or invalid port"))
+        }
+        val trimmedCode = pairingCode.trim()
+        if (trimmedCode.length != 6 || !trimmedCode.all(Char::isDigit)) {
+            return Result.failure(IllegalArgumentException("Pairing code must be 6 digits"))
+        }
         return runCatching {
             val outcome = adbPairWirelessDevice(
                 storageDir = context.filesDir.absolutePath,
                 host = host,
                 port = pairingPort.toUShort(),
-                pairingCode = pairingCode.trim(),
-                keyLabel = "prismlink@${android.os.Build.MODEL}",
+                pairingCode = trimmedCode,
+                keyLabel = "prismlink@${Build.MODEL}",
             )
             outcome.peerDeviceGuid
         }
     }
 
+    internal fun consumePendingPairingTarget(): Pair<String, Int>? {
+        val target = pendingPairingTarget.getAndSet(null) ?: return null
+        if (SystemClock.elapsedRealtime() > target.expiresAtMs) {
+            return null
+        }
+        return target.host to target.port
+    }
+
     /**
      * Post a direct-reply notification allowing the user to enter the 6-digit Wireless Debugging
      * pairing code without leaving Android's Developer Options screen.
+     *
+     * Returns `true` if posted, `false` if `POST_NOTIFICATIONS` permission is not granted or target invalid.
      */
-    fun showWirelessAdbPairingNotification(context: Context, host: String, pairingPort: Int) {
+    fun showWirelessAdbPairingNotification(context: Context, host: String, pairingPort: Int): Boolean {
+        val localIps = collectLocalDeviceIps()
+        if (!isLocalDeviceHost(host, localIps) || pairingPort !in 1..65535) {
+            return false
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) {
-            return
+            return false
         }
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return false
         val channel = NotificationChannel(
             PAIRING_NOTIFICATION_CHANNEL,
             "Wireless ADB Pairing",
@@ -342,13 +443,20 @@ object PrivilegeManager {
         )
         nm.createNotificationChannel(channel)
 
+        // Store trusted (host, port) in-memory instead of Intent extras so a mutable PendingIntent
+        // fill-in Intent from a third-party NotificationListener cannot redirect pairing traffic.
+        pendingPairingTarget.set(
+            PendingPairingTarget(
+                host = host,
+                port = pairingPort,
+                expiresAtMs = SystemClock.elapsedRealtime() + PAIRING_TARGET_TTL_MS,
+            ),
+        )
+
         val remoteInput = RemoteInput.Builder(KEY_PAIRING_CODE_REPLY)
             .setLabel("Enter 6-digit Wireless Debugging pairing code")
             .build()
-        val replyIntent = Intent(context, AdbPairingReplyReceiver::class.java).apply {
-            putExtra(EXTRA_PAIRING_HOST, host)
-            putExtra(EXTRA_PAIRING_PORT, pairingPort)
-        }
+        val replyIntent = Intent(context, AdbPairingReplyReceiver::class.java)
         val pendingIntent = PendingIntent.getBroadcast(
             context,
             PAIRING_NOTIFICATION_ID,
@@ -369,6 +477,7 @@ object PrivilegeManager {
             .setAutoCancel(true)
             .build()
         nm.notify(PAIRING_NOTIFICATION_ID, notification)
+        return true
     }
 
     internal fun onPrivilegedBinderRegistered(service: IPrismLinkPrivileged, callingUid: Int) {
@@ -383,11 +492,24 @@ object PrivilegeManager {
                 PrivilegeTier.TIER1_WIRELESS_ADB
             }
         }
-        activeService = service
-        runCatching {
-            service.asBinder().linkToDeath(
-                {
-                    activeService = null
+        synchronized(binderLock) {
+            // Unlink prior daemon death recipient so a departing old daemon NEVER wipes the new active one.
+            val prevSvc = activeService
+            val prevDeath = activeDeathRecipient
+            if (prevSvc != null && prevDeath != null) {
+                runCatching { prevSvc.asBinder().unlinkToDeath(prevDeath, 0) }
+            }
+            val deathRecipient = IBinder.DeathRecipient {
+                val cleared = synchronized(binderLock) {
+                    if (activeService === service) {
+                        activeService = null
+                        activeDeathRecipient = null
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (cleared) {
                     updateStatus(
                         PrivilegeStatus(
                             active = false,
@@ -396,9 +518,11 @@ object PrivilegeManager {
                             detail = "Privileged daemon disconnected",
                         ),
                     )
-                },
-                0,
-            )
+                }
+            }
+            activeService = service
+            activeDeathRecipient = deathRecipient
+            runCatching { service.asBinder().linkToDeath(deathRecipient, 0) }
         }
         updateStatus(
             PrivilegeStatus(
@@ -412,8 +536,17 @@ object PrivilegeManager {
     }
 
     fun shutdownDaemon() {
-        runCatching { activeService?.shutdown() }
-        activeService = null
+        val svc = synchronized(binderLock) {
+            val prev = activeService
+            val prevDeath = activeDeathRecipient
+            if (prev != null && prevDeath != null) {
+                runCatching { prev.asBinder().unlinkToDeath(prevDeath, 0) }
+            }
+            activeService = null
+            activeDeathRecipient = null
+            prev
+        }
+        runCatching { svc?.shutdown() }
         updateStatus(
             PrivilegeStatus(
                 active = false,
@@ -424,17 +557,18 @@ object PrivilegeManager {
         )
     }
 
-    private fun updateStatus(next: PrivilegeStatus): PrivilegeStatus {
-        currentStatus = next
-        listeners.forEach { runCatching { it(next) } }
-        return next
+    private fun updateStatus(status: PrivilegeStatus): PrivilegeStatus {
+        currentStatus = status
+        listeners.forEach { listener -> runCatching { listener(status) } }
+        return status
     }
 
-    internal fun parseHostPort(addr: String): Pair<String, Int>? {
-        val idx = addr.lastIndexOf(':')
-        if (idx <= 0 || idx >= addr.lastIndex) return null
-        val host = addr.substring(0, idx).removePrefix("[").removeSuffix("]")
-        val port = addr.substring(idx + 1).toIntOrNull() ?: return null
+    private fun parseHostPort(raw: String): Pair<String, Int>? {
+        val trimmed = raw.trim()
+        val lastColon = trimmed.lastIndexOf(':')
+        if (lastColon <= 0 || lastColon >= trimmed.length - 1) return null
+        val host = trimmed.substring(0, lastColon).removePrefix("[").removeSuffix("]")
+        val port = trimmed.substring(lastColon + 1).toIntOrNull() ?: return null
         return host to port
     }
 }

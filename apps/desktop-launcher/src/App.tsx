@@ -73,6 +73,7 @@ import {
   type UnifiedSettingsCategory,
 } from "@prismlink/ui";
 import { collectHostTags, filterAddressBook, type HostFilter, type HostSortMode } from "./addressBook";
+import { DesktopCollaborationPanel } from "./components/DesktopCollaborationPanel";
 import { createSettingsQueue } from "./settingsQueue";
 import {
   LAUNCHER_VERSION,
@@ -112,7 +113,7 @@ import {
   wakeHostByMac,
 } from "./tauriBridge";
 
-type NavPage = "hosts" | "this_device" | "settings";
+type NavPage = "hosts" | "this_device" | "collaboration" | "settings";
 type HostViewMode = "grid" | "list";
 
 function mapLegacySettingsCategory(raw: string): UnifiedSettingsCategory {
@@ -134,6 +135,7 @@ function resolveInitialNav(): {
   }
   const h = window.location.hash.replace("#", "");
   if (h === "this_device") return { page: "this_device", settingsCategory: "general" };
+  if (h === "collaboration" || h === "sync") return { page: "collaboration", settingsCategory: "general" };
   if (h.startsWith("admin=")) {
     return {
       page: "this_device",
@@ -1073,6 +1075,12 @@ export const App: React.FC = () => {
       id: "this_device",
       label: t("nav.this_device"),
       Icon: Server,
+      badge: null,
+    },
+    {
+      id: "collaboration",
+      label: zh ? "跨端协同" : "Sync",
+      Icon: Layers,
       badge: null,
     },
     {
@@ -2544,7 +2552,10 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {/* Page 3: Unified Settings Center */}
+        {/* Page 3: Persistent Cross-Device Collaboration & Android ADB Helper */}
+        {page === "collaboration" && <DesktopCollaborationPanel zh={zh} />}
+
+        {/* Page 4: Unified Settings Center */}
         {page === "settings" && (
           <div className="pl-main-pad pl-view-enter">
             <UnifiedSettingsCenter

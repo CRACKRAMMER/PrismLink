@@ -8,6 +8,10 @@ import androidx.core.app.RemoteInput
 /**
  * Handles the 6-digit Wireless Debugging pairing code submitted directly from the Android
  * notification shade without switching away from Developer Options.
+ *
+ * Security invariant: reads `(host, port)` strictly from `PrivilegeManager.consumePendingPairingTarget()`
+ * in-memory state instead of mutable `PendingIntent` extras (prevents third-party NotificationListener
+ * `fillIn()` host/port redirect attacks).
  */
 class AdbPairingReplyReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -16,9 +20,8 @@ class AdbPairingReplyReceiver : BroadcastReceiver() {
             ?.toString()
             ?.trim()
             .orEmpty()
-        val host = intent.getStringExtra(PrivilegeManager.EXTRA_PAIRING_HOST).orEmpty()
-        val port = intent.getIntExtra(PrivilegeManager.EXTRA_PAIRING_PORT, 0)
-        if (reply.isEmpty() || host.isEmpty() || port <= 0) return
+        if (reply.length != 6 || !reply.all(Char::isDigit)) return
+        val (host, port) = PrivilegeManager.consumePendingPairingTarget() ?: return
 
         val pending = goAsync()
         Thread({

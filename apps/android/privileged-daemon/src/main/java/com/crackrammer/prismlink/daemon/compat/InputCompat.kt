@@ -85,6 +85,9 @@ object InputCompat {
         }.getOrDefault(false)
     }
 
+    @Volatile
+    private var touchDownTimeMs: Long = 0L
+
     fun injectMotionEvent(
         action: Int,
         x: Float,
@@ -94,34 +97,60 @@ object InputCompat {
     ): Boolean {
         val (mgr, inject) = resolveManager() ?: return false
         val now = SystemClock.uptimeMillis()
+        val isTouchGesture = action == MotionEvent.ACTION_DOWN ||
+            action == MotionEvent.ACTION_MOVE ||
+            action == MotionEvent.ACTION_UP ||
+            action == MotionEvent.ACTION_CANCEL
+        val downTime = when (action) {
+            MotionEvent.ACTION_DOWN -> {
+                touchDownTimeMs = now
+                now
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val existing = touchDownTimeMs
+                if (existing > 0L) existing else now.also { touchDownTimeMs = it }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val existing = touchDownTimeMs
+                touchDownTimeMs = 0L
+                if (existing > 0L) existing else now
+            }
+            else -> now
+        }
         val props = arrayOf(
             MotionEvent.PointerProperties().apply {
                 id = 0
-                toolType = MotionEvent.TOOL_TYPE_MOUSE
+                toolType = if (isTouchGesture) MotionEvent.TOOL_TYPE_FINGER else MotionEvent.TOOL_TYPE_MOUSE
             },
         )
         val coords = arrayOf(
             MotionEvent.PointerCoords().apply {
                 this.x = x
                 this.y = y
-                pressure = if (buttonState != 0 || action == MotionEvent.ACTION_DOWN) 1.0f else 0.0f
+                pressure = if (isTouchGesture && action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL) {
+                    1.0f
+                } else {
+                    0.0f
+                }
                 size = 1.0f
             },
         )
+        val source = if (isTouchGesture) InputDevice.SOURCE_TOUCHSCREEN else InputDevice.SOURCE_MOUSE
+        val effectiveButtons = if (isTouchGesture) 0 else buttonState
         val event = MotionEvent.obtain(
-            now,
+            downTime,
             now,
             action,
             1,
             props,
             coords,
             0,
-            buttonState,
+            effectiveButtons,
             1.0f,
             1.0f,
             0,
             0,
-            InputDevice.SOURCE_MOUSE,
+            source,
             0,
         )
         return try {

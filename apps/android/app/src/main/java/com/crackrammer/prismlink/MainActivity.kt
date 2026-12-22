@@ -157,6 +157,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.crackrammer.prismlink.ui.AndroidHostScreen
 import com.crackrammer.prismlink.ui.AndroidLang
 import com.crackrammer.prismlink.ui.AndroidSettingsScreen
 import com.crackrammer.prismlink.ui.AndroidThemeMode
@@ -200,7 +201,7 @@ import kotlin.math.roundToInt
 
 enum class TouchControlMode { Trackpad, DirectTouch }
 
-private enum class HomeTab { Devices, Settings }
+private enum class HomeTab { Devices, Host, Settings }
 
 // Android can filter mDNS on Wi-Fi. Release the lock even if a connection
 // is still waiting for the host operator after the discovery phase.
@@ -973,6 +974,12 @@ private fun PrismLinkApp(
                     onCheckAppUpdate = { ver, pre -> client.checkAppUpdate(ver, pre) },
                     modifier = Modifier.padding(contentPadding),
                 )
+            } else if (activeTab == HomeTab.Host) {
+                AndroidHostScreen(
+                    zh = zh,
+                    onShowNotice = { msg -> showNotice(msg) },
+                    modifier = Modifier.padding(contentPadding),
+                )
             } else {
                 val devices = remember(savedHosts, discoveredHosts, filterMode, searchQuery) {
                     deviceList(savedHosts, discoveredHosts, filterMode, searchQuery)
@@ -1333,6 +1340,12 @@ private fun PrismLinkApp(
                         label = { Text(if (zh) "设备" else "Devices", fontSize = 11.sp) },
                     )
                     NavigationRailItem(
+                        selected = activeTab == HomeTab.Host,
+                        onClick = { activeTab = HomeTab.Host },
+                        icon = { Icon(PrismIcons.ShieldCheck, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                        label = { Text(if (zh) "被控" else "Host", fontSize = 11.sp) },
+                    )
+                    NavigationRailItem(
                         selected = activeTab == HomeTab.Settings,
                         onClick = { activeTab = HomeTab.Settings },
                         icon = { Icon(PrismIcons.Settings, contentDescription = null, modifier = Modifier.size(20.dp)) },
@@ -1346,7 +1359,11 @@ private fun PrismLinkApp(
                     topBar = {
                         CompactTopBar(
                             zh = zh,
-                            title = if (activeTab == HomeTab.Devices) (if (zh) "我的设备" else "My Devices") else (if (zh) "客户端设置" else "Settings"),
+                            title = when (activeTab) {
+                                HomeTab.Devices -> if (zh) "我的设备" else "My Devices"
+                                HomeTab.Host -> if (zh) "本机被控与协同" else "Android Host & Sync"
+                                HomeTab.Settings -> if (zh) "客户端设置" else "Settings"
+                            },
                             showBrand = false,
                             scanningLan = scanningLan,
                             themeMode = themeMode,
@@ -1372,7 +1389,11 @@ private fun PrismLinkApp(
                 topBar = {
                     CompactTopBar(
                         zh = zh,
-                        title = if (activeTab == HomeTab.Devices) "PrismLink" else (if (zh) "设置" else "Settings"),
+                        title = when (activeTab) {
+                            HomeTab.Devices -> "PrismLink"
+                            HomeTab.Host -> if (zh) "本机被控" else "Android Host"
+                            HomeTab.Settings -> if (zh) "设置" else "Settings"
+                        },
                         showBrand = activeTab == HomeTab.Devices,
                         scanningLan = scanningLan,
                         themeMode = themeMode,
@@ -1397,6 +1418,12 @@ private fun PrismLinkApp(
                             onClick = { activeTab = HomeTab.Devices },
                             icon = { Icon(PrismIcons.Monitor, contentDescription = null, modifier = Modifier.size(21.dp)) },
                             label = { Text(if (zh) "设备" else "Devices", fontSize = 11.5.sp) },
+                        )
+                        NavigationBarItem(
+                            selected = activeTab == HomeTab.Host,
+                            onClick = { activeTab = HomeTab.Host },
+                            icon = { Icon(PrismIcons.ShieldCheck, contentDescription = null, modifier = Modifier.size(21.dp)) },
+                            label = { Text(if (zh) "被控" else "Host", fontSize = 11.5.sp) },
                         )
                         NavigationBarItem(
                             selected = false,

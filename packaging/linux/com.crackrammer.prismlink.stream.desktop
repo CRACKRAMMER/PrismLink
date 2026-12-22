@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=PrismLink Remote Stream
+Comment=Low-latency remote desktop and game streaming window
+Exec=/usr/bin/prismlink
+Icon=com.crackrammer.prismlink.stream
+StartupWMClass=com.crackrammer.prismlink.stream
+Terminal=false
+NoDisplay=true
+Categories=Network;RemoteAccess;

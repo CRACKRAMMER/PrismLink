@@ -9,12 +9,12 @@
 use std::collections::VecDeque;
 #[cfg(unix)]
 use std::io;
-#[cfg(unix)]
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
-use prismlink_media_common::AudioPcmFrame;
+use prismlink_host_core::{AudioBackend, AudioStreamHandle, HostError, VirtualMicStatus};
+use prismlink_media_common::{AudioCaptureConfig, AudioPcmFrame, VirtualMicConfig};
 
 pub const ANDROID_AUDIO_SAMPLE_RATE_HZ: u32 = 48_000;
 pub const ANDROID_AUDIO_CHANNELS: u16 = 2;
@@ -53,6 +53,7 @@ impl AudioFrameDuration {
 pub struct SocketpairAudioReceiver {
     duration: AudioFrameDuration,
     queue: Mutex<VecDeque<AudioPcmFrame>>,
+    ready: Condvar,
     degraded: AtomicBool,
     degraded_reason: Mutex<Option<String>>,
     stopped: AtomicBool,
@@ -65,6 +66,7 @@ impl SocketpairAudioReceiver {
         Self {
             duration,
             queue: Mutex::new(VecDeque::with_capacity(MAX_QUEUED_AUDIO_FRAMES)),
+            ready: Condvar::new(),
             degraded: AtomicBool::new(false),
             degraded_reason: Mutex::new(None),
             stopped: AtomicBool::new(false),
@@ -106,6 +108,16 @@ impl SocketpairAudioReceiver {
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
         self.queue.lock().unwrap().clear();
+        self.ready.notify_all();
+    }
+
+    /// Re-arm the receiver for a fresh remote session after a previous session stopped.
+    pub fn reset_for_new_session(&self) {
+        self.queue.lock().unwrap().clear();
+        self.degraded.store(false, Ordering::Release);
+        *self.degraded_reason.lock().unwrap() = None;
+        self.stopped.store(false, Ordering::Release);
+        self.ready.notify_all();
     }
 
     /// Push one raw little-endian f32 stereo PCM frame using non-blocking drop-old backpressure.
@@ -142,12 +154,26 @@ impl SocketpairAudioReceiver {
         }
         q.push_back(frame);
         self.received_frames.fetch_add(1, Ordering::Relaxed);
+        self.ready.notify_one();
         Ok(())
     }
 
     /// Pop the next queued 48 kHz PCM frame for Opus encoding.
     pub fn pop_frame(&self) -> Option<AudioPcmFrame> {
         self.queue.lock().unwrap().pop_front()
+    }
+
+    /// Wait up to `timeout` for the next PCM frame, returning `None` on timeout or stop.
+    ///
+    /// Always blocks on the condvar up to `timeout` when empty (including while `stopped == true`),
+    /// so caller pump loops never spin at 100% CPU when video stops before audio or audio is degraded.
+    pub fn pop_frame_timeout(&self, timeout: Duration) -> Option<AudioPcmFrame> {
+        let mut q = self.queue.lock().unwrap();
+        if let Some(frame) = q.pop_front() {
+            return Some(frame);
+        }
+        let (mut q, _) = self.ready.wait_timeout(q, timeout).unwrap();
+        q.pop_front()
     }
 
     /// Drain a Unix `socketpair` read FD on a dedicated background task until EOF/EPIPE or `stop()`.
@@ -292,4 +318,90 @@ pub fn create_nonblocking_audio_socketpair()
         }
     }
     Ok((read_fd, write_fd))
+}
+
+struct SocketpairAudioStreamHandle {
+    stop_flag: Arc<AtomicBool>,
+    receiver: Arc<SocketpairAudioReceiver>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for SocketpairAudioStreamHandle {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        self.receiver.ready.notify_all();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl AudioStreamHandle for SocketpairAudioStreamHandle {
+    fn stop(self: Box<Self>) {
+        drop(self);
+    }
+}
+
+/// `host-core::AudioBackend` backed by Android's non-blocking `socketpair` PCM receiver.
+///
+/// Fault-isolated: if privileged `CAPTURE_AUDIO_OUTPUT` fails or degrades on a device, this
+/// stream stays quietly idle without ever terminating the active video/input remote session.
+pub struct SocketpairAudioBackend {
+    receiver: Arc<SocketpairAudioReceiver>,
+}
+
+impl SocketpairAudioBackend {
+    pub fn new(receiver: Arc<SocketpairAudioReceiver>) -> Self {
+        Self { receiver }
+    }
+}
+
+impl AudioBackend for SocketpairAudioBackend {
+    fn start_system_capture(
+        &self,
+        _config: AudioCaptureConfig,
+        pcm_tx: crossbeam_channel::Sender<AudioPcmFrame>,
+    ) -> Result<Box<dyn AudioStreamHandle>, HostError> {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_flag);
+        let receiver = Arc::clone(&self.receiver);
+        let join = std::thread::Builder::new()
+            .name("prismlink-android-audio-pump".into())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    if let Some(frame) = receiver.pop_frame_timeout(Duration::from_millis(25))
+                        && matches!(
+                            pcm_tx.try_send(frame),
+                            Err(crossbeam_channel::TrySendError::Disconnected(_))
+                        )
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| HostError::Audio(format!("failed to spawn Android audio pump: {e}")))?;
+
+        Ok(Box::new(SocketpairAudioStreamHandle {
+            stop_flag,
+            receiver: Arc::clone(&self.receiver),
+            join: Some(join),
+        }))
+    }
+
+    fn start_virtual_mic(
+        &self,
+        _config: VirtualMicConfig,
+        _pcm_rx: crossbeam_channel::Receiver<AudioPcmFrame>,
+    ) -> Result<Box<dyn AudioStreamHandle>, HostError> {
+        Err(HostError::Unsupported(
+            "virtual microphone injection is not supported on Android Host".into(),
+        ))
+    }
+
+    fn check_virtual_mic_readiness(&self) -> VirtualMicStatus {
+        VirtualMicStatus::MissingDriver {
+            guidance: "Android Host streams system audio out; uplink virtual mic is desktop-only."
+                .into(),
+        }
+    }
 }

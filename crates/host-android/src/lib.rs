@@ -13,7 +13,7 @@ pub use audio_socketpair::create_nonblocking_audio_socketpair;
 pub use audio_socketpair::{
     ANDROID_AUDIO_CHANNELS, ANDROID_AUDIO_FRAME_SAMPLES_10MS, ANDROID_AUDIO_FRAME_SAMPLES_20MS,
     ANDROID_AUDIO_SAMPLE_RATE_HZ, AudioFrameDuration, MAX_QUEUED_AUDIO_FRAMES,
-    SocketpairAudioReceiver,
+    SocketpairAudioBackend, SocketpairAudioReceiver,
 };
 pub use input_bridge::{
     AndroidInputRouter, AndroidPrivilegeTier, AndroidPrivilegedInputSink, InputRouteTarget,

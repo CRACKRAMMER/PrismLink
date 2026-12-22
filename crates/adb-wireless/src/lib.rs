@@ -6,7 +6,7 @@ pub mod spake25519;
 
 pub use discovery::{
     DiscoveredAdbService, MDNS_ADB_TLS_CONNECT, MDNS_ADB_TLS_PAIRING,
-    detect_external_adb_usb_devices, discover_adb_services,
+    detect_external_adb_usb_devices, discover_adb_services, is_safe_adb_target_ip,
 };
 pub use error::AdbError;
 pub use protocol::{
@@ -162,7 +162,7 @@ mod tests {
         assert!(cmd.contains("app_process /system/bin"));
         assert!(cmd.contains("--package com.crackrammer.prismlink --token tok_1234-ABCD"));
 
-        // Reject shell injection attempts
+        // Reject shell injection, arbitrary /data/local/tmp DEX paths, and foreign packages
         assert!(
             build_privileged_daemon_launch_cmd(
                 "/data/app/base.apk;rm -rf /",
@@ -173,12 +173,42 @@ mod tests {
         );
         assert!(
             build_privileged_daemon_launch_cmd(
+                "/data/local/tmp/evil.dex",
+                "com.crackrammer.prismlink",
+                "tok1"
+            )
+            .is_err()
+        );
+        assert!(
+            build_privileged_daemon_launch_cmd("/data/app/base.apk", "com.evil.other", "tok1")
+                .is_err()
+        );
+        assert!(
+            build_privileged_daemon_launch_cmd(
                 "/data/app/base.apk",
                 "com.crackrammer.prismlink",
                 "tok;id"
             )
             .is_err()
         );
+
+        // SSRF IP filter: allow LAN RFC1918 / CGNAT / ULA; reject metadata & public IPs
+        assert!(is_safe_adb_target_ip(
+            "192.168.1.50".parse().unwrap(),
+            false
+        ));
+        assert!(is_safe_adb_target_ip(
+            "100.100.10.2".parse().unwrap(),
+            false
+        ));
+        assert!(!is_safe_adb_target_ip("127.0.0.1".parse().unwrap(), false));
+        assert!(is_safe_adb_target_ip("127.0.0.1".parse().unwrap(), true));
+        assert!(!is_safe_adb_target_ip(
+            "169.254.169.254".parse().unwrap(),
+            true
+        ));
+        assert!(!is_safe_adb_target_ip("8.8.8.8".parse().unwrap(), true));
+        assert!(!is_safe_adb_target_ip("0.0.0.0".parse().unwrap(), true));
     }
 
     #[tokio::test]

@@ -77,7 +77,10 @@ fi
 
 echo "[2/3] Assembling AppDir..."
 rm -rf "$APPDIR"
-mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/128x128/apps"
+mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" \
+  "$APPDIR/usr/share/icons/hicolor/128x128/apps" \
+  "$APPDIR/usr/share/icons/hicolor/512x512/apps" \
+  "$APPDIR/usr/share/icons/hicolor/scalable/apps"
 install -Dm755 "$UNIFIED_BIN" "$APPDIR/usr/bin/prismlink"
 install -Dm755 "$ROOT_DIR/target/release/prismlink-relay" "$APPDIR/usr/bin/prismlink-relay"
 
@@ -89,9 +92,32 @@ if [ -f "$ROOT_DIR/apps/desktop-launcher/src-tauri/icons/128x128.png" ]; then
   cp "$ROOT_DIR/apps/desktop-launcher/src-tauri/icons/128x128.png" \
     "$APPDIR/usr/share/icons/hicolor/128x128/apps/com.crackrammer.prismlink.png"
 fi
+if [ -f "$ROOT_DIR/apps/desktop-launcher/src-tauri/icons/icon.png" ]; then
+  cp "$ROOT_DIR/apps/desktop-launcher/src-tauri/icons/icon.png" \
+    "$APPDIR/usr/share/icons/hicolor/512x512/apps/com.crackrammer.prismlink.png"
+fi
+if [ -f "$ROOT_DIR/apps/desktop-launcher/public/favicon.svg" ]; then
+  cp "$ROOT_DIR/apps/desktop-launcher/public/favicon.svg" \
+    "$APPDIR/usr/share/icons/hicolor/scalable/apps/com.crackrammer.prismlink.svg"
+fi
+
+if [ -f "$ROOT_DIR/crates/client-desktop/assets/stream-window-icon-128.png" ]; then
+  cp "$ROOT_DIR/crates/client-desktop/assets/stream-window-icon-128.png" \
+    "$APPDIR/usr/share/icons/hicolor/128x128/apps/com.crackrammer.prismlink.stream.png"
+fi
+if [ -f "$ROOT_DIR/crates/client-desktop/assets/stream-window-icon-512.png" ]; then
+  cp "$ROOT_DIR/crates/client-desktop/assets/stream-window-icon-512.png" \
+    "$APPDIR/usr/share/icons/hicolor/512x512/apps/com.crackrammer.prismlink.stream.png"
+fi
+if [ -f "$ROOT_DIR/crates/client-desktop/assets/stream-window-icon.svg" ]; then
+  cp "$ROOT_DIR/crates/client-desktop/assets/stream-window-icon.svg" \
+    "$APPDIR/usr/share/icons/hicolor/scalable/apps/com.crackrammer.prismlink.stream.svg"
+fi
 
 install -Dm644 "$ROOT_DIR/packaging/linux/com.crackrammer.prismlink.desktop" \
   "$APPDIR/usr/share/applications/com.crackrammer.prismlink.desktop"
+install -Dm644 "$ROOT_DIR/packaging/linux/com.crackrammer.prismlink.stream.desktop" \
+  "$APPDIR/usr/share/applications/com.crackrammer.prismlink.stream.desktop"
 
 cat >"$APPDIR/com.crackrammer.prismlink.desktop" <<'EOF'
 [Desktop Entry]

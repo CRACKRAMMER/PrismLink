@@ -400,12 +400,17 @@ pub fn migrate_v02_config_dir(
         }
     };
 
+    let is_initial_migration = !paired_path.exists();
     let mut store = DeviceTrustStore::load_from_path(&paired_path)?;
     let now_unix = now_unix_secs();
-    let mut dirty = !paired_path.exists();
+    let mut dirty = is_initial_migration;
 
+    // Only import legacy v0.2 trust stores once during initial v0.2 -> 2.0 migration.
+    // Prevents later HostServer `authorized_clients.toml` changes from silently upgrading
+    // Per-Peer ACLs in `paired_devices.toml` on subsequent restarts.
     let legacy_auth_path = data_dir.join("authorized_clients.toml");
-    if legacy_auth_path.exists()
+    if is_initial_migration
+        && legacy_auth_path.exists()
         && let Ok(raw) = fs::read_to_string(&legacy_auth_path)
         && let Ok(parsed) = toml::from_str::<LegacyAuthorizedClientsFile>(&raw)
     {
@@ -444,7 +449,8 @@ pub fn migrate_v02_config_dir(
     }
 
     let legacy_known_path = data_dir.join("known_hosts.toml");
-    if legacy_known_path.exists()
+    if is_initial_migration
+        && legacy_known_path.exists()
         && let Ok(raw) = fs::read_to_string(&legacy_known_path)
         && let Ok(parsed) = toml::from_str::<LegacyKnownHostsFile>(&raw)
     {

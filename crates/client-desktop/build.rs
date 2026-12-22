@@ -2,6 +2,7 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/avcodec_decoder_shim.c");
     println!("cargo:rerun-if-changed=csrc/avformat_recorder_shim.c");
     println!("cargo:rerun-if-changed=csrc/v4l2_shim.c");
+    println!("cargo:rerun-if-changed=csrc/macos_app_icon.m");
     println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
 
     let mut build = cc::Build::new();
@@ -48,6 +49,15 @@ fn main() {
     }
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        cc::Build::new()
+            .file("csrc/macos_app_icon.m")
+            .flag("-fobjc-arc")
+            .flag("-Wall")
+            .flag("-Wextra")
+            .flag("-Werror")
+            .compile("prismlink_macos_icon");
+        println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=CoreGraphics");
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
         println!("cargo:rustc-link-lib=framework=ApplicationServices");
