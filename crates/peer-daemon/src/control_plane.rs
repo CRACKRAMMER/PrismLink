@@ -26,7 +26,7 @@ use prismlink_protocol::proto::{
 };
 use prismlink_protocol::{
     CONTROL_FRAME_MAX_POST_AUTH, CONTROL_FRAME_MAX_PRE_AUTH, ChannelId, DeviceId, IdentityKeypair,
-    PROTOCOL_VERSION, TcpMuxFrame,
+    PROTOCOL_VERSION, TcpMuxFrame, prefers_outbound_over_inbound,
 };
 use prost::Message;
 use rand::{Rng, RngCore};
@@ -50,6 +50,13 @@ const MAX_CONCURRENT_PLUGIN_DISPATCH_PER_PEER: usize = 16;
 const MAX_PIN_FAILURES_PER_IP: u32 = 5;
 const MAX_PIN_FAILURES_GLOBAL: usize = 20;
 const PIN_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const SIMULTANEOUS_COLLISION_WINDOW: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnDirection {
+    Outbound,
+    Inbound,
+}
 
 #[derive(Debug, Clone)]
 pub struct ActivePairPin {
@@ -76,9 +83,21 @@ pub struct PeerConnectionTable {
 #[derive(Clone)]
 struct ActivePeerConn {
     conn_id: u64,
+    direction: ConnDirection,
+    established_at: Instant,
     tx: mpsc::Sender<TcpMuxFrame>,
     shutdown_tx: watch::Sender<bool>,
     info: ConnectedPeerInfo,
+}
+
+struct ActivatedControlLoop<S> {
+    conn_id: u64,
+    peer_info: ConnectedPeerInfo,
+    reader: tokio::io::ReadHalf<S>,
+    tx: mpsc::Sender<TcpMuxFrame>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+    write_task: tokio::task::JoinHandle<()>,
 }
 
 struct PendingOutboundGuard<'a> {
@@ -147,9 +166,14 @@ impl PeerConnectionTable {
             .collect()
     }
 
-    fn has_outbound_or_active(&self, peer_id: &DeviceId) -> bool {
-        self.pending_outbound.lock().unwrap().contains_key(peer_id)
-            || self.active.read().unwrap().contains_key(peer_id)
+    fn has_pending_or_recent_outbound(&self, peer_id: &DeviceId) -> bool {
+        if self.pending_outbound.lock().unwrap().contains_key(peer_id) {
+            return true;
+        }
+        self.active.read().unwrap().get(peer_id).is_some_and(|c| {
+            c.direction == ConnDirection::Outbound
+                && c.established_at.elapsed() < SIMULTANEOUS_COLLISION_WINDOW
+        })
     }
 
     fn acquire_pending_outbound(&self, peer_id: DeviceId) -> PendingOutboundGuard<'_> {
@@ -165,12 +189,33 @@ impl PeerConnectionTable {
         }
     }
 
-    fn insert_active(&self, peer_id: DeviceId, conn: ActivePeerConn) {
-        let prev = self.active.write().unwrap().insert(peer_id, conn);
-        if let Some(old) = prev {
+    /// Install a newly authenticated connection using deterministic bidirectional tie-breaking.
+    ///
+    /// Returns `true` if `conn` is now active for `peer_id` (shutting down any superseded socket),
+    /// or `false` if a freshly established preferred-direction connection already exists (preventing
+    /// simultaneous-dial cross-cancellation where both peers kill each other's surviving socket).
+    fn try_insert_active(
+        &self,
+        local_id: DeviceId,
+        peer_id: DeviceId,
+        conn: ActivePeerConn,
+    ) -> bool {
+        let mut guard = self.active.write().unwrap();
+        if let Some(old) = guard.get(&peer_id)
+            && old.direction != conn.direction
+            && old.established_at.elapsed() < SIMULTANEOUS_COLLISION_WINDOW
+        {
+            let prefer_outbound = prefers_outbound_over_inbound(local_id, peer_id);
+            let new_is_preferred = (conn.direction == ConnDirection::Outbound) == prefer_outbound;
+            if !new_is_preferred {
+                return false;
+            }
+        }
+        if let Some(old) = guard.insert(peer_id, conn) {
             // Immediately signal any superseded connection loop to terminate cleanly
             let _ = old.shutdown_tx.send(true);
         }
+        true
     }
 
     fn remove_if_conn_id(&self, peer_id: &DeviceId, conn_id: u64) -> bool {
@@ -776,7 +821,7 @@ impl ControlPlaneCore {
         };
 
         // Deterministic simultaneous bidirectional dial tie-breaker
-        let has_outbound = self.connections.has_outbound_or_active(&peer_id);
+        let has_outbound = self.connections.has_pending_or_recent_outbound(&peer_id);
         if resolve_inbound_collision(self.identity.node_id(), peer_id, has_outbound)
             == PeerCollisionDecision::RejectDuplicateKeepReverse
         {
@@ -850,7 +895,15 @@ impl ControlPlaneCore {
             supported_plugins: negotiated_plugins,
             conn_id: 0,
         };
-        self.run_authenticated_control_loop(tls, peer_info).await
+        let Some(activated) =
+            self.activate_control_connection(tls, peer_info, ConnDirection::Inbound)
+        else {
+            return Ok(());
+        };
+        self.plugin_bus
+            .notify_peer_connected(activated.peer_info.clone())
+            .await;
+        self.drive_authenticated_control_loop(activated).await
     }
 
     async fn send_welcome_status<S: AsyncWrite + Unpin>(
@@ -943,6 +996,11 @@ impl ControlPlaneCore {
             .and_then(|c| c.first())
             .ok_or_else(|| DaemonError::Auth("peer presented no certificate".into()))?;
         let (peer_pubkey, peer_id) = extract_peer_ed25519_identity(peer_cert)?;
+        let _discovered_pending_guard = if expected_peer_id.is_none() {
+            Some(self.connections.acquire_pending_outbound(peer_id))
+        } else {
+            None
+        };
 
         let explicit_pin_pairing = pairing_pin.is_some();
         if !explicit_pin_pairing
@@ -1093,11 +1151,20 @@ impl ControlPlaneCore {
                     supported_plugins: welcome.negotiated_plugins,
                     conn_id: 0,
                 };
+                // Install synchronously BEFORE returning (and before dropping `_pending_guard`)
+                // so no scheduling gap exists where a reverse inbound dial could slip past
+                // tie-breaking and trigger cross-cancellation.
+                let Some(activated) =
+                    self.activate_control_connection(tls, peer_info, ConnDirection::Outbound)
+                else {
+                    return Ok((peer_id, ConnectPeerOutcome::DuplicateHandledByReverse));
+                };
+                self.plugin_bus
+                    .notify_peer_connected(activated.peer_info.clone())
+                    .await;
                 let core_loop = Arc::clone(self);
                 tokio::spawn(async move {
-                    let _ = core_loop
-                        .run_authenticated_control_loop(tls, peer_info)
-                        .await;
+                    let _ = core_loop.drive_authenticated_control_loop(activated).await;
                 });
                 Ok((peer_id, ConnectPeerOutcome::Connected))
             }
@@ -1111,11 +1178,12 @@ impl ControlPlaneCore {
         }
     }
 
-    async fn run_authenticated_control_loop<S>(
-        self: Arc<Self>,
+    fn activate_control_connection<S>(
+        &self,
         tls: S,
         mut peer_info: ConnectedPeerInfo,
-    ) -> Result<(), DaemonError>
+        direction: ConnDirection,
+    ) -> Option<ActivatedControlLoop<S>>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
@@ -1123,11 +1191,25 @@ impl ControlPlaneCore {
         let conn_id = self.connections.next_id();
         peer_info.conn_id = conn_id;
 
-        let (mut reader, mut writer) = tokio::io::split(tls);
         let (tx, mut rx) = mpsc::channel::<TcpMuxFrame>(CONTROL_OUTBOUND_QUEUE_CAP);
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        // Spawn writer BEFORE publishing `tx` or notifying plugins so `on_peer_connected` cannot deadlock
+        if !self.connections.try_insert_active(
+            self.identity.node_id(),
+            peer_id,
+            ActivePeerConn {
+                conn_id,
+                direction,
+                established_at: Instant::now(),
+                tx: tx.clone(),
+                shutdown_tx: shutdown_tx.clone(),
+                info: peer_info.clone(),
+            },
+        ) {
+            return None;
+        }
+
+        let (reader, mut writer) = tokio::io::split(tls);
         let write_shutdown_tx = shutdown_tx.clone();
         let write_task = tokio::spawn(async move {
             while let Some(frame) = rx.recv().await {
@@ -1138,18 +1220,34 @@ impl ControlPlaneCore {
             }
         });
 
-        self.connections.insert_active(
-            peer_id,
-            ActivePeerConn {
-                conn_id,
-                tx: tx.clone(),
-                shutdown_tx: shutdown_tx.clone(),
-                info: peer_info.clone(),
-            },
-        );
-        self.plugin_bus
-            .notify_peer_connected(peer_info.clone())
-            .await;
+        Some(ActivatedControlLoop {
+            conn_id,
+            peer_info,
+            reader,
+            tx,
+            shutdown_tx,
+            shutdown_rx,
+            write_task,
+        })
+    }
+
+    async fn drive_authenticated_control_loop<S>(
+        self: Arc<Self>,
+        activated: ActivatedControlLoop<S>,
+    ) -> Result<(), DaemonError>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        let ActivatedControlLoop {
+            conn_id,
+            peer_info,
+            mut reader,
+            tx,
+            shutdown_tx,
+            mut shutdown_rx,
+            write_task,
+        } = activated;
+        let peer_id = peer_info.device_id;
 
         let plugin_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PLUGIN_DISPATCH_PER_PEER));
         let mut ping_interval = tokio::time::interval(CONTROL_KEEPALIVE_INTERVAL);

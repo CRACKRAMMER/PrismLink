@@ -1023,77 +1023,94 @@ mod tests {
 
     #[tokio::test]
     async fn simultaneous_bidirectional_dial_converges_to_single_connection() {
-        let dir_a = temp_dir("collide-a");
-        let dir_b = temp_dir("collide-b");
+        // Run multiple fresh identity pairs to exercise both `id_a > id_b` and `id_a < id_b`
+        // tie-breaking directions and catch any simultaneous-open cross-cancellation races.
+        for round in 0..8 {
+            let dir_a = temp_dir(&format!("collide-a-{round}"));
+            let dir_b = temp_dir(&format!("collide-b-{round}"));
 
-        let mut opts_a = PeerDaemonOptions::for_data_dir(dir_a.clone(), "Peer-A");
-        opts_a.bind_addr = "127.0.0.1:0".parse().unwrap();
-        let mut opts_b = PeerDaemonOptions::for_data_dir(dir_b.clone(), "Peer-B");
-        opts_b.bind_addr = "127.0.0.1:0".parse().unwrap();
+            let mut opts_a = PeerDaemonOptions::for_data_dir(dir_a.clone(), "Peer-A");
+            opts_a.bind_addr = "127.0.0.1:0".parse().unwrap();
+            let mut opts_b = PeerDaemonOptions::for_data_dir(dir_b.clone(), "Peer-B");
+            opts_b.bind_addr = "127.0.0.1:0".parse().unwrap();
 
-        let daemon_a = PeerDaemon::start(opts_a).await.unwrap();
-        let daemon_b = PeerDaemon::start(opts_b).await.unwrap();
+            let daemon_a = PeerDaemon::start(opts_a).await.unwrap();
+            let daemon_b = PeerDaemon::start(opts_b).await.unwrap();
 
-        // Pre-trust each other (simulating already-paired peers waking up on the same LAN)
-        let id_a = daemon_a.device_id();
-        let id_b = daemon_b.device_id();
-        let pk_a = daemon_a.core.identity.public_key_bytes();
-        let pk_b = daemon_b.core.identity.public_key_bytes();
-        daemon_a
-            .trust_store()
-            .write()
-            .unwrap()
-            .upsert(PairedDeviceRecord {
-                device_id: id_b,
-                ed25519_pubkey_hex: hex_encode_32(&pk_b),
-                display_name: "Peer-B".into(),
-                platform_os: "android".into(),
-                paired_at_unix: 1,
-                last_seen_unix: 1,
-                revoked: false,
-                trust_source: "test".into(),
-                addresses: vec!["127.0.0.1".into()],
-                tcp_port: daemon_b.listen_addr().port(),
-                acl: PerPeerAcl::default(),
-            });
-        daemon_b
-            .trust_store()
-            .write()
-            .unwrap()
-            .upsert(PairedDeviceRecord {
-                device_id: id_a,
-                ed25519_pubkey_hex: hex_encode_32(&pk_a),
-                display_name: "Peer-A".into(),
-                platform_os: "linux".into(),
-                paired_at_unix: 1,
-                last_seen_unix: 1,
-                revoked: false,
-                trust_source: "test".into(),
-                addresses: vec!["127.0.0.1".into()],
-                tcp_port: daemon_a.listen_addr().port(),
-                acl: PerPeerAcl::default(),
-            });
+            // Pre-trust each other (simulating already-paired peers waking up on the same LAN)
+            let id_a = daemon_a.device_id();
+            let id_b = daemon_b.device_id();
+            let pk_a = daemon_a.core.identity.public_key_bytes();
+            let pk_b = daemon_b.core.identity.public_key_bytes();
+            daemon_a
+                .trust_store()
+                .write()
+                .unwrap()
+                .upsert(PairedDeviceRecord {
+                    device_id: id_b,
+                    ed25519_pubkey_hex: hex_encode_32(&pk_b),
+                    display_name: "Peer-B".into(),
+                    platform_os: "android".into(),
+                    paired_at_unix: 1,
+                    last_seen_unix: 1,
+                    revoked: false,
+                    trust_source: "test".into(),
+                    addresses: vec!["127.0.0.1".into()],
+                    tcp_port: daemon_b.listen_addr().port(),
+                    acl: PerPeerAcl::default(),
+                });
+            daemon_b
+                .trust_store()
+                .write()
+                .unwrap()
+                .upsert(PairedDeviceRecord {
+                    device_id: id_a,
+                    ed25519_pubkey_hex: hex_encode_32(&pk_a),
+                    display_name: "Peer-A".into(),
+                    platform_os: "linux".into(),
+                    paired_at_unix: 1,
+                    last_seen_unix: 1,
+                    revoked: false,
+                    trust_source: "test".into(),
+                    addresses: vec!["127.0.0.1".into()],
+                    tcp_port: daemon_a.listen_addr().port(),
+                    acl: PerPeerAcl::default(),
+                });
 
-        let (res_ab, res_ba) = tokio::join!(
-            daemon_a.connect_to_peer(daemon_b.listen_addr(), Some(id_b), None, false),
-            daemon_b.connect_to_peer(daemon_a.listen_addr(), Some(id_a), None, false)
-        );
-        let (_, _out_ab) = res_ab.unwrap();
-        let (_, _out_ba) = res_ba.unwrap();
+            let (res_ab, res_ba) = tokio::join!(
+                daemon_a.connect_to_peer(daemon_b.listen_addr(), Some(id_b), None, false),
+                daemon_b.connect_to_peer(daemon_a.listen_addr(), Some(id_a), None, false)
+            );
+            let (_, _out_ab) = res_ab.unwrap();
+            let (_, _out_ba) = res_ba.unwrap();
 
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert_eq!(daemon_a.connections().connected_count(), 1);
-        assert_eq!(daemon_b.connections().connected_count(), 1);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while daemon_a.connections().connected_count() != 1
+                || daemon_b.connections().connected_count() != 1
+            {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "round {round}: peers failed to converge to 1 connection (a={}, b={})",
+                    daemon_a.connections().connected_count(),
+                    daemon_b.connections().connected_count()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Wait briefly so any closing loser-socket EOF drains; surviving socket must stay up!
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(daemon_a.connections().connected_count(), 1);
+            assert_eq!(daemon_b.connections().connected_count(), 1);
 
-        // Ringing works over the single converged connection!
-        daemon_a
-            .telemetry()
-            .ring_peer(daemon_a.plugin_bus().context(), id_b, 5, "ping", false)
-            .await
-            .unwrap();
+            // Ringing works over the single converged connection!
+            daemon_a
+                .telemetry()
+                .ring_peer(daemon_a.plugin_bus().context(), id_b, 5, "ping", false)
+                .await
+                .unwrap();
 
-        let _ = std::fs::remove_dir_all(&dir_a);
-        let _ = std::fs::remove_dir_all(&dir_b);
+            let _ = std::fs::remove_dir_all(&dir_a);
+            let _ = std::fs::remove_dir_all(&dir_b);
+        }
     }
 
     #[tokio::test]

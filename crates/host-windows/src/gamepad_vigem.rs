@@ -107,7 +107,7 @@ impl VigemFfi {
             macro_rules! load_sym {
                 ($name:expr, $ty:ty) => {{
                     let p = GetProcAddress(module, PCSTR(concat!($name, "\0").as_ptr()))?;
-                    std::mem::transmute::<_, $ty>(p)
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(p)
                 }};
             }
             let fn_alloc = load_sym!("vigem_alloc", FnAlloc);
@@ -121,14 +121,18 @@ impl VigemFfi {
             let fn_x360_update = load_sym!("vigem_target_x360_update", FnX360Update);
             let fn_x360_reg_notif = GetProcAddress(
                 module,
-                PCSTR(b"vigem_target_x360_register_notification\0".as_ptr()),
+                PCSTR(c"vigem_target_x360_register_notification".as_ptr().cast()),
             )
-            .map(|p| std::mem::transmute::<_, FnX360RegNotif>(p));
+            .map(|p| {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, FnX360RegNotif>(p)
+            });
             let fn_x360_unreg_notif = GetProcAddress(
                 module,
-                PCSTR(b"vigem_target_x360_unregister_notification\0".as_ptr()),
+                PCSTR(c"vigem_target_x360_unregister_notification".as_ptr().cast()),
             )
-            .map(|p| std::mem::transmute::<_, FnX360UnregNotif>(p));
+            .map(|p| {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, FnX360UnregNotif>(p)
+            });
 
             let client = fn_alloc();
             if client.is_null() {

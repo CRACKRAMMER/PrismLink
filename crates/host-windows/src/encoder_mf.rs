@@ -242,7 +242,10 @@ impl Drop for MftOutBufGuard {
 }
 
 struct D3d11MfEncoder {
+    // Kept alive for the lifetime of the Media Foundation DXGI device manager / MFT.
+    #[allow(dead_code)]
     device: ID3D11Device,
+    #[allow(dead_code)]
     context: ID3D11DeviceContext,
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,

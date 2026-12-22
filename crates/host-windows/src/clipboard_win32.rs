@@ -167,19 +167,20 @@ unsafe fn handle_render_format(st: &SharedClipboardState, fmt: u32) {
                 }
             }
         }
-    } else if fmt == st.cf_png && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        if let Ok(hmem) = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) } {
-            let ptr = unsafe { GlobalLock(hmem) };
-            if ptr.is_null() {
-                let _ = unsafe { GlobalFree(Some(hmem)) };
-                return;
-            }
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast(), bytes.len());
-                let _ = GlobalUnlock(hmem);
-                if SetClipboardData(st.cf_png, Some(HANDLE(hmem.0))).is_err() {
-                    let _ = GlobalFree(Some(hmem));
-                }
+    } else if fmt == st.cf_png
+        && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        && let Ok(hmem) = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
+    {
+        let ptr = unsafe { GlobalLock(hmem) };
+        if ptr.is_null() {
+            let _ = unsafe { GlobalFree(Some(hmem)) };
+            return;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast(), bytes.len());
+            let _ = GlobalUnlock(hmem);
+            if SetClipboardData(st.cf_png, Some(HANDLE(hmem.0))).is_err() {
+                let _ = GlobalFree(Some(hmem));
             }
         }
     }
@@ -262,7 +263,7 @@ unsafe fn capture_local_win32_clipboard(hwnd: HWND, st: &SharedClipboardState) {
     {
         let hmem = windows::Win32::Foundation::HGLOBAL(h.0);
         let sz = unsafe { GlobalSize(hmem) };
-        if sz >= 8 && sz <= 32 * 1024 * 1024 {
+        if (8..=32 * 1024 * 1024).contains(&sz) {
             let ptr = unsafe { GlobalLock(hmem) };
             if !ptr.is_null() {
                 let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), sz) };
@@ -279,7 +280,7 @@ unsafe fn capture_local_win32_clipboard(hwnd: HWND, st: &SharedClipboardState) {
     {
         let hmem = windows::Win32::Foundation::HGLOBAL(h.0);
         let sz = unsafe { GlobalSize(hmem) };
-        if sz >= 2 && sz <= 32 * 1024 * 1024 {
+        if (2..=32 * 1024 * 1024).contains(&sz) {
             let ptr = unsafe { GlobalLock(hmem) };
             if !ptr.is_null() {
                 let units = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), sz / 2) };

@@ -386,11 +386,16 @@ impl PluginBus {
     }
 
     pub async fn notify_peer_connected(&self, peer: ConnectedPeerInfo) {
-        self.ctx
-            .connected_peers
-            .write()
-            .unwrap()
-            .insert(peer.device_id, peer.clone());
+        {
+            let mut map = self.ctx.connected_peers.write().unwrap();
+            if peer.conn_id != 0
+                && let Some(cur) = map.get(&peer.device_id)
+                && cur.conn_id > peer.conn_id
+            {
+                return;
+            }
+            map.insert(peer.device_id, peer.clone());
+        }
         self.ctx.emit_ui_event(PluginUiEvent::PeerConnected {
             device_id: peer.device_id.to_string(),
             display_name: peer.display_name.clone(),
