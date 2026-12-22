@@ -115,7 +115,7 @@ impl NotificationPlugin {
             .values()
             .cloned()
             .collect();
-        list.sort_by(|a, b| b.post_time_ms.cmp(&a.post_time_ms));
+        list.sort_by_key(|a| std::cmp::Reverse(a.post_time_ms));
         list
     }
 

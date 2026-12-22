@@ -384,38 +384,32 @@ pub async fn run_wireless_adb_shell(
         loop {
             let pkt = AdbWirePacket::read_from(&mut tls).await?;
             match pkt.command {
-                A_OKAY => {
-                    if pkt.arg1 == local_id {
-                        remote_id = pkt.arg0;
-                        opened_ok = true;
-                    }
+                A_OKAY if pkt.arg1 == local_id => {
+                    remote_id = pkt.arg0;
+                    opened_ok = true;
                 }
-                A_WRTE => {
-                    if pkt.arg1 == local_id {
-                        remote_id = pkt.arg0;
-                        opened_ok = true;
-                        let remain = ADB_SHELL_MAX_STDOUT_BYTES.saturating_sub(stdout.len());
-                        if remain > 0 {
-                            let take = pkt.data.len().min(remain);
-                            stdout.extend_from_slice(&pkt.data[..take]);
-                        }
-                        let okay = AdbWirePacket::new(A_OKAY, local_id, remote_id, Vec::new());
-                        tls.write_all(&okay.encode()).await?;
-                        tls.flush().await?;
+                A_WRTE if pkt.arg1 == local_id => {
+                    remote_id = pkt.arg0;
+                    opened_ok = true;
+                    let remain = ADB_SHELL_MAX_STDOUT_BYTES.saturating_sub(stdout.len());
+                    if remain > 0 {
+                        let take = pkt.data.len().min(remain);
+                        stdout.extend_from_slice(&pkt.data[..take]);
                     }
+                    let okay = AdbWirePacket::new(A_OKAY, local_id, remote_id, Vec::new());
+                    tls.write_all(&okay.encode()).await?;
+                    tls.flush().await?;
                 }
-                A_CLSE => {
-                    if pkt.arg1 == local_id {
-                        let clse = AdbWirePacket::new(A_CLSE, local_id, remote_id, Vec::new());
-                        let _ = tls.write_all(&clse.encode()).await;
-                        let _ = tls.flush().await;
-                        if !opened_ok {
-                            return Err(AdbError::Protocol(
-                                "adbd rejected shell stream (CLSE before OKAY)".into(),
-                            ));
-                        }
-                        break;
+                A_CLSE if pkt.arg1 == local_id => {
+                    let clse = AdbWirePacket::new(A_CLSE, local_id, remote_id, Vec::new());
+                    let _ = tls.write_all(&clse.encode()).await;
+                    let _ = tls.flush().await;
+                    if !opened_ok {
+                        return Err(AdbError::Protocol(
+                            "adbd rejected shell stream (CLSE before OKAY)".into(),
+                        ));
                     }
+                    break;
                 }
                 _ => {}
             }
