@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 use std::sync::{Arc, OnceLock};
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -25,7 +25,7 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tracing::debug;
 
-#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const SUBPROC_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
