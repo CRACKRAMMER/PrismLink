@@ -27,6 +27,18 @@ android {
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
+
+    lint {
+        // `:privileged-daemon` intentionally runs inside UID 2000 (ADB/Shizuku) or UID 0 (Root)
+        // `app_process` with HiddenApiCompat double-reflection; AGP's PrivateApiDetector also
+        // crashes on `Array<Class<*>>::class.java` (`[Ljava.lang.Class;`) under JDK 21/24 UAST.
+        disable += setOf(
+            "BlockedPrivateApi",
+            "DiscouragedPrivateApi",
+            "PrivateApi",
+            "SoonBlockedPrivateApi",
+        )
+    }
 }
 
 dependencies {
