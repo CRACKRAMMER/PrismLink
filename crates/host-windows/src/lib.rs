@@ -103,13 +103,14 @@ pub mod windows_impl {
             let clipboard = Arc::new(Win32DelayedClipboard::new());
             let virtual_display = Arc::new(WindowsIddVirtualDisplayBackend::new());
             let privacy = Arc::new(crate::privacy_win32::WindowsPrivacyGuard::new());
-            let server = HostServer::new(config, PlatformOs::Windows, video_factory, input)?
-                .with_audio(audio)
-                .with_gamepad(gamepad)
-                .with_clipboard(clipboard)
-                .with_virtual_display(virtual_display)
-                .with_privacy_backend(privacy)
-                .with_health_checks(collect_health_checks());
+            let server =
+                HostServer::new_managed(config, PlatformOs::Windows, video_factory, input)?
+                    .with_audio(audio)
+                    .with_gamepad(gamepad)
+                    .with_clipboard(clipboard)
+                    .with_virtual_display(virtual_display)
+                    .with_privacy_backend(privacy)
+                    .with_health_checks(collect_health_checks());
             server.start().await
         })?;
 

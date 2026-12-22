@@ -439,7 +439,10 @@ impl Drop for Win32DelayedClipboard {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
-        if let Ok(mut g) = GLOBAL_CLIP_STATE.lock() {
+        if let Ok(mut g) = GLOBAL_CLIP_STATE.lock()
+            && g.as_ref()
+                .is_some_and(|w| w.ptr_eq(&Arc::downgrade(&self.state)))
+        {
             *g = None;
         }
         if let Ok(mut j) = self.join.lock()

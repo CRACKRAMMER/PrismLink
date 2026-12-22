@@ -13,8 +13,8 @@ use prismlink_media_common::{
     CLIPBOARD_DEFAULT_LRU_MAX_BYTES, CLIPBOARD_INLINE_TEXT_MAX_BYTES,
     CLIPBOARD_THUMBNAIL_MAX_BYTES, ClipboardHistoryItem, ClipboardImageLruCache, ClipboardItemKind,
     ClipboardOsMetadata, ClipboardV2History, LocalClipboardV2Ingest, RemoteClipboardApplyAction,
-    blake3_hash_bytes, is_sensitive_clipboard_metadata, normalize_clipboard_image,
-    validate_blob_id,
+    blake3_hash_bytes, is_sensitive_clipboard_metadata, is_sensitive_prismlink_payload,
+    normalize_clipboard_image, validate_blob_id, validate_clipboard_png_bytes,
 };
 use prismlink_net::BoxedBulkStream;
 use prismlink_protocol::DeviceId;
@@ -25,7 +25,7 @@ use prismlink_protocol::proto::{
 use prost::Message;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::{
     BulkStreamMeta, PeerPlugin, PerPeerAcl, PluginContext, PluginError, PluginUiEvent,
@@ -70,7 +70,20 @@ impl OsClipboardApplier for NoopClipboardApplier {
     }
 }
 
+type ClipWatches = HashMap<(DeviceId, &'static str), tokio::sync::watch::Sender<()>>;
+fn rule(kind: ClipboardItemKind, receive: bool) -> &'static str {
+    match (kind == ClipboardItemKind::Image, receive) {
+        (true, true) => "clipboard.receive.image",
+        (true, false) => "clipboard.send.image",
+        (false, true) => "clipboard.receive.text",
+        (false, false) => "clipboard.send.text",
+    }
+}
+
 pub struct ClipboardPlugin {
+    watches: Mutex<ClipWatches>,
+    /// Only content advertised by this node to this peer may be fetched.
+    advertised: Mutex<HashMap<(DeviceId, String), ClipboardItemKind>>,
     history: Mutex<ClipboardV2History>,
     lru_cache: Mutex<ClipboardImageLruCache>,
     pending_grants: Mutex<HashMap<(DeviceId, String), oneshot::Sender<ClipboardBlobGrantMsg>>>,
@@ -91,10 +104,43 @@ impl ClipboardPlugin {
         let lru_cache = ClipboardImageLruCache::open(cache_dir, cap)?;
         Ok(Self {
             history: Mutex::new(ClipboardV2History::new()),
+            advertised: Mutex::new(HashMap::new()),
+            watches: Mutex::new(HashMap::new()),
             lru_cache: Mutex::new(lru_cache),
             pending_grants: Mutex::new(HashMap::new()),
             applier,
         })
+    }
+
+    fn watch(&self, id: DeviceId, key: &'static str) -> tokio::sync::watch::Receiver<()> {
+        self.watches
+            .lock()
+            .unwrap()
+            .entry((id, key))
+            .or_insert_with(|| tokio::sync::watch::channel(()).0)
+            .subscribe()
+    }
+
+    pub fn enforce_policy(&self, id: DeviceId, acl: &PerPeerAcl) {
+        self.watches
+            .lock()
+            .unwrap()
+            .retain(|(peer, key), _| *peer != id || acl.permits(key));
+        self.advertised
+            .lock()
+            .unwrap()
+            .retain(|(peer, _), kind| *peer != id || acl.permits(rule(*kind, false)));
+    }
+
+    fn outbound_rule(&self, id: DeviceId, blob: &str) -> Result<&'static str, PluginError> {
+        self.advertised
+            .lock()
+            .unwrap()
+            .get(&(id, blob.to_owned()))
+            .map(|&k| rule(k, false))
+            .ok_or_else(|| PluginError::AclDenied {
+                plugin_id: PLUGIN_ID_CLIPBOARD.into(),
+            })
     }
 
     pub fn history_snapshot(&self) -> Vec<ClipboardHistoryItem> {
@@ -105,6 +151,20 @@ impl ClipboardPlugin {
         self.lru_cache.lock().unwrap().get(blob_id)
     }
 
+    /// Suppress a locally copied sensitive string (pairing PIN, QR URI, or UI-copied share)
+    /// for 10 seconds so the OS clipboard monitor neither queues nor broadcasts it to peers.
+    pub fn suppress_local_text(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let hash = blake3_hash_bytes(text.as_bytes());
+        self.history.lock().unwrap().suppress_sensitive_hash(
+            Instant::now(),
+            hash,
+            Duration::from_secs(10),
+        );
+    }
+
     /// Process a local OS text copy, enforcing mandatory sensitive-content filtering before queueing or syncing.
     pub async fn broadcast_local_text(
         &self,
@@ -112,7 +172,7 @@ impl ClipboardPlugin {
         text: &str,
         os_meta: &ClipboardOsMetadata,
     ) -> Result<LocalClipboardV2Ingest, PluginError> {
-        if is_sensitive_clipboard_metadata(os_meta) {
+        if is_sensitive_clipboard_metadata(os_meta) || is_sensitive_prismlink_payload(text) {
             return Ok(LocalClipboardV2Ingest::RejectedSensitive);
         }
         let bytes = text.as_bytes();
@@ -233,6 +293,41 @@ impl ClipboardPlugin {
             .ok_or_else(|| {
                 PluginError::InvalidPayload(format!("unknown clipboard item {item_id}"))
             })?;
+        if item.origin_device_id != peer_id.to_string() {
+            return Err(PluginError::SecurityRejected(
+                "unexpected clipboard origin".into(),
+            ));
+        }
+        let permission = rule(item.kind, true);
+        let mut cancel = self.watch(peer_id, permission);
+        ctx.require(peer_id, permission)?;
+        tokio::select! {
+            biased;
+            _=cancel.changed()=>Err(PluginError::AclDenied{plugin_id:PLUGIN_ID_CLIPBOARD.into()}),
+            res=self.fetch_authorized(ctx,peer_id,item,apply_to_os)=>res,
+        }
+    }
+
+    async fn fetch_authorized(
+        &self,
+        ctx: &PluginContext,
+        peer_id: DeviceId,
+        item: ClipboardHistoryItem,
+        apply_to_os: bool,
+    ) -> Result<Vec<u8>, PluginError> {
+        if let Some(text) = item.inline_text {
+            if apply_to_os {
+                self.history
+                    .lock()
+                    .unwrap()
+                    .arm_remote_anti_loop(Instant::now(), item.blake3_hash);
+                self.applier
+                    .apply_text(&text)
+                    .await
+                    .map_err(PluginError::Config)?;
+            }
+            return Ok(text.into_bytes());
+        }
         let blob_id = item.blob_id.clone().ok_or_else(|| {
             PluginError::InvalidPayload("clipboard item has no remote blob_id".into())
         })?;
@@ -250,7 +345,7 @@ impl ClipboardPlugin {
                     .lock()
                     .unwrap()
                     .arm_remote_anti_loop(Instant::now(), item.blake3_hash);
-                self.apply_bytes_to_os(item.kind, &cached).await;
+                self.apply_bytes_to_os(item.kind, &cached).await?;
             }
             return Ok(cached);
         }
@@ -342,7 +437,11 @@ impl ClipboardPlugin {
                 "fetched clipboard blob failed BLAKE3 integrity check".into(),
             ));
         }
+        if item.kind == ClipboardItemKind::Image {
+            validate_clipboard_png_bytes(&payload).map_err(PluginError::SecurityRejected)?;
+        }
 
+        ctx.require(peer_id, rule(item.kind, true))?;
         self.lru_cache.lock().unwrap().put(&blob_id, &payload)?;
         self.history.lock().unwrap().mark_blob_ready(&blob_id);
         if apply_to_os {
@@ -350,35 +449,45 @@ impl ClipboardPlugin {
                 .lock()
                 .unwrap()
                 .arm_remote_anti_loop(Instant::now(), item.blake3_hash);
-            self.apply_bytes_to_os(item.kind, &payload).await;
+            self.apply_bytes_to_os(item.kind, &payload).await?;
         }
         Ok(payload)
     }
 
-    async fn apply_bytes_to_os(&self, kind: ClipboardItemKind, bytes: &[u8]) {
+    async fn apply_bytes_to_os(
+        &self,
+        kind: ClipboardItemKind,
+        bytes: &[u8],
+    ) -> Result<(), PluginError> {
         match kind {
-            ClipboardItemKind::Image => {
-                if let Err(e) = self.applier.apply_image_png(bytes).await {
-                    warn!(error = %e, "failed to apply remote clipboard image to OS");
-                }
-            }
+            ClipboardItemKind::Image => self.applier.apply_image_png(bytes).await,
             ClipboardItemKind::Text | ClipboardItemKind::RichText => {
-                if let Ok(text) = std::str::from_utf8(bytes)
-                    && let Err(e) = self.applier.apply_text(text).await
-                {
-                    warn!(error = %e, "failed to apply remote clipboard text to OS");
-                }
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|e| PluginError::InvalidPayload(e.to_string()))?;
+                self.applier.apply_text(text).await
             }
         }
+        .map_err(PluginError::Config)
     }
 
     async fn push_item_to_peers(&self, ctx: &PluginContext, item: &ClipboardHistoryItem) {
         let msg = item_to_proto(ctx.local_device_id(), item);
         for peer in ctx.list_connected_peers() {
-            if ctx
-                .peer_acl(&peer.device_id)
-                .is_some_and(|acl| self.is_allowed(&acl))
-            {
+            if ctx.peer_acl(&peer.device_id).is_some_and(|acl| {
+                acl.permits(rule(item.kind, false))
+                    && ctx.clipboard_link_allowed(peer.device_id, &acl)
+            }) {
+                if let Some(blob) = &item.blob_id {
+                    let mut offers = self.advertised.lock().unwrap();
+                    if offers.len() >= 1024 {
+                        let history = self.history.lock().unwrap();
+                        offers.retain(|(_, id), _| history.find_by_blob_id(id).is_some());
+                        if offers.len() >= 1024 {
+                            continue;
+                        }
+                    }
+                    offers.insert((peer.device_id, blob.clone()), item.kind);
+                }
                 let _ = ctx
                     .send_message(
                         peer.device_id,
@@ -400,10 +509,11 @@ impl PeerPlugin for ClipboardPlugin {
     }
 
     fn is_allowed(&self, acl: &PerPeerAcl) -> bool {
-        acl.allow_clipboard
+        acl.allows_plugin(PLUGIN_ID_CLIPBOARD)
     }
 
     async fn on_peer_disconnected(&self, _ctx: &PluginContext, peer_id: DeviceId) {
+        self.enforce_policy(peer_id, &PerPeerAcl::default());
         self.pending_grants
             .lock()
             .unwrap()
@@ -445,6 +555,12 @@ impl PeerPlugin for ClipboardPlugin {
                     }
                     ClipboardItemKindProto::ClipboardItemKindText => ClipboardItemKind::Text,
                 };
+                ctx.require(peer_id, rule(kind, true))?;
+                if kind == ClipboardItemKind::Image && !msg.inline_payload.is_empty() {
+                    return Err(PluginError::InvalidPayload(
+                        "inline image not supported".into(),
+                    ));
+                }
                 let inline_text = if !msg.inline_payload.is_empty() {
                     if msg.inline_payload.len() >= CLIPBOARD_INLINE_TEXT_MAX_BYTES {
                         return Err(PluginError::InvalidPayload(
@@ -498,19 +614,29 @@ impl PeerPlugin for ClipboardPlugin {
                 if action == RemoteClipboardApplyAction::ApplyInlineToOsClipboard
                     && let Some(ref text) = inline_text
                 {
-                    let _ = self.applier.apply_text(text).await;
-                    auto_applied = true;
+                    ctx.require(peer_id, rule(kind, true))?;
+                    auto_applied = self.applier.apply_text(text).await.is_ok();
                 } else if action == RemoteClipboardApplyAction::AutoFetchBulkAndApply
                     && item.blob_id.is_some()
                     && ctx.has_bulk_transport()
                     && ctx.connected_peer(&peer_id).is_some()
                 {
                     match self
-                        .fetch_blob_from_peer(ctx, peer_id, &item.item_id, true)
+                        .fetch_blob_from_peer(ctx, peer_id, &item.item_id, false)
                         .await
                     {
-                        Ok(_) => {
-                            auto_applied = true;
+                        Ok(payload) => {
+                            let still_auto_apply = ctx.peer_acl(&peer_id).is_some_and(|a| {
+                                !a.clipboard_in_app_only && a.permits(rule(item.kind, true))
+                            });
+                            if still_auto_apply {
+                                self.history
+                                    .lock()
+                                    .unwrap()
+                                    .arm_remote_anti_loop(Instant::now(), item.blake3_hash);
+                                auto_applied =
+                                    self.apply_bytes_to_os(item.kind, &payload).await.is_ok();
+                            }
                         }
                         Err(err) => {
                             debug!(
@@ -542,6 +668,7 @@ impl PeerPlugin for ClipboardPlugin {
             MSG_CLIPBOARD_BLOB_REQUEST => {
                 let req = ClipboardBlobRequestMsg::decode(env.payload.as_ref())
                     .map_err(|e| PluginError::InvalidPayload(e.to_string()))?;
+                ctx.require(peer_id, self.outbound_rule(peer_id, &req.blob_id)?)?;
                 let effective_cap = if req.max_bytes == 0 {
                     CLIPBOARD_MAX_BLOB_BYTES
                 } else {
@@ -624,7 +751,7 @@ impl PeerPlugin for ClipboardPlugin {
 
     async fn on_bulk_stream(
         &self,
-        _ctx: &PluginContext,
+        ctx: &PluginContext,
         peer_id: DeviceId,
         meta: BulkStreamMeta,
         mut stream: BoxedBulkStream,
@@ -636,6 +763,9 @@ impl PeerPlugin for ClipboardPlugin {
         }
         validate_blob_id(&meta.item_id)
             .map_err(|e| PluginError::SecurityRejected(e.to_string()))?;
+        let permission = self.outbound_rule(peer_id, &meta.item_id)?;
+        let mut cancel = self.watch(peer_id, permission);
+        ctx.require(peer_id, permission)?;
         let Some(data) = self.lru_cache.lock().unwrap().get(&meta.item_id) else {
             return Err(PluginError::InvalidPayload(format!(
                 "clipboard blob '{}' unavailable for bulk download",
@@ -643,7 +773,11 @@ impl PeerPlugin for ClipboardPlugin {
             )));
         };
         debug!(%peer_id, blob_id = %meta.item_id, bytes = data.len(), "streaming clipboard blob over prismlink-bulk/2");
-        stream.write_all(&data).await?;
+        tokio::select! {
+            biased;
+            _=cancel.changed()=>return Err(PluginError::AclDenied{plugin_id:PLUGIN_ID_CLIPBOARD.into()}),
+            res=stream.write_all(&data)=>res?,
+        }
         stream.flush().await?;
         stream.shutdown().await?;
         Ok(())

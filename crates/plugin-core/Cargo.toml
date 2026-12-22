@@ -8,6 +8,7 @@ description = "PrismLink 2.0 cross-device collaboration PluginBus, Per-Peer ACL,
 
 [dependencies]
 async-trait.workspace = true
+fs2 = "0.4"
 blake3.workspace = true
 bytes.workspace = true
 prismlink-media-common.workspace = true

@@ -1,4 +1,5 @@
 @import "@crackrammer/prism-design-react/styles.css";
+@import "./collaboration.css";
 
 /* PrismDesign provides the controls. Keep the existing product palette, sizing and
  * focus styles in the unlayered rules below, including system high contrast. */

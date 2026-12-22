@@ -38,6 +38,9 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.crackrammer.prismlink.MainActivity
 import org.json.JSONObject
+import uniffi.prismlink_client_ffi.AndroidFileOffer
+import uniffi.prismlink_client_ffi.AndroidSyncedNotification
+import uniffi.prismlink_client_ffi.AndroidPlayer
 import uniffi.prismlink_client_ffi.AndroidClipboardHistoryItem
 import uniffi.prismlink_client_ffi.AndroidHostAuthorizedClient
 import uniffi.prismlink_client_ffi.AndroidHostControlCallback
@@ -49,9 +52,13 @@ import uniffi.prismlink_client_ffi.PrismLinkPeerDaemon
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.security.MessageDigest
+import java.io.File
+import java.util.UUID
+import androidx.core.content.FileProvider
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
@@ -64,11 +71,20 @@ data class AndroidHostRuntimePrefs(
     val independentVirtualDisplay: Boolean = false,
     val turnOffPhysicalScreen: Boolean = false,
     val enableAudioCapture: Boolean = true,
-    val allowPairedUnattended: Boolean = false,
+    val collaborationEnabled: Boolean = false,
 )
+
+data class PeerShare(val deviceId: String, val isUrl: Boolean, val text: String)
 
 data class AndroidHostServiceSnapshot(
     val serviceRunning: Boolean = false,
+    val collaborationRunning: Boolean = false,
+    val collaborationError: String? = null,
+    val players: List<AndroidPlayer> = emptyList(),
+    val pendingFiles: List<AndroidFileOffer> = emptyList(),
+    val notifications: List<AndroidSyncedNotification> = emptyList(),
+    val sharedItems: List<PeerShare> = emptyList(),
+    val lockscreenTarget: Pair<String, String>? = null,
     val hostDesiredEnabled: Boolean = false,
     val hostServerRunning: Boolean = false,
     val capturing: Boolean = false,
@@ -113,11 +129,32 @@ class PrismLinkPeerService : Service() {
     private val lifecycleLock = Any()
     private val destroyed = AtomicBoolean(false)
 
+    private val sharedItems = ArrayDeque<PeerShare>()
+    @Volatile
+    private var lockscreenInitialized = false
+    private val lockscreen by lazy {
+        lockscreenInitialized = true
+        RemotePlayerSession(this)
+    }
+    private var collaborationError: String? = null
     private var clipboardManager: ClipboardManager? = null
     private var scheduler: ScheduledExecutorService? = null
     private var captureExecutor: ExecutorService? = null
     private var inputExecutor: ExecutorService? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    private fun postToScheduler(block: () -> Unit): Boolean {
+        if (destroyed.get()) return false
+        val exec = scheduler ?: return false
+        return try {
+            exec.execute {
+                if (!destroyed.get()) block()
+            }
+            true
+        } catch (_: RejectedExecutionException) {
+            false
+        }
+    }
 
     @Volatile
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -171,8 +208,7 @@ class PrismLinkPeerService : Service() {
     private var modifierMetaState: Int = 0
 
     private val privListener: (PrivilegeStatus) -> Unit = { st ->
-        scheduler?.execute {
-            if (destroyed.get()) return@execute
+        postToScheduler {
             if (st.active && loadPrefs(applicationContext).hostEnabled) {
                 ensureHostServerStarted()
             } else if (!st.active) {
@@ -185,6 +221,7 @@ class PrismLinkPeerService : Service() {
 
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
         if (destroyed.get()) return@OnPrimaryClipChangedListener
+        if (!latestSnapshot.canSend("clipboard.send.text")) return@OnPrimaryClipChangedListener
         val cm = clipboardManager ?: return@OnPrimaryClipChangedListener
         val clip = runCatching { cm.primaryClip }.getOrNull() ?: return@OnPrimaryClipChangedListener
         if (clip.itemCount <= 0) return@OnPrimaryClipChangedListener
@@ -195,9 +232,8 @@ class PrismLinkPeerService : Service() {
         val text = clip.getItemAt(0)?.text?.toString().orEmpty()
         if (text.isEmpty()) return@OnPrimaryClipChangedListener
         if (isSuppressedClipboardText(text)) return@OnPrimaryClipChangedListener
-        scheduler?.execute {
-            if (destroyed.get()) return@execute
-            runCatching { activeDaemon?.pushLocalClipboardText(text, false) }
+        postToScheduler {
+            if (latestSnapshot.canSend("clipboard.send.text")) runCatching { activeDaemon?.pushLocalClipboardText(text, false) }
             publishServiceSnapshot()
         }
     }
@@ -205,15 +241,11 @@ class PrismLinkPeerService : Service() {
     override fun onCreate() {
         super.onCreate()
         val fgsStarted = runCatching {
-            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            } else {
-                0
-            }
+            val fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
             ServiceCompat.startForeground(
                 this,
                 SERVICE_NOTIFICATION_ID,
-                buildForegroundNotification("Control plane active"),
+                buildForegroundNotification(localized("后台服务运行中", "Background service active")),
                 fgsType,
             )
             true
@@ -239,30 +271,8 @@ class PrismLinkPeerService : Service() {
             Thread(r, "prismlink-host-input").apply { isDaemon = true }
         }
 
-        val storageDir = filesDir.absolutePath
-        val deviceName = Build.MODEL ?: "PrismLink Android"
-        exec.execute {
-            if (destroyed.get()) return@execute
-            val daemon = runCatching {
-                PrismLinkPeerDaemon.start(
-                    storageDir = storageDir,
-                    deviceName = deviceName,
-                    tcpPort = 48990u,
-                )
-            }.onFailure { err ->
-                lastHostError = "Peer daemon start failed: ${err.message}"
-            }.getOrNull()
-            if (destroyed.get()) {
-                runCatching { daemon?.close() }
-                return@execute
-            }
-            synchronized(lifecycleLock) {
-                if (destroyed.get()) {
-                    runCatching { daemon?.close() }
-                    return@execute
-                }
-                activeDaemon = daemon
-            }
+        postToScheduler {
+            ensurePeerDaemonStarted()
             if (loadPrefs(applicationContext).hostEnabled && PrivilegeManager.status().active) {
                 ensureHostServerStarted()
             }
@@ -274,18 +284,50 @@ class PrismLinkPeerService : Service() {
             drainDaemonUiEvents()
             publishTelemetrySnapshot()
             publishServiceSnapshot()
-        }, 2, 3, TimeUnit.SECONDS)
+        }, 1, 2, TimeUnit.SECONDS)
 
         PrivilegeManager.addStatusListener(privListener)
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         clipboardManager?.addPrimaryClipChangedListener(clipboardListener)
     }
 
+    private fun ensurePeerDaemonStarted() {
+        if (destroyed.get() || activeDaemon != null) return
+        // Wait briefly for any previous service teardown to release TCP 48990 before binding.
+        runCatching { pendingTeardownLatch?.await(2, TimeUnit.SECONDS) }
+        if (destroyed.get() || activeDaemon != null) return
+        val storageDir = filesDir.absolutePath
+        val deviceName = Build.MODEL ?: "PrismLink Android"
+        val daemon = runCatching {
+            PrismLinkPeerDaemon.start(
+                storageDir = storageDir,
+                deviceName = deviceName,
+                tcpPort = 48990u,
+                collaborationEnabled = loadPrefs(applicationContext).collaborationEnabled,
+                callbacks = AndroidCollaborationBridge,
+            )
+        }.onSuccess {
+            collaborationError = null
+        }.onFailure { err ->
+            collaborationError = err.message ?: "Peer daemon start failed"
+        }.getOrNull()
+        if (destroyed.get()) {
+            runCatching { daemon?.close() }
+            return
+        }
+        synchronized(lifecycleLock) {
+            if (destroyed.get() || activeDaemon != null) {
+                runCatching { daemon?.close() }
+                return
+            }
+            activeDaemon = daemon
+        }
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         detectPhysicalDisplayMetrics()
-        scheduler?.execute {
-            if (destroyed.get()) return@execute
+        postToScheduler {
             runCatching {
                 activeHostServer?.updateDisplayMetrics(
                     physicalWidth.toUInt(),
@@ -297,19 +339,33 @@ class PrismLinkPeerService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val prefsNow = loadPrefs(applicationContext)
+        if (!prefsNow.hostEnabled && !prefsNow.collaborationEnabled && intent?.action != ACTION_STOP_RING) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         when (intent?.action) {
+            ACTION_PLAYER -> if (lockscreenInitialized) lockscreen.dispatch(intent)
             ACTION_RING_DEVICE -> triggerFindDeviceRing()
             ACTION_STOP_RING -> stopFindDeviceRing()
             ACTION_SYNC_HOST_STATE -> {
-                scheduler?.execute {
-                    if (destroyed.get()) return@execute
+                postToScheduler {
                     val prefs = loadPrefs(applicationContext)
+                    ensurePeerDaemonStarted()
+                    activeDaemon?.let { daemon ->
+                        runCatching {
+                            if (daemon.status().collaborationEnabled != prefs.collaborationEnabled) {
+                                daemon.setCollaborationEnabled(prefs.collaborationEnabled)
+                            }
+                        }.onSuccess { collaborationError = null }
+                            .onFailure { collaborationError = it.message }
+                    }
+                    if (!prefs.collaborationEnabled) {
+                        clearSyncedClipboardCache(applicationContext)
+                    }
                     if (prefs.hostEnabled) {
                         if (PrivilegeManager.status().active) {
                             ensureHostServerStarted()
-                            runCatching {
-                                activeHostServer?.setAllowPairedUnattended(prefs.allowPairedUnattended)
-                            }
                         } else {
                             lastHostError = null
                         }
@@ -321,8 +377,7 @@ class PrismLinkPeerService : Service() {
                 }
             }
             ACTION_REFRESH_PIN -> {
-                scheduler?.execute {
-                    if (destroyed.get()) return@execute
+                postToScheduler {
                     refreshPinInternal()
                     publishServiceSnapshot()
                 }
@@ -346,9 +401,19 @@ class PrismLinkPeerService : Service() {
         stopFindDeviceRing()
         clipboardManager?.removePrimaryClipChangedListener(clipboardListener)
         serviceRunningFlag.set(false)
-        if (instance === this) {
-            instance = null
+        if (lockscreenInitialized) lockscreen.close()
+        PrismLinkNotificationListener.instance?.clearForwarded()
+        clearSyncedClipboardCache(applicationContext)
+        val daemonToClose = synchronized(lifecycleLock) {
+            if (instance === this) {
+                instance = null
+                val d = activeDaemon
+                activeDaemon = null
+                d
+            } else null
         }
+        latestSnapshot = AndroidHostServiceSnapshot()
+        snapshotListeners.forEach { listener -> runCatching { listener(latestSnapshot) } }
 
         val schedToStop = scheduler
         scheduler = null
@@ -357,20 +422,20 @@ class PrismLinkPeerService : Service() {
         val inToStop = inputExecutor
         inputExecutor = null
 
+        val latch = CountDownLatch(1)
+        pendingTeardownLatch = latch
         // Run blocking pipeline/HostServer/Tokio teardown off Android Main Thread to prevent ANR
         // while still guaranteeing deterministic release & close() of all native resources.
         Thread({
-            runCatching { schedToStop?.shutdownNow() }
-            runCatching { capToStop?.shutdownNow() }
-            runCatching { inToStop?.shutdownNow() }
-            stopHostServerInternal()
-            val daemonToClose = synchronized(lifecycleLock) {
-                val d = activeDaemon
-                activeDaemon = null
-                d
+            try {
+                runCatching { schedToStop?.shutdownNow() }
+                runCatching { capToStop?.shutdownNow() }
+                runCatching { inToStop?.shutdownNow() }
+                stopHostServerInternal()
+                runCatching { daemonToClose?.close() }
+            } finally {
+                latch.countDown()
             }
-            runCatching { daemonToClose?.close() }
-            publishServiceSnapshot()
         }, "prismlink-svc-teardown").apply {
             isDaemon = false
             start()
@@ -543,8 +608,6 @@ class PrismLinkPeerService : Service() {
         }
         val srv = started.getOrNull()
         if (srv != null) {
-            val prefs = loadPrefs(applicationContext)
-            runCatching { srv.setAllowPairedUnattended(prefs.allowPairedUnattended) }
             val accepted = synchronized(lifecycleLock) {
                 if (destroyed.get() || activeHostServer != null) {
                     false
@@ -561,7 +624,7 @@ class PrismLinkPeerService : Service() {
             }
             lastHostError = null
             // Security (P0-1): NEVER auto-mint a PIN on startup; operator mints on demand in UI.
-            updateForegroundNotification("Host active on LAN (${resolveLanIpv4()}:48989)")
+            updateForegroundNotification(localized("本机被控已启用", "Host active") + " (${resolveLanIpv4()}:48989)")
         } else {
             releaseHostMulticastLock()
             lastHostError = "Host start failed: ${started.exceptionOrNull()?.message}"
@@ -584,7 +647,7 @@ class PrismLinkPeerService : Service() {
         }
         releaseHostMulticastLock()
         if (!destroyed.get()) {
-            updateForegroundNotification("Control plane active")
+            updateForegroundNotification(localized("后台服务运行中", "Background service active"))
         }
     }
 
@@ -678,9 +741,9 @@ class PrismLinkPeerService : Service() {
             lastHostError = null
             updateForegroundNotification(
                 if (prefs.independentVirtualDisplay) {
-                    "Streaming independent virtual display (ID ${outcome.displayId})"
+                    localized("正在传输独立虚拟显示器", "Streaming independent virtual display") + " (ID ${outcome.displayId})"
                 } else {
-                    "Streaming Android screen (${actualW}x${actualH})"
+                    localized("正在传输本机屏幕", "Streaming Android screen") + " (${actualW}x${actualH})"
                 },
             )
         } else {
@@ -720,7 +783,7 @@ class PrismLinkPeerService : Service() {
         }
         runCatching { activeHostServer?.setActiveDisplayId(0u) }
         if (!destroyed.get() && activeHostServer != null) {
-            updateForegroundNotification("Host active on LAN (${resolveLanIpv4()}:48989)")
+            updateForegroundNotification(localized("本机被控已启用", "Host active") + " (${resolveLanIpv4()}:48989)")
         }
         publishServiceSnapshot()
     }
@@ -891,7 +954,14 @@ class PrismLinkPeerService : Service() {
                             triggerFindDeviceRing()
                         }
                     }
-                    obj.optString("type") == "find_device_ring" -> {
+                    obj.optString("type") == "url_or_text_shared" -> {
+                        val text = obj.optString("content").take(4096)
+                        if (text.isNotEmpty()) {
+                            sharedItems.addFirst(PeerShare(obj.optString("from_device_id"), obj.optBoolean("is_url"), text))
+                            while (sharedItems.size > 12) sharedItems.removeLast()
+                        }
+                    }
+                    obj.optString("type") == "ring_requested" -> {
                         if (obj.optBoolean("stop", false)) {
                             stopFindDeviceRing()
                         } else {
@@ -959,7 +1029,24 @@ class PrismLinkPeerService : Service() {
             currentPinExpiresUnixSecs = 0L
             currentPairingUri = ""
         }
+        val sync = daemonStatus?.collaborationEnabled == true
+        val peers = runCatching { daemon?.listPairedDevices() }.getOrNull().orEmpty()
+        val revokedIds = peers.filter { it.revoked }.mapTo(HashSet()) { it.deviceId }
+        val trusted = peers.filterNot { it.revoked }.associateBy { it.deviceId }
+        if (!sync) sharedItems.clear()
+        sharedItems.removeAll { share ->
+            val permission = if (share.isUrl) "files.receive.url" else "files.receive.text"
+            trusted[share.deviceId]?.acl?.permits(permission) != true
+        }
+        val history = if (sync) runCatching { daemon?.listClipboardHistory() }.getOrNull().orEmpty() else emptyList()
         val snap = AndroidHostServiceSnapshot(
+            collaborationRunning = sync,
+            collaborationError = collaborationError,
+            players = if (sync) runCatching { daemon?.listPlayers() }.getOrNull().orEmpty() else emptyList(),
+            pendingFiles = if (sync) runCatching { daemon?.pendingFiles() }.getOrNull().orEmpty() else emptyList(),
+            notifications = if (sync) runCatching { daemon?.listNotifications() }.getOrNull().orEmpty() else emptyList(),
+            lockscreenTarget = if (lockscreenInitialized) lockscreen.target else null,
+            sharedItems = sharedItems.toList(),
             serviceRunning = serviceRunningFlag.get(),
             hostDesiredEnabled = loadPrefs(applicationContext).hostEnabled,
             hostServerRunning = srvStatus?.running == true,
@@ -981,11 +1068,24 @@ class PrismLinkPeerService : Service() {
             lastError = lastHostError,
             privilegeStatus = PrivilegeManager.status(),
             pendingApprovals = runCatching { srv?.listPendingApprovals() }.getOrNull().orEmpty(),
-            authorizedClients = runCatching { srv?.listAuthorizedClients() }.getOrNull().orEmpty(),
-            pairedPeers = runCatching { daemon?.listPairedDevices() }.getOrNull().orEmpty(),
-            clipboardHistory = runCatching { daemon?.listClipboardHistory() }.getOrNull().orEmpty(),
+            authorizedClients = runCatching { srv?.listAuthorizedClients() }.getOrNull().orEmpty()
+                .filterNot { it.clientId in revokedIds },
+            pairedPeers = peers,
+            clipboardHistory = history.filter { item ->
+                val kind = if (item.mimeType.startsWith("image/")) "image" else "text"
+                if (item.originDeviceId == daemonStatus?.deviceId) {
+                    trusted.values.any { it.acl.permits("clipboard.send.$kind") }
+                } else {
+                    trusted[item.originDeviceId]?.acl?.permits("clipboard.receive.$kind") == true
+                }
+            },
         )
+        if (destroyed.get() || instance !== this) return
         latestSnapshot = snap
+        if (!snap.canSend("notifications.send.post")) PrismLinkNotificationListener.instance?.clearForwarded()
+        if (lockscreenInitialized) {
+            mainHandler.post { if (!destroyed.get()) lockscreen.update(snap) }
+        }
         snapshotListeners.forEach { listener -> runCatching { listener(snap) } }
     }
 
@@ -1019,6 +1119,15 @@ class PrismLinkPeerService : Service() {
         activeRingtone = null
     }
 
+    internal fun localized(zh: String, en: String): String {
+        val prefs = getSharedPreferences("prismlink_ui_prefs", Context.MODE_PRIVATE)
+        return when (prefs.getString("lang", null)) {
+            "ZhCn" -> zh
+            "En" -> en
+            else -> if (java.util.Locale.getDefault().language == "zh") zh else en
+        }
+    }
+
     private fun updateForegroundNotification(text: String) {
         runCatching {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -1030,7 +1139,7 @@ class PrismLinkPeerService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             SERVICE_CHANNEL_ID,
-            "PrismLink Background Sync & Host",
+            localized("PrismLink 后台协同与被控", "PrismLink Background Sync & Host"),
             NotificationManager.IMPORTANCE_LOW,
         )
         nm.createNotificationChannel(channel)
@@ -1045,7 +1154,7 @@ class PrismLinkPeerService : Service() {
         )
         return NotificationCompat.Builder(this, SERVICE_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle("PrismLink Host & Sync")
+            .setContentTitle("PrismLink")
             .setContentText(text)
             .setContentIntent(contentPi)
             .setOngoing(true)
@@ -1055,6 +1164,7 @@ class PrismLinkPeerService : Service() {
     companion object {
         const val SERVICE_CHANNEL_ID = "prismlink_peer_daemon"
         const val SERVICE_NOTIFICATION_ID = 48990
+        const val ACTION_PLAYER = "com.crackrammer.prismlink.ACTION_PLAYER"
         const val ACTION_RING_DEVICE = "com.crackrammer.prismlink.ACTION_RING_DEVICE"
         const val ACTION_STOP_RING = "com.crackrammer.prismlink.ACTION_STOP_RING"
         const val ACTION_SYNC_HOST_STATE = "com.crackrammer.prismlink.ACTION_SYNC_HOST_STATE"
@@ -1073,6 +1183,9 @@ class PrismLinkPeerService : Service() {
 
         @Volatile
         private var instance: PrismLinkPeerService? = null
+
+        @Volatile
+        private var pendingTeardownLatch: CountDownLatch? = null
 
         private val serviceRunningFlag = AtomicBoolean(false)
 
@@ -1103,6 +1216,52 @@ class PrismLinkPeerService : Service() {
                 ),
             )
         }
+
+        private fun clearSyncedClipboardCache(context: Context) {
+            runCatching {
+                File(context.cacheDir, "sync_clipboard").listFiles()?.forEach { it.delete() }
+            }
+        }
+
+        @Synchronized
+        internal fun writeClipboard(text: String?, png: ByteArray?): Boolean = runCatching {
+            val service = instance ?: return false
+            if (service.destroyed.get() || !loadPrefs(service).collaborationEnabled) return false
+            val clip: ClipData = if (text != null) {
+                suppressNextClipboardHash(text)
+                ClipData.newPlainText("PrismLink", text)
+            } else {
+                val dir = File(service.cacheDir, "sync_clipboard")
+                check(dir.isDirectory || dir.mkdir())
+                val target = File(dir, "${UUID.randomUUID()}.png")
+                target.writeBytes(checkNotNull(png))
+                val uri = FileProvider.getUriForFile(service, "${service.packageName}.clipboard", target)
+                dir.listFiles()?.filterNot { it == target }?.forEach { it.delete() }
+                ClipData.newUri(service.contentResolver, "PrismLink", uri)
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                val cm = service.getSystemService(ClipboardManager::class.java)
+                cm.setPrimaryClip(clip)
+                true
+            } else {
+                val latch = CountDownLatch(1)
+                val ok = AtomicBoolean(false)
+                val posted = service.mainHandler.post {
+                    try {
+                        if (!service.destroyed.get()) {
+                            val cm = service.getSystemService(ClipboardManager::class.java)
+                            cm.setPrimaryClip(clip)
+                            ok.set(true)
+                        }
+                    } catch (_: Throwable) {
+                        ok.set(false)
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                posted && latch.await(2, TimeUnit.SECONDS) && ok.get()
+            }
+        }.getOrDefault(false)
 
         internal fun isSuppressedClipboardText(text: String): Boolean {
             val cur = suppressedClip.get() ?: return false
@@ -1138,7 +1297,7 @@ class PrismLinkPeerService : Service() {
                 independentVirtualDisplay = sp.getBoolean("independent_virtual_display", false),
                 turnOffPhysicalScreen = sp.getBoolean("turn_off_physical_screen", false),
                 enableAudioCapture = sp.getBoolean("enable_audio_capture", true),
-                allowPairedUnattended = sp.getBoolean("allow_paired_unattended", false),
+                collaborationEnabled = sp.getBoolean("collaboration_enabled", false),
             )
         }
 
@@ -1149,71 +1308,99 @@ class PrismLinkPeerService : Service() {
                 .putBoolean("independent_virtual_display", prefs.independentVirtualDisplay)
                 .putBoolean("turn_off_physical_screen", prefs.turnOffPhysicalScreen)
                 .putBoolean("enable_audio_capture", prefs.enableAudioCapture)
-                .putBoolean("allow_paired_unattended", prefs.allowPairedUnattended)
+                .remove("allow_paired_unattended")
                 .apply()
-            val svc = instance
-            if (svc != null && !svc.destroyed.get()) {
-                svc.scheduler?.execute {
-                    runCatching {
-                        svc.activeHostServer?.setAllowPairedUnattended(prefs.allowPairedUnattended)
-                    }
+        }
+
+        fun startAndSyncHost(context: Context, enableHost: Boolean) {
+            savePrefs(context, loadPrefs(context).copy(hostEnabled = enableHost))
+            syncService(context)
+        }
+
+        fun setCollaboration(context: Context, enabled: Boolean) {
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putBoolean("collaboration_enabled", enabled).apply()
+            if (!enabled) clearSyncedClipboardCache(context.applicationContext)
+            syncService(context)
+        }
+
+        fun syncService(context: Context) {
+            val prefs = loadPrefs(context)
+            val intent = Intent(context.applicationContext, PrismLinkPeerService::class.java)
+                .setAction(ACTION_SYNC_HOST_STATE)
+            if (prefs.hostEnabled || prefs.collaborationEnabled) {
+                ContextCompat.startForegroundService(context.applicationContext, intent)
+            } else {
+                context.applicationContext.stopService(intent)
+            }
+        }
+
+        internal fun enqueuePost(send: (PrismLinkPeerDaemon) -> Unit) {
+            val svc = instance ?: return
+            svc.postToScheduler {
+                if (latestSnapshot.canSend("notifications.send.post")) {
+                    activeDaemon?.let { runCatching { send(it) } }
                 }
             }
         }
 
-        fun startAndSyncHost(context: Context, enableHost: Boolean) {
-            val cur = loadPrefs(context)
-            savePrefs(context, cur.copy(hostEnabled = enableHost))
-            val intent = Intent(context.applicationContext, PrismLinkPeerService::class.java).apply {
-                action = ACTION_SYNC_HOST_STATE
-            }
-            ContextCompat.startForegroundService(context.applicationContext, intent)
+        fun refreshSnapshot() {
+            val svc = instance ?: return
+            svc.postToScheduler { svc.publishServiceSnapshot() }
         }
 
-        fun stopAll(context: Context) {
-            val cur = loadPrefs(context)
-            savePrefs(context, cur.copy(hostEnabled = false))
-            context.applicationContext.stopService(
-                Intent(context.applicationContext, PrismLinkPeerService::class.java),
-            )
+        fun selectLockscreenTarget(target: Pair<String, String>?) {
+            instance?.lockscreen?.select(target)
+            refreshSnapshot()
         }
 
         fun refreshPairingPin() {
             val svc = instance ?: return
-            svc.scheduler?.execute {
-                if (svc.destroyed.get()) return@execute
+            svc.postToScheduler {
                 svc.refreshPinInternal()
                 svc.publishServiceSnapshot()
             }
         }
 
-        fun decidePendingApproval(requestId: String, approve: Boolean) {
-            val svc = instance ?: return
-            svc.scheduler?.execute {
-                if (svc.destroyed.get()) return@execute
-                runCatching { svc.activeHostServer?.decidePendingApproval(requestId, approve) }
+        fun decidePendingApproval(requestId: String, approve: Boolean, viewOnly: Boolean = false, done: (Boolean) -> Unit) {
+            val svc = instance ?: return done(false)
+            val scheduled = svc.postToScheduler {
+                val success = runCatching {
+                    if (viewOnly) svc.activeHostServer?.decidePendingApprovalViewOnly(requestId)
+                    else svc.activeHostServer?.decidePendingApproval(requestId, approve)
+                }.getOrNull() == true
                 svc.publishServiceSnapshot()
+                svc.mainHandler.post { done(success) }
             }
+            if (!scheduled) svc.mainHandler.post { done(false) }
         }
 
-        /**
-         * Unified revocation (Sec P0-3): revokes device trust & active sessions across BOTH
-         * `PrismLinkAndroidHostServer` (port 48989) AND `PrismLinkPeerDaemon` (port 48990).
-         */
-        fun revokeAuthorizedClient(clientId: String) {
-            val svc = instance ?: return
-            svc.scheduler?.execute {
-                if (svc.destroyed.get()) return@execute
-                runCatching { svc.activeHostServer?.revokeAuthorizedClient(clientId) }
-                runCatching { activeDaemon?.revokePeer(clientId) }
+        // The user is removing a pairing, not merely closing an individual permission.
+        fun revokeAuthorizedClient(clientId: String, done: (Boolean) -> Unit) {
+            val svc = instance ?: return done(false)
+            val scheduled = svc.postToScheduler {
+                val host = svc.activeHostServer
+                val daemon = activeDaemon
+                val hostOk = runCatching {
+                    if (host?.listAuthorizedClients()?.any { it.clientId == clientId } == true) {
+                        host.revokeAuthorizedClient(clientId)
+                    } else true
+                }.getOrDefault(false)
+                val peerOk = runCatching {
+                    if (daemon?.listPairedDevices()?.any { !it.revoked && it.deviceId == clientId } == true) {
+                        daemon.revokePeer(clientId)
+                    }
+                    daemon != null
+                }.getOrDefault(false)
                 svc.publishServiceSnapshot()
+                svc.mainHandler.post { done(hostOk && peerOk) }
             }
+            if (!scheduled) svc.mainHandler.post { done(false) }
         }
 
         fun disconnectAllRemoteSessions() {
             val svc = instance ?: return
-            svc.scheduler?.execute {
-                if (svc.destroyed.get()) return@execute
+            svc.postToScheduler {
                 runCatching { svc.activeHostServer?.disconnectAllSessions() }
                 svc.publishServiceSnapshot()
             }

@@ -127,7 +127,7 @@ fn collect_local_host_ids() -> HashSet<NodeId> {
 
 /// Collect local interface IP addresses (plus Tailscale & ZeroTier self IPs) so synthetic/mDNS
 /// cards pointing exclusively at this machine are also recognized as local host entries.
-async fn collect_local_interface_ips() -> HashSet<IpAddr> {
+pub(crate) async fn collect_local_interface_ips() -> HashSet<IpAddr> {
     let mut ips = HashSet::new();
     for target in [
         "192.168.1.1:53",

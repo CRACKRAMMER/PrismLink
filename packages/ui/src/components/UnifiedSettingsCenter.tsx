@@ -1102,8 +1102,8 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     />
                   )}
                   <SwitchRow
-                    label={zh ? "开启本机被控时关闭窗口最小化到托盘" : "Minimize to System Tray on Close While Host Is Active"}
-                    hint={zh ? "防止误关窗口导致远程连接中断；未开启被控时直接退出" : "Keeps remote access alive in the tray; exits directly when host is off"}
+                    label={zh ? "关闭窗口时最小化到托盘" : "Minimize to tray on close"}
+                    hint={zh ? "开启被控、协同或正在串流时，保留托盘入口。" : "Keeps the tray available while remote access, collaboration or streaming is active."}
                     checked={ui.minimize_to_tray_on_close ?? true}
                     onChange={(val) => patchUi({ minimize_to_tray_on_close: val })}
                   />
@@ -3107,7 +3107,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                         <div style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
                           {hostOverview.unattended_password_configured
                             ? zh ? "已设置固定密码（仅保存哈希）" : "Configured (hashed with Argon2id)"
-                            : zh ? "未设置；可设置 ≥ 8 位固定密码供免 PIN 远控" : "Optional 8+ char password for PIN-free remote access"}
+                            : zh ? "可设置至少 8 位的密码替代 PIN。仍需满足设备审批策略。" : "An optional 8+ character password replaces the PIN. Device approval still applies."}
                         </div>
                       </div>
                       <span className="pl-role-badge" data-role={hostOverview.unattended_password_configured ? "host" : undefined}>
@@ -3173,8 +3173,8 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                 {/* Access & Privacy Switches */}
                 <div className="pl-row-divider" style={{ display: "grid" }}>
                   <SwitchRow
-                    label={zh ? "有人值守时需本机手动审批连接" : "Require Local Approval on Incoming Sessions"}
-                    hint={zh ? "可在「本机接入 → 已信任设备」中按单台设备勾选免审批" : "Individual paired devices can bypass approval under Trusted Devices"}
+                    label={zh ? "Web 连接需本机审批" : "Require approval for web sessions"}
+                    hint={zh ? "仅适用于浏览器访问。原生设备默认为每次询问，可在「跨端协同 → 设备与权限」中调整。" : "Applies to browsers only. Native clients require approval by default. Manage them under Collaboration → Devices & permissions."}
                     checked={Boolean(hs.require_session_approval)}
                     disabled={hostBusy}
                     onChange={(val) => void patchHost({ require_session_approval: val })}

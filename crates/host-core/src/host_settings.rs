@@ -353,37 +353,7 @@ impl AdminSessionStateFile {
     }
 }
 
-pub fn default_host_data_dir() -> PathBuf {
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            return PathBuf::from(local).join("PrismLink").join("host");
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("PrismLink")
-                .join("host");
-        }
-    }
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
-        && !xdg.is_empty()
-    {
-        return PathBuf::from(xdg).join("prismlink").join("host");
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("prismlink")
-            .join("host");
-    }
-    PathBuf::from(".prismlink-host")
-}
+pub use prismlink_plugin_core::acl::default_host_data_dir;
 
 pub fn default_host_settings_path() -> PathBuf {
     #[cfg(target_os = "windows")]

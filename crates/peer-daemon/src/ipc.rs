@@ -17,16 +17,19 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::{DaemonError, PendingMediaApprovalSnapshot};
 
+// Artwork for multiple players can exceed the incoming request cap.
+const MAX_IPC_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IPC_LINE_BYTES: usize = 256 * 1024;
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
+    read_timeout: Duration,
 ) -> Result<Option<String>, DaemonError> {
     let mut out = Vec::new();
     loop {
-        let buf = tokio::time::timeout(IPC_IO_TIMEOUT, reader.fill_buf())
+        let buf = tokio::time::timeout(read_timeout, reader.fill_buf())
             .await
             .map_err(|_| DaemonError::Ipc("IPC read timed out".into()))??;
         if buf.is_empty() {
@@ -108,6 +111,14 @@ pub fn default_daemon_ipc_path() -> PathBuf {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum DaemonIpcRequest {
     GetStatus,
+    ConnectPeer {
+        tcp_addr: String,
+        pairing_pin: Option<String>,
+        expected_device_id: Option<String>,
+    },
+    SetCollaboration {
+        enabled: bool,
+    },
     ListPairedDevices,
     IssuePairingPin,
     UpdatePeerAcl {
@@ -135,8 +146,26 @@ pub enum DaemonIpcRequest {
     },
 }
 
+impl DaemonIpcRequest {
+    fn response_timeout(&self) -> Duration {
+        match self {
+            Self::PluginAction {
+                plugin_id, action, ..
+            } if plugin_id == "core.fileshare" && action == "send_file" => {
+                Duration::from_secs(24 * 3600)
+            }
+            Self::PluginAction {
+                plugin_id, action, ..
+            } if plugin_id == "core.clipboard" && action == "fetch_blob" => Duration::from_secs(45),
+            Self::ConnectPeer { .. } => Duration::from_secs(40),
+            _ => IPC_IO_TIMEOUT,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatusSnapshot {
+    pub collaboration_enabled: bool,
     pub device_id: String,
     pub device_name: String,
     pub listen_addr: String,
@@ -231,7 +260,7 @@ pub async fn start_local_ipc_server(
                 let (reader, mut writer) = stream.into_split();
                 let mut buf_reader = BufReader::new(reader);
                 while let Ok(Some(line)) =
-                    read_bounded_line(&mut buf_reader, MAX_IPC_LINE_BYTES).await
+                    read_bounded_line(&mut buf_reader, MAX_IPC_LINE_BYTES, IPC_IO_TIMEOUT).await
                 {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
@@ -287,14 +316,16 @@ pub async fn start_local_ipc_server(
             tokio::spawn(async move {
                 let (reader, mut writer) = stream.into_split();
                 let mut buf_reader = BufReader::new(reader);
-                let Ok(Some(auth_line)) = read_bounded_line(&mut buf_reader, 512).await else {
+                let Ok(Some(auth_line)) =
+                    read_bounded_line(&mut buf_reader, 512, IPC_IO_TIMEOUT).await
+                else {
                     return;
                 };
                 if !constant_time_eq_str(auth_line.trim(), &tok) {
                     return;
                 }
                 while let Ok(Some(line)) =
-                    read_bounded_line(&mut buf_reader, MAX_IPC_LINE_BYTES).await
+                    read_bounded_line(&mut buf_reader, MAX_IPC_LINE_BYTES, IPC_IO_TIMEOUT).await
                 {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
@@ -360,9 +391,13 @@ impl DaemonIpcClient {
         writer.flush().await?;
 
         let mut buf_reader = BufReader::new(reader);
-        let resp_line = read_bounded_line(&mut buf_reader, MAX_IPC_LINE_BYTES)
-            .await?
-            .ok_or_else(|| DaemonError::Ipc("daemon closed IPC stream".into()))?;
+        let resp_line = read_bounded_line(
+            &mut buf_reader,
+            MAX_IPC_RESPONSE_BYTES,
+            req.response_timeout(),
+        )
+        .await?
+        .ok_or_else(|| DaemonError::Ipc("daemon closed IPC stream".into()))?;
         serde_json::from_str(&resp_line)
             .map_err(|e| DaemonError::Ipc(format!("invalid IPC response: {e}")))
     }
@@ -398,9 +433,13 @@ impl DaemonIpcClient {
         writer.flush().await?;
 
         let mut buf_reader = BufReader::new(reader);
-        let resp_line = read_bounded_line(&mut buf_reader, MAX_IPC_LINE_BYTES)
-            .await?
-            .ok_or_else(|| DaemonError::Ipc("daemon closed IPC stream".into()))?;
+        let resp_line = read_bounded_line(
+            &mut buf_reader,
+            MAX_IPC_RESPONSE_BYTES,
+            req.response_timeout(),
+        )
+        .await?
+        .ok_or_else(|| DaemonError::Ipc("daemon closed IPC stream".into()))?;
         serde_json::from_str(&resp_line)
             .map_err(|e| DaemonError::Ipc(format!("invalid IPC response: {e}")))
     }

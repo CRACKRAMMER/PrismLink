@@ -68,6 +68,7 @@ fun QuickPairSheet(
     initialRelayKey: String,
     connecting: Boolean,
     onOpenQrScanner: () -> Unit,
+    onCollaborationPair: () -> Unit,
     onParsedUriConnect: (ParsedPairUri) -> Unit,
     onManualConnect: (
         addr: String,
@@ -115,6 +116,16 @@ fun QuickPairSheet(
                 color = colors.textPrimary,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
+            )
+
+            OutlinedButton(onClick = onCollaborationPair, modifier = Modifier.fillMaxWidth()) {
+                Icon(PrismIcons.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(if (zh) "仅配对协同设备" else "Pair for collaboration")
+            }
+            Text(
+                if (zh) "使用远控配对码连接主机" else "Connect with a remote host code",
+                color = colors.textSecondary, fontSize = 13.sp,
             )
 
             // 3-tab segmented switcher

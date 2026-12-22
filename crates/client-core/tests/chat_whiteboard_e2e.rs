@@ -142,3 +142,234 @@ async fn session_chat_and_whiteboard_roundtrip_between_client_and_host_admin() {
     running.shutdown().await;
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_native_session_respects_device_approval_revocation_and_reconnect() {
+    let data_dir = std::env::temp_dir().join(format!(
+        "prismlink-chat-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&data_dir);
+
+    let client_id_kp = IdentityKeypair::generate();
+    let cfg = HostConfig {
+        host_name: "ChatTestHost".into(),
+        bind_ip: "127.0.0.1".parse().unwrap(),
+        tcp_port: 0,
+        udp_port: 0,
+        enable_mdns: false,
+        enable_webrtc_gateway: false,
+        enable_admin_http: false,
+        issue_pin_on_start: true,
+        require_pin_always: false,
+        test_pattern: true,
+        data_dir: data_dir.clone(),
+        ..HostConfig::default()
+    };
+
+    let running = HostServer::new_managed(
+        cfg,
+        PlatformOs::Linux,
+        Arc::new(TestPatternPipelineFactory::new(640, 360, 30)),
+        Arc::new(NoopInput),
+    )
+    .expect("construct host server")
+    .start()
+    .await
+    .expect("start host server");
+    let admin = running.admin_handle();
+    let pin = admin.issue_pin().await.pin.expect("pin issued");
+
+    let mut opts = ConnectOptions::direct_lan(
+        running.tcp_addr,
+        running.udp_addr.port(),
+        ScenePreset::FpsEsports,
+    );
+    opts.pairing_pin = Some(pin);
+    opts.target_width = 640;
+    opts.target_height = 360;
+    opts.target_fps = 30;
+
+    let path = data_dir.join("paired_devices.toml");
+    let client_store = data_dir.join("controller/paired_devices.toml");
+    opts.device_policy_path = Some(client_store.clone());
+    let connect = connect_to_host(&client_id_kp, opts);
+    let approve = async {
+        loop {
+            if let Some(req) = admin.list_pending_approvals().first() {
+                assert!(admin.decide_pending_approval(
+                    &req.request_id,
+                    prismlink_host_core::ApprovalDecision::Accept(Default::default())
+                ));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(connect, approve)
+    })
+    .await
+    .unwrap();
+    let ConnectOutcome::Connected(sess) = result.unwrap() else {
+        panic!("pairing failed")
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(active) = admin.active_sessions().first() {
+                assert!(!active.permissions.can_clipboard());
+                assert!(!active.permissions.can_file_transfer());
+                assert!(active.permissions.allow_keyboard_mouse);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let controller =
+        prismlink_plugin_core::DeviceTrustStore::load_from_path(&client_store).unwrap();
+    let paired = controller.get(&sess.host_id).unwrap();
+    assert!(!paired.revoked && !paired.acl.allow_clipboard && !paired.acl.allow_notifications);
+    let policy = std::fs::read_to_string(&path).unwrap();
+    let restrict = |old: &str, new: &str| {
+        let changed = policy.replace(old, new);
+        assert_ne!(policy, changed);
+        let tmp = path.with_extension("new");
+        std::fs::write(&tmp, changed).unwrap();
+        std::fs::rename(tmp, &path).unwrap();
+    };
+    restrict(
+        "[devices.acl.rules]",
+        "[devices.acl.rules]\n\"remote.input\" = false",
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !admin
+            .active_sessions()
+            .iter()
+            .any(|s| s.permissions.view_only)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!sess.is_disconnected());
+    restrict("= \"ask\"", "= \"deny\"");
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !sess.is_disconnected() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let reconnect = ConnectOptions::direct_lan(
+        running.tcp_addr,
+        running.udp_addr.port(),
+        ScenePreset::FpsEsports,
+    );
+    let denial = tokio::time::timeout(
+        Duration::from_secs(3),
+        connect_to_host(&client_id_kp, reconnect),
+    )
+    .await
+    .unwrap();
+    assert!(denial.is_err());
+    assert!(admin.list_pending_approvals().is_empty());
+    running.shutdown().await;
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collaboration_pairing_is_recognized_without_another_pin_and_deny_retires_pending_prompt() {
+    use prismlink_plugin_core::{DeviceTrustStore, IncomingRemotePolicy, hex_encode_32};
+    let client = IdentityKeypair::generate();
+    let dir = std::env::temp_dir().join(format!("pl-paired-{}", client.node_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("paired_devices.toml");
+    let mut store = DeviceTrustStore::from_toml_str(&format!(
+        r#"
+schema_version=3
+[[devices]]
+device_id="{}"
+ed25519_pubkey_hex="{}"
+display_name="Already paired"
+trust_source="pairing_pin"
+"#,
+        client.node_id(),
+        hex_encode_32(&client.public_key_bytes())
+    ))
+    .unwrap();
+    store.save_to_path(&path).unwrap();
+    let cfg = HostConfig {
+        bind_ip: "127.0.0.1".parse().unwrap(),
+        tcp_port: 0,
+        udp_port: 0,
+        enable_mdns: false,
+        enable_webrtc_gateway: false,
+        enable_admin_http: false,
+        issue_pin_on_start: false,
+        require_pin_always: false,
+        test_pattern: true,
+        data_dir: dir.clone(),
+        ..Default::default()
+    };
+    let host = HostServer::new_managed(
+        cfg,
+        PlatformOs::Linux,
+        Arc::new(TestPatternPipelineFactory::new(640, 360, 30)),
+        Arc::new(NoopInput),
+    )
+    .unwrap()
+    .start()
+    .await
+    .unwrap();
+    let admin = host.admin_handle();
+    let connect =
+        || ConnectOptions::direct_lan(host.tcp_addr, host.udp_addr.port(), ScenePreset::FpsEsports);
+    let revoke = async {
+        loop {
+            if let Some(req) = admin.list_pending_approvals().first() {
+                store
+                    .get_mut(&client.node_id())
+                    .unwrap()
+                    .acl
+                    .incoming_remote_control = IncomingRemotePolicy::Deny;
+                store.save_to_path(&path).unwrap();
+                return req.request_id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let (result, id) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(connect_to_host(&client, connect()), revoke)
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert!(!admin.decide_pending_approval(
+        &id,
+        prismlink_host_core::ApprovalDecision::Accept(Default::default())
+    ));
+    assert!(admin.active_sessions().is_empty());
+    store
+        .get_mut(&client.node_id())
+        .unwrap()
+        .acl
+        .incoming_remote_control = IncomingRemotePolicy::Unattended;
+    store.save_to_path(&path).unwrap();
+    let connected =
+        tokio::time::timeout(Duration::from_secs(5), connect_to_host(&client, connect()))
+            .await
+            .unwrap()
+            .unwrap();
+    let ConnectOutcome::Connected(session) = connected else {
+        panic!("collaboration pairing should not request another PIN")
+    };
+    session.disconnect();
+    host.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}

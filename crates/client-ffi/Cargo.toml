@@ -19,6 +19,7 @@ default = []
 bindgen-cli = ["uniffi/cli"]
 
 [dependencies]
+async-trait.workspace = true
 bytes.workspace = true
 prismlink-adb-wireless.workspace = true
 prismlink-client-core.workspace = true

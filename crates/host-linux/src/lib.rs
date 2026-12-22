@@ -220,7 +220,7 @@ pub mod linux_impl {
                         },
                         crate::logind_handover::check_polkit_unlock_rule_health(),
                     ];
-                    match HostServer::new(
+                    match HostServer::new_managed(
                         config.clone(),
                         PlatformOs::Linux,
                         video_factory,
@@ -471,7 +471,7 @@ pub mod linux_impl {
             let session_unlocker = Arc::new(crate::logind_handover::SystemdLogindUnlocker::new());
             let enable_tray = config.enable_tray;
             let mut server =
-                HostServer::new(config, PlatformOs::Linux, video_factory, input_injector)?
+                HostServer::new_managed(config, PlatformOs::Linux, video_factory, input_injector)?
                     .with_audio(audio)
                     .with_gamepad(gamepad)
                     .with_virtual_camera(virtual_camera)

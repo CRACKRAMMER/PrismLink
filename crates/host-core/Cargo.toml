@@ -12,6 +12,7 @@ bytes.workspace = true
 crossbeam-channel.workspace = true
 prismlink-media-common.workspace = true
 prismlink-net.workspace = true
+prismlink-plugin-core.workspace = true
 prismlink-protocol.workspace = true
 prost.workspace = true
 rand.workspace = true

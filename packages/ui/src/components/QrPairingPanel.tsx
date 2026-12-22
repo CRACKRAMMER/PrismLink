@@ -9,12 +9,15 @@ export interface QrPairingPanelProps {
   status: PinStatusSnapshot | null;
   busy?: boolean;
   onGenerate: () => void;
+  /** Optional hook invoked before writing sensitive pairing URIs to the OS clipboard (e.g. anti-sync suppression). */
+  onBeforeCopy?: (payload: string) => Promise<void> | void;
 }
 
 export const QrPairingPanel: React.FC<QrPairingPanelProps> = ({
   status,
   busy = false,
   onGenerate,
+  onBeforeCopy,
 }) => {
   const { t, locale } = usePrismUi();
   const [qrMode, setQrMode] = useState<"native" | "web">("native");
@@ -54,6 +57,7 @@ export const QrPairingPanel: React.FC<QrPairingPanelProps> = ({
   const handleCopy = async () => {
     if (!activePayload) return;
     try {
+      await onBeforeCopy?.(activePayload);
       await navigator.clipboard.writeText(activePayload);
       setCopied(true);
       let msg = t("admin.pin.copied");

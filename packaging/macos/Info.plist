@@ -28,6 +28,8 @@
   <string>PrismLink captures your display via ScreenCaptureKit for ultra-low-latency remote control.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>PrismLink captures microphone audio with echo cancellation for full-duplex remote voice input.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>PrismLink lets authorized devices see what is playing and control playback in Music and Spotify.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>PrismLink discovers LAN hosts via mDNS and streams directly over encrypted UDP.</string>
 </dict>

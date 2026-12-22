@@ -1,3 +1,5 @@
+mod device_policy;
+pub use prismlink_plugin_core::acl::default_host_data_dir;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -308,6 +310,7 @@ impl Default for ClientSessionPermissions {
 /// Connection options passed to `connect_to_host`.
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
+    pub device_policy_path: Option<PathBuf>,
     pub client_name: String,
     pub candidates: Vec<CandidateEndpoint>,
     /// Optional manually pinned IP address from Host settings; when reachable, always preferred
@@ -354,6 +357,7 @@ impl ConnectOptions {
     pub fn direct_lan(tcp_addr: SocketAddr, udp_port: u16, preset: ScenePreset) -> Self {
         let udp_addr = SocketAddr::new(tcp_addr.ip(), udp_port);
         Self {
+            device_policy_path: None,
             client_name: "PrismLink-Desktop".into(),
             candidates: vec![CandidateEndpoint {
                 source: EndpointSource::StaticManual,
@@ -1753,18 +1757,25 @@ pub async fn connect_to_host_with_progress(
         }
     };
 
-    let (host_node_id, secrets) = {
+    let (host_node_id, host_key, secrets) = {
         let (_io, conn) = tls.get_ref();
         let certs = conn.peer_certificates().ok_or_else(|| {
             ClientError::Net(prismlink_net::NetError::Certificate(
                 "missing host Ed25519 certificate".into(),
             ))
         })?;
-        let (_pk, host_id) = extract_peer_ed25519_identity(&certs[0])?;
+        let (host_key, host_id) = extract_peer_ed25519_identity(&certs[0])?;
         let secrets = export_udp_session_secrets(conn)?;
-        (host_id, secrets)
+        (host_id, host_key, secrets)
     };
 
+    let mut local_policy =
+        device_policy::ControllerPolicy::new(options.device_policy_path.clone(), host_node_id);
+    if local_policy.revoked {
+        return Err(ClientError::AuthRejected(
+            "Device revoked or policy unavailable. Pair again in Collaboration.".into(),
+        ));
+    }
     let (mut tcp_rx, mut tcp_tx) = tokio::io::split(tls);
 
     // Step 3: Send Protobuf ClientHello
@@ -1894,6 +1905,19 @@ pub async fn connect_to_host_with_progress(
         ClientError::AuthRejected("missing NegotiatedSession in HostHello".into())
     })?;
 
+    if options
+        .pairing_pin
+        .as_ref()
+        .is_some_and(|pin| !pin.trim().is_empty())
+    {
+        let direct =
+            (target_ep.source != EndpointSource::RelayTunnel).then_some(target_ep.tcp_addr.ip());
+        local_policy
+            .remember_pairing(&host_key, &host_hello.host_name, direct)
+            .map_err(|error| {
+                ClientError::AuthRejected(format!("cannot persist pairing: {error}"))
+            })?;
+    }
     // Sync client LinkProfile & MTU shard alignment from Host's negotiated decision BEFORE initializing
     // UdpCipherSession, MouseCoalescer, VideoConfig, and TelemetryHudModel (H18).
     {
@@ -2149,7 +2173,9 @@ pub async fn connect_to_host_with_progress(
     let clipboard_engine = Arc::new(Mutex::new(clip_engine_init));
     let active_video_config = Arc::new(RwLock::new(video_cfg.clone()));
     let active_audio_layout = Arc::new(RwLock::new(audio_layout));
-    let session_permissions = Arc::new(RwLock::new(ClientSessionPermissions::default()));
+    let session_permissions = Arc::new(RwLock::new(
+        local_policy.cap(ClientSessionPermissions::default()),
+    ));
     let privacy_supported_init = negotiated
         .effective_capabilities
         .as_ref()
@@ -2980,6 +3006,13 @@ pub async fn connect_to_host_with_progress(
         let mut pending_incoming_offers: HashMap<u64, PendingIncomingFileOffer> = HashMap::new();
         let mut incoming_files: HashMap<u64, Download> = HashMap::new();
         let uploads = transfers::Uploads::new(tx_file_ev.clone(), tcp_tx.clone());
+        let mut active_clipboard_uploads: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        let mut policy_tick = tokio::time::interval(Duration::from_millis(150));
+        policy_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut host_permissions = ClientSessionPermissions::default();
+        let mut client_clipboard_enabled =
+            client_clipboard_enabled && tx_session_perms.read().unwrap().allow_clipboard;
+        let clipboard_configured = options.clipboard_enabled;
         let mut local_files = client_file_transfer_enabled;
         let mut host_files = tx_session_perms.read().unwrap().can_transfer_files();
         const FILES_DISABLED: &str = "file transfer disabled by client settings";
@@ -2988,6 +3021,26 @@ pub async fn connect_to_host_with_progress(
         loop {
             tokio::select! {
                 _ = tx_shutdown.changed() => break,
+                _ = policy_tick.tick(), if local_policy.active() => {
+                    if !local_policy.refresh() {
+                        continue;
+                    }
+                    if local_policy.revoked {
+                        break;
+                    }
+                    let perms = local_policy.cap(host_permissions);
+                    client_clipboard_enabled = clipboard_configured && perms.allow_clipboard && !perms.view_only;
+                    if !client_clipboard_enabled {
+                        for h in active_clipboard_uploads.drain(..) {
+                            h.abort();
+                        }
+                    }
+                    *tx_session_perms.write().unwrap() = perms;
+                    if host_files && !perms.can_transfer_files() {
+                        uploads.suspend(&mut pending_incoming_offers, &mut incoming_files, FILES_REVOKED).await;
+                    }
+                    host_files = perms.can_transfer_files();
+                }
                 _ = udp_rtt_tick.tick() => {
                     // 500ms encrypted UDP data-path Ping (`[0x01, nonce_u64_be]`) for accurate
                     // media-path RTT completely independent of TCP control locks & HoL blocking.
@@ -3340,10 +3393,26 @@ pub async fn connect_to_host_with_progress(
                                     allow_remote_power: upd.allow_remote_power,
                                     view_only: upd.view_only,
                                 };
+                                host_permissions = perms;
+                                let perms = local_policy.cap(perms);
+                                client_clipboard_enabled = clipboard_configured
+                                    && perms.allow_clipboard
+                                    && !perms.view_only;
+                                if !client_clipboard_enabled {
+                                    for h in active_clipboard_uploads.drain(..) {
+                                        h.abort();
+                                    }
+                                }
                                 host_files = perms.can_transfer_files();
                                 *tx_session_perms.write().unwrap() = perms;
                                 if !host_files {
-                                    uploads.suspend(&mut pending_incoming_offers, &mut incoming_files, FILES_REVOKED).await;
+                                    uploads
+                                        .suspend(
+                                            &mut pending_incoming_offers,
+                                            &mut incoming_files,
+                                            FILES_REVOKED,
+                                        )
+                                        .await;
                                 }
                             }
                             (
@@ -3950,6 +4019,7 @@ pub async fn connect_to_host_with_progress(
                     }
                 }
                 Some(cmd) = cmd_rx.recv() => {
+                    if !client_clipboard_enabled && matches!(cmd,ClientCommand::ClipboardOffer(_)|ClientCommand::ClipboardFetchRequest{..}|ClientCommand::ClipboardSendLazyData{..}) {continue;}
                     match cmd {
                         ClientCommand::RelativeMouse { .. }
                         | ClientCommand::AbsoluteMouse { .. }
@@ -4186,13 +4256,16 @@ pub async fn connect_to_host_with_progress(
                             mime_type,
                             data,
                         } => {
+                            let live_permissions = tx_session_perms.clone();
+                            let mut live_shutdown = tx_shutdown.clone();
                             // Offload rate-limited (<= 2 MiB/s) chunked transfer so control/input never stalls!
                             let tx_clone = tcp_tx.clone();
                             let (max_chunk, max_bps) = {
                                 let eng = tx_clip_engine.lock().unwrap();
                                 (eng.max_chunk_bytes(), eng.max_transfer_bytes_per_sec())
                             };
-                            tokio::spawn(async move {
+                            active_clipboard_uploads.retain(|h| !h.is_finished());
+                            let upload_handle = tokio::spawn(async move {
                                 let total_bytes = data.len() as u64;
                                 let slicer = ClipboardSyncEngine::with_params(
                                     Duration::from_millis(500),
@@ -4202,6 +4275,13 @@ pub async fn connect_to_host_with_progress(
                                 for (offset, chunk_data, is_last) in
                                     slicer.slice_for_lazy_send(&data)
                                 {
+                                    let perms = *live_permissions.read().unwrap();
+                                    if *live_shutdown.borrow()
+                                        || !perms.allow_clipboard
+                                        || perms.view_only
+                                    {
+                                        break;
+                                    }
                                     let chunk_len = chunk_data.len();
                                     let env = ControlEnvelope {
                                         payload: Some(
@@ -4236,10 +4316,15 @@ pub async fn connect_to_host_with_progress(
                                         let pace = Duration::from_secs_f64(
                                             chunk_len as f64 / max_bps as f64,
                                         );
-                                        tokio::time::sleep(pace).await;
+                                        tokio::select! {
+                                            biased;
+                                            _ = live_shutdown.changed() => break,
+                                            _ = tokio::time::sleep(pace) => {}
+                                        }
                                     }
                                 }
                             });
+                            active_clipboard_uploads.push(upload_handle);
                         }
                         ClientCommand::CreateVirtualDisplay {
                             width,

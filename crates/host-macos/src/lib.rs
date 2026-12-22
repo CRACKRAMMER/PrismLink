@@ -121,7 +121,7 @@ pub mod macos_impl {
                 Arc::new(MacOsVideoPipelineFactory)
             };
             let input = Arc::new(MacOsInputInjector::default());
-            let server = HostServer::new(config, PlatformOs::Macos, video_factory, input)?
+            let server = HostServer::new_managed(config, PlatformOs::Macos, video_factory, input)?
                 .with_audio(Arc::new(MacOsSckAudioBackend))
                 .with_gamepad(Arc::new(MacOsUnsupportedGamepadInjector))
                 .with_clipboard(Arc::new(MacOsPasteboardClipboard::new()))

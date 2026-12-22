@@ -92,7 +92,13 @@ impl NotificationPlatformBridge for NoopNotificationBridge {}
 
 type PeerIconCache = HashMap<(DeviceId, Vec<u8>), Vec<u8>>;
 
+struct SentNotification {
+    package: String,
+    reply_ids: Vec<String>,
+}
+
 pub struct NotificationPlugin {
+    sent: RwLock<HashMap<(DeviceId, String), SentNotification>>,
     active_notifications: RwLock<HashMap<(DeviceId, String), SyncedNotification>>,
     icon_cache: RwLock<PeerIconCache>,
     bridge: Arc<dyn NotificationPlatformBridge>,
@@ -101,10 +107,81 @@ pub struct NotificationPlugin {
 impl NotificationPlugin {
     pub fn new(bridge: Arc<dyn NotificationPlatformBridge>) -> Self {
         Self {
+            sent: RwLock::new(HashMap::new()),
             active_notifications: RwLock::new(HashMap::new()),
             icon_cache: RwLock::new(HashMap::new()),
             bridge,
         }
+    }
+
+    pub fn enforce_policy(&self, id: DeviceId, acl: &PerPeerAcl) {
+        self.sent.write().unwrap().retain(|(peer, _), v| {
+            *peer != id || (acl.permits("notifications.send.post") && acl.accepts_app(&v.package))
+        });
+        if !acl.permits("notifications.receive.post") {
+            self.icon_cache
+                .write()
+                .unwrap()
+                .retain(|(peer, _), _| *peer != id);
+        }
+        self.active_notifications
+            .write()
+            .unwrap()
+            .retain(|(peer, _), msg| {
+                if *peer != id {
+                    return true;
+                }
+                if acl.option("notifications.hide_body") {
+                    msg.body.clear();
+                }
+                acl.permits("notifications.receive.post") && acl.accepts_app(&msg.package_name)
+            });
+    }
+
+    fn require_sent(
+        &self,
+        ctx: &PluginContext,
+        id: DeviceId,
+        key: &str,
+        reply: Option<&str>,
+        pkg: Option<&str>,
+    ) -> Result<(), PluginError> {
+        let acl = ctx
+            .peer_acl(&id)
+            .ok_or_else(|| PluginError::PeerOffline(id.to_string()))?;
+        if acl.permits("notifications.send.post")
+            && self
+                .sent
+                .read()
+                .unwrap()
+                .get(&(id, key.into()))
+                .is_some_and(|v| {
+                    acl.accepts_app(&v.package)
+                        && pkg.is_none_or(|p| p == v.package)
+                        && reply.is_none_or(|a| v.reply_ids.iter().any(|item| item == a))
+                })
+        {
+            Ok(())
+        } else {
+            Err(PluginError::AclDenied {
+                plugin_id: PLUGIN_ID_NOTIFICATION.into(),
+            })
+        }
+    }
+
+    pub fn clear_peer(&self, peer_id: DeviceId) {
+        self.sent
+            .write()
+            .unwrap()
+            .retain(|(id, _), _| *id != peer_id);
+        self.active_notifications
+            .write()
+            .unwrap()
+            .retain(|(pid, _), _| *pid != peer_id);
+        self.icon_cache
+            .write()
+            .unwrap()
+            .retain(|(pid, _), _| *pid != peer_id);
     }
 
     pub fn list_notifications(&self) -> Vec<SyncedNotification> {
@@ -159,20 +236,43 @@ impl NotificationPlugin {
         }
         let mut sent = 0usize;
         for peer in ctx.list_connected_peers() {
+            let Some(acl) = ctx.peer_acl(&peer.device_id) else {
+                continue;
+            };
+            if !acl.permits("notifications.send.post") || !acl.accepts_app(&msg.package_name) {
+                continue;
+            }
+            let mut filtered = msg.clone();
+            if acl.option("notifications.hide_body") {
+                filtered.body.clear();
+            }
             if ctx
-                .peer_acl(&peer.device_id)
-                .is_some_and(|acl| self.is_allowed(&acl))
-                && ctx
-                    .send_message(
-                        peer.device_id,
-                        PLUGIN_ID_NOTIFICATION,
-                        MSG_NOTIFICATION_SYNC,
-                        0,
-                        msg,
-                    )
-                    .await
-                    .is_ok()
+                .send_message(
+                    peer.device_id,
+                    PLUGIN_ID_NOTIFICATION,
+                    MSG_NOTIFICATION_SYNC,
+                    0,
+                    &filtered,
+                )
+                .await
+                .is_ok()
             {
+                let mut published = self.sent.write().unwrap();
+                if published.len() >= 2048 {
+                    published.clear();
+                }
+                published.insert(
+                    (peer.device_id, msg.notif_key.clone()),
+                    SentNotification {
+                        package: msg.package_name.clone(),
+                        reply_ids: msg
+                            .actions
+                            .iter()
+                            .filter(|a| a.supports_inline_reply)
+                            .map(|a| a.action_id.clone())
+                            .collect(),
+                    },
+                );
                 sent += 1;
             }
         }
@@ -186,10 +286,7 @@ impl NotificationPlugin {
         peer_id: DeviceId,
         notif_key: &str,
     ) -> Result<(), PluginError> {
-        self.active_notifications
-            .write()
-            .unwrap()
-            .remove(&(peer_id, notif_key.to_owned()));
+        ctx.require(peer_id, "notifications.send.dismiss")?;
         let msg = NotificationDismissMsg {
             notif_key: notif_key.to_owned(),
         };
@@ -201,6 +298,10 @@ impl NotificationPlugin {
             &msg,
         )
         .await?;
+        self.active_notifications
+            .write()
+            .unwrap()
+            .remove(&(peer_id, notif_key.to_owned()));
         Ok(())
     }
 
@@ -213,6 +314,7 @@ impl NotificationPlugin {
         action_id: &str,
         reply_text: &str,
     ) -> Result<(), PluginError> {
+        ctx.require(peer_id, "notifications.send.reply")?;
         let msg = NotificationReplyMsg {
             notif_key: notif_key.to_owned(),
             action_id: action_id.to_owned(),
@@ -270,18 +372,11 @@ impl PeerPlugin for NotificationPlugin {
     }
 
     fn is_allowed(&self, acl: &PerPeerAcl) -> bool {
-        acl.allow_notifications
+        acl.allows_plugin(PLUGIN_ID_NOTIFICATION)
     }
 
     async fn on_peer_disconnected(&self, _ctx: &PluginContext, peer_id: DeviceId) {
-        self.active_notifications
-            .write()
-            .unwrap()
-            .retain(|(pid, _), _| *pid != peer_id);
-        self.icon_cache
-            .write()
-            .unwrap()
-            .retain(|(pid, _), _| *pid != peer_id);
+        self.clear_peer(peer_id);
     }
 
     async fn on_message(
@@ -292,8 +387,18 @@ impl PeerPlugin for NotificationPlugin {
     ) -> Result<(), PluginError> {
         match env.msg_type {
             MSG_NOTIFICATION_SYNC => {
-                let msg = NotificationSyncMsg::decode(env.payload.as_ref())
+                ctx.require(peer_id, "notifications.receive.post")?;
+                let mut msg = NotificationSyncMsg::decode(env.payload.as_ref())
                     .map_err(|e| PluginError::InvalidPayload(e.to_string()))?;
+                let acl = ctx
+                    .peer_acl(&peer_id)
+                    .ok_or_else(|| PluginError::PeerOffline(peer_id.to_string()))?;
+                if !acl.accepts_app(&msg.package_name) {
+                    return Ok(());
+                }
+                if acl.option("notifications.hide_body") {
+                    msg.body.clear();
+                }
                 if msg.icon_png.len() > MAX_NOTIFICATION_ICON_BYTES {
                     return Err(PluginError::InvalidPayload(
                         "notification icon exceeds 32 KiB cap".into(),
@@ -383,9 +488,11 @@ impl PeerPlugin for NotificationPlugin {
                 Ok(())
             }
             MSG_NOTIFICATION_DISMISS => {
+                ctx.require(peer_id, "notifications.receive.dismiss")?;
                 let msg = NotificationDismissMsg::decode(env.payload.as_ref())
                     .map_err(|e| PluginError::InvalidPayload(e.to_string()))?;
-                self.active_notifications
+                self.require_sent(ctx, peer_id, &msg.notif_key, None, None)?;
+                self.sent
                     .write()
                     .unwrap()
                     .remove(&(peer_id, msg.notif_key.clone()));
@@ -397,8 +504,10 @@ impl PeerPlugin for NotificationPlugin {
                 Ok(())
             }
             MSG_NOTIFICATION_REPLY => {
+                ctx.require(peer_id, "notifications.receive.reply")?;
                 let msg = NotificationReplyMsg::decode(env.payload.as_ref())
                     .map_err(|e| PluginError::InvalidPayload(e.to_string()))?;
+                self.require_sent(ctx, peer_id, &msg.notif_key, Some(&msg.action_id), None)?;
                 let ack = match self
                     .bridge
                     .reply_local_notification(&msg.notif_key, &msg.action_id, &msg.reply_text)
@@ -438,13 +547,14 @@ impl PeerPlugin for NotificationPlugin {
                     .ok_or_else(|| PluginError::AclDenied {
                         plugin_id: "remote_control".into(),
                     })?;
-                if acl.incoming_remote_control == crate::IncomingRemotePolicy::Deny {
+                if acl.incoming_remote_control != crate::IncomingRemotePolicy::Unattended {
                     return Err(PluginError::AclDenied {
                         plugin_id: "remote_control".into(),
                     });
                 }
                 let msg = NotificationOpenRemoteMsg::decode(env.payload.as_ref())
                     .map_err(|e| PluginError::InvalidPayload(e.to_string()))?;
+                self.require_sent(ctx, peer_id, &msg.notif_key, None, Some(&msg.package_name))?;
                 self.bridge
                     .handle_open_remote_request(
                         peer_id,

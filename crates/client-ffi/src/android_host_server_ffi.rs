@@ -340,7 +340,7 @@ impl PrismLinkAndroidHostServer {
         let input_router = Arc::new(AndroidInputRouter::new(parsed_tier, 0, binder_sink, None));
         input_router.set_display_dimensions(safe_w, safe_h);
 
-        let host_server = HostServer::new(
+        let host_server = HostServer::new_managed(
             config,
             proto::PlatformOs::Android,
             Arc::clone(&video_factory) as Arc<dyn prismlink_host_core::VideoPipelineFactory>,
@@ -477,6 +477,13 @@ impl PrismLinkAndroidHostServer {
                 remaining_secs: p.remaining_secs,
             })
             .collect()
+    }
+
+    pub fn decide_pending_approval_view_only(&self, request_id: String) -> bool {
+        self.admin_handle.decide_pending_approval(
+            &request_id,
+            ApprovalDecision::Accept(SessionPermissions::view_only_preset()),
+        )
     }
 
     pub fn decide_pending_approval(&self, request_id: String, approve: bool) -> bool {

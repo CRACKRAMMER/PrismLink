@@ -268,44 +268,17 @@ pub enum PrismLinkFfiError {
 }
 
 fn load_or_create_android_identity(storage_dir: &Path) -> IdentityKeypair {
+    // A newly installed client, Host and collaboration daemon share one device identity.
+    // Retain any existing client key even if an older version used separate identities.
+    let _ = prismlink_plugin_core::acl::ensure_identities(storage_dir, storage_dir);
     let key_path = storage_dir.join("client_identity.key");
-    if let Ok(raw) = std::fs::read(&key_path)
-        && raw.len() == 32
+    if let Ok(raw) = std::fs::read(key_path)
+        && let Ok(seed) = <[u8; 32]>::try_from(raw)
     {
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&raw);
         return IdentityKeypair::from_seed(seed);
     }
-
-    let kp = IdentityKeypair::generate();
-    let _ = std::fs::create_dir_all(storage_dir);
-    let tmp_path = storage_dir.join(format!("client_identity.key.tmp.{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp_path);
-
-    #[cfg(unix)]
-    let write_res = {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp_path)
-            .and_then(|mut f| {
-                f.write_all(&kp.seed_bytes())?;
-                f.sync_all()
-            })
-    };
-    #[cfg(not(unix))]
-    let write_res = std::fs::write(&tmp_path, kp.seed_bytes());
-
-    if write_res.is_ok() {
-        let _ = std::fs::rename(&tmp_path, &key_path);
-    } else {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    kp
+    // Never overwrite a corrupt or unreadable key.
+    IdentityKeypair::generate()
 }
 
 fn load_pinned_hosts_from_dir(storage_dir: &Path) -> HashMap<SocketAddr, NodeId> {
@@ -771,6 +744,10 @@ impl PrismLinkAndroidClient {
             .copied()
             .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 48989)));
         let mut opts = ConnectOptions::direct_lan(primary_addr, config.udp_port, preset);
+        opts.device_policy_path = self
+            .storage_dir
+            .as_ref()
+            .map(|d| d.join("paired_devices.toml"));
         opts.candidates = parsed_addrs
             .iter()
             .map(|&tcp_addr| {
@@ -1812,6 +1789,12 @@ mod tests {
         let fp1 = c1.client_fingerprint();
         let key_path = dir.join("client_identity.key");
         assert!(key_path.is_file());
+        for file in ["device_identity.key", "host_identity.key"] {
+            assert_eq!(
+                std::fs::read(&key_path).unwrap(),
+                std::fs::read(dir.join(file)).unwrap()
+            );
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

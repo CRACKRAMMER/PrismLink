@@ -131,11 +131,9 @@ tcp_port = 48989
         assert_eq!(report.imported_known_hosts, 1);
 
         let rec_a = store.get(&peer_a.node_id()).unwrap();
-        assert_eq!(
-            rec_a.acl.incoming_remote_control,
-            IncomingRemotePolicy::Unattended
-        );
-        assert!(rec_a.acl.allow_clipboard);
+        assert_eq!(rec_a.acl.incoming_remote_control, IncomingRemotePolicy::Ask);
+        assert!(!rec_a.acl.allow_clipboard);
+        assert!(rec_a.acl.migration_review);
         assert!(store.is_trusted(&peer_a.node_id(), &peer_a.public_key_bytes()));
 
         let rec_b = store.get(&peer_b.node_id()).unwrap();
@@ -334,7 +332,26 @@ tcp_port = 48989
         }
         #[async_trait]
         impl MediaPlatformBridge for MockMediaBridge {
-            async fn execute_control(&self, action: MediaControlAction) -> Result<(), String> {
+            async fn players(
+                &self,
+            ) -> Result<Vec<prismlink_protocol::proto::MediaStateMsg>, String> {
+                let volume_pct = match *self.last_action.lock().unwrap() {
+                    Some(MediaControlAction::SetVolume(v)) => v,
+                    _ => 0,
+                };
+                Ok(vec![prismlink_protocol::proto::MediaStateMsg {
+                    player_id: "mock".into(),
+                    can_volume: true,
+                    volume_pct,
+                    ..Default::default()
+                }])
+            }
+            async fn execute_targeted(
+                &self,
+                player_id: &str,
+                action: MediaControlAction,
+            ) -> Result<(), String> {
+                assert_eq!(player_id, "mock");
                 *self.last_action.lock().unwrap() = Some(action);
                 Ok(())
             }
@@ -355,7 +372,10 @@ tcp_port = 48989
             trust_source: "test".into(),
             addresses: vec![],
             tcp_port: 48990,
-            acl: PerPeerAcl::default(),
+            acl: PerPeerAcl {
+                allow_notifications: true,
+                ..Default::default()
+            },
         });
         let ctx = Arc::new(PluginContext::new(
             local_kp.node_id(),
@@ -410,6 +430,20 @@ tcp_port = 48989
         assert_eq!(notif_bridge.shown.load(Ordering::Acquire), 1);
         assert_eq!(notif_plugin.list_notifications().len(), 1);
 
+        bus.notify_peer_connected(ConnectedPeerInfo {
+            device_id: peer_id,
+            display_name: "phone".into(),
+            platform_os: "android".into(),
+            tcp_addr: "127.0.0.1:48990".parse().unwrap(),
+            via_relay: false,
+            supported_plugins: vec![PLUGIN_ID_NOTIFICATION.into()],
+            conn_id: 1,
+        })
+        .await;
+        assert_eq!(
+            notif_plugin.broadcast_notification(&ctx, &sync_msg).await,
+            1
+        );
         let reply_msg = prismlink_protocol::proto::NotificationReplyMsg {
             notif_key: "0|com.chat|9".into(),
             action_id: "reply-0".into(),
@@ -429,6 +463,13 @@ tcp_port = 48989
         .unwrap();
         assert_eq!(notif_bridge.replied.load(Ordering::Acquire), 1);
 
+        ctx.trust_store()
+            .write()
+            .unwrap()
+            .get_mut(&peer_id)
+            .unwrap()
+            .acl
+            .incoming_remote_control = IncomingRemotePolicy::Unattended;
         let open_msg = prismlink_protocol::proto::NotificationOpenRemoteMsg {
             notif_key: "0|com.chat|9".into(),
             package_name: "com.chat".into(),
@@ -456,6 +497,9 @@ tcp_port = 48989
                 as i32,
             seek_position_ms: 0,
             volume_pct: 65,
+            request_id: 1,
+            player_id: "mock".into(),
+            ..Default::default()
         };
         bus.dispatch_message(
             peer_id,

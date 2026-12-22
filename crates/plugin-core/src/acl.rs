@@ -61,14 +61,13 @@ fn default_lan_auto_fetch_mb() -> u32 {
 /// Fine-grained per-peer collaboration & remote-control authorization matrix.
 ///
 /// Decouples device pairing from privilege escalation:
-/// - New paired peers default to P0 collaboration enabled (`telemetry`, `clipboard`,
-///   `file_share`, `notifications`, `media_control`) and incoming remote control = `Ask`.
+/// - New peers get telemetry, media and file offers. Sharing private content requires explicit consent.
 /// - P1 extensions (`touchpad`, `remote_fs`, `remote_commands`) default to `false` (explicit opt-in).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PerPeerAcl {
     #[serde(default = "default_true")]
     pub allow_telemetry: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub allow_clipboard: bool,
     /// When true, incoming clipboard entries stay in PrismLink's in-app history stream
     /// without overwriting the OS system clipboard (useful for Android / Do-Not-Disturb).
@@ -79,7 +78,7 @@ pub struct PerPeerAcl {
     pub clipboard_auto_fetch_lan_mb: u32,
     #[serde(default = "default_true")]
     pub allow_file_share: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub allow_notifications: bool,
     #[serde(default = "default_true")]
     pub allow_media_control: bool,
@@ -95,22 +94,29 @@ pub struct PerPeerAcl {
     /// Incoming remote-control authorization tier (default `Ask`).
     #[serde(default)]
     pub incoming_remote_control: IncomingRemotePolicy,
+    /// Local, directional decisions. A scene-specific grant never overrides a block.
+    #[serde(default)]
+    pub rules: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub migration_review: bool,
 }
 
 impl Default for PerPeerAcl {
     fn default() -> Self {
         Self {
             allow_telemetry: true,
-            allow_clipboard: true,
+            allow_clipboard: false,
             clipboard_in_app_only: false,
             clipboard_auto_fetch_lan_mb: default_lan_auto_fetch_mb(),
             allow_file_share: true,
-            allow_notifications: true,
+            allow_notifications: false,
             allow_media_control: true,
             allow_touchpad: false,
             allow_remote_fs: false,
             allow_remote_commands: false,
             incoming_remote_control: IncomingRemotePolicy::Ask,
+            rules: BTreeMap::new(),
+            migration_review: false,
         }
     }
 }
@@ -118,6 +124,7 @@ impl Default for PerPeerAcl {
 impl PerPeerAcl {
     pub fn to_proto(&self) -> PerPeerAclProto {
         PerPeerAclProto {
+            rules: self.rules.clone().into_iter().collect(),
             allow_telemetry: self.allow_telemetry,
             allow_clipboard: self.allow_clipboard,
             clipboard_in_app_only: self.clipboard_in_app_only,
@@ -137,6 +144,8 @@ impl PerPeerAcl {
         let policy = IncomingRemotePolicyProto::try_from(proto.incoming_remote_control)
             .unwrap_or(IncomingRemotePolicyProto::IncomingRemotePolicyAsk);
         Self {
+            rules: proto.rules.clone().into_iter().collect(),
+            migration_review: false,
             allow_telemetry: proto.allow_telemetry,
             allow_clipboard: proto.allow_clipboard,
             clipboard_in_app_only: proto.clipboard_in_app_only,
@@ -151,13 +160,73 @@ impl PerPeerAcl {
         }
     }
 
+    pub fn permits(&self, key: &str) -> bool {
+        let scope = key.split('.').next().unwrap_or_default();
+        let allowed = match scope {
+            "remote" => {
+                if self.incoming_remote_control == IncomingRemotePolicy::Deny {
+                    return false;
+                }
+                match key {
+                    "remote.clipboard" if self.blocked("clipboard") => return false,
+                    "remote.files" if self.blocked("files") => return false,
+                    "remote.input" | "remote.clipboard" | "remote.files" | "remote.gamepad"
+                    | "remote.power" => {
+                        return self
+                            .rules
+                            .get(key)
+                            .copied()
+                            .unwrap_or(key == "remote.input");
+                    }
+                    _ => return false,
+                }
+            }
+            "media" => self.allow_media_control,
+            "clipboard" => self.allow_clipboard && !self.blocked(scope),
+            "files" => self.allow_file_share && !self.blocked(scope),
+            "notifications" => self.allow_notifications,
+            "telemetry" => self.allow_telemetry,
+            _ => false,
+        };
+        allowed && !self.blocked(scope) && self.rules.get(key).copied().unwrap_or(true)
+    }
+
+    pub fn option(&self, key: &str) -> bool {
+        self.rules.get(key) == Some(&true)
+    }
+    pub fn setting(&self, prefix: &str) -> Option<&str> {
+        self.rules.iter().find_map(|(key, value)| {
+            if *value {
+                key.strip_prefix(prefix)
+            } else {
+                None
+            }
+        })
+    }
+    pub fn accepts_app(&self, package: &str) -> bool {
+        !self.option(&format!("notifications.block.{package}"))
+    }
+    pub fn blocked(&self, feature: &str) -> bool {
+        self.rules
+            .get(&format!("block.{feature}"))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn legacy() -> Self {
+        Self {
+            migration_review: true,
+            ..Self::default()
+        }
+    }
+
     pub fn allows_plugin(&self, plugin_id: &str) -> bool {
         match plugin_id {
             "core.telemetry" => self.allow_telemetry,
-            "core.clipboard" => self.allow_clipboard,
-            "core.fileshare" => self.allow_file_share,
-            "core.notification" => self.allow_notifications,
-            "core.media" => self.allow_media_control,
+            "core.clipboard" => self.allow_clipboard && !self.blocked("clipboard"),
+            "core.fileshare" => self.allow_file_share && !self.blocked("files"),
+            "core.notification" => self.allow_notifications && !self.blocked("notifications"),
+            "core.media" => self.allow_media_control && !self.blocked("media"),
             "ext.touchpad" => self.allow_touchpad,
             "ext.remotefs" => self.allow_remote_fs,
             "ext.commands" => self.allow_remote_commands,
@@ -215,7 +284,7 @@ impl DeviceTrustStore {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, PluginError> {
-        if !path.exists() {
+        if !path.try_exists()? {
             return Ok(Self::new());
         }
         let raw = fs::read_to_string(path)?;
@@ -226,7 +295,25 @@ impl DeviceTrustStore {
         let parsed: PairedDevicesFile = toml::from_str(raw)
             .map_err(|e| PluginError::Config(format!("invalid paired_devices.toml: {e}")))?;
         let mut devices = BTreeMap::new();
-        for rec in parsed.devices {
+        if parsed.schema_version > 3 {
+            return Err(PluginError::Config(
+                "unsupported paired device schema".into(),
+            ));
+        }
+        for mut rec in parsed.devices {
+            if parsed.schema_version < 3 {
+                // v2 auto-enabled clipboard and notifications, and copied skip_approval
+                // even for PIN pairing. Neither value proves explicit user consent.
+                rec.acl.allow_clipboard = false;
+                rec.acl.allow_notifications = false;
+                rec.acl.rules.clear();
+                if rec.acl.incoming_remote_control == IncomingRemotePolicy::Unattended
+                    && rec.trust_source == "migrated_v02_authorized_client"
+                {
+                    rec.acl.incoming_remote_control = IncomingRemotePolicy::Ask;
+                }
+                rec.acl.migration_review = !rec.revoked;
+            }
             devices.insert(rec.device_id, rec);
         }
         Ok(Self { devices })
@@ -234,7 +321,7 @@ impl DeviceTrustStore {
 
     pub fn to_toml_string(&self) -> Result<String, PluginError> {
         let file = PairedDevicesFile {
-            schema_version: 2,
+            schema_version: 3,
             devices: self.devices.values().cloned().collect(),
         };
         toml::to_string_pretty(&file).map_err(|e| {
@@ -288,6 +375,20 @@ impl DeviceTrustStore {
             .eq_ignore_ascii_case(&hex_encode_32(ed25519_pubkey))
     }
 
+    /// Check whether `device_id` + `ed25519_pubkey` is trusted for collaboration control/bulk auth.
+    /// Rejects legacy address-only `migrated_v02_known_host` entries and empty pubkeys so unpaired
+    /// hosts from `known_hosts.toml` must complete explicit PIN pairing before authenticating.
+    pub fn is_trusted_for_collaboration(
+        &self,
+        device_id: &DeviceId,
+        ed25519_pubkey: &[u8; 32],
+    ) -> bool {
+        self.is_trusted(device_id, ed25519_pubkey)
+            && self.devices.get(device_id).is_some_and(|rec| {
+                !rec.ed25519_pubkey_hex.is_empty() && rec.trust_source != "migrated_v02_known_host"
+            })
+    }
+
     pub fn update_acl(
         &mut self,
         device_id: &DeviceId,
@@ -332,8 +433,6 @@ struct LegacyAuthorizedClient {
     client_name: String,
     #[serde(default)]
     ed25519_pubkey_hex: String,
-    #[serde(default)]
-    skip_approval: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -343,7 +442,18 @@ struct LegacyKnownHostsFile {
 }
 
 #[derive(Debug, Deserialize)]
+struct LegacyEndpoint {
+    ip: std::net::IpAddr,
+}
+
+#[derive(Debug, Deserialize)]
 struct LegacyKnownHost {
+    #[serde(default)]
+    last_lan_tcp: Option<std::net::SocketAddr>,
+    #[serde(default)]
+    known_endpoints: Vec<LegacyEndpoint>,
+    #[serde(default)]
+    tailscale_ip: Option<std::net::IpAddr>,
     host_id: DeviceId,
     #[serde(default)]
     display_name: String,
@@ -355,19 +465,36 @@ struct LegacyKnownHost {
     tcp_port: u16,
 }
 
+impl LegacyKnownHost {
+    fn expand_endpoints(mut self) -> Self {
+        let ips = self
+            .last_lan_tcp
+            .map(|addr| addr.ip())
+            .into_iter()
+            .chain(self.known_endpoints.iter().map(|ep| ep.ip))
+            .chain(self.tailscale_ip);
+        for ip in ips {
+            let addr = ip.to_string();
+            if !self.addresses.contains(&addr) {
+                self.addresses.push(addr);
+            }
+        }
+        self
+    }
+}
+
 /// Load or migrate PrismLink 2.0 unified device identity (`device_identity.key`) and
 /// unified trust store (`paired_devices.toml`) from a `v0.2.x` config directory.
 ///
 /// Idempotent and non-destructive:
 /// - If `device_identity.key` does not exist but `host_identity.key` does, copies the exact
 ///   32-byte Ed25519 seed atomically (`0600`) so the device preserves its existing `DeviceId`.
-/// - Imports entries from `authorized_clients.toml` (mapping `skip_approval == true` to
-///   `Unattended`, otherwise `Ask`) and `known_hosts.toml` (default `Ask`) into
+/// - Imports entries from `authorized_clients.toml` and `known_hosts.toml` (default `Ask`) into
 ///   `paired_devices.toml` without overwriting already-migrated v2 entries.
 pub fn migrate_v02_config_dir(
     data_dir: &Path,
 ) -> Result<(IdentityKeypair, DeviceTrustStore, MigrationReport), PluginError> {
-    fs::create_dir_all(data_dir)?;
+    let _lock = lock_store(data_dir)?;
     let device_key_path = data_dir.join("device_identity.key");
     let legacy_host_key_path = data_dir.join("host_identity.key");
     let paired_path = data_dir.join("paired_devices.toml");
@@ -391,7 +518,12 @@ pub fn migrate_v02_config_dir(
             load_identity_seed(&device_key_path)?
         }
     } else {
-        let kp = IdentityKeypair::generate();
+        let client_key = data_dir.join("client_identity.key");
+        let kp = if client_key.try_exists()? {
+            load_identity_seed(&client_key)?
+        } else {
+            IdentityKeypair::generate()
+        };
         let seed = Zeroizing::new(kp.seed_bytes());
         if atomic_create_secret_file_if_absent(&device_key_path, seed.as_slice())? {
             kp
@@ -400,10 +532,17 @@ pub fn migrate_v02_config_dir(
         }
     };
 
-    let is_initial_migration = !paired_path.exists();
+    if !legacy_host_key_path.try_exists()? {
+        let seed = Zeroizing::new(identity.seed_bytes());
+        atomic_create_secret_file_if_absent(&legacy_host_key_path, seed.as_slice())?;
+    }
+    let is_initial_migration = !paired_path.try_exists()?;
     let mut store = DeviceTrustStore::load_from_path(&paired_path)?;
     let now_unix = now_unix_secs();
-    let mut dirty = is_initial_migration;
+    let mut dirty = is_initial_migration
+        || fs::read_to_string(&paired_path).ok().is_some_and(|s| {
+            toml::from_str::<PairedDevicesFile>(&s).is_ok_and(|v| v.schema_version < 3)
+        });
 
     // Only import legacy v0.2 trust stores once during initial v0.2 -> 2.0 migration.
     // Prevents later HostServer `authorized_clients.toml` changes from silently upgrading
@@ -418,14 +557,7 @@ pub fn migrate_v02_config_dir(
             if store.get(&client.client_id).is_some() {
                 continue;
             }
-            let acl = PerPeerAcl {
-                incoming_remote_control: if client.skip_approval.unwrap_or(false) {
-                    IncomingRemotePolicy::Unattended
-                } else {
-                    IncomingRemotePolicy::Ask
-                },
-                ..Default::default()
-            };
+            let acl = PerPeerAcl::legacy();
             store.upsert(PairedDeviceRecord {
                 device_id: client.client_id,
                 ed25519_pubkey_hex: client.ed25519_pubkey_hex,
@@ -454,7 +586,11 @@ pub fn migrate_v02_config_dir(
         && let Ok(raw) = fs::read_to_string(&legacy_known_path)
         && let Ok(parsed) = toml::from_str::<LegacyKnownHostsFile>(&raw)
     {
-        for host in parsed.hosts {
+        for host in parsed
+            .hosts
+            .into_iter()
+            .map(LegacyKnownHost::expand_endpoints)
+        {
             if let Some(existing) = store.get_mut(&host.host_id) {
                 for addr in host.addresses {
                     if !existing.addresses.contains(&addr) {
@@ -487,7 +623,7 @@ pub fn migrate_v02_config_dir(
                 } else {
                     host.tcp_port
                 },
-                acl: PerPeerAcl::default(),
+                acl: PerPeerAcl::legacy(),
             });
             report.imported_known_hosts += 1;
             dirty = true;
@@ -499,6 +635,198 @@ pub fn migrate_v02_config_dir(
     }
 
     Ok((identity, store, report))
+}
+
+/// Composite file metadata stamp resilient to coarse same-tick `mtime` writes and atomic renames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileChangeStamp {
+    pub modified: SystemTime,
+    pub len: u64,
+    #[cfg(unix)]
+    pub ino: u64,
+    #[cfg(unix)]
+    pub ctime: i64,
+    #[cfg(unix)]
+    pub ctime_nsec: i64,
+}
+
+pub fn file_change_stamp(path: &Path) -> Option<FileChangeStamp> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileChangeStamp {
+            modified,
+            len: meta.len(),
+            ino: meta.ino(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(FileChangeStamp {
+            modified,
+            len: meta.len(),
+        })
+    }
+}
+
+/// Remove a revoked `device_id` from sibling legacy `authorized_clients.toml` (if present),
+/// preserving all fields on remaining entries so `allow_auto_unlock` / `skip_approval` cannot
+/// resurrect if the peer later re-pairs.
+pub fn purge_legacy_authorized_client(
+    dir: &Path,
+    device_id: &DeviceId,
+) -> Result<bool, PluginError> {
+    let auth_path = dir.join("authorized_clients.toml");
+    if !auth_path.try_exists()? {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(&auth_path)?;
+    let mut doc: toml::Value = toml::from_str(&raw)
+        .map_err(|e| PluginError::Config(format!("invalid authorized_clients.toml: {e}")))?;
+    let target = device_id.to_string();
+    let removed = if let Some(clients) = doc.get_mut("clients").and_then(|v| v.as_array_mut()) {
+        let before = clients.len();
+        clients.retain(|entry| {
+            entry
+                .get("client_id")
+                .and_then(|v| v.as_str())
+                .is_none_or(|id| !id.eq_ignore_ascii_case(&target))
+        });
+        clients.len() != before
+    } else {
+        false
+    };
+    if removed {
+        let serialized = toml::to_string_pretty(&doc).map_err(|e| {
+            PluginError::Config(format!("failed to serialize authorized_clients.toml: {e}"))
+        })?;
+        atomic_write_secret_file(&auth_path, serialized.as_bytes())?;
+    }
+    Ok(removed)
+}
+
+/// Serialize read-modify-write operations across the native Host and the peer daemon.
+pub fn lock_store(dir: &Path) -> Result<fs::File, PluginError> {
+    fs::create_dir_all(dir)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".paired_devices.lock"))?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    Ok(file)
+}
+
+/// Seed missing roles from one identity, never replace independent keys already pinned by peers.
+pub fn ensure_identities(host_dir: &Path, client_dir: &Path) -> Result<(), PluginError> {
+    let _guard = lock_store(host_dir)?;
+    let paths = [
+        host_dir.join("host_identity.key"),
+        host_dir.join("device_identity.key"),
+        client_dir.join("client_identity.key"),
+    ];
+    let mut source = None;
+    for path in &paths {
+        if path.try_exists()? {
+            let key = load_identity_seed(path)?;
+            source.get_or_insert(key);
+        }
+    }
+    let seed = Zeroizing::new(
+        source
+            .unwrap_or_else(IdentityKeypair::generate)
+            .seed_bytes(),
+    );
+    for path in paths {
+        if !path.try_exists()? {
+            atomic_create_secret_file_if_absent(&path, seed.as_slice())?;
+        }
+    }
+    Ok(())
+}
+
+/// Upgrade desktop installations that originally stored peer and Host keys separately.
+pub fn import_desktop_dir(old: &Path, host: &Path, client: &Path) -> Result<(), PluginError> {
+    {
+        let _guard = lock_store(host)?;
+        let original = old.join("device_identity.key");
+        let dest = host.join("device_identity.key");
+        if old != host && original.try_exists()? && !dest.try_exists()? {
+            let seed = Zeroizing::new(load_identity_seed(&original)?.seed_bytes());
+            atomic_create_secret_file_if_absent(&dest, seed.as_slice())?;
+        }
+    }
+    ensure_identities(host, client)?;
+    migrate_v02_config_dir(host)?;
+    let _guard = lock_store(host)?;
+    let done = host.join(".desktop-import-v3");
+    if done.try_exists()? {
+        return Ok(());
+    }
+    let path = host.join("paired_devices.toml");
+    let mut store = DeviceTrustStore::load_from_path(&path)?;
+    if old != host {
+        let previous = DeviceTrustStore::load_from_path(&old.join("paired_devices.toml"))?;
+        for (id, record) in previous.devices {
+            if let Some(existing) = store.get(&id) {
+                if record.revoked && !existing.revoked {
+                    store.revoke(&id);
+                } else if existing.trust_source == "migrated_v02_known_host"
+                    && !existing.revoked
+                    && !record.revoked
+                    && !record.ed25519_pubkey_hex.is_empty()
+                    && record.trust_source != "migrated_v02_known_host"
+                {
+                    let mut merged = record;
+                    if existing.acl.incoming_remote_control == IncomingRemotePolicy::Deny {
+                        merged.acl.incoming_remote_control = IncomingRemotePolicy::Deny;
+                    }
+                    store.upsert(merged);
+                }
+            } else {
+                store.upsert(record);
+            }
+        }
+    }
+    let known = client.join("known_hosts.toml");
+    if client != host
+        && known.try_exists()?
+        && let Ok(raw) = fs::read_to_string(&known)
+        && let Ok(parsed) = toml::from_str::<LegacyKnownHostsFile>(&raw)
+    {
+        for h in parsed
+            .hosts
+            .into_iter()
+            .map(LegacyKnownHost::expand_endpoints)
+        {
+            if let Some(rec) = store.get_mut(&h.host_id) {
+                if rec.addresses.is_empty() && !rec.revoked && rec.last_seen_unix == 0 {
+                    rec.addresses = h.addresses;
+                }
+            } else {
+                store.upsert(PairedDeviceRecord {
+                    device_id: h.host_id,
+                    display_name: h.display_name,
+                    platform_os: h.platform_os,
+                    ed25519_pubkey_hex: String::new(),
+                    addresses: h.addresses,
+                    paired_at_unix: now_unix_secs(),
+                    last_seen_unix: 0,
+                    revoked: false,
+                    tcp_port: 48990,
+                    trust_source: "migrated_v02_known_host".into(),
+                    acl: PerPeerAcl::legacy(),
+                });
+            }
+        }
+    }
+    store.save_to_path(&path)?;
+    atomic_write_secret_file(&done, b"3")
 }
 
 fn load_identity_seed(path: &Path) -> Result<IdentityKeypair, PluginError> {
@@ -644,4 +972,36 @@ pub fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+pub fn default_host_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local).join("PrismLink").join("host");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("PrismLink")
+                .join("host");
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("prismlink").join("host");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("prismlink")
+            .join("host");
+    }
+    PathBuf::from(".prismlink-host")
 }

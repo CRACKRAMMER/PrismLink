@@ -217,6 +217,18 @@ message MediaStateMsg {
   bool can_next = 14;
   bool can_previous = 15;
   bool can_seek = 16;
+  string player_id = 17;
+  string track_id = 18;
+  bool can_volume = 19;
+  bool can_mute = 20;
+  // Number of discrete volume intervals. Zero for continuous controls.
+  uint32 volume_steps = 21;
+}
+
+// Full replacement, including an empty list when the last player has closed.
+message MediaPlayersMsg {
+  repeated MediaStateMsg players = 1;
+  string unavailable = 2;
 }
 
 enum MediaControlActionProto {
@@ -227,12 +239,26 @@ enum MediaControlActionProto {
   MEDIA_CONTROL_ACTION_SEEK = 4;
   MEDIA_CONTROL_ACTION_SET_VOLUME = 5;
   MEDIA_CONTROL_ACTION_TOGGLE_MUTE = 6;
+  MEDIA_CONTROL_ACTION_PLAY = 7;
+  MEDIA_CONTROL_ACTION_PAUSE = 8;
+  MEDIA_CONTROL_ACTION_MUTE = 9;
+  MEDIA_CONTROL_ACTION_UNMUTE = 10;
 }
 
 message MediaControlMsg {
   MediaControlActionProto action = 1;
   uint64 seek_position_ms = 2;
   uint32 volume_pct = 3;
+  string player_id = 4;
+  uint64 request_id = 5;
+  string track_id = 6;
+}
+
+message MediaControlResultMsg {
+  uint64 request_id = 1;
+  string player_id = 2;
+  bool confirmed = 3;
+  string error = 4;
 }
 
 // ---- P1 Reserved Extension 6: ext.touchpad ----

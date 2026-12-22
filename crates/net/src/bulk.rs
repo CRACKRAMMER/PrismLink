@@ -246,6 +246,17 @@ impl BulkTokenRegistry {
             .retain(|_, g| g.peer_id != peer_id);
     }
 
+    pub fn revoke_plugin_tokens(
+        &self,
+        peer_id: DeviceId,
+        plugin_id: &str,
+        revoke: impl Fn(&str, u64) -> bool,
+    ) {
+        self.grants.lock().unwrap().retain(|_, g| {
+            g.peer_id != peer_id || g.plugin_id != plugin_id || !revoke(&g.item_id, g.max_bytes)
+        });
+    }
+
     pub fn pending_count(&self) -> usize {
         let now = Instant::now();
         let mut guard = self.grants.lock().unwrap();

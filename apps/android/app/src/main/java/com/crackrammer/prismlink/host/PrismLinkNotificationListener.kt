@@ -5,13 +5,8 @@ import android.app.KeyguardManager
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.RemoteInput
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.media.MediaMetadata
-import android.media.session.MediaController
-import android.media.session.MediaSessionManager
-import android.media.session.PlaybackState
 import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -34,14 +29,10 @@ class PrismLinkNotificationListener : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         instance = this
-        runCatching {
-            activeNotifications?.forEach { sbn ->
-                activeNotificationsMap[sbn.key] = sbn
-                forwardNotification(sbn)
-            }
-        }
-        syncActiveMediaSession()
+        // Only new posts are eligible. Granting media access must never forward the backlog.
     }
+
+    fun clearForwarded() = activeNotificationsMap.clear()
 
     override fun onListenerDisconnected() {
         if (instance === this) {
@@ -52,35 +43,46 @@ class PrismLinkNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
-        activeNotificationsMap[sbn.key] = sbn
-        forwardNotification(sbn)
+        if (!PrismLinkPeerService.currentSnapshot().canSend("notifications.send.post")) return
+        if (sbn.packageName == packageName) return
+        val prefs = getSharedPreferences("sync_notifications", Context.MODE_PRIVATE)
+        if (sbn.packageName in prefs.getStringSet("excluded", emptySet()).orEmpty()) return
+        forwardNotification(sbn, prefs.getBoolean("private", true))
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
         activeNotificationsMap.remove(sbn.key)
     }
 
-    private fun forwardNotification(sbn: StatusBarNotification) {
+    private fun forwardNotification(sbn: StatusBarNotification, privateMode: Boolean) {
         if (sbn.packageName == packageName) return
         val notif = sbn.notification ?: return
         if (shouldSkipNotification(notif.flags, notif.visibility)) return
         val extras = notif.extras ?: return
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
-        val body = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
-        if (title.isEmpty() && body.isEmpty()) return
+        val rawTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+        val rawBody = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+        if (rawTitle.isBlank() && rawBody.isBlank()) return
+        val title = if (privateMode) "" else rawTitle
+        val body = if (privateMode) "" else rawBody
 
         val appName = runCatching {
             val ai = packageManager.getApplicationInfo(sbn.packageName, 0)
             packageManager.getApplicationLabel(ai).toString()
         }.getOrDefault(sbn.packageName)
 
+        if (activeNotificationsMap.size >= 100) {
+            val oldestKey = activeNotificationsMap.entries.minByOrNull { it.value.postTime }?.key
+            if (oldestKey != null) activeNotificationsMap.remove(oldestKey)
+        }
+        activeNotificationsMap[sbn.key] = sbn
         val replyAction = findReplyAction(sbn.notification)
-        runCatching {
-            PrismLinkPeerService.activeDaemon?.broadcastAndroidNotification(
+        PrismLinkPeerService.enqueuePost { daemon ->
+            if (activeNotificationsMap[sbn.key] !== sbn) return@enqueuePost
+            daemon.broadcastAndroidNotification(
                 notifKey = sbn.key,
                 packageName = sbn.packageName,
                 appName = appName,
-                title = title,
+                title = title.ifBlank { appName },
                 body = body,
                 postTimeMs = sbn.postTime.coerceAtLeast(0L).toULong(),
                 iconPng = ByteArray(0),
@@ -91,16 +93,17 @@ class PrismLinkNotificationListener : NotificationListenerService() {
     }
 
     fun dismissRemoteNotification(notificationKey: String): Boolean {
-        val removed = activeNotificationsMap.remove(notificationKey)
+        activeNotificationsMap.remove(notificationKey) ?: return false
         return runCatching {
             cancelNotification(notificationKey)
-            removed != null
+            true
         }.getOrDefault(false)
     }
 
-    fun sendInlineReply(notificationKey: String, replyText: String): Boolean {
+    fun sendInlineReply(notificationKey: String, replyText: String, actionId: String): Boolean {
         val sbn = activeNotificationsMap[notificationKey] ?: return false
         val (action, remoteInput) = findReplyAction(sbn.notification) ?: return false
+        if (remoteInput.resultKey != actionId) return false
         return runCatching {
             val fillIn = Intent()
             val bundle = Bundle().apply {
@@ -142,63 +145,6 @@ class PrismLinkNotificationListener : NotificationListenerService() {
         }.getOrDefault(NotificationLaunchResult.FAILED)
     }
 
-    fun syncActiveMediaSession() {
-        val msm = getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager ?: return
-        val component = ComponentName(this, PrismLinkNotificationListener::class.java)
-        val controller: MediaController = runCatching {
-            msm.getActiveSessions(component).firstOrNull()
-        }.getOrNull() ?: return
-
-        val meta = controller.metadata
-        val playback = controller.playbackState
-        val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty()
-        val artist = meta?.getString(MediaMetadata.METADATA_KEY_ARTIST).orEmpty()
-        val durationMs = meta?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.coerceAtLeast(0L) ?: 0L
-        val positionMs = playback?.position?.coerceAtLeast(0L) ?: 0L
-        val isPlaying = playback?.state == PlaybackState.STATE_PLAYING
-
-        val album = meta?.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty()
-        runCatching {
-            PrismLinkPeerService.activeDaemon?.broadcastMediaState(
-                playerName = controller.packageName,
-                title = title,
-                artist = artist,
-                album = album,
-                playing = isPlaying,
-                positionMs = positionMs.toULong(),
-                durationMs = durationMs.toULong(),
-                volumePct = 100u,
-                muted = false,
-            )
-        }
-    }
-
-    fun dispatchMediaControl(action: String, seekPositionMs: Long = 0L): Boolean {
-        val msm = getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager ?: return false
-        val component = ComponentName(this, PrismLinkNotificationListener::class.java)
-        val controller = runCatching {
-            msm.getActiveSessions(component).firstOrNull()
-        }.getOrNull() ?: return false
-
-        val controls = controller.transportControls
-        when (action.lowercase()) {
-            "play" -> controls.play()
-            "pause" -> controls.pause()
-            "play_pause" -> {
-                if (controller.playbackState?.state == PlaybackState.STATE_PLAYING) {
-                    controls.pause()
-                } else {
-                    controls.play()
-                }
-            }
-            "next" -> controls.skipToNext()
-            "previous" -> controls.skipToPrevious()
-            "seek" -> controls.seekTo(seekPositionMs.coerceAtLeast(0L))
-            else -> return false
-        }
-        return true
-    }
-
     private fun findReplyAction(notification: Notification): Pair<Notification.Action, RemoteInput>? {
         val actions = notification.actions ?: return null
         for (act in actions) {
@@ -221,6 +167,8 @@ class PrismLinkNotificationListener : NotificationListenerService() {
          */
         internal fun shouldSkipNotification(flags: Int, visibility: Int): Boolean {
             if ((flags and Notification.FLAG_LOCAL_ONLY) != 0) return true
+            if ((flags and Notification.FLAG_GROUP_SUMMARY) != 0) return true
+            if ((flags and Notification.FLAG_ONGOING_EVENT) != 0) return true
             if (visibility == Notification.VISIBILITY_SECRET) return true
             return false
         }

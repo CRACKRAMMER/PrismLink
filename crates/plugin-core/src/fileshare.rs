@@ -39,6 +39,37 @@ const PENDING_OFFER_TTL: Duration = Duration::from_secs(120);
 const MAX_SHARED_TEXT_BYTES: usize = 64 * 1024;
 const BULK_CHUNK_IO_TIMEOUT: Duration = Duration::from_secs(60);
 
+pub fn receive_cap(acl: &PerPeerAcl) -> u64 {
+    acl.setting("files.limit_mb.")
+        .map_or(MAX_FILE_SHARE_BYTES, |s| {
+            s.parse::<u64>()
+                .unwrap_or(0)
+                .saturating_mul(1024 * 1024)
+                .min(MAX_FILE_SHARE_BYTES)
+        })
+}
+
+fn target_subdir(
+    acl: &PerPeerAcl,
+    relative: Option<String>,
+) -> Result<Option<String>, PluginError> {
+    let Some(folder) = acl.setting("files.folder.") else {
+        return Ok(relative);
+    };
+    if folder.is_empty()
+        || folder.contains(['/', '\\'])
+        || sanitize_transfer_filename(folder).as_deref() != Ok(folder)
+    {
+        return Err(PluginError::SecurityRejected(
+            "invalid receiving folder".into(),
+        ));
+    }
+    Ok(Some(match relative {
+        Some(path) => format!("{folder}/{path}"),
+        None => folder.to_string(),
+    }))
+}
+
 /// Strict URL scheme allowlist preventing `file://`, `javascript:`, `ms-msdt:`, `data:`,
 /// shell metacharacter, or control-character injection before opening a peer-shared URL.
 pub fn validate_share_url(raw: &str) -> Result<String, PluginError> {
@@ -74,6 +105,52 @@ pub fn validate_share_url(raw: &str) -> Result<String, PluginError> {
     Ok(trimmed.to_owned())
 }
 
+/// Parse POSIX `inet_aton` / WHATWG shorthand, decimal, octal, or hex IPv4 literals
+/// (e.g. `127.1`, `0`, `2130706433`, `0x7f000001`, `0177.0.0.1`) so loopback/link-local SSRF
+/// checks cannot be bypassed by alternate numeric representations.
+fn parse_shorthand_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    if host.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(parts.len());
+    for part in parts {
+        if part.is_empty() {
+            return None;
+        }
+        let val = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            if hex.is_empty() {
+                return None;
+            }
+            u64::from_str_radix(hex, 16).ok()?
+        } else if part.len() > 1 && part.starts_with('0') {
+            u64::from_str_radix(&part[1..], 8).ok()?
+        } else {
+            part.parse::<u64>().ok()?
+        };
+        vals.push(val);
+    }
+    let ip_u32: u32 = match vals.as_slice() {
+        [a] => u32::try_from(*a).ok()?,
+        [a, b] if *a <= 0xff && *b <= 0x00ff_ffff => ((*a as u32) << 24) | (*b as u32),
+        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => {
+            ((*a as u32) << 24) | ((*b as u32) << 16) | (*c as u32)
+        }
+        [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
+            ((*a as u32) << 24) | ((*b as u32) << 16) | ((*c as u32) << 8) | (*d as u32)
+        }
+        _ => return None,
+    };
+    Some(std::net::Ipv4Addr::from(ip_u32))
+}
+
+fn is_unsafe_auto_open_v4(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+}
+
 /// Returns `true` if `url` targets loopback or link-local metadata endpoints that MUST NOT
 /// be auto-opened in the user's browser on behalf of a remote peer.
 fn is_loopback_or_link_local_url(url: &str) -> bool {
@@ -83,28 +160,45 @@ fn is_loopback_or_link_local_url(url: &str) -> bool {
         .or_else(|| lower.strip_prefix("http://"))
         .unwrap_or("");
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = if let Some(stripped) = authority.strip_prefix('[') {
-        stripped.split(']').next().unwrap_or("")
+    let raw_host = if let Some(stripped) = authority.strip_prefix('[') {
+        // Strip RFC 6874 IPv6 zone identifier (`%25eth0` / `%eth0`) before parsing
+        stripped
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .split('%')
+            .next()
+            .unwrap_or("")
     } else {
         authority.split(':').next().unwrap_or("")
     };
-    if host == "localhost" || host.ends_with(".localhost") || host == "0.0.0.0" {
+    let host = raw_host.trim_end_matches('.');
+    if host.is_empty() || host == "localhost" || host.ends_with(".localhost") {
         return true;
     }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return match ip {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
-            }
+            std::net::IpAddr::V4(v4) => is_unsafe_auto_open_v4(v4),
             std::net::IpAddr::V6(v6) => {
                 v6.is_loopback()
                     || v6.is_unspecified()
                     || (v6.segments()[0] & 0xffc0) == 0xfe80
-                    || v6
-                        .to_ipv4_mapped()
-                        .is_some_and(|v4| v4.is_loopback() || v4.is_link_local())
+                    || v6.to_ipv4_mapped().is_some_and(is_unsafe_auto_open_v4)
+                    || {
+                        let s = v6.segments();
+                        s[0..6] == [0, 0, 0, 0, 0, 0]
+                            && is_unsafe_auto_open_v4(std::net::Ipv4Addr::new(
+                                (s[6] >> 8) as u8,
+                                s[6] as u8,
+                                (s[7] >> 8) as u8,
+                                s[7] as u8,
+                            ))
+                    }
             }
         };
+    }
+    if let Some(v4) = parse_shorthand_ipv4(host) {
+        return is_unsafe_auto_open_v4(v4);
     }
     false
 }
@@ -177,7 +271,21 @@ impl Drop for ActivePartPathGuard<'_> {
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct PendingFile {
+    pub device_id: String,
+    /// Local decision handle, independent of the sender's potentially reused transfer id.
+    pub transfer_id: String,
+    pub filename: String,
+    pub total_bytes: u64,
+}
+
+type FileDecisions = HashMap<(DeviceId, u64), (PendingFile, oneshot::Sender<bool>)>;
+type CancellationMap = HashMap<(DeviceId, bool, u64), tokio::sync::watch::Sender<()>>;
+
 pub struct FileSharePlugin {
+    decisions: Mutex<FileDecisions>,
+    cancellation: Mutex<CancellationMap>,
     save_dir: PathBuf,
     rate_limit_mbps: u32,
     next_transfer_id: AtomicU64,
@@ -196,6 +304,8 @@ impl FileSharePlugin {
         std::fs::create_dir_all(&save_dir)?;
         let canon_save_dir = std::fs::canonicalize(&save_dir)?;
         Ok(Self {
+            decisions: Mutex::new(HashMap::new()),
+            cancellation: Mutex::new(HashMap::new()),
             save_dir: canon_save_dir,
             rate_limit_mbps,
             next_transfer_id: AtomicU64::new(1),
@@ -204,6 +314,153 @@ impl FileSharePlugin {
             active_part_paths: Mutex::new(HashSet::new()),
             url_handler,
         })
+    }
+
+    pub fn pending_files(&self) -> Vec<PendingFile> {
+        self.decisions
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(item, _)| item.clone())
+            .collect()
+    }
+    pub fn resolve_file(
+        &self,
+        id: DeviceId,
+        handle: u64,
+        accepted: bool,
+    ) -> Result<(), PluginError> {
+        let (_, tx) = self
+            .decisions
+            .lock()
+            .unwrap()
+            .remove(&(id, handle))
+            .ok_or_else(|| PluginError::InvalidPayload("file offer expired".into()))?;
+        tx.send(accepted)
+            .map_err(|_| PluginError::PeerOffline(id.to_string()))
+    }
+    fn watch_transfer(
+        &self,
+        id: DeviceId,
+        receive: bool,
+        bytes: u64,
+    ) -> tokio::sync::watch::Receiver<()> {
+        let mut live = self.cancellation.lock().unwrap();
+        live.retain(|_, sender| sender.receiver_count() > 0);
+        live.entry((id, receive, bytes))
+            .or_insert_with(|| tokio::sync::watch::channel(()).0)
+            .subscribe()
+    }
+    pub fn enforce_policy(&self, id: DeviceId, acl: &PerPeerAcl) {
+        let cap = receive_cap(acl);
+        let send = acl.permits("files.send.file");
+        let receive = acl.permits("files.receive.file");
+        self.cancellation
+            .lock()
+            .unwrap()
+            .retain(|(pid, inbound, bytes), _| {
+                *pid != id
+                    || if *inbound {
+                        receive && *bytes <= cap
+                    } else {
+                        send
+                    }
+            });
+        self.decisions
+            .lock()
+            .unwrap()
+            .retain(|(pid, _), (offer, _)| *pid != id || (receive && offer.total_bytes <= cap));
+        self.incoming_offers
+            .lock()
+            .unwrap()
+            .retain(|(pid, _), offer| *pid != id || (receive && offer.total_bytes <= cap));
+        if !send {
+            self.outbound_accepts
+                .lock()
+                .unwrap()
+                .retain(|(pid, _), _| *pid != id);
+        }
+    }
+
+    pub fn cancel_peer(&self, id: DeviceId) {
+        self.enforce_policy(
+            id,
+            &PerPeerAcl {
+                allow_file_share: false,
+                ..Default::default()
+            },
+        );
+    }
+
+    async fn confirm(&self, id: DeviceId, filename: &str, total_bytes: u64) -> bool {
+        let handle = rand::random::<u64>();
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut guard = self.decisions.lock().unwrap();
+            if guard.len() >= 64
+                || guard.keys().filter(|(pid, _)| *pid == id).count() >= 8
+                || guard.contains_key(&(id, handle))
+            {
+                return false;
+            }
+            guard.insert(
+                (id, handle),
+                (
+                    PendingFile {
+                        device_id: id.to_string(),
+                        transfer_id: handle.to_string(),
+                        filename: filename.to_owned(),
+                        total_bytes,
+                    },
+                    tx,
+                ),
+            );
+        }
+        let allowed = matches!(
+            tokio::time::timeout(Duration::from_secs(60), rx).await,
+            Ok(Ok(true))
+        );
+        self.decisions.lock().unwrap().remove(&(id, handle));
+        allowed
+    }
+
+    /// Inspect a subdirectory under `self.save_dir` WITHOUT creating missing directories,
+    /// returning `Ok(None)` if any segment does not yet exist.
+    fn existing_safe_target_dir(
+        &self,
+        rel_dir: Option<&str>,
+    ) -> Result<Option<PathBuf>, PluginError> {
+        let mut cur = self.save_dir.clone();
+        if let Some(rel) = rel_dir {
+            for comp in Path::new(rel).components() {
+                let Component::Normal(seg) = comp else {
+                    return Err(PluginError::SecurityRejected(
+                        "non-normal path component in relative_dir".into(),
+                    ));
+                };
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(PluginError::SecurityRejected(
+                                "refusing symlink or non-directory inside save_dir".into(),
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(PluginError::Io(e)),
+                }
+            }
+        }
+        let canon = std::fs::canonicalize(&cur)?;
+        if !canon.starts_with(&self.save_dir) {
+            return Err(PluginError::SecurityRejected(
+                "resolved file share directory escapes save_dir".into(),
+            ));
+        }
+        Ok(Some(canon))
     }
 
     /// Resolve and create a subdirectory under `self.save_dir` while refusing any symlink component
@@ -244,6 +501,24 @@ impl FileSharePlugin {
 
     /// Send a file over an isolated parallel `prismlink-bulk/2` stream (supporting resume + SHA-256).
     pub async fn send_file_to_peer(
+        &self,
+        ctx: &PluginContext,
+        peer_id: DeviceId,
+        file_path: &Path,
+        relative_dir: Option<&str>,
+        batch_index: u32,
+        batch_total: u32,
+    ) -> Result<u64, PluginError> {
+        let mut cancel = self.watch_transfer(peer_id, false, 0);
+        ctx.require(peer_id, "files.send.file")?;
+        tokio::select! {
+            biased;
+            _=cancel.changed()=>Err(PluginError::AclDenied{plugin_id:PLUGIN_ID_FILESHARE.into()}),
+            res=self.send_authorized(ctx,peer_id,file_path,relative_dir,batch_index,batch_total)=>res
+        }
+    }
+
+    async fn send_authorized(
         &self,
         ctx: &PluginContext,
         peer_id: DeviceId,
@@ -308,7 +583,7 @@ impl FileSharePlugin {
         )
         .await?;
 
-        let accept = match tokio::time::timeout(Duration::from_secs(15), rx).await {
+        let accept = match tokio::time::timeout(Duration::from_secs(70), rx).await {
             Ok(Ok(a)) => a,
             _ => {
                 return Err(PluginError::InvalidPayload(
@@ -388,6 +663,14 @@ impl FileSharePlugin {
         title: &str,
         auto_open_requested: bool,
     ) -> Result<String, PluginError> {
+        ctx.require(
+            peer_id,
+            if is_url {
+                "files.send.url"
+            } else {
+                "files.send.text"
+            },
+        )?;
         let normalized_content = if is_url {
             validate_share_url(content)?
         } else {
@@ -435,7 +718,29 @@ async fn finalize_non_clobbering_part(
     part_path: &Path,
     target_dir: &Path,
     safe_filename: &str,
+    reject_duplicate: bool,
 ) -> Result<PathBuf, std::io::Error> {
+    if reject_duplicate {
+        let path = target_dir.join(safe_filename);
+        match tokio::fs::hard_link(part_path, &path).await {
+            Ok(()) => {
+                let _ = tokio::fs::remove_file(part_path).await;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+            Err(_) => {
+                // Fallback for filesystems without hard-link support (e.g. FAT32/exFAT/FUSE)
+                if path.try_exists()? {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "duplicate file already exists",
+                    ));
+                }
+                tokio::fs::rename(part_path, &path).await?;
+                return Ok(path);
+            }
+        }
+    }
     let base_path = Path::new(safe_filename);
     let stem = base_path
         .file_stem()
@@ -478,18 +783,11 @@ impl PeerPlugin for FileSharePlugin {
     }
 
     fn is_allowed(&self, acl: &PerPeerAcl) -> bool {
-        acl.allow_file_share
+        acl.allows_plugin(PLUGIN_ID_FILESHARE)
     }
 
     async fn on_peer_disconnected(&self, _ctx: &PluginContext, peer_id: DeviceId) {
-        self.incoming_offers
-            .lock()
-            .unwrap()
-            .retain(|(pid, _), _| *pid != peer_id);
-        self.outbound_accepts
-            .lock()
-            .unwrap()
-            .retain(|(pid, _), _| *pid != peer_id);
+        self.cancel_peer(peer_id);
     }
 
     async fn on_message(
@@ -540,23 +838,50 @@ impl PeerPlugin for FileSharePlugin {
                             .replace('\\', "/"),
                     )
                 };
-                let part_path =
-                    self.compute_resume_part_path(&safe_name, &sha, safe_dir.as_deref())?;
-                let resume_offset = std::fs::symlink_metadata(&part_path)
-                    .ok()
-                    .filter(|m| {
-                        !m.file_type().is_symlink() && m.is_file() && m.len() <= offer.total_bytes
-                    })
-                    .map(|m| m.len())
-                    .unwrap_or(0);
+                let mut cancel = self.watch_transfer(peer_id, true, offer.total_bytes);
+                ctx.require(peer_id, "files.receive.file")?;
+                let acl = ctx
+                    .peer_acl(&peer_id)
+                    .ok_or_else(|| PluginError::PeerOffline(peer_id.to_string()))?;
+                if offer.total_bytes > receive_cap(&acl) {
+                    return ctx
+                        .decline_file(peer_id, env.msg_seq, offer.transfer_id)
+                        .await;
+                }
+                // Confirm before creating directories, reserving resources or issuing a token.
+                let allowed = tokio::select! {
+                    biased;
+                    _=cancel.changed()=>false,
+                    answer=self.confirm(peer_id,&safe_name,offer.total_bytes)=>answer,
+                };
+                if !allowed || ctx.require(peer_id, "files.receive.file").is_err() {
+                    return ctx
+                        .decline_file(peer_id, env.msg_seq, offer.transfer_id)
+                        .await;
+                }
+                let acl = ctx
+                    .peer_acl(&peer_id)
+                    .ok_or_else(|| PluginError::PeerOffline(peer_id.to_string()))?;
+                let safe_dir = target_subdir(&acl, safe_dir)?;
+                if offer.total_bytes > receive_cap(&acl)
+                    || (acl.option("files.reject_duplicate")
+                        && self
+                            .existing_safe_target_dir(safe_dir.as_deref())?
+                            .is_some_and(|dir| dir.join(&safe_name).try_exists().unwrap_or(true)))
+                {
+                    return ctx
+                        .decline_file(peer_id, env.msg_seq, offer.transfer_id)
+                        .await;
+                }
 
-                // Prune expired offers and enforce per-peer pending quota
+                // Prune expired offers and enforce per-peer pending quota BEFORE creating directories
                 let quota_exceeded = {
                     let mut offers = self.incoming_offers.lock().unwrap();
                     let now = Instant::now();
                     offers.retain(|_, v| now.duration_since(v.created_at) <= PENDING_OFFER_TTL);
-                    offers.keys().filter(|(pid, _)| *pid == peer_id).count()
-                        >= MAX_PENDING_OFFERS_PER_PEER
+                    offers.contains_key(&(peer_id, offer.transfer_id))
+                        || offers.keys().filter(|(pid, _)| *pid == peer_id).count()
+                            >= MAX_PENDING_OFFERS_PER_PEER
                 };
                 if quota_exceeded {
                     let reject = FileShareAcceptMsg {
@@ -577,6 +902,16 @@ impl PeerPlugin for FileSharePlugin {
                     .await?;
                     return Ok(());
                 }
+
+                let part_path =
+                    self.compute_resume_part_path(&safe_name, &sha, safe_dir.as_deref())?;
+                let resume_offset = std::fs::symlink_metadata(&part_path)
+                    .ok()
+                    .filter(|m| {
+                        !m.file_type().is_symlink() && m.is_file() && m.len() <= offer.total_bytes
+                    })
+                    .map(|m| m.len())
+                    .unwrap_or(0);
 
                 let tok = match ctx.issue_bulk_token(
                     peer_id,
@@ -671,6 +1006,14 @@ impl PeerPlugin for FileSharePlugin {
             MSG_SHARE_URL_OR_TEXT => {
                 let msg = ShareUrlOrTextMsg::decode(env.payload.as_ref())
                     .map_err(|e| PluginError::InvalidPayload(e.to_string()))?;
+                ctx.require(
+                    peer_id,
+                    if msg.is_url {
+                        "files.receive.url"
+                    } else {
+                        "files.receive.text"
+                    },
+                )?;
                 let title: String = msg.title.chars().take(128).collect();
                 let (accepted, opened, reason) = if msg.is_url {
                     match validate_share_url(&msg.content) {
@@ -745,7 +1088,36 @@ impl PeerPlugin for FileSharePlugin {
         ctx: &PluginContext,
         peer_id: DeviceId,
         meta: BulkStreamMeta,
+        stream: BoxedBulkStream,
+    ) -> Result<(), PluginError> {
+        let mut cancel = self.watch_transfer(peer_id, true, meta.total_bytes);
+        ctx.require(peer_id, "files.receive.file")?;
+        let active_part = Arc::new(Mutex::new(None::<PathBuf>));
+        let res = tokio::select! {
+            biased;
+            _ = cancel.changed() => Err(PluginError::AclDenied {
+                plugin_id: PLUGIN_ID_FILESHARE.into(),
+            }),
+            res = self.receive_authorized(ctx, peer_id, meta, stream, Arc::clone(&active_part)) => res,
+        };
+        if matches!(res, Err(PluginError::AclDenied { .. })) {
+            let part_path = active_part.lock().unwrap().take();
+            if let Some(part_path) = part_path {
+                let _ = tokio::fs::remove_file(&part_path).await;
+            }
+        }
+        res
+    }
+}
+
+impl FileSharePlugin {
+    async fn receive_authorized(
+        &self,
+        ctx: &PluginContext,
+        peer_id: DeviceId,
+        meta: BulkStreamMeta,
         mut stream: BoxedBulkStream,
+        active_part: Arc<Mutex<Option<PathBuf>>>,
     ) -> Result<(), PluginError> {
         if meta.kind != BulkStreamKindProto::BulkStreamKindFileUpload as i32 {
             return Err(PluginError::SecurityRejected(
@@ -764,6 +1136,22 @@ impl PeerPlugin for FileSharePlugin {
                 PluginError::InvalidPayload(format!("no pending file offer for id {transfer_id}"))
             })?;
 
+        if ctx
+            .peer_acl(&peer_id)
+            .is_none_or(|acl| meta.total_bytes > receive_cap(&acl))
+        {
+            return Err(PluginError::SecurityRejected(
+                "file exceeds current receiver limit".into(),
+            ));
+        }
+        if meta.total_bytes != pending.total_bytes
+            || meta.offset != pending.resume_offset
+            || meta.content_hash.as_ref() != pending.expected_sha256
+        {
+            return Err(PluginError::SecurityRejected(
+                "transfer differs from approved offer".into(),
+            ));
+        }
         // Serialize access to the same `.part` file across concurrent transfers
         {
             let mut active = self.active_part_paths.lock().unwrap();
@@ -777,7 +1165,10 @@ impl PeerPlugin for FileSharePlugin {
             set: &self.active_part_paths,
             path: pending.part_path.clone(),
         };
+        *active_part.lock().unwrap() = Some(pending.part_path.clone());
 
+        // Re-verify target directory ancestry before opening `.part` to block symlink swaps.
+        let _verified_dir = self.ensure_safe_target_dir(pending.relative_dir.as_deref())?;
         let mut open_opts = tokio::fs::OpenOptions::new();
         open_opts
             .create(true)
@@ -841,25 +1232,48 @@ impl PeerPlugin for FileSharePlugin {
         drop(file);
 
         let digest: [u8; 32] = hasher.finalize().into();
-        let verified = received == pending.total_bytes && digest == pending.expected_sha256;
+        let mut verified = received == pending.total_bytes && digest == pending.expected_sha256;
         let (safe_saved_rel, error_msg) = if verified {
             let target_dir = self.ensure_safe_target_dir(pending.relative_dir.as_deref())?;
-            let final_path =
-                finalize_non_clobbering_part(&pending.part_path, &target_dir, &pending.filename)
-                    .await?;
-            let final_name = final_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| pending.filename.clone());
-            let rel = match &pending.relative_dir {
-                Some(dir) if !dir.is_empty() => format!("{dir}/{final_name}"),
-                _ => final_name,
-            };
-            (rel, String::new())
+            ctx.require(peer_id, "files.receive.file")?;
+            let policy = ctx
+                .peer_acl(&peer_id)
+                .ok_or_else(|| PluginError::PeerOffline(peer_id.to_string()))?;
+            match finalize_non_clobbering_part(
+                &pending.part_path,
+                &target_dir,
+                &pending.filename,
+                policy.option("files.reject_duplicate"),
+            )
+            .await
+            {
+                Ok(final_path) => {
+                    active_part.lock().unwrap().take();
+                    let final_name = final_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| pending.filename.clone());
+                    let rel = match &pending.relative_dir {
+                        Some(dir) if !dir.is_empty() => format!("{dir}/{final_name}"),
+                        _ => final_name,
+                    };
+                    (rel, String::new())
+                }
+                Err(err) => {
+                    verified = false;
+                    let _ = tokio::fs::remove_file(&pending.part_path).await;
+                    active_part.lock().unwrap().take();
+                    (
+                        String::new(),
+                        format!("failed to finalize received file: {err}"),
+                    )
+                }
+            }
         } else {
             // If all bytes arrived yet SHA-256 failed, remove the poisoned `.part` so retries start clean.
             if received >= pending.total_bytes {
                 let _ = tokio::fs::remove_file(&pending.part_path).await;
+                active_part.lock().unwrap().take();
             }
             (
                 String::new(),
@@ -899,5 +1313,48 @@ impl PeerPlugin for FileSharePlugin {
             error: (!error_msg.is_empty()).then_some(error_msg),
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn loopback_and_link_local_url_blocks_obfuscated_literals() {
+        for unsafe_url in [
+            "http://localhost/admin",
+            "http://localhost./admin",
+            "http://sub.localhost./a",
+            "http://127.0.0.1:8080/",
+            "http://127.1/",
+            "http://0/",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://0177.0.0.1/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://0xa9fea9fe/",
+            "http://0xa9.0xfe.0xa9fe/",
+            "http://[::1]/",
+            "http://[::1%25lo]/",
+            "http://[fe80::1%25eth0]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:169.254.169.254]/",
+        ] {
+            assert!(
+                is_loopback_or_link_local_url(unsafe_url),
+                "expected {unsafe_url} to be blocked from auto-open"
+            );
+        }
+        for safe_url in [
+            "https://example.com/",
+            "https://93.184.216.34/docs",
+            "https://[2001:db8::1]/",
+        ] {
+            assert!(
+                !is_loopback_or_link_local_url(safe_url),
+                "expected {safe_url} to be allowed"
+            );
+        }
     }
 }

@@ -533,21 +533,23 @@ async fn proxy_admin_http(
     serde_json::from_str(resp_body).map_err(|e| format!("Invalid JSON from /admin: {e}"))
 }
 
+pub(crate) async fn live_host_session() -> Option<AdminSessionStateFile> {
+    let session = AdminSessionStateFile::read_from(&default_admin_session_path()).ok()?;
+    tokio::time::timeout(
+        Duration::from_millis(250),
+        TcpStream::connect(("127.0.0.1", session.port)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    Some(session)
+}
+
 pub async fn query_local_host_status(
     mgr: &LocalHostManager,
 ) -> Result<LocalHostServiceStatus, String> {
-    let session_path = default_admin_session_path();
-    let session = AdminSessionStateFile::read_from(&session_path).ok();
-    let probe_ok = if let Some(s) = &session {
-        tokio::time::timeout(
-            Duration::from_millis(250),
-            TcpStream::connect(format!("127.0.0.1:{}", s.port)),
-        )
-        .await
-        .is_ok_and(|r| r.is_ok())
-    } else {
-        false
-    };
+    let session = live_host_session().await;
+    let probe_ok = session.is_some();
     mgr.set_host_running(probe_ok);
 
     let systemd_active = if probe_ok {

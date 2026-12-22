@@ -216,6 +216,34 @@ impl PluginContext {
             .map(|rec| rec.acl.clone())
     }
 
+    pub fn clipboard_link_allowed(&self, id: DeviceId, acl: &PerPeerAcl) -> bool {
+        !acl.option("clipboard.lan_only")
+            || self.connected_peer(&id).is_some_and(|peer| {
+                let ip = peer.tcp_addr.ip().to_canonical();
+                !peer.via_relay
+                    && (ip.is_loopback()
+                        || match ip {
+                            std::net::IpAddr::V4(v) => v.is_private() || v.is_link_local(),
+                            std::net::IpAddr::V6(v) => {
+                                v.is_unique_local() || v.is_unicast_link_local()
+                            }
+                        })
+            })
+    }
+
+    pub fn require(&self, id: DeviceId, rule: &str) -> Result<(), PluginError> {
+        if self.peer_acl(&id).is_some_and(|a| {
+            a.permits(rule)
+                && (!rule.starts_with("clipboard.") || self.clipboard_link_allowed(id, &a))
+        }) {
+            Ok(())
+        } else {
+            Err(PluginError::AclDenied {
+                plugin_id: rule.to_owned(),
+            })
+        }
+    }
+
     pub fn connected_peer(&self, peer_id: &DeviceId) -> Option<ConnectedPeerInfo> {
         self.connected_peers.read().unwrap().get(peer_id).cloned()
     }
@@ -269,6 +297,68 @@ impl PluginContext {
 
     /// Encode and send a Protobuf plugin payload over `ChannelId::PluginBus` (enforcing frame cap).
     pub async fn send_message<M: Message>(
+        &self,
+        peer_id: DeviceId,
+        plugin_id: &str,
+        msg_type: u32,
+        reply_to_seq: u64,
+        msg: &M,
+    ) -> Result<u64, PluginError> {
+        if !self
+            .peer_acl(&peer_id)
+            .is_some_and(|acl| acl.allows_plugin(plugin_id))
+        {
+            return Err(PluginError::AclDenied {
+                plugin_id: plugin_id.into(),
+            });
+        }
+        self.write_message(peer_id, plugin_id, msg_type, reply_to_seq, msg)
+            .await
+    }
+
+    // Send a minimal control-plane status or denial notice (never carrying user content or
+    // transfer tokens) even after a plugin capability has been turned off so peers stop waiting.
+    pub(crate) async fn send_control_notice<M: Message>(
+        &self,
+        peer_id: DeviceId,
+        plugin_id: &str,
+        msg_type: u32,
+        reply_to_seq: u64,
+        msg: &M,
+    ) -> Result<(), PluginError> {
+        if self.peer_acl(&peer_id).is_none() {
+            return Ok(());
+        }
+        self.write_message(peer_id, plugin_id, msg_type, reply_to_seq, msg)
+            .await?;
+        Ok(())
+    }
+
+    // A denial never contains content or a transfer credential. Allow it even
+    // after the receiver switched off file sharing, so the sender stops waiting.
+    pub(crate) async fn decline_file(
+        &self,
+        peer_id: DeviceId,
+        reply_to_seq: u64,
+        transfer_id: u64,
+    ) -> Result<(), PluginError> {
+        let rejection = prismlink_protocol::proto::FileShareAcceptMsg {
+            transfer_id,
+            accepted: false,
+            reason: "file declined or expired".into(),
+            ..Default::default()
+        };
+        self.send_control_notice(
+            peer_id,
+            crate::fileshare::PLUGIN_ID_FILESHARE,
+            crate::fileshare::MSG_FILE_SHARE_ACCEPT,
+            reply_to_seq,
+            &rejection,
+        )
+        .await
+    }
+
+    async fn write_message<M: Message>(
         &self,
         peer_id: DeviceId,
         plugin_id: &str,
@@ -385,17 +475,22 @@ impl PluginBus {
         ids
     }
 
-    pub async fn notify_peer_connected(&self, peer: ConnectedPeerInfo) {
+    /// Synchronously register `peer` in `connected_peers` (for cancellation-safe activation),
+    /// returning `false` if a newer `conn_id` already superseded it.
+    pub fn register_connected_peer(&self, peer: &ConnectedPeerInfo) -> bool {
+        let mut map = self.ctx.connected_peers.write().unwrap();
+        if peer.conn_id != 0
+            && let Some(cur) = map.get(&peer.device_id)
+            && cur.conn_id > peer.conn_id
         {
-            let mut map = self.ctx.connected_peers.write().unwrap();
-            if peer.conn_id != 0
-                && let Some(cur) = map.get(&peer.device_id)
-                && cur.conn_id > peer.conn_id
-            {
-                return;
-            }
-            map.insert(peer.device_id, peer.clone());
+            return false;
         }
+        map.insert(peer.device_id, peer.clone());
+        true
+    }
+
+    /// Emit `PeerConnected` UI event and invoke `on_peer_connected` hooks after registration.
+    pub async fn dispatch_peer_connected_hooks(&self, peer: ConnectedPeerInfo) {
         self.ctx.emit_ui_event(PluginUiEvent::PeerConnected {
             device_id: peer.device_id.to_string(),
             display_name: peer.display_name.clone(),
@@ -411,6 +506,13 @@ impl PluginBus {
                 plugin.on_peer_connected(&self.ctx, &peer).await;
             }
         }
+    }
+
+    pub async fn notify_peer_connected(&self, peer: ConnectedPeerInfo) {
+        if !self.register_connected_peer(&peer) {
+            return;
+        }
+        self.dispatch_peer_connected_hooks(peer).await;
     }
 
     pub async fn notify_peer_disconnected(&self, peer_id: DeviceId) {
@@ -462,7 +564,41 @@ impl PluginBus {
             .ok_or_else(|| PluginError::AclDenied {
                 plugin_id: env.plugin_id.clone(),
             })?;
+        if env.plugin_id == crate::fileshare::PLUGIN_ID_FILESHARE
+            && env.msg_type == crate::fileshare::MSG_FILE_SHARE_OFFER
+            && !acl.permits("files.receive.file")
+        {
+            let offer = prismlink_protocol::proto::FileShareOfferMsg::decode(env.payload)
+                .map_err(|e| PluginError::InvalidPayload(e.to_string()))?;
+            return self
+                .ctx
+                .decline_file(peer_id, env.msg_seq, offer.transfer_id)
+                .await;
+        }
         if !plugin.is_allowed(&acl) {
+            if env.plugin_id == crate::media::PLUGIN_ID_MEDIA
+                && env.msg_type == crate::media::MSG_MEDIA_CONTROL
+                && let Ok(cmd) =
+                    prismlink_protocol::proto::MediaControlMsg::decode(env.payload.as_ref())
+                && cmd.request_id != 0
+                && cmd.player_id.len() <= 512
+            {
+                let _ = self
+                    .ctx
+                    .send_control_notice(
+                        peer_id,
+                        crate::media::PLUGIN_ID_MEDIA,
+                        crate::media::MSG_MEDIA_RESULT,
+                        env.msg_seq,
+                        &prismlink_protocol::proto::MediaControlResultMsg {
+                            request_id: cmd.request_id,
+                            player_id: cmd.player_id,
+                            confirmed: false,
+                            error: "permission_denied".into(),
+                        },
+                    )
+                    .await;
+            }
             warn!(
                 %peer_id,
                 plugin = %env.plugin_id,

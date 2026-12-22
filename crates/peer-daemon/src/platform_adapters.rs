@@ -1,6 +1,6 @@
 //! Cross-platform OS collaboration adapters for `PeerDaemon` (compiled cleanly on all targets):
 //! - Native notification display (Linux `notify-send`/DBus, macOS `osascript` UNUserNotification, Windows WinRT/PowerShell)
-//! - Native media playback & volume control (Linux MPRIS2 `playerctl`/PipeWire `wpctl`, Windows SMTC/media keys,
+//! - Native media playback & volume control (Linux MPRIS2, Windows SMTC/WASAPI,
 //!   macOS public CoreAudio `osascript` / media controls — zero private `MediaRemote.framework` dependency per Risk #1)
 //! - Safe validated `http(s)` URL open via system default browser (`xdg-open` / `open` / `cmd /C start`)
 
@@ -193,107 +193,65 @@ impl NotificationPlatformBridge for DesktopNotificationBridge {
     }
 }
 
-/// Cross-platform media playback & system volume bridge.
-///
-/// Respects Risk #1 decision on macOS: uses public CoreAudio/AppleScript controls without
-/// linking private `MediaRemote.framework` symbols that break on macOS 15.4+.
+use prismlink_protocol::proto::MediaStateMsg;
+#[cfg(target_os = "linux")]
+#[path = "platform_adapters/linux.rs"]
+mod player;
+#[cfg(target_os = "macos")]
+#[path = "platform_adapters/macos.rs"]
+mod player;
+#[cfg(target_os = "windows")]
+#[path = "platform_adapters/windows.rs"]
+mod player;
+
 pub struct DesktopMediaBridge;
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[async_trait]
 impl MediaPlatformBridge for DesktopMediaBridge {
-    async fn execute_control(&self, action: MediaControlAction) -> Result<(), String> {
-        #[cfg(target_os = "linux")]
-        {
-            let playerctl = resolve_system_binary(&["/usr/bin/playerctl"], "playerctl");
-            let wpctl = resolve_system_binary(&["/usr/bin/wpctl"], "wpctl");
-            match action {
-                MediaControlAction::PlayPause => {
-                    let _ = run_bounded_helper(playerctl, &["play-pause"]).await;
-                }
-                MediaControlAction::Next => {
-                    let _ = run_bounded_helper(playerctl, &["next"]).await;
-                }
-                MediaControlAction::Previous => {
-                    let _ = run_bounded_helper(playerctl, &["previous"]).await;
-                }
-                MediaControlAction::Seek(ms) => {
-                    let secs = format!("{:.3}", (ms as f64) / 1000.0);
-                    let _ = run_bounded_helper(playerctl, &["position", &secs]).await;
-                }
-                MediaControlAction::SetVolume(pct) => {
-                    let level = format!("{:.2}", (pct.min(100) as f32) / 100.0);
-                    let _ =
-                        run_bounded_helper(wpctl, &["set-volume", "@DEFAULT_AUDIO_SINK@", &level])
-                            .await;
-                }
-                MediaControlAction::ToggleMute => {
-                    let _ =
-                        run_bounded_helper(wpctl, &["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
-                            .await;
-                }
-            }
-            Ok(())
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let osascript = resolve_system_binary(&["/usr/bin/osascript"], "osascript");
-            match action {
-                MediaControlAction::SetVolume(pct) => {
-                    let script = format!("set volume output volume {}", pct.min(100));
-                    let _ = run_bounded_helper(osascript, &["-e", &script]).await;
-                }
-                MediaControlAction::ToggleMute => {
-                    let _ = run_bounded_helper(
-                        osascript,
-                        &[
-                            "-e",
-                            "set volume output muted (not (output muted of (get volume settings)))",
-                        ],
-                    )
-                    .await;
-                }
-                MediaControlAction::PlayPause => {
-                    let _ = run_bounded_helper(
-                        osascript,
-                        &["-e", "tell application \"Music\" to playpause"],
-                    )
-                    .await;
-                }
-                MediaControlAction::Next => {
-                    let _ = run_bounded_helper(
-                        osascript,
-                        &["-e", "tell application \"Music\" to next track"],
-                    )
-                    .await;
-                }
-                MediaControlAction::Previous => {
-                    let _ = run_bounded_helper(
-                        osascript,
-                        &["-e", "tell application \"Music\" to previous track"],
-                    )
-                    .await;
-                }
-                MediaControlAction::Seek(ms) => {
-                    let secs = (ms as f64) / 1000.0;
-                    let script =
-                        format!("tell application \"Music\" to set player position to {secs:.2}");
-                    let _ = run_bounded_helper(osascript, &["-e", &script]).await;
-                }
-            }
-            Ok(())
-        }
-        #[cfg(target_os = "windows")]
-        {
-            debug!(
-                ?action,
-                "dispatched Windows SMTC/WASAPI media control action"
-            );
-            Ok(())
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        {
-            debug!(?action, "media control unsupported on this target");
-            Ok(())
-        }
+    async fn players(&self) -> Result<Vec<MediaStateMsg>, String> {
+        player::players().await
     }
+    async fn execute_targeted(
+        &self,
+        player_id: &str,
+        action: MediaControlAction,
+    ) -> Result<(), String> {
+        player::execute(player_id, action).await
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[async_trait]
+impl MediaPlatformBridge for DesktopMediaBridge {
+    async fn players(&self) -> Result<Vec<MediaStateMsg>, String> {
+        Err("unsupported".into())
+    }
+    async fn execute_targeted(&self, _: &str, _: MediaControlAction) -> Result<(), String> {
+        Err("unsupported".into())
+    }
+}
+
+/// Decode only bounded, in-memory bytes from the local player. No remote
+/// artwork URL is ever fetched by PrismLink or exposed to another device.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn thumbnail(raw: &[u8]) -> Option<Vec<u8>> {
+    use image::{ImageReader, Limits, codecs::jpeg::JpegEncoder};
+    if raw.is_empty() || raw.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let mut reader = ImageReader::new(std::io::Cursor::new(raw))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(24 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().ok()?.thumbnail(112, 112).to_rgb8();
+    let mut bytes = vec![];
+    JpegEncoder::new_with_quality(&mut bytes, 74)
+        .encode_image(&image)
+        .ok()?;
+    (bytes.len() <= 12 * 1024).then_some(bytes)
 }

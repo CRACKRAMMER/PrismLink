@@ -1,7 +1,9 @@
 pub mod control_plane;
 pub mod error;
 pub mod ipc;
+mod lifecycle;
 pub mod media_broker;
+pub use prismlink_plugin_core::fileshare::PendingFile;
 pub mod platform_adapters;
 
 use std::net::SocketAddr;
@@ -40,6 +42,14 @@ pub use media_broker::{
     UnavailableMediaFactory,
 };
 
+pub fn import_legacy_peer_dir(
+    old: &std::path::Path,
+    host: &std::path::Path,
+    client: &std::path::Path,
+) -> Result<(), String> {
+    prismlink_plugin_core::acl::import_desktop_dir(old, host, client).map_err(|e| e.to_string())
+}
+
 /// Extension hook allowing custom plugin IPC actions to be routed into `PeerDaemon`.
 #[async_trait]
 pub trait PluginIpcRouter: Send + Sync {
@@ -52,6 +62,7 @@ pub trait PluginIpcRouter: Send + Sync {
 }
 
 pub struct PeerDaemonOptions {
+    pub collaboration_enabled_override: Option<bool>,
     pub data_dir: PathBuf,
     pub device_name: String,
     pub platform: PlatformOs,
@@ -79,6 +90,7 @@ impl PeerDaemonOptions {
     pub fn for_data_dir(data_dir: PathBuf, device_name: impl Into<String>) -> Self {
         Self {
             data_dir,
+            collaboration_enabled_override: None,
             device_name: device_name.into(),
             platform: current_platform_os(),
             bind_addr: SocketAddr::from(([0, 0, 0, 0], DEFAULT_PEER_TCP_PORT)),
@@ -269,6 +281,11 @@ impl PeerDaemon {
             media_broker,
         ));
 
+        let enabled = opts
+            .collaboration_enabled_override
+            .unwrap_or(!opts.data_dir.join("collaboration.paused").try_exists()?);
+        core.enabled
+            .store(enabled, std::sync::atomic::Ordering::Release);
         let (listen_addr, server_task) = core.bind_and_spawn(opts.bind_addr).await?;
 
         if opts.ipc_path.is_some() {
@@ -295,6 +312,7 @@ impl PeerDaemon {
             plugin_ipc_router: RwLock::new(None),
         });
 
+        Self::start_maintenance(&daemon);
         Ok(daemon)
     }
 
@@ -431,6 +449,7 @@ impl PeerDaemon {
 
     pub fn status_snapshot(&self) -> DaemonStatusSnapshot {
         DaemonStatusSnapshot {
+            collaboration_enabled: self.core.enabled(),
             device_id: self.device_id().to_string(),
             device_name: self.core.config.device_name.clone(),
             listen_addr: self.listen_addr.to_string(),
@@ -473,26 +492,45 @@ impl PeerDaemon {
         acl: PerPeerAcl,
     ) -> Result<PairedDeviceRecord, DaemonError> {
         let mut store = self.core.trust_store.write().unwrap();
-        let updated = store
+        let _lock = self.core.lock_policy(&mut store)?;
+        let mut next = store.clone();
+        if next.get(&device_id).is_some_and(|r| r.revoked) {
+            return Err(DaemonError::Auth("device revoked".into()));
+        }
+        let updated = next
             .update_acl(&device_id, acl)
             .ok_or_else(|| DaemonError::Auth(format!("unknown paired device {device_id}")))?;
-        store.save_to_path(&self.core.config.paired_devices_path)?;
+        next.save_to_path(&self.core.config.paired_devices_path)?;
+        *store = next;
+        drop(store);
+        self.enforce_peer_policy(device_id, &updated.acl);
         Ok(updated)
+    }
+
+    pub fn matches_active_pairing_pin(&self, candidate: &str) -> bool {
+        self.core.matches_active_pairing_pin(candidate)
     }
 
     pub fn revoke_peer(&self, device_id: DeviceId) -> Result<PairedDeviceRecord, DaemonError> {
         let revoked = {
             let mut store = self.core.trust_store.write().unwrap();
-            let revoked = store
+            let _lock = self.core.lock_policy(&mut store)?;
+            let mut next = store.clone();
+            let revoked = next
                 .revoke(&device_id)
                 .ok_or_else(|| DaemonError::Auth(format!("unknown paired device {device_id}")))?;
-            store.save_to_path(&self.core.config.paired_devices_path)?;
+            next.save_to_path(&self.core.config.paired_devices_path)?;
+            if let Some(dir) = self.core.config.paired_devices_path.parent()
+                && let Err(err) =
+                    prismlink_plugin_core::acl::purge_legacy_authorized_client(dir, &device_id)
+            {
+                tracing::warn!(%device_id, %err, "failed to purge revoked peer from authorized_clients.toml");
+            }
+            *store = next;
             revoked
         };
         // Release trust_store write lock BEFORE tearing down sessions, sockets, and pending tokens
-        self.core.media_broker.close_sessions_for_peer(device_id);
-        self.core.bulk_tokens.revoke_peer_tokens(device_id);
-        self.core.connections.disconnect_peer(&device_id);
+        self.cancel_access(device_id);
         Ok(revoked)
     }
 
@@ -507,6 +545,13 @@ impl PeerDaemon {
             (PLUGIN_ID_CLIPBOARD, "list") => Some(DaemonIpcResponse::Ok {
                 data: serde_json::to_value(self.clipboard.history_snapshot()).unwrap_or_default(),
             }),
+            (PLUGIN_ID_CLIPBOARD, "suppress_text") => {
+                let text = params["text"].as_str().unwrap_or("");
+                self.clipboard.suppress_local_text(text);
+                Some(DaemonIpcResponse::Ok {
+                    data: serde_json::json!({ "suppressed": true }),
+                })
+            }
             (PLUGIN_ID_CLIPBOARD, "push_text") => {
                 let text = params["text"].as_str().unwrap_or("");
                 match self
@@ -651,13 +696,23 @@ impl PeerDaemon {
                     }),
                 }
             }
+            (PLUGIN_ID_FILESHARE, "pending") => Some(DaemonIpcResponse::Ok {
+                data: serde_json::json!(self.pending_files()),
+            }),
+            (PLUGIN_ID_FILESHARE, "resolve" | "send_file") => {
+                Some(ipc_result(self.handle_file(action, params).await))
+            }
             (PLUGIN_ID_MEDIA, "list") => Some(DaemonIpcResponse::Ok {
-                data: serde_json::to_value(self.media.all_peer_states()).unwrap_or_default(),
+                data: serde_json::to_value(self.media.visible_peer_states(ctx)).unwrap_or_default(),
             }),
             (PLUGIN_ID_MEDIA, "control") => {
                 let peer_str = params["device_id"].as_str().unwrap_or("");
                 let cmd = params["command"].as_str().unwrap_or("");
                 let act = match cmd {
+                    "play" => MediaControlAction::Play,
+                    "pause" => MediaControlAction::Pause,
+                    "mute" => MediaControlAction::Mute,
+                    "unmute" => MediaControlAction::Unmute,
                     "play_pause" => MediaControlAction::PlayPause,
                     "next" => MediaControlAction::Next,
                     "previous" => MediaControlAction::Previous,
@@ -673,14 +728,21 @@ impl PeerDaemon {
                     }
                 };
                 match ipc::parse_device_id(peer_str) {
-                    Ok(pid) => match self.media.send_control(ctx, pid, act).await {
-                        Ok(()) => Some(DaemonIpcResponse::Ok {
-                            data: serde_json::json!({ "sent": true }),
-                        }),
-                        Err(e) => Some(DaemonIpcResponse::Error {
-                            message: e.to_string(),
-                        }),
-                    },
+                    Ok(pid) => {
+                        let res = if let Some(player) = params["player_id"].as_str() {
+                            self.media.send_control_to(ctx, pid, player, act).await
+                        } else {
+                            self.media.send_control(ctx, pid, act).await
+                        };
+                        match res {
+                            Ok(()) => Some(DaemonIpcResponse::Ok {
+                                data: serde_json::json!({ "sent": true, "confirmed": true }),
+                            }),
+                            Err(e) => Some(DaemonIpcResponse::Error {
+                                message: e.to_string(),
+                            }),
+                        }
+                    }
                     Err(e) => Some(DaemonIpcResponse::Error {
                         message: e.to_string(),
                     }),
@@ -691,8 +753,18 @@ impl PeerDaemon {
     }
 }
 
+fn ipc_result(result: Result<serde_json::Value, DaemonError>) -> DaemonIpcResponse {
+    match result {
+        Ok(data) => DaemonIpcResponse::Ok { data },
+        Err(e) => DaemonIpcResponse::Error {
+            message: e.to_string(),
+        },
+    }
+}
+
 impl Drop for PeerDaemon {
     fn drop(&mut self) {
+        self.core.pause();
         self.server_task.abort();
         self.core.connections.disconnect_all();
     }
@@ -702,12 +774,27 @@ impl Drop for PeerDaemon {
 impl DaemonIpcHandler for PeerDaemon {
     async fn handle(&self, req: DaemonIpcRequest) -> DaemonIpcResponse {
         match req {
+            DaemonIpcRequest::SetCollaboration { enabled } => ipc_result(
+                self.set_collaboration_enabled(enabled)
+                    .map(|_| serde_json::json!(self.status_snapshot())),
+            ),
+            DaemonIpcRequest::ConnectPeer {
+                tcp_addr,
+                pairing_pin,
+                expected_device_id,
+            } => ipc_result(
+                self.connect_ipc(tcp_addr, pairing_pin, expected_device_id)
+                    .await,
+            ),
             DaemonIpcRequest::GetStatus => DaemonIpcResponse::Ok {
                 data: serde_json::to_value(self.status_snapshot()).unwrap_or_default(),
             },
             DaemonIpcRequest::ListPairedDevices => DaemonIpcResponse::Ok {
                 data: serde_json::to_value(self.list_paired_devices_with_status())
                     .unwrap_or_default(),
+            },
+            DaemonIpcRequest::IssuePairingPin if !self.core.enabled() => DaemonIpcResponse::Error {
+                message: "collaboration is paused".into(),
             },
             DaemonIpcRequest::IssuePairingPin => {
                 let pin = self.issue_pairing_pin();
@@ -855,6 +942,23 @@ mod tests {
         fn is_screen_locked(&self) -> bool {
             self.screen_locked.load(Ordering::Acquire)
         }
+    }
+
+    async fn confirm_offers(d: Arc<PeerDaemon>, peer: DeviceId, n: usize) {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            let mut accepted = 0;
+            while accepted < n {
+                for offer in d.pending_files() {
+                    assert_eq!(offer.device_id, peer.to_string());
+                    d.resolve_file(peer, offer.transfer_id.parse().unwrap(), true)
+                        .unwrap();
+                    accepted += 1;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -1077,6 +1181,13 @@ mod tests {
                     acl: PerPeerAcl::default(),
                 });
 
+            for d in [&daemon_a, &daemon_b] {
+                d.trust_store()
+                    .read()
+                    .unwrap()
+                    .save_to_path(&d.core.config.paired_devices_path)
+                    .unwrap();
+            }
             let (res_ab, res_ba) = tokio::join!(
                 daemon_a.connect_to_peer(daemon_b.listen_addr(), Some(id_b), None, false),
                 daemon_b.connect_to_peer(daemon_a.listen_addr(), Some(id_a), None, false)
@@ -1168,6 +1279,17 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
 
+        for (local, peer) in [(&daemon_a, &daemon_b), (&daemon_b, &daemon_a)] {
+            local
+                .update_peer_acl(
+                    peer.device_id(),
+                    PerPeerAcl {
+                        allow_clipboard: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
         // 1. Clipboard V2 image copy on A -> metadata + <15KB thumbnail on control plane ->
         //    B fetches original lossless PNG on demand over parallel `prismlink-bulk/2`!
         let mut img = Vec::new();
@@ -1250,6 +1372,7 @@ mod tests {
             }));
         }
 
+        let approvals = tokio::spawn(confirm_offers(daemon_a.clone(), daemon_b.device_id(), 4));
         // Control plane telemetry / ring check during active 4-stream bulk blast
         let t0 = std::time::Instant::now();
         daemon_b
@@ -1263,6 +1386,7 @@ mod tests {
             "control plane send took {ctrl_send_ms}ms during 4-stream bulk transfer"
         );
 
+        approvals.await.unwrap();
         for t in tasks {
             t.await.unwrap();
         }
@@ -1406,11 +1530,21 @@ mod tests {
             .await
             .unwrap();
 
+        desktop
+            .update_peer_acl(
+                phone.device_id(),
+                PerPeerAcl {
+                    allow_notifications: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         // Grant desktop Unattended incoming remote control on phone
         phone
             .update_peer_acl(
                 desktop.device_id(),
                 PerPeerAcl {
+                    allow_notifications: true,
                     incoming_remote_control: IncomingRemotePolicy::Unattended,
                     ..Default::default()
                 },
@@ -1551,6 +1685,7 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
 
+        let approvals = tokio::spawn(confirm_offers(daemon_b.clone(), daemon_a.device_id(), 1));
         // 1. Reverse Bulk (Acceptor A -> Dialer B) MUST succeed using B's advertised listen_tcp_port!
         let rev_file = dir_a.join("reverse-from-acceptor.bin");
         let rev_data = vec![0x5Au8; 64 * 1024];
@@ -1567,6 +1702,7 @@ mod tests {
             )
             .await
             .unwrap();
+        approvals.await.unwrap();
         let landed_b = dir_b
             .join("received_files")
             .join("reverse-from-acceptor.bin");
@@ -1660,3 +1796,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_c);
     }
 }
+
+#[cfg(test)]
+mod consent_tests;

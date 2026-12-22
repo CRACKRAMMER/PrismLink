@@ -1,430 +1,365 @@
 import { useState } from "react";
-import { Button, Card, Input, Select, Slider, Switch } from "../controls";
+import { Bell, ChevronDown, Clipboard, FileUp, Link2, MonitorSmartphone, Smartphone } from "lucide-react";
+import { Button, Input, Select } from "../controls";
+import { CollaborationMedia } from "./CollaborationMedia";
+import { PeerPermissions } from "./PeerPermissions";
+import type { CollaborationHubProps } from "./collaborationTypes";
+import { permits, shareableUrl } from "./collaborationPolicy";
 
-export type IncomingRemotePolicyDto = "deny" | "ask" | "unattended";
+export * from "./collaborationTypes";
+export { mediaAllowed, mediaFailure, selectPlayer } from "./collaborationPolicy";
 
-export interface PerPeerAclDto {
-  allow_telemetry: boolean;
-  allow_clipboard: boolean;
-  clipboard_in_app_only: boolean;
-  clipboard_auto_fetch_lan_mb: number;
-  allow_file_share: boolean;
-  allow_notifications: boolean;
-  allow_media_control: boolean;
-  allow_touchpad: boolean;
-  allow_remote_fs: boolean;
-  allow_remote_commands: boolean;
-  incoming_remote_control: IncomingRemotePolicyDto;
-}
-
-export interface PeerDeviceTelemetryDto {
-  online: boolean;
-  battery_percent: number;
-  is_charging: boolean;
-  network_type: string;
-  remote_host_ready: boolean;
-  android_host_tier: "none" | "shell_adb" | "shizuku" | "root" | string;
-  screen_locked: boolean;
-}
-
-export interface PairedPeerDeviceDto {
-  device_id: string;
-  display_name: string;
-  platform_os: string;
-  connected: boolean;
-  via_relay: boolean;
-  revoked: boolean;
-  acl: PerPeerAclDto;
-  telemetry?: PeerDeviceTelemetryDto | null;
-}
-
-export interface ClipboardHistoryItemDto {
-  item_id: string;
-  origin_device_id: string;
-  origin_device_name: string;
-  created_at_ms: number;
-  kind: "text" | "image" | "rich_text";
-  mime_type: string;
-  byte_len: number;
-  preview_text: string;
-  inline_text?: string | null;
-  thumbnail_data_url?: string | null;
-  local_blob_ready: boolean;
-}
-
-export interface SyncedNotificationDto {
-  from_device_id: string;
-  notif_key: string;
-  package_name: string;
-  app_name: string;
-  title: string;
-  body: string;
-  post_time_ms: number;
-  has_content_intent: boolean;
-  can_inline_reply: boolean;
-  reply_action_id?: string;
-}
-
-export interface PeerMediaStateDto {
-  device_id: string;
-  player_name: string;
-  title: string;
-  artist: string;
-  album: string;
-  playback_state: "playing" | "paused" | "stopped" | string;
-  position_ms: number;
-  duration_ms: number;
-  volume_pct: number;
-  muted: boolean;
-}
-
-export interface CollaborationHubProps {
-  peers: PairedPeerDeviceDto[];
-  clipboardItems: ClipboardHistoryItemDto[];
-  notifications: SyncedNotificationDto[];
-  mediaStates: PeerMediaStateDto[];
-  onUpdatePeerAcl: (deviceId: string, acl: PerPeerAclDto) => void;
-  onRingPeer: (deviceId: string) => void;
-  onSelectClipboardItem: (item: ClipboardHistoryItemDto) => void;
-  onDismissNotification: (deviceId: string, notifKey: string) => void;
-  onReplyNotification: (deviceId: string, notifKey: string, actionId: string, text: string) => void;
-  onOpenNotificationRemote: (deviceId: string, notifKey: string, packageName: string) => void;
-  onMediaControl: (deviceId: string, command: string, value?: number) => void;
-  onShareUrl?: (deviceId: string, url: string) => void;
-}
-
-export function CollaborationHub({
-  peers,
-  clipboardItems,
-  notifications,
-  mediaStates,
-  onUpdatePeerAcl,
-  onRingPeer,
-  onSelectClipboardItem,
-  onDismissNotification,
-  onReplyNotification,
-  onOpenNotificationRemote,
-  onMediaControl,
-  onShareUrl,
-}: CollaborationHubProps) {
-  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
-  const [shareUrlInput, setShareUrlInput] = useState("");
-  const [selectedPeerId, setSelectedPeerId] = useState<string>(peers[0]?.device_id ?? "");
-
-  const activeTargetPeer = selectedPeerId || peers[0]?.device_id || "";
+export function CollaborationHub(props: CollaborationHubProps) {
+  const {
+    zh = true,
+    busy,
+    enabled = true,
+    peers,
+    notifications,
+    clipboardItems,
+    onUpdatePeerAcl,
+    onRingPeer,
+    onSelectClipboardItem,
+    onReplyNotification,
+    onDismissNotification,
+    onOpenNotificationRemote,
+    onShareFile,
+    onShareUrl,
+    onShareText,
+    onRevokePeer,
+    onReconnect,
+    sendingTo,
+  } = props;
+  // Pin a draft to a device so a reconnect can never redirect it to another peer.
+  const [shareUrl, setShareUrl] = useState("");
+  const [shareType, setShareType] = useState<"url" | "text">("url");
+  const [target, setTarget] = useState("");
+  const [reply, setReply] = useState<Record<string, string>>({});
+  const paired = peers.filter((p) => !p.revoked);
+  const online = enabled ? paired.filter((p) => p.connected) : [];
+  const allowed = online.filter(
+    (p) =>
+      permits(p.acl, "files", "send", "file") ||
+      permits(p.acl, "files", "send", "url") ||
+      (onShareText && permits(p.acl, "files", "send", "text")),
+  );
+  const recipient = target
+    ? allowed.find((p) => p.device_id === target)
+    : allowed.length === 1
+      ? allowed[0]
+      : undefined;
+  const shareContent = shareType === "text" ? onShareText : onShareUrl;
+  const validShare =
+    shareType === "text"
+      ? !!shareUrl.trim() && new TextEncoder().encode(shareUrl).length <= 65536
+      : shareableUrl(shareUrl);
+  const canShare = recipient && permits(recipient.acl, "files", "send", shareType);
+  const incoming = notifications.filter((n) =>
+    online.some(
+      (p) =>
+        p.device_id === n.from_device_id &&
+        permits(p.acl, "notifications", "receive", "post") &&
+        !p.acl.rules?.["notifications.block." + n.package_name],
+    ),
+  );
+  const clips = clipboardItems.filter((item) =>
+    paired.some(
+      (p) =>
+        p.device_id === item.origin_device_id &&
+        permits(p.acl, "clipboard", "receive", item.kind === "image" ? "image" : "text"),
+    ),
+  );
 
   return (
-    <div className="pl-collab-hub" data-testid="collaboration-hub" style={{ display: "grid", gap: 16 }}>
-      {/* Section 1: Paired Peer Devices & Per-Peer ACL */}
-      <Card style={{ padding: 16 }}>
-        <h3 style={{ margin: "0 0 12px", fontSize: 15 }}>已配对协同设备与权限 (Per-Peer ACL)</h3>
-        {peers.length === 0 ? (
-          <p style={{ margin: 0, opacity: 0.7, fontSize: 13 }}>暂无已配对协同设备。</p>
-        ) : (
-          <div style={{ display: "grid", gap: 12 }}>
-            {peers.map((peer) => (
-              <div
-                key={peer.device_id}
-                data-testid={`peer-acl-card-${peer.device_id}`}
-                style={{
-                  border: "1px solid var(--pl-border, rgba(128,128,128,0.25))",
-                  borderRadius: 10,
-                  padding: 12,
-                  display: "grid",
-                  gap: 10,
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <div>
-                    <strong>{peer.display_name}</strong>{" "}
-                    <span style={{ fontSize: 12, opacity: 0.75 }}>
-                      ({peer.platform_os} · {peer.connected ? (peer.via_relay ? "Relay" : "在线") : "离线"})
-                    </span>
-                    {peer.telemetry && peer.telemetry.battery_percent <= 100 && (
-                      <span style={{ marginLeft: 8, fontSize: 12 }}>
-                        🔋 {peer.telemetry.battery_percent}%{peer.telemetry.is_charging ? " ⚡" : ""}
-                      </span>
-                    )}
-                    {peer.telemetry && peer.telemetry.android_host_tier !== "none" && (
-                      <span style={{ marginLeft: 8, fontSize: 12 }}>
-                        [Android Host: {peer.telemetry.android_host_tier}]
-                      </span>
-                    )}
-                  </div>
-                  <Button
-                    type="button"
-                    onClick={() => onRingPeer(peer.device_id)}
-                    disabled={!peer.connected}
+    <div className="pl-co-grid" data-testid="collaboration-hub">
+      <section className="pl-section pl-co-devices">
+        <div className="pl-section-head">
+          <span className="pl-section-icon">
+            <MonitorSmartphone size={16} />
+          </span>
+          <h3 className="pl-section-title">{zh ? "设备与权限" : "Devices & permissions"}</h3>
+          <small>
+            {online.length} / {paired.length} {zh ? "在线" : "online"}
+          </small>
+        </div>
+        {!paired.length && (
+          <small>
+            {enabled
+              ? zh
+                ? "使用设备配对码添加新设备，无需开启本机被控。"
+                : "Pair a device using its PIN. Remote access can remain off."
+              : zh
+                ? "启用协同后可添加设备。"
+                : "Enable collaboration to add devices."}
+          </small>
+        )}
+        {paired.map((p) => (
+          <details key={p.device_id} data-testid={`peer-acl-card-${p.device_id}`} className="pl-co-device">
+            <summary>
+              <span className="pl-section-icon">
+                <Smartphone size={16} />
+              </span>
+              <span className="pl-co-grow">
+                <b>{p.display_name || p.device_id}</b>
+                <small>
+                  {p.platform_os} ·{" "}
+                  {p.connected && enabled
+                    ? p.via_relay
+                      ? zh
+                        ? "中继"
+                        : "Relay"
+                      : zh
+                        ? "在线"
+                        : "Online"
+                    : zh
+                      ? "离线"
+                      : "Offline"}
+                  {p.connected && enabled && p.telemetry && p.acl.allow_telemetry && (
+                    <>
+                      {p.telemetry.battery_percent <= 100 && " · " + p.telemetry.battery_percent + "%"}
+                      {p.telemetry.is_charging && (zh ? " 充电中" : " Charging")}
+                      {p.telemetry.android_host_tier !== "none" && " · " + p.telemetry.android_host_tier}
+                    </>
+                  )}
+                </small>
+                {p.acl.migration_review && (
+                  <small className="pl-co-review">{zh ? "升级后待检查" : "Review after upgrade"}</small>
+                )}
+              </span>
+              <ChevronDown size={16} />
+            </summary>
+            <div className="pl-co-row">
+              {enabled && p.connected && p.acl.allow_telemetry && (
+                <Button className="pl-btn" disabled={busy} onClick={() => onRingPeer(p.device_id)}>
+                  {zh ? "响铃找设备" : "Ring device"}
+                </Button>
+              )}
+              {enabled && !p.connected && onReconnect && (
+                <Button className="pl-btn" disabled={busy} onClick={() => onReconnect(p)}>
+                  {zh ? "重新连接" : "Reconnect"}
+                </Button>
+              )}
+            </div>
+            <PeerPermissions peer={p} zh={zh} busy={!!busy} update={onUpdatePeerAcl} revoke={onRevokePeer} />
+          </details>
+        ))}
+      </section>
+      {enabled && (
+        <div className="pl-co-workspace">
+          <CollaborationMedia {...props} />
+          <section className="pl-section">
+            <div className="pl-section-head">
+              <span className="pl-section-icon">
+                <FileUp size={16} />
+              </span>
+              <h3 className="pl-section-title">{zh ? "发送到设备" : "Send to device"}</h3>
+            </div>
+            {allowed.length ? (
+              <>
+                <div className="pl-co-row">
+                  <Select
+                    className="pl-select pl-co-grow"
+                    aria-label={zh ? "接收设备" : "Recipient"}
+                    value={recipient?.device_id ?? ""}
+                    onChange={(e) => {
+                      setTarget(e.currentTarget.value);
+                      setShareUrl("");
+                    }}
                   >
-                    响铃找设备
+                    {!recipient && (
+                      <option value="" disabled>
+                        {zh ? "选择设备" : "Select device"}
+                      </option>
+                    )}
+                    {allowed.map((p) => (
+                      <option value={p.device_id} key={p.device_id}>
+                        {p.display_name}
+                      </option>
+                    ))}
+                  </Select>
+                  {onShareFile && (
+                    <Button
+                      className="pl-btn"
+                      disabled={!recipient || !!sendingTo || !permits(recipient.acl, "files", "send", "file")}
+                      onClick={() => recipient && onShareFile(recipient.device_id)}
+                    >
+                      <FileUp size={15} />
+                      {sendingTo ? (zh ? "传输中…" : "Sending…") : zh ? "选择文件" : "Choose file"}
+                    </Button>
+                  )}
+                </div>
+                {onShareUrl && (
+                  <form
+                    className="pl-co-row"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (shareContent && recipient && validShare && canShare) {
+                        shareContent(recipient.device_id, shareType === "text" ? shareUrl : shareUrl.trim());
+                        setShareUrl("");
+                      }
+                    }}
+                  >
+                    {onShareText && (
+                      <Select
+                        className="pl-select"
+                        style={{ width: "auto" }}
+                        aria-label={zh ? "内容类型" : "Share type"}
+                        value={shareType}
+                        onChange={(e) => {
+                          setShareType(e.currentTarget.value === "text" ? "text" : "url");
+                          setShareUrl("");
+                        }}
+                      >
+                        <option value="url">{zh ? "链接" : "Link"}</option>
+                        <option value="text">{zh ? "文本" : "Text"}</option>
+                      </Select>
+                    )}
+                    <Input
+                      className="pl-input pl-co-grow"
+                      aria-label={zh ? "分享内容" : "Share content"}
+                      placeholder={shareType === "text" ? (zh ? "输入要发送的文本" : "Enter text") : "https://"}
+                      value={shareUrl}
+                      disabled={!canShare}
+                      onChange={(e) => {
+                        if (recipient) setTarget(recipient.device_id);
+                        setShareUrl(e.currentTarget.value);
+                      }}
+                    />
+                    <Button type="submit" className="pl-btn" disabled={!validShare || !canShare}>
+                      <Link2 size={15} />
+                      {shareType === "text" ? (zh ? "发送文本" : "Send text") : zh ? "推送链接" : "Send link"}
+                    </Button>
+                  </form>
+                )}
+              </>
+            ) : (
+              <small>
+                {zh ? "暂无允许接收文件或链接的在线设备。" : "No online devices available for sharing."}
+              </small>
+            )}
+          </section>
+          <section className="pl-section">
+            <div className="pl-section-head">
+              <span className="pl-section-icon">
+                <Clipboard size={16} />
+              </span>
+              <h3 className="pl-section-title">{zh ? "剪贴板历史" : "Clipboard history"}</h3>
+              <small>{clips.length} / 50</small>
+            </div>
+            {!clips.length && (
+              <small>
+                {zh
+                  ? "可在设备权限中开启剪贴板同步。敏感内容会自动过滤。"
+                  : "Enable clipboard sync in device permissions. Sensitive content is filtered."}
+              </small>
+            )}
+            <div className="pl-co-scroll">
+              {clips.slice(0, 50).map((item) => (
+                <div
+                  className="pl-co-row"
+                  key={item.origin_device_id + ":" + item.item_id}
+                  data-testid={`clipboard-item-${item.item_id}`}
+                >
+                  {item.thumbnail_data_url && <img className="pl-co-art" alt="" src={item.thumbnail_data_url} />}
+                  <div className="pl-co-grow">
+                    <small>
+                      {item.origin_device_name} · {Math.max(1, Math.round(item.byte_len / 1024))} KB
+                    </small>
+                    <div className="pl-co-preview">{item.preview_text}</div>
+                  </div>
+                  <Button className="pl-btn" onClick={() => onSelectClipboardItem(item)}>
+                    {item.local_blob_ready ? (zh ? "复制" : "Copy") : zh ? "拉取原图/原文" : "Fetch original"}
                   </Button>
                 </div>
-
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 14, alignItems: "center", fontSize: 13 }}>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <span>剪贴板</span>
-                    <Switch
-                      checked={peer.acl.allow_clipboard}
-                      aria-label={`clipboard-${peer.device_id}`}
-                      onChange={(e) =>
-                        onUpdatePeerAcl(peer.device_id, { ...peer.acl, allow_clipboard: e.currentTarget.checked })
-                      }
-                    />
-                  </label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <span>仅入内置流</span>
-                    <Switch
-                      checked={peer.acl.clipboard_in_app_only}
-                      aria-label={`clipboard-in-app-only-${peer.device_id}`}
-                      onChange={(e) =>
-                        onUpdatePeerAcl(peer.device_id, {
-                          ...peer.acl,
-                          clipboard_in_app_only: e.currentTarget.checked,
-                        })
-                      }
-                    />
-                  </label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <span>文件互传</span>
-                    <Switch
-                      checked={peer.acl.allow_file_share}
-                      aria-label={`fileshare-${peer.device_id}`}
-                      onChange={(e) =>
-                        onUpdatePeerAcl(peer.device_id, { ...peer.acl, allow_file_share: e.currentTarget.checked })
-                      }
-                    />
-                  </label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <span>通知同步</span>
-                    <Switch
-                      checked={peer.acl.allow_notifications}
-                      aria-label={`notifications-${peer.device_id}`}
-                      onChange={(e) =>
-                        onUpdatePeerAcl(peer.device_id, { ...peer.acl, allow_notifications: e.currentTarget.checked })
-                      }
-                    />
-                  </label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <span>媒体控制</span>
-                    <Switch
-                      checked={peer.acl.allow_media_control}
-                      aria-label={`media-${peer.device_id}`}
-                      onChange={(e) =>
-                        onUpdatePeerAcl(peer.device_id, { ...peer.acl, allow_media_control: e.currentTarget.checked })
-                      }
-                    />
-                  </label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                    <span>入站远控策略</span>
-                    <Select
-                      aria-label={`remote-policy-${peer.device_id}`}
-                      value={peer.acl.incoming_remote_control}
-                      onChange={(e) =>
-                        onUpdatePeerAcl(peer.device_id, {
-                          ...peer.acl,
-                          incoming_remote_control: e.currentTarget.value as IncomingRemotePolicyDto,
-                        })
-                      }
-                    >
-                      <option value="deny">禁止 (Deny)</option>
-                      <option value="ask">每次确认 (Ask)</option>
-                      <option value="unattended">无人值守 (Unattended)</option>
-                    </Select>
-                  </label>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </Card>
-
-      {/* Section 2: Clipboard V2 Stream (50-item history + image thumbnails) */}
-      <Card style={{ padding: 16 }}>
-        <h3 style={{ margin: "0 0 12px", fontSize: 15 }}>跨端剪贴板流（最近 50 条 · 敏感内容自动过滤）</h3>
-        {clipboardItems.length === 0 ? (
-          <p style={{ margin: 0, opacity: 0.7, fontSize: 13 }}>剪贴板流为空。</p>
-        ) : (
-          <div style={{ display: "grid", gap: 8 }}>
-            {clipboardItems.slice(0, 20).map((item) => (
-              <div
-                key={item.item_id}
-                data-testid={`clipboard-item-${item.item_id}`}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                  padding: "8px 10px",
-                  borderRadius: 8,
-                  border: "1px solid var(--pl-border, rgba(128,128,128,0.2))",
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                  {item.thumbnail_data_url && (
-                    <img
-                      src={item.thumbnail_data_url}
-                      alt={item.preview_text}
-                      style={{ width: 40, height: 40, objectFit: "cover", borderRadius: 4 }}
-                    />
-                  )}
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 12, opacity: 0.7 }}>
-                      {item.origin_device_name} · {item.kind} · {Math.max(1, Math.round(item.byte_len / 1024))} KB
-                    </div>
-                    <div
-                      style={{
-                        fontSize: 13,
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {item.preview_text}
-                    </div>
-                  </div>
-                </div>
-                <Button type="button" onClick={() => onSelectClipboardItem(item)}>
-                  {item.local_blob_ready ? "复制" : "拉取原图/原文"}
-                </Button>
-              </div>
-            ))}
-          </div>
-        )}
-      </Card>
-
-      {/* Section 3: Phone Notifications + Quick Reply + Deep-Link Remote */}
-      <Card style={{ padding: 16 }}>
-        <h3 style={{ margin: "0 0 12px", fontSize: 15 }}>跨端通知中心与远控直达</h3>
-        {notifications.length === 0 ? (
-          <p style={{ margin: 0, opacity: 0.7, fontSize: 13 }}>暂无同步通知。</p>
-        ) : (
-          <div style={{ display: "grid", gap: 10 }}>
-            {notifications.map((n) => (
-              <div
-                key={`${n.from_device_id}:${n.notif_key}`}
-                data-testid={`notif-item-${n.notif_key}`}
-                style={{
-                  padding: 10,
-                  borderRadius: 8,
-                  border: "1px solid var(--pl-border, rgba(128,128,128,0.2))",
-                  display: "grid",
-                  gap: 6,
-                }}
-              >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <strong>
-                    [{n.app_name}] {n.title}
-                  </strong>
-                  <div style={{ display: "flex", gap: 6 }}>
-                    {n.has_content_intent && (
+              ))}
+            </div>
+          </section>
+          <section className="pl-section">
+            <div className="pl-section-head">
+              <span className="pl-section-icon">
+                <Bell size={16} />
+              </span>
+              <h3 className="pl-section-title">{zh ? "通知中心" : "Notifications"}</h3>
+            </div>
+            {!incoming.length && (
+              <small>
+                {zh ? "暂无同步通知。通知同步需按设备开启。" : "No notifications. Enable sync per device."}
+              </small>
+            )}
+            {incoming.map((n) => {
+              const key = n.from_device_id + ":" + n.notif_key;
+              const p = online.find((peer) => peer.device_id === n.from_device_id)!;
+              return (
+                <div className="pl-co-inbox" key={key} data-testid={`notif-item-${n.notif_key}`}>
+                  <small>
+                    {p.display_name} · {n.app_name}
+                  </small>
+                  <b>{n.title}</b>
+                  <p>
+                    {p.acl.rules?.["notifications.hide_body"] ? (zh ? "已隐藏正文" : "Contents hidden") : n.body}
+                  </p>
+                  <div className="pl-co-row">
+                    {n.package_name && (
                       <Button
-                        type="button"
+                        className="pl-btn pl-btn-ghost"
+                        disabled={busy}
+                        onClick={() =>
+                          onUpdatePeerAcl(p.device_id, {
+                            ...p.acl,
+                            rules: { ...p.acl.rules, ["notifications.block." + n.package_name]: true },
+                          })
+                        }
+                      >
+                        {zh ? "屏蔽此应用" : "Block app"}
+                      </Button>
+                    )}
+                    {onOpenNotificationRemote && n.has_content_intent && (
+                      <Button
+                        className="pl-btn"
                         onClick={() => onOpenNotificationRemote(n.from_device_id, n.notif_key, n.package_name)}
                       >
-                        远控直达
+                        {zh ? "远控直达" : "Open remotely"}
                       </Button>
                     )}
                     <Button
-                      type="button"
+                      className="pl-btn"
+                      disabled={!permits(p.acl, "notifications", "send", "dismiss")}
                       onClick={() => onDismissNotification(n.from_device_id, n.notif_key)}
                     >
-                      清除
+                      {zh ? "清除" : "Dismiss"}
                     </Button>
                   </div>
-                </div>
-                <div style={{ fontSize: 13, opacity: 0.85 }}>{n.body}</div>
-                {n.can_inline_reply && (
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <Input
-                      aria-label={`reply-input-${n.notif_key}`}
-                      placeholder="快捷回复..."
-                      value={replyDrafts[n.notif_key] ?? ""}
-                      onChange={(e) =>
-                        setReplyDrafts((prev) => ({ ...prev, [n.notif_key]: e.currentTarget.value }))
-                      }
-                    />
-                    <Button
-                      type="button"
-                      onClick={() => {
-                        const text = (replyDrafts[n.notif_key] ?? "").trim();
+                  {n.can_inline_reply && n.reply_action_id && permits(p.acl, "notifications", "send", "reply") && (
+                    <form
+                      className="pl-co-row"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const text = reply[key]?.trim();
                         if (!text) return;
-                        onReplyNotification(n.from_device_id, n.notif_key, n.reply_action_id ?? "reply-0", text);
-                        setReplyDrafts((prev) => ({ ...prev, [n.notif_key]: "" }));
+                        onReplyNotification(n.from_device_id, n.notif_key, n.reply_action_id!, text);
+                        setReply((prev) => ({ ...prev, [key]: "" }));
                       }}
                     >
-                      发送回复
-                    </Button>
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-      </Card>
-
-      {/* Section 4: Bidirectional Media Playback & URL Share */}
-      <Card style={{ padding: 16, display: "grid", gap: 12 }}>
-        <h3 style={{ margin: 0, fontSize: 15 }}>跨端媒体控制与链接推送</h3>
-        {mediaStates.map((m) => (
-          <div key={m.device_id} style={{ display: "grid", gap: 8 }}>
-            <div style={{ fontSize: 13 }}>
-              <strong>{m.title || "未播放"}</strong> — {m.artist} ({m.player_name} · {m.playback_state})
-            </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <Button type="button" onClick={() => onMediaControl(m.device_id, "previous")}>
-                上一曲
-              </Button>
-              <Button type="button" onClick={() => onMediaControl(m.device_id, "play_pause")}>
-                {m.playback_state === "playing" ? "暂停" : "播放"}
-              </Button>
-              <Button type="button" onClick={() => onMediaControl(m.device_id, "next")}>
-                下一曲
-              </Button>
-              <Slider
-                aria-label={`volume-${m.device_id}`}
-                min={0}
-                max={100}
-                value={m.volume_pct}
-                onChange={(e) => onMediaControl(m.device_id, "set_volume", Number(e.currentTarget.value))}
-              />
-            </div>
-          </div>
-        ))}
-        {onShareUrl && activeTargetPeer && (
-          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            {peers.length > 1 && (
-              <Select
-                aria-label="share-url-target"
-                value={activeTargetPeer}
-                onChange={(e) => setSelectedPeerId(e.currentTarget.value)}
-              >
-                {peers.map((p) => (
-                  <option key={p.device_id} value={p.device_id}>
-                    {p.display_name}
-                  </option>
-                ))}
-              </Select>
-            )}
-            <Input
-              aria-label="share-url-input"
-              placeholder="输入 https:// 链接推送到对端..."
-              value={shareUrlInput}
-              onChange={(e) => setShareUrlInput(e.currentTarget.value)}
-            />
-            <Button
-              type="button"
-              onClick={() => {
-                const url = shareUrlInput.trim();
-                if (!url) return;
-                onShareUrl(activeTargetPeer, url);
-                setShareUrlInput("");
-              }}
-            >
-              推送链接
-            </Button>
-          </div>
-        )}
-      </Card>
+                      <Input
+                        className="pl-input pl-co-grow"
+                        value={reply[key] ?? ""}
+                        aria-label={zh ? "快捷回复" : "Quick reply"}
+                        onChange={(e) => {
+                          const text = e.currentTarget.value;
+                          setReply((prev) => ({ ...prev, [key]: text }));
+                        }}
+                      />
+                      <Button className="pl-btn" type="submit" disabled={!reply[key]?.trim()}>
+                        {zh ? "发送回复" : "Send reply"}
+                      </Button>
+                    </form>
+                  )}
+                </div>
+              );
+            })}
+          </section>
+        </div>
+      )}
     </div>
   );
 }

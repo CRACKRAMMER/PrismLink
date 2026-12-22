@@ -240,19 +240,17 @@ impl PeerConnectionTable {
         }
     }
 
-    /// Signal all active peer control connections to shut down (called on daemon teardown).
-    pub fn disconnect_all(&self) {
-        let conns: Vec<ActivePeerConn> = self
-            .active
-            .write()
-            .unwrap()
-            .drain()
-            .map(|(_, c)| c)
-            .collect();
+    /// Signal all active peer control connections to shut down (called on daemon teardown / pause)
+    /// and return all disconnected peer IDs so callers can revoke sessions and bulk tokens.
+    pub fn disconnect_all(&self) -> Vec<DeviceId> {
+        let conns: Vec<(DeviceId, ActivePeerConn)> = self.active.write().unwrap().drain().collect();
         self.pending_media_responses.lock().unwrap().clear();
-        for conn in conns {
+        let mut ids = Vec::with_capacity(conns.len());
+        for (id, conn) in conns {
+            ids.push(id);
             let _ = conn.shutdown_tx.send(true);
         }
+        ids
     }
 
     fn fail_pending_media_for_peer(&self, peer_id: &DeviceId) {
@@ -373,6 +371,7 @@ pub struct ControlPlaneCore {
     pub plugin_bus: Arc<PluginBus>,
     pub bulk_tokens: Arc<BulkTokenRegistry>,
     pub media_broker: Arc<MediaSessionBroker>,
+    pub(crate) enabled: std::sync::atomic::AtomicBool,
     listen_port: AtomicU16,
     active_pin: Mutex<Option<ActivePairPin>>,
     pin_ip_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
@@ -398,12 +397,49 @@ impl ControlPlaneCore {
             plugin_bus,
             bulk_tokens,
             media_broker,
+            enabled: std::sync::atomic::AtomicBool::new(true),
             listen_port: AtomicU16::new(DEFAULT_PEER_TCP_PORT),
             active_pin: Mutex::new(None),
             pin_ip_failures: Mutex::new(HashMap::new()),
             pre_auth_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PRE_AUTH)),
             inbound_bulk_sems: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn lock_policy(
+        &self,
+        store: &mut DeviceTrustStore,
+    ) -> Result<std::fs::File, DaemonError> {
+        let path = &self.config.paired_devices_path;
+        let lock = prismlink_plugin_core::acl::lock_store(path.parent().unwrap())?;
+        *store = DeviceTrustStore::load_from_path(path)?;
+        Ok(lock)
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+    pub(crate) fn pause(&self) -> Vec<DeviceId> {
+        self.enabled.store(false, Ordering::Release);
+        self.active_pin.lock().unwrap().take();
+        let disconnected = self.connections.disconnect_all();
+        for id in &disconnected {
+            self.media_broker.close_sessions_for_peer(*id);
+            self.bulk_tokens.revoke_peer_tokens(*id);
+        }
+        disconnected
+    }
+
+    pub fn matches_active_pairing_pin(&self, candidate: &str) -> bool {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let guard = self.active_pin.lock().unwrap();
+        let Some(active) = guard.as_ref() else {
+            return false;
+        };
+        Instant::now() <= active.expires_at && constant_time_eq_str(trimmed, &active.pin)
     }
 
     pub fn issue_pairing_pin(&self) -> String {
@@ -499,6 +535,9 @@ impl ControlPlaneCore {
                         continue;
                     }
                 };
+                if !core.enabled() {
+                    continue;
+                }
                 let Ok(pre_auth_permit) = core.pre_auth_sem.clone().try_acquire_owned() else {
                     debug!(%peer_addr, "dropping inbound connection: pre-auth concurrency limit reached");
                     drop(tcp);
@@ -579,7 +618,7 @@ impl ControlPlaneCore {
 
         let trusted_and_acl_ok = {
             let store = self.trust_store.read().unwrap();
-            store.is_trusted(&peer_id, &peer_pubkey)
+            store.is_trusted_for_collaboration(&peer_id, &peer_pubkey)
                 && store
                     .get(&peer_id)
                     .is_some_and(|r| r.acl.allows_plugin(&hdr.plugin_id))
@@ -747,13 +786,28 @@ impl ControlPlaneCore {
         let peer_dial_addr = SocketAddr::new(peer_addr.ip(), peer_listen_port);
 
         // Authenticate peer atomically under a single write lock (eliminates read->write TOCTOU)
+        let via_relay = matches!(
+            LinkProfileKind::try_from(hello.detected_link_profile),
+            Ok(LinkProfileKind::RelayTunnel | LinkProfileKind::TailscaleDerp)
+        );
         let trusted_acl = {
             let mut store = self.trust_store.write().unwrap();
-            if store.is_trusted(&peer_id, &peer_pubkey) {
+            let _lock = self.lock_policy(&mut store)?;
+            if !self.enabled() {
+                return Err(DaemonError::Auth("collaboration is paused".into()));
+            }
+            let pin_supplied = matches!(
+                hello.auth.as_ref().and_then(|a| a.method.as_ref()),
+                Some(client_auth_claim::Method::PairingPin(_))
+            );
+            if !pin_supplied && store.is_trusted_for_collaboration(&peer_id, &peer_pubkey) {
                 let acl = if let Some(rec) = store.get_mut(&peer_id) {
                     rec.ed25519_pubkey_hex = hex_encode_32(&peer_pubkey);
                     rec.last_seen_unix = now_unix_secs();
-                    rec.tcp_port = peer_listen_port;
+                    if !via_relay {
+                        rec.tcp_port = peer_listen_port;
+                        rec.addresses = vec![peer_addr.ip().to_string()];
+                    }
                     if !hello.device_name.trim().is_empty() {
                         rec.display_name = hello.device_name.chars().take(64).collect();
                     }
@@ -761,7 +815,7 @@ impl ControlPlaneCore {
                 } else {
                     PerPeerAcl::default()
                 };
-                let _ = store.save_to_path(&self.config.paired_devices_path);
+                store.save_to_path(&self.config.paired_devices_path)?;
                 Some(acl)
             } else {
                 None
@@ -778,9 +832,17 @@ impl ControlPlaneCore {
             match pin_claim {
                 Some(pin) => match self.verify_and_consume_pin(peer_addr.ip(), pin) {
                     Ok(()) => {
-                        let acl = PerPeerAcl::default();
                         let now = now_unix_secs();
                         let mut store = self.trust_store.write().unwrap();
+                        let _lock = self.lock_policy(&mut store)?;
+                        if !self.enabled() {
+                            return Err(DaemonError::Auth("collaboration is paused".into()));
+                        }
+                        let acl = store
+                            .get(&peer_id)
+                            .filter(|r| !r.revoked)
+                            .map(|r| r.acl.clone())
+                            .unwrap_or_default();
                         store.upsert(PairedDeviceRecord {
                             device_id: peer_id,
                             ed25519_pubkey_hex: hex_encode_32(&peer_pubkey),
@@ -794,11 +856,15 @@ impl ControlPlaneCore {
                             last_seen_unix: now,
                             revoked: false,
                             trust_source: "pairing_pin".into(),
-                            addresses: vec![peer_addr.ip().to_string()],
+                            addresses: if via_relay {
+                                Vec::new()
+                            } else {
+                                vec![peer_addr.ip().to_string()]
+                            },
                             tcp_port: peer_listen_port,
                             acl: acl.clone(),
                         });
-                        let _ = store.save_to_path(&self.config.paired_devices_path);
+                        store.save_to_path(&self.config.paired_devices_path)?;
                         acl
                     }
                     Err(status) => {
@@ -835,10 +901,6 @@ impl ControlPlaneCore {
             return Ok(());
         }
 
-        let via_relay = matches!(
-            LinkProfileKind::try_from(hello.detected_link_profile),
-            Ok(LinkProfileKind::RelayTunnel | LinkProfileKind::TailscaleDerp)
-        );
         let max_bulk = if via_relay { 1 } else { 4 };
         let my_plugins = self.plugin_bus.supported_plugin_ids();
         let negotiated_plugins: Vec<String> = my_plugins
@@ -900,10 +962,11 @@ impl ControlPlaneCore {
         else {
             return Ok(());
         };
-        self.plugin_bus
-            .notify_peer_connected(activated.peer_info.clone())
-            .await;
-        self.drive_authenticated_control_loop(activated).await
+        let registered = self
+            .plugin_bus
+            .register_connected_peer(&activated.peer_info);
+        self.drive_authenticated_control_loop(activated, registered)
+            .await
     }
 
     async fn send_welcome_status<S: AsyncWrite + Unpin>(
@@ -953,6 +1016,9 @@ impl ControlPlaneCore {
         pairing_pin: Option<String>,
         via_relay: bool,
     ) -> Result<(DeviceId, ConnectPeerOutcome), DaemonError> {
+        if !self.enabled() {
+            return Err(DaemonError::Auth("collaboration is paused".into()));
+        }
         let _pending_guard =
             expected_peer_id.map(|pid| self.connections.acquire_pending_outbound(pid));
         self.dial_control_v2_inner(peer_addr, expected_peer_id, pairing_pin, via_relay)
@@ -1008,7 +1074,7 @@ impl ControlPlaneCore {
                 .trust_store
                 .read()
                 .unwrap()
-                .is_trusted(&peer_id, &peer_pubkey)
+                .is_trusted_for_collaboration(&peer_id, &peer_pubkey)
         {
             return Err(DaemonError::Auth(
                 "outbound peer is not trusted or was revoked locally; explicit PIN pairing required"
@@ -1090,13 +1156,24 @@ impl ControlPlaneCore {
                 // Persist/refresh peer in our trust store (NEVER auto-trust or un-revoke without explicit PIN!)
                 {
                     let mut store = self.trust_store.write().unwrap();
+                    let _lock = self.lock_policy(&mut store)?;
+                    if !self.enabled() {
+                        return Err(DaemonError::Auth("collaboration is paused".into()));
+                    }
                     let now = now_unix_secs();
                     if explicit_pin_pairing {
                         if let Some(existing) = store.get_mut(&peer_id) {
                             existing.ed25519_pubkey_hex = hex_encode_32(&peer_pubkey);
                             existing.last_seen_unix = now;
+                            if existing.revoked {
+                                existing.acl = PerPeerAcl::default();
+                            }
                             existing.revoked = false;
+                            existing.trust_source = "pairing_pin".into();
                             existing.tcp_port = peer_listen_port;
+                            if !via_relay {
+                                existing.addresses = vec![peer_addr.ip().to_string()];
+                            }
                             if !welcome.device_name.trim().is_empty() {
                                 existing.display_name =
                                     welcome.device_name.chars().take(64).collect();
@@ -1115,16 +1192,23 @@ impl ControlPlaneCore {
                                 last_seen_unix: now,
                                 revoked: false,
                                 trust_source: "pairing_pin".into(),
-                                addresses: vec![peer_addr.ip().to_string()],
+                                addresses: if via_relay {
+                                    Vec::new()
+                                } else {
+                                    vec![peer_addr.ip().to_string()]
+                                },
                                 tcp_port: peer_listen_port,
                                 acl: PerPeerAcl::default(),
                             });
                         }
-                    } else if store.is_trusted(&peer_id, &peer_pubkey) {
+                    } else if store.is_trusted_for_collaboration(&peer_id, &peer_pubkey) {
                         if let Some(existing) = store.get_mut(&peer_id) {
                             existing.ed25519_pubkey_hex = hex_encode_32(&peer_pubkey);
                             existing.last_seen_unix = now;
                             existing.tcp_port = peer_listen_port;
+                            if !via_relay {
+                                existing.addresses = vec![peer_addr.ip().to_string()];
+                            }
                             if !welcome.device_name.trim().is_empty() {
                                 existing.display_name =
                                     welcome.device_name.chars().take(64).collect();
@@ -1135,7 +1219,7 @@ impl ControlPlaneCore {
                             "peer trust revoked during outbound handshake".into(),
                         ));
                     }
-                    let _ = store.save_to_path(&self.config.paired_devices_path);
+                    store.save_to_path(&self.config.paired_devices_path)?;
                 }
 
                 let peer_info = ConnectedPeerInfo {
@@ -1159,12 +1243,16 @@ impl ControlPlaneCore {
                 else {
                     return Ok((peer_id, ConnectPeerOutcome::DuplicateHandledByReverse));
                 };
-                self.plugin_bus
-                    .notify_peer_connected(activated.peer_info.clone())
-                    .await;
+                // Register synchronously and spawn with zero intervening `.await` points so
+                // caller timeout cancellation can never leak `ActivePeerConn` or `write_task`.
+                let registered = self
+                    .plugin_bus
+                    .register_connected_peer(&activated.peer_info);
                 let core_loop = Arc::clone(self);
                 tokio::spawn(async move {
-                    let _ = core_loop.drive_authenticated_control_loop(activated).await;
+                    let _ = core_loop
+                        .drive_authenticated_control_loop(activated, registered)
+                        .await;
                 });
                 Ok((peer_id, ConnectPeerOutcome::Connected))
             }
@@ -1188,6 +1276,9 @@ impl ControlPlaneCore {
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
         let peer_id = peer_info.device_id;
+        if !self.enabled() {
+            return None;
+        }
         let conn_id = self.connections.next_id();
         peer_info.conn_id = conn_id;
 
@@ -1209,6 +1300,10 @@ impl ControlPlaneCore {
             return None;
         }
 
+        if !self.enabled() {
+            self.connections.disconnect_peer(&peer_id);
+            return None;
+        }
         let (reader, mut writer) = tokio::io::split(tls);
         let write_shutdown_tx = shutdown_tx.clone();
         let write_task = tokio::spawn(async move {
@@ -1234,6 +1329,7 @@ impl ControlPlaneCore {
     async fn drive_authenticated_control_loop<S>(
         self: Arc<Self>,
         activated: ActivatedControlLoop<S>,
+        run_connect_hooks: bool,
     ) -> Result<(), DaemonError>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -1248,6 +1344,12 @@ impl ControlPlaneCore {
             write_task,
         } = activated;
         let peer_id = peer_info.device_id;
+
+        if run_connect_hooks {
+            self.plugin_bus
+                .dispatch_peer_connected_hooks(peer_info.clone())
+                .await;
+        }
 
         let plugin_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PLUGIN_DISPATCH_PER_PEER));
         let mut ping_interval = tokio::time::interval(CONTROL_KEEPALIVE_INTERVAL);
@@ -1325,6 +1427,7 @@ impl ControlPlaneCore {
         if removed_active {
             self.connections.fail_pending_media_for_peer(&peer_id);
             self.media_broker.close_sessions_for_peer(peer_id);
+            self.bulk_tokens.revoke_peer_tokens(peer_id);
         }
         // Always invoke conn_id-guarded plugin disconnect (no-op if a newer conn_id replaced us)
         self.plugin_bus

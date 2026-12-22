@@ -157,6 +157,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.crackrammer.prismlink.host.PrismLinkPeerService
+import com.crackrammer.prismlink.ui.CollaborationScreen
+import com.crackrammer.prismlink.ui.PairedDeviceSection
 import com.crackrammer.prismlink.ui.AndroidHostScreen
 import com.crackrammer.prismlink.ui.AndroidLang
 import com.crackrammer.prismlink.ui.AndroidSettingsScreen
@@ -192,6 +195,7 @@ import uniffi.prismlink_client_ffi.AndroidFileEntry
 import uniffi.prismlink_client_ffi.AndroidPendingApproval
 import uniffi.prismlink_client_ffi.AndroidTelemetrySnapshot
 import uniffi.prismlink_client_ffi.PrismLinkAndroidClient
+import uniffi.prismlink_client_ffi.AndroidPairedPeer
 import uniffi.prismlink_client_ffi.PrismLinkFfiException
 import java.io.File
 import java.text.SimpleDateFormat
@@ -201,7 +205,7 @@ import kotlin.math.roundToInt
 
 enum class TouchControlMode { Trackpad, DirectTouch }
 
-private enum class HomeTab { Devices, Host, Settings }
+private enum class HomeTab { Devices, Collaboration, Host, Settings }
 
 // Android can filter mDNS on Wi-Fi. Release the lock even if a connection
 // is still waiting for the host operator after the discovery phase.
@@ -486,6 +490,18 @@ private fun PrismLinkApp(
     var scanningLan by remember { mutableStateOf(false) }
 
     var activeTab by remember { mutableStateOf(HomeTab.Devices) }
+    var syncPeerId by remember { mutableStateOf<String?>(null) }
+    var showSyncPair by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        val prefs = PrismLinkPeerService.loadPrefs(context)
+        if (prefs.hostEnabled || prefs.collaborationEnabled) PrismLinkPeerService.syncService(context)
+    }
+    fun selectTab(tab: HomeTab) {
+        activeTab = tab
+        syncPeerId = null
+        showSyncPair = false
+    }
+
     var filterMode by remember { mutableStateOf(DeviceFilter.All) }
     var searchQuery by remember { mutableStateOf("") }
 
@@ -593,6 +609,12 @@ private fun PrismLinkApp(
     }
 
     fun reportConnectionFailure(target: ConnectTargetSnapshot, err: Throwable) {
+        if (err.message.orEmpty().contains("revoked", ignoreCase = true)) {
+            selectTab(HomeTab.Collaboration)
+            showSyncPair = true
+            showNotice(if (zh) "授权已撤销或无法读取，请用新的协同码重新配对" else "Access revoked or unavailable. Pair again with a new sync code.")
+            return
+        }
         when (err) {
             is PrismLinkFfiException.PinRequired -> {
                 pinChallenge = PinChallengeState(
@@ -652,6 +674,36 @@ private fun PrismLinkApp(
                 reportConnectionFailure(target, err)
             }
         }
+    }
+
+    fun connectPaired(peer: AndroidPairedPeer) {
+        if (peer.revoked || connecting) return
+        val saved = savedHosts.firstOrNull { it.hostId == peer.deviceId }
+        val lan = discoveredHosts.firstOrNull { it.hostId == peer.deviceId }
+        val addresses = buildList {
+            lan?.primaryTcpAddr?.let(::add)
+            if (saved != null) {
+                add(saved.tcpAddr)
+                addAll(saved.candidateAddrs)
+            }
+            addAll(peer.remoteEndpoints)
+        }.filter { it.isNotBlank() }.distinct()
+        if (addresses.isEmpty() && saved?.relayServer.isNullOrBlank()) {
+            showNotice(if (zh) "未获取远控地址，请通过配对页添加远控地址" else "No remote address. Add the host from Pair.")
+            return
+        }
+        selectTab(HomeTab.Devices)
+        triggerConnect(ConnectTargetSnapshot(
+            candidates = addresses,
+            udpPort = lan?.udpPort?.toInt() ?: saved?.udpPort ?: if (peer.platformOs.equals("android", true)) 48989 else 48990,
+            pin = "", hostId = peer.deviceId, password = "",
+            relayServer = saved?.relayServer,
+            relayKey = if (saved?.relayServer != null) settings.defaultRelayKey.ifBlank { null } else null,
+            nameHint = peer.displayName, wolMac = saved?.wolMac ?: lan?.wolMac,
+            autoUnlockOnConnect = saved?.autoUnlockOnConnect ?: false,
+            overrideWidth = saved?.overrideWidth, overrideHeight = saved?.overrideHeight,
+            overrideFps = saved?.overrideFps, overrideCodec = saved?.overrideCodec,
+        ))
     }
 
     LaunchedEffect(incomingDeepLink) {
@@ -931,6 +983,11 @@ private fun PrismLinkApp(
             initialRelayKey = settings.defaultRelayKey,
             connecting = connecting,
             onOpenQrScanner = { showQrScanner = true },
+            onCollaborationPair = {
+                showQuickPairSheet = false
+                selectTab(HomeTab.Collaboration)
+                showSyncPair = true
+            },
             onParsedUriConnect = { parsed -> pendingDeepLinkConfirm = parsed },
             onManualConnect = { addr, udp, pin, pw, relay, rKey ->
                 val formatted = formatEndpointHostPort(addr)
@@ -958,7 +1015,13 @@ private fun PrismLinkApp(
 
         @Composable
         fun HomeContent(contentPadding: PaddingValues) {
-            if (activeTab == HomeTab.Settings) {
+            if (activeTab == HomeTab.Collaboration || syncPeerId != null) {
+                CollaborationScreen(
+                    zh = zh, selectedId = syncPeerId, onSelect = { syncPeerId = it },
+                    requestPair = showSyncPair, onPairVisible = { showSyncPair = it }, onRemote = ::connectPaired,
+                    notice = ::showNotice, modifier = Modifier.padding(contentPadding),
+                )
+            } else if (activeTab == HomeTab.Settings) {
                 AndroidSettingsScreen(
                     zh = zh,
                     settings = settings,
@@ -977,6 +1040,7 @@ private fun PrismLinkApp(
             } else if (activeTab == HomeTab.Host) {
                 AndroidHostScreen(
                     zh = zh,
+                    onDevice = { syncPeerId = it },
                     onShowNotice = { msg -> showNotice(msg) },
                     modifier = Modifier.padding(contentPadding),
                 )
@@ -994,6 +1058,9 @@ private fun PrismLinkApp(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
+                    item(key = "paired_devices") {
+                        PairedDeviceSection(zh, onRemote = ::connectPaired, onSelect = { syncPeerId = it }, onOpen = { selectTab(HomeTab.Collaboration) })
+                    }
                     if (connecting) {
                         item {
                             Row(
@@ -1335,19 +1402,25 @@ private fun PrismLinkApp(
                 ) {
                     NavigationRailItem(
                         selected = activeTab == HomeTab.Devices,
-                        onClick = { activeTab = HomeTab.Devices },
+                        onClick = { selectTab(HomeTab.Devices) },
                         icon = { Icon(PrismIcons.Monitor, contentDescription = null, modifier = Modifier.size(20.dp)) },
                         label = { Text(if (zh) "设备" else "Devices", fontSize = 11.sp) },
                     )
                     NavigationRailItem(
+                        selected = activeTab == HomeTab.Collaboration,
+                        onClick = { selectTab(HomeTab.Collaboration) },
+                        icon = { Icon(PrismIcons.Share, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                        label = { Text(if (zh) "协同" else "Sync", fontSize = 11.sp) },
+                    )
+                    NavigationRailItem(
                         selected = activeTab == HomeTab.Host,
-                        onClick = { activeTab = HomeTab.Host },
+                        onClick = { selectTab(HomeTab.Host) },
                         icon = { Icon(PrismIcons.ShieldCheck, contentDescription = null, modifier = Modifier.size(20.dp)) },
                         label = { Text(if (zh) "被控" else "Host", fontSize = 11.sp) },
                     )
                     NavigationRailItem(
                         selected = activeTab == HomeTab.Settings,
-                        onClick = { activeTab = HomeTab.Settings },
+                        onClick = { selectTab(HomeTab.Settings) },
                         icon = { Icon(PrismIcons.Settings, contentDescription = null, modifier = Modifier.size(20.dp)) },
                         label = { Text(if (zh) "设置" else "Settings", fontSize = 11.sp) },
                     )
@@ -1361,13 +1434,14 @@ private fun PrismLinkApp(
                             zh = zh,
                             title = when (activeTab) {
                                 HomeTab.Devices -> if (zh) "我的设备" else "My Devices"
-                                HomeTab.Host -> if (zh) "本机被控与协同" else "Android Host & Sync"
+                                HomeTab.Collaboration -> if (zh) "跨端协同" else "Collaboration"
+                                HomeTab.Host -> if (zh) "本机被控" else "Android Host"
                                 HomeTab.Settings -> if (zh) "客户端设置" else "Settings"
                             },
                             showBrand = false,
                             scanningLan = scanningLan,
                             themeMode = themeMode,
-                            onScanLan = if (activeTab == HomeTab.Devices) ({ scanLanHosts() }) else null,
+                            onScanLan = if (activeTab == HomeTab.Devices && syncPeerId == null) ({ scanLanHosts() }) else null,
                             onCycleTheme = {
                                 val next = when (themeMode) {
                                     AndroidThemeMode.System -> AndroidThemeMode.Dark
@@ -1391,13 +1465,14 @@ private fun PrismLinkApp(
                         zh = zh,
                         title = when (activeTab) {
                             HomeTab.Devices -> "PrismLink"
+                            HomeTab.Collaboration -> if (zh) "跨端协同" else "Collaboration"
                             HomeTab.Host -> if (zh) "本机被控" else "Android Host"
                             HomeTab.Settings -> if (zh) "设置" else "Settings"
                         },
                         showBrand = activeTab == HomeTab.Devices,
                         scanningLan = scanningLan,
                         themeMode = themeMode,
-                        onScanLan = if (activeTab == HomeTab.Devices) ({ scanLanHosts() }) else null,
+                        onScanLan = if (activeTab == HomeTab.Devices && syncPeerId == null) ({ scanLanHosts() }) else null,
                         onCycleTheme = {
                             val next = when (themeMode) {
                                 AndroidThemeMode.System -> AndroidThemeMode.Dark
@@ -1415,15 +1490,15 @@ private fun PrismLinkApp(
                     ) {
                         NavigationBarItem(
                             selected = activeTab == HomeTab.Devices,
-                            onClick = { activeTab = HomeTab.Devices },
+                            onClick = { selectTab(HomeTab.Devices) },
                             icon = { Icon(PrismIcons.Monitor, contentDescription = null, modifier = Modifier.size(21.dp)) },
                             label = { Text(if (zh) "设备" else "Devices", fontSize = 11.5.sp) },
                         )
                         NavigationBarItem(
-                            selected = activeTab == HomeTab.Host,
-                            onClick = { activeTab = HomeTab.Host },
-                            icon = { Icon(PrismIcons.ShieldCheck, contentDescription = null, modifier = Modifier.size(21.dp)) },
-                            label = { Text(if (zh) "被控" else "Host", fontSize = 11.5.sp) },
+                            selected = activeTab == HomeTab.Collaboration,
+                            onClick = { selectTab(HomeTab.Collaboration) },
+                            icon = { Icon(PrismIcons.Share, contentDescription = null, modifier = Modifier.size(21.dp)) },
+                            label = { Text(if (zh) "协同" else "Sync", fontSize = 11.5.sp) },
                         )
                         NavigationBarItem(
                             selected = false,
@@ -1450,8 +1525,14 @@ private fun PrismLinkApp(
                             label = { Text(if (zh) "配对" else "Pair", fontSize = 11.5.sp) },
                         )
                         NavigationBarItem(
+                            selected = activeTab == HomeTab.Host,
+                            onClick = { selectTab(HomeTab.Host) },
+                            icon = { Icon(PrismIcons.ShieldCheck, contentDescription = null, modifier = Modifier.size(21.dp)) },
+                            label = { Text(if (zh) "被控" else "Host", fontSize = 11.5.sp) },
+                        )
+                        NavigationBarItem(
                             selected = activeTab == HomeTab.Settings,
-                            onClick = { activeTab = HomeTab.Settings },
+                            onClick = { selectTab(HomeTab.Settings) },
                             icon = { Icon(PrismIcons.Settings, contentDescription = null, modifier = Modifier.size(21.dp)) },
                             label = { Text(if (zh) "设置" else "Settings", fontSize = 11.5.sp) },
                         )
@@ -1990,7 +2071,8 @@ private fun StreamScreen(
                     activeVirtualDisplayId = nextVdId
                     if (nextDisplays.isNotEmpty()) displays = nextDisplays
 
-                    if (!remoteText.isNullOrEmpty() && nextPerms.allowClipboard) {
+                    if (!remoteText.isNullOrEmpty() && nextPerms.allowClipboard && !nextPerms.viewOnly) {
+                        PrismLinkPeerService.suppressNextClipboardHash(remoteText)
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                         cm?.setPrimaryClip(ClipData.newPlainText("PrismLink", remoteText))
                     }
@@ -2737,9 +2819,13 @@ private fun StreamScreen(
             onTogglePcKeyboard = { showPcKeyboard = !showPcKeyboard },
             onToggleKeyboardDictation = { showDictationBar = !showDictationBar },
             onPushClipboard = {
-                if (!hostPerms.allowClipboard) return@FloatingControlOrb
+                if (!hostPerms.allowClipboard || hostPerms.viewOnly) return@FloatingControlOrb
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                val txt = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                val clip = cm?.primaryClip ?: return@FloatingControlOrb
+                if (clip.itemCount == 0 || PrismLinkPeerService.isSensitiveClipDescription(clip.description)) {
+                    return@FloatingControlOrb
+                }
+                val txt = clip.getItemAt(0).text?.toString()
                 if (!txt.isNullOrEmpty()) client.sendClipboardText(txt)
             },
             showWhiteboard = showWhiteboard,

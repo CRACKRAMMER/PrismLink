@@ -3082,6 +3082,10 @@ where
                         .as_deref()
                         .and_then(|s| prismlink_protocol::parse_compact_or_full_node_id(s).ok());
                     let mut opts = ConnectOptions {
+                        device_policy_path: Some(
+                            prismlink_client_core::connector::default_host_data_dir()
+                                .join("paired_devices.toml"),
+                        ),
                         client_name: "PrismLink-Desktop".into(),
                         candidates,
                         preferred_ip: parsed_preferred_ip,
@@ -3869,6 +3873,10 @@ where
                     cli.fps,
                 );
                 let mut opts = ConnectOptions::direct_lan(tcp_addr, cli.udp_port, initial_preset);
+                opts.device_policy_path = Some(
+                    prismlink_client_core::connector::default_host_data_dir()
+                        .join("paired_devices.toml"),
+                );
                 opts.preferred_codec = initial_codec;
                 opts.prefer_auto_codec = initial_auto_codec;
                 opts.preferred_audio_layout = initial_audio_layout;
@@ -6857,6 +6865,10 @@ where
                                 cli.fps,
                             );
                         let mut opts = ConnectOptions::direct_lan(tcp_addr, udp_port, preset);
+                        opts.device_policy_path = Some(
+                            prismlink_client_core::connector::default_host_data_dir()
+                                .join("paired_devices.toml"),
+                        );
                         opts.require_pinned_host_for_password = true;
                         opts.preferred_codec = codec;
                         opts.preferred_audio_layout = audio_layout;
@@ -6908,6 +6920,10 @@ where
                             cli.fps,
                         );
                     let opts = ConnectOptions {
+                        device_policy_path: Some(
+                            prismlink_client_core::connector::default_host_data_dir()
+                                .join("paired_devices.toml"),
+                        ),
                         client_name: "PrismLink-Desktop".into(),
                         candidates: card.endpoints.clone(),
                         preferred_ip: card.preferred_ip,
@@ -8383,6 +8399,8 @@ fn run_headless_benchmark(
     target_frames: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut opts = ConnectOptions::direct_lan(tcp_addr, udp_port, preset);
+    opts.device_policy_path =
+        Some(prismlink_client_core::connector::default_host_data_dir().join("paired_devices.toml"));
     opts.preferred_codec = codec;
     opts.prefer_auto_codec = prefer_auto_codec;
     opts.preferred_audio_layout = audio_layout;

@@ -140,16 +140,19 @@ export async function setTrayLocale(locale: "zh-CN" | "en"): Promise<void> {
   await emit("prismlink-tray-locale", locale);
 }
 
+const trayActions = ["toggle_host", "pin_qr", "collaboration", "toggle_sync", "media_previous", "media_play", "media_next"] as const;
+export type TrayAction = (typeof trayActions)[number];
+
 export async function listenTrayActions(
-  handler: (action: "toggle_host" | "pin_qr") => void,
+  handler: (action: TrayAction) => void,
 ): Promise<() => void> {
   if (!isTauriRuntime()) {
     return () => {};
   }
   const { listen } = await import("@tauri-apps/api/event");
   const unlisten = await listen<string>("prismlink-tray-action", (event) => {
-    if (event.payload === "toggle_host" || event.payload === "pin_qr") {
-      handler(event.payload);
+    if (trayActions.some((a) => a === event.payload)) {
+      handler(event.payload as TrayAction);
     }
   });
   return unlisten;
@@ -903,15 +906,59 @@ export function createLocalHostAdminAdapter(): HostAdminAdapter {
 
 // ---- PrismLink 2.0 Persistent User-Session Peer Daemon IPC Bridge ----
 
-export async function daemonGetStatus(): Promise<Record<string, unknown>> {
+export interface CollaborationStatus {
+  device_id?: string;
+  device_name?: string;
+  listen_addr?: string;
+  collaboration_enabled: boolean;
+  connected_peer_count: number;
+}
+
+export interface RemoteRequest {
+  request_id: string;
+  peer_id: string;
+  peer_name: string;
+  remaining_secs: number;
+}
+
+export async function showCollaborationWindow(): Promise<void> {
+  if (isTauriRuntime()) await tauriInvoke("show_collaboration_window");
+}
+
+export async function daemonSetCollaboration(enabled: boolean): Promise<void> {
+  await tauriInvoke("daemon_set_collaboration", { enabled });
+}
+
+export async function daemonConnectPeer(tcpAddr: string, pairingPin?: string, expectedDeviceId?: string): Promise<{device_id:string}> {
+  return tauriInvoke("daemon_connect_peer", { tcpAddr, pairingPin, expectedDeviceId });
+}
+
+export async function daemonRevokePeer(deviceId: string): Promise<void> {
+  await tauriInvoke("daemon_revoke_peer", { deviceId });
+}
+
+export async function daemonPickFile(): Promise<string | null> {
+  return tauriInvoke("daemon_pick_file");
+}
+
+export async function daemonListApprovals(): Promise<RemoteRequest[]> {
+  if (!isTauriRuntime()) return [];
+  return tauriInvoke("daemon_list_pending_approvals");
+}
+
+export async function daemonResolveApproval(requestId: string, approved: boolean): Promise<{resolved: boolean}> {
+  return tauriInvoke("daemon_resolve_media_approval", { requestId, approved });
+}
+
+export async function daemonGetStatus(): Promise<CollaborationStatus> {
   if (!isTauriRuntime()) {
-    return { connected_peer_count: 0, active_media_sessions: 0, supported_plugins: [] };
+    return { collaboration_enabled: false, connected_peer_count: 0 };
   }
   return tauriInvoke("daemon_get_status");
 }
 
-export async function daemonIssuePin(): Promise<{ pin?: string }> {
-  if (!isTauriRuntime()) return { pin: "000000" };
+export async function daemonIssuePin(): Promise<{ pin?: string; ttl_secs?: number; addresses?: string[] }> {
+  if (!isTauriRuntime()) throw new Error("Desktop app required");
   return tauriInvoke("daemon_issue_pin");
 }
 
@@ -921,8 +968,11 @@ export async function daemonListPairedDevices(): Promise<
       device_id: string;
       display_name: string;
       platform_os: string;
+      trust_source?: string;
       revoked: boolean;
       acl: import("@prismlink/ui").PerPeerAclDto;
+      addresses?: string[];
+      tcp_port?: number;
     };
     connected: boolean;
     via_relay: boolean;
@@ -953,6 +1003,15 @@ export async function daemonPluginAction(
 ): Promise<unknown> {
   if (!isTauriRuntime()) return null;
   return tauriInvoke("daemon_plugin_action", { pluginId, action, params });
+}
+
+export async function daemonSuppressClipboardText(text: string): Promise<void> {
+  if (!isTauriRuntime() || !text) return;
+  try {
+    await daemonPluginAction("core.clipboard", "suppress_text", { text });
+  } catch {
+    // Best-effort suppression if daemon is stopped; clipboard monitor only runs while daemon is active.
+  }
 }
 
 export async function adbDiscoverWireless(timeoutMs = 1500): Promise<{

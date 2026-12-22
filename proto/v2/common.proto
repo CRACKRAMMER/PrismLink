@@ -83,6 +83,7 @@ message PerPeerAclProto {
   bool allow_remote_fs = 9;
   bool allow_remote_commands = 10;
   IncomingRemotePolicyProto incoming_remote_control = 11;
+  map<string, bool> rules = 12;
 }
 
 message DisplayInfo {

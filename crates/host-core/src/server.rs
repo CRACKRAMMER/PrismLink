@@ -260,6 +260,18 @@ pub struct HostServer {
 }
 
 impl HostServer {
+    /// Native applications share policy and identity with their user-session peer service.
+    pub fn new_managed(
+        config: HostConfig,
+        platform_os: proto::PlatformOs,
+        video_factory: Arc<dyn VideoPipelineFactory>,
+        input: Arc<dyn InputInjector>,
+    ) -> Result<Self, HostError> {
+        prismlink_plugin_core::migrate_v02_config_dir(&config.data_dir)
+            .map_err(|e| HostError::Config(e.to_string()))?;
+        Self::new(config, platform_os, video_factory, input)
+    }
+
     pub fn new(
         config: HostConfig,
         platform_os: proto::PlatformOs,
@@ -657,6 +669,7 @@ impl HostServer {
             dynamic_webrtc_proxy,
             shutdown_tx.clone(),
         );
+        crate::device_policy::watch(&admin_state);
         *admin_state.gamepad.write().unwrap() = Some(self.gamepad.clone());
         *admin_state.privacy.write().unwrap() = self.privacy.clone();
         if let Some(gw) = initial_webrtc_gw_ref {
@@ -1372,6 +1385,17 @@ async fn handle_client_connection(
     };
     // Optional seamless 30-second session resume token verification preserving original trust & permissions (C-1)
     let mut resume_only = replacing_live;
+    let trusted_peer = shared
+        .admin_state
+        .collaboration_trusted(&client_node_id, &client_pubkey)?;
+    let device_revoked = if let Some(path) = &shared.admin_state.device_policy_path {
+        prismlink_plugin_core::DeviceTrustStore::load_from_path(path)
+            .map_err(|e| HostError::Config(e.to_string()))?
+            .get(&client_node_id)
+            .is_some_and(|r| r.revoked)
+    } else {
+        false
+    };
     let resumed_entry = if client_hello.resume_session_id != 0 {
         let matched = {
             let mut reg = shared.admin_state.resumable_sessions.lock().unwrap();
@@ -1398,12 +1422,15 @@ async fn handle_client_connection(
         };
         if let Some(entry) = matched {
             let still_authorized = match entry.via {
-                TrustSource::PairingPin | TrustSource::PreProvisioned => shared
-                    .pairing
-                    .lock()
-                    .unwrap()
-                    .trust_store()
-                    .is_authorized(&client_node_id, &client_pubkey),
+                TrustSource::PairingPin | TrustSource::PreProvisioned => {
+                    trusted_peer
+                        || shared
+                            .pairing
+                            .lock()
+                            .unwrap()
+                            .trust_store()
+                            .is_authorized(&client_node_id, &client_pubkey)
+                }
                 TrustSource::UnattendedPassword => stored_pw_hash.is_some(),
                 TrustSource::TailscaleWhoIs => {
                     let in_store = shared
@@ -1447,13 +1474,17 @@ async fn handle_client_connection(
     };
     let resumed_perms = resumed_entry.as_ref().map(|e| e.permissions);
 
-    let mut auth_decision = if let Some(ref entry) = resumed_entry {
-        let already_paired = shared
-            .pairing
-            .lock()
-            .unwrap()
-            .trust_store()
-            .is_authorized(&client_node_id, &client_pubkey);
+    let mut newly_paired_in_trust_store = false;
+    let mut auth_decision = if device_revoked {
+        AuthDecision::Rejected("Device revoked. Pair again in Collaboration.".into())
+    } else if let Some(ref entry) = resumed_entry {
+        let already_paired = trusted_peer
+            || shared
+                .pairing
+                .lock()
+                .unwrap()
+                .trust_store()
+                .is_authorized(&client_node_id, &client_pubkey);
         AuthDecision::Accepted {
             newly_paired: false,
             already_paired,
@@ -1464,6 +1495,12 @@ async fn handle_client_connection(
         // invalidate the entry while retiring the previous connection.
         // Return the usual pairing prompt without accepting a fresh login.
         AuthDecision::PinRequired
+    } else if trusted_peer && !shared.pairing.lock().unwrap().require_pin_always() {
+        AuthDecision::Accepted {
+            newly_paired: false,
+            already_paired: true,
+            via: TrustSource::PreProvisioned,
+        }
     } else {
         let mut mgr = shared.pairing.lock().unwrap();
         let decision = mgr.evaluate_client_with_policy_and_secondary_ip(
@@ -1478,25 +1515,21 @@ async fn handle_client_connection(
             host_is_tagged,
             persist_ts_whois,
         );
-        if matches!(
+        newly_paired_in_trust_store = matches!(
             decision,
             AuthDecision::Accepted {
                 newly_paired: true,
                 ..
             }
-        ) && let Err(e) = mgr
-            .trust_store()
-            .save_to_path(&shared.config.authorized_clients_path())
-        {
-            warn!(error = %e, "failed to persist newly paired client to authorized_clients.toml");
-        }
+        );
         decision
     };
 
     // Optional Argon2id fixed unattended password verification with anti-TOCTOU pre-reservation,
     // bounded Argon2id concurrency semaphore (H-6), single-strike timeout rollback (H-1), and
     // dual-bucket (Ed25519 + relay client_ip) + host-wide password rate limiting (H-4).
-    if !resume_only
+    if !device_revoked
+        && !resume_only
         && !matches!(auth_decision, AuthDecision::Accepted { .. })
         && let AuthClaim::UnattendedPassword(submitted_pw) = &claim
     {
@@ -1610,9 +1643,21 @@ async fn handle_client_connection(
         client_hello.client_name.clone()
     };
 
+    use prismlink_plugin_core::IncomingRemotePolicy;
+    let policy = shared.admin_state.peer_policy(&client_node_id)?;
+    if !device_revoked
+        && policy
+            .as_ref()
+            .is_some_and(|a| a.incoming_remote_control == IncomingRemotePolicy::Deny)
+    {
+        auth_decision = AuthDecision::Rejected("remote access denied by device policy".into());
+    }
     // Optional Host-side session approval gate (30s operator decision via /admin or Desktop notification).
     let mut initial_session_permissions = SessionPermissions::default();
     let mut approval_denied_reason: Option<String> = None;
+    let mut session_was_explicitly_approved = resumed_entry
+        .as_ref()
+        .is_some_and(|e| e.was_explicitly_approved);
     let (auth_trust_source, auth_already_paired) = match &auth_decision {
         AuthDecision::Accepted {
             via,
@@ -1643,6 +1688,7 @@ async fn handle_client_connection(
                 via,
                 TrustSource::PairingPin | TrustSource::PreProvisioned | TrustSource::TailscaleWhoIs
             );
+        let is_unattended_pw = matches!(via, TrustSource::UnattendedPassword);
         let client_skip_approval = shared
             .pairing
             .lock()
@@ -1650,11 +1696,24 @@ async fn handle_client_connection(
             .get_client(&client_node_id)
             .is_some_and(|c| c.skip_approval);
         // Validated 30-second `resume_token` reconnects inherit their already-approved session
-        // and bypass the manual approval dialog (still bounded by ControlArbiter exclusivity!).
-        if require_approval
-            && resumed_entry.is_none()
-            && !(skip_approval_for_paired && is_pre_paired && client_skip_approval)
-        {
+        // unless the host downgraded policy from Unattended -> Ask after an unapproved connect.
+        let ask = match policy.as_ref().map(|a| a.incoming_remote_control) {
+            Some(IncomingRemotePolicy::Ask) => !is_unattended_pw || require_approval,
+            Some(IncomingRemotePolicy::Unattended) => !(is_pre_paired || is_unattended_pw),
+            Some(IncomingRemotePolicy::Deny) => true,
+            None => {
+                require_approval
+                    && !(skip_approval_for_paired && is_pre_paired && client_skip_approval)
+            }
+        };
+        let resume_satisfies_approval = resumed_entry.as_ref().is_some_and(|e| {
+            e.was_explicitly_approved
+                || !matches!(
+                    policy.as_ref().map(|a| a.incoming_remote_control),
+                    Some(IncomingRemotePolicy::Ask)
+                )
+        });
+        if ask && !resume_satisfies_approval {
             let pending_hello = HostHello {
                 protocol_version: u32::from(PROTOCOL_VERSION),
                 host_id: Bytes::copy_from_slice(shared.identity.node_id().as_bytes()),
@@ -1694,6 +1753,9 @@ async fn handle_client_connection(
                 biased;
                 read = tokio::io::AsyncReadExt::read(&mut tcp_rx, &mut early_input) => {
                     admin_helper.remove_pending_approval(&req_id);
+                    if newly_paired_in_trust_store {
+                        shared.pairing.lock().unwrap().revoke_client(&client_node_id);
+                    }
                     let detail = match read {
                         Ok(0) | Err(_) => "client disconnected during approval",
                         Ok(_) => "unexpected input during approval",
@@ -1727,6 +1789,7 @@ async fn handle_client_connection(
             match outcome {
                 Ok(perms) => {
                     initial_session_permissions = perms;
+                    session_was_explicitly_approved = true;
                 }
                 Err(reason) => {
                     shared.admin_state.audit_log.record(
@@ -1740,6 +1803,54 @@ async fn handle_client_connection(
                     approval_denied_reason = Some(reason);
                 }
             }
+        }
+    }
+    // A policy can change while the operator is answering an approval request.
+    if matches!(auth_decision, AuthDecision::Accepted { .. })
+        && let Some(current) = shared.admin_state.peer_policy(&client_node_id)?
+    {
+        if current.incoming_remote_control == IncomingRemotePolicy::Deny
+            || (policy
+                .as_ref()
+                .is_some_and(|p| p.incoming_remote_control == IncomingRemotePolicy::Unattended)
+                && current.incoming_remote_control == IncomingRemotePolicy::Ask)
+        {
+            approval_denied_reason = Some("device permissions changed".into());
+        }
+        initial_session_permissions =
+            crate::device_policy::limit(initial_session_permissions, &current);
+    }
+    if approval_denied_reason.is_some() || !matches!(auth_decision, AuthDecision::Accepted { .. }) {
+        if newly_paired_in_trust_store {
+            shared
+                .pairing
+                .lock()
+                .unwrap()
+                .revoke_client(&client_node_id);
+        }
+    } else if newly_paired_in_trust_store {
+        if let Err(e) = shared
+            .pairing
+            .lock()
+            .unwrap()
+            .trust_store()
+            .save_to_path(&shared.config.authorized_clients_path())
+        {
+            warn!(error = %e, "failed to persist newly paired client to authorized_clients.toml");
+        }
+        if matches!(
+            auth_decision,
+            AuthDecision::Accepted {
+                newly_paired: true,
+                via: TrustSource::PairingPin,
+                ..
+            }
+        ) {
+            shared.admin_state.remember_client(
+                client_node_id,
+                &client_pubkey,
+                &client_hello.client_name,
+            )?;
         }
     }
     if let Some(rp) = resumed_perms {
@@ -4961,9 +5072,17 @@ async fn handle_client_connection(
                                 let eng = clip_engine.lock().unwrap();
                                 (eng.max_chunk_bytes(), eng.max_transfer_bytes_per_sec())
                             };
+                            let mut live_clipboard_permissions = permissions_rx.clone();
+                            let mut live_shutdown = shutdown_rx.clone();
                             tokio::spawn(async move {
                                 let _permit = fetch_permit;
-                                match cb.read_local_mime(&req.mime_type).await {
+                                let read_res = tokio::select! {
+                                    biased;
+                                    _ = live_shutdown.changed() => return,
+                                    _ = live_clipboard_permissions.changed(), if !live_clipboard_permissions.borrow().can_clipboard() => return,
+                                    r = cb.read_local_mime(&req.mime_type) => r,
+                                };
+                                match read_res {
                                     Ok(bytes) => {
                                         let req_max = if req.max_bytes > 0 {
                                             (req.max_bytes as usize).min(host_max_bytes)
@@ -5001,6 +5120,11 @@ async fn handle_client_connection(
                                         for (offset, chunk_data, is_last) in
                                             slicer.slice_for_lazy_send(&bytes)
                                         {
+                                            if *live_shutdown.borrow()
+                                                || !live_clipboard_permissions.borrow().can_clipboard()
+                                            {
+                                                break;
+                                            }
                                             let chunk_len = chunk_data.len();
                                             let env = ControlEnvelope {
                                                 payload: Some(
@@ -5035,7 +5159,16 @@ async fn handle_client_connection(
                                                 let pace = Duration::from_secs_f64(
                                                     chunk_len as f64 / max_bps as f64,
                                                 );
-                                                tokio::time::sleep(pace).await;
+                                                tokio::select! {
+                                                    biased;
+                                                    _ = live_shutdown.changed() => break,
+                                                    _ = live_clipboard_permissions.changed() => {
+                                                        if !live_clipboard_permissions.borrow().can_clipboard() {
+                                                            break;
+                                                        }
+                                                    }
+                                                    _ = tokio::time::sleep(pace) => {}
+                                                }
                                             }
                                         }
                                     }
@@ -5667,6 +5800,7 @@ async fn handle_client_connection(
                     resume_token: session_resume_token,
                     permissions: live_resume_permissions,
                     via,
+                    was_explicitly_approved: session_was_explicitly_approved,
                     expires_at: now + Duration::from_secs(30),
                 },
             );

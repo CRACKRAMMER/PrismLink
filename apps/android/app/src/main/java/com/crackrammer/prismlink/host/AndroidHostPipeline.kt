@@ -3,6 +3,7 @@ package com.crackrammer.prismlink.host
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.system.ErrnoException
@@ -338,9 +339,11 @@ class AndroidHostPipeline(
             val writeEnd = pfd1!!
 
             // Set O_NONBLOCK on readEnd so Os.poll + stop() ALWAYS wake within 50ms.
-            runCatching {
-                val flags = Os.fcntlInt(readEnd.fileDescriptor, OsConstants.F_GETFL, 0)
-                Os.fcntlInt(readEnd.fileDescriptor, OsConstants.F_SETFL, flags or OsConstants.O_NONBLOCK)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching {
+                    val flags = Os.fcntlInt(readEnd.fileDescriptor, OsConstants.F_GETFL, 0)
+                    Os.fcntlInt(readEnd.fileDescriptor, OsConstants.F_SETFL, flags or OsConstants.O_NONBLOCK)
+                }
             }
 
             val ok = try {

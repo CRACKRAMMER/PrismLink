@@ -309,6 +309,7 @@ pub struct HostAdminState {
     pub bind_ip: RwLock<IpAddr>,
     pub admin_port: RwLock<u16>,
     pub authorized_clients_path: PathBuf,
+    pub(crate) device_policy_path: Option<PathBuf>,
     pub settings_path: PathBuf,
     pub admin_session_path: PathBuf,
     pub settings: RwLock<PersistedHostSettings>,
@@ -612,6 +613,15 @@ impl HostAdminHandle {
         let id = session_id_str
             .parse::<u64>()
             .map_err(|_| "invalid session_id".to_owned())?;
+        if let Some(entry) = self.state.active_sessions.read().unwrap().get(&id)
+            && entry.info.transport == "native-udp"
+            && self
+                .state
+                .cap_permissions(&entry.client_node_id, SessionPermissions::default())
+                .view_only
+        {
+            return Err("device only permits viewing".into());
+        }
         let allow_handoff = self.state.settings.read().unwrap().allow_control_handoff;
         self.state
             .control_arbiter
@@ -830,13 +840,19 @@ impl HostAdminHandle {
                 s.allow_control_handoff,
             )
         };
-        {
+        let perms = {
             let mut sessions = self.state.active_sessions.write().unwrap();
             let Some(entry) = sessions.get_mut(&id) else {
                 return false;
             };
+            let perms = if entry.info.transport == "native-udp" {
+                self.state.cap_permissions(&entry.client_node_id, perms)
+            } else {
+                perms
+            };
             entry.info.permissions = perms;
-        }
+            perms
+        };
         // Keep any cached 30s resume token synchronized with admin restrictions (H-1).
         if let Some(resumable) = self.state.resumable_sessions.lock().unwrap().get_mut(&id) {
             resumable.permissions = perms;
@@ -882,6 +898,11 @@ impl HostAdminHandle {
             if let Some(v) = patch.get("view_only").and_then(|b| b.as_bool()) {
                 perms.view_only = v;
             }
+            let perms = if entry.info.transport == "native-udp" {
+                self.state.cap_permissions(&entry.client_node_id, perms)
+            } else {
+                perms
+            };
             entry.info.permissions = perms;
             perms
         };
@@ -994,6 +1015,7 @@ impl HostAdminHandle {
         let node_id: NodeId = client_id_str
             .parse()
             .map_err(|e| HostError::Config(format!("invalid client_id: {e}")))?;
+        let revoked_peer = self.state.forget_peer(&node_id)?;
         let removed = {
             let mut mgr = self.state.pairing.lock().unwrap();
             let removed = mgr.revoke_client(&node_id).is_some();
@@ -1022,7 +1044,7 @@ impl HostAdminHandle {
         for tx in kick_txs {
             let _ = tx.send(true);
         }
-        Ok(removed)
+        Ok(removed || revoked_peer)
     }
 
     pub async fn pin_status(&self) -> PinStatusSnapshot {
@@ -3719,7 +3741,9 @@ pub(crate) fn build_admin_state(
         .parent()
         .map(|p| p.join("audit_log.jsonl"))
         .unwrap_or_else(default_audit_log_path);
+    let policy = authorized_clients_path.with_file_name("paired_devices.toml");
     Arc::new(HostAdminState {
+        device_policy_path: policy.try_exists().unwrap_or(true).then_some(policy),
         host_id,
         platform_os,
         tcp_port: RwLock::new(tcp_port),
@@ -4308,6 +4332,7 @@ mod tests {
                     resume_token: [0xAA; 32],
                     permissions: SessionPermissions::default(),
                     via: crate::pairing::TrustSource::UnattendedPassword,
+                    was_explicitly_approved: false,
                     expires_at: exp,
                 },
             );
@@ -4318,6 +4343,7 @@ mod tests {
                     resume_token: [0xBB; 32],
                     permissions: SessionPermissions::default(),
                     via: crate::pairing::TrustSource::PairingPin,
+                    was_explicitly_approved: false,
                     expires_at: exp,
                 },
             );

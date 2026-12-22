@@ -207,6 +207,7 @@ pub(crate) struct ResumableSessionEntry {
     pub resume_token: [u8; 32],
     pub permissions: SessionPermissions,
     pub via: TrustSource,
+    pub was_explicitly_approved: bool,
     pub expires_at: Instant,
 }
 

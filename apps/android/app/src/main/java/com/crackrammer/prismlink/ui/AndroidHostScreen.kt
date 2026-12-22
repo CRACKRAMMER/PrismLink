@@ -56,14 +56,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -81,6 +80,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun AndroidHostScreen(
     zh: Boolean,
+    onDevice: (String) -> Unit,
     onShowNotice: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -88,11 +88,14 @@ fun AndroidHostScreen(
     val colors = LocalPrismColors.current
     val scope = rememberCoroutineScope()
 
+    var revokeId by remember { mutableStateOf<String?>(null) }
+    revokeId?.let { id ->
+        RemovePairingDialog(id, zh, { revokeId = null }, onShowNotice)
+    }
     var snapshot by remember { mutableStateOf(PrismLinkPeerService.currentSnapshot()) }
     var prefs by remember { mutableStateOf(PrismLinkPeerService.loadPrefs(context)) }
     var rootAvailable by remember { mutableStateOf(false) }
     var shizukuRunning by remember { mutableStateOf(false) }
-    var notifListenerEnabled by remember { mutableStateOf(false) }
     var nowUnixSecs by remember { mutableLongStateOf(System.currentTimeMillis() / 1000L) }
 
     var busyAction by remember { mutableStateOf<String?>(null) }
@@ -104,9 +107,6 @@ fun AndroidHostScreen(
     fun refreshLocalEnvironment() {
         rootAvailable = PrivilegeManager.isRootAvailable()
         shizukuRunning = PrivilegeManager.isShizukuRunning(context)
-        notifListenerEnabled = NotificationManagerCompat
-            .getEnabledListenerPackages(context)
-            .contains(context.packageName)
     }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
@@ -243,11 +243,17 @@ fun AndroidHostScreen(
                                     color = colors.textSecondary,
                                     fontSize = 12.sp,
                                 )
+                                OutlinedButton(onClick = {
+                                    PrismLinkPeerService.decidePendingApproval(req.requestId, true, viewOnly = true) { ok ->
+                                        if (!ok) onShowNotice(if (zh) "请求已失效" else "Request expired")
+                                    }
+                                }) { Text(if (zh) "仅允许查看" else "View only") }
                                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     Button(
                                         onClick = {
-                                            PrismLinkPeerService.decidePendingApproval(req.requestId, true)
-                                            onShowNotice(if (zh) "已允许 ${req.clientName} 连接" else "Approved ${req.clientName}")
+                                            PrismLinkPeerService.decidePendingApproval(req.requestId, true) { ok ->
+                                                if (!ok) onShowNotice(if (zh) "请求已失效" else "Request expired")
+                                            }
                                         },
                                         modifier = Modifier.weight(1f),
                                         colors = ButtonDefaults.buttonColors(
@@ -259,8 +265,9 @@ fun AndroidHostScreen(
                                     }
                                     OutlinedButton(
                                         onClick = {
-                                            PrismLinkPeerService.decidePendingApproval(req.requestId, false)
-                                            onShowNotice(if (zh) "已拒绝 ${req.clientName}" else "Rejected ${req.clientName}")
+                                            PrismLinkPeerService.decidePendingApproval(req.requestId, false) { ok ->
+                                                if (!ok) onShowNotice(if (zh) "请求已失效" else "Request expired")
+                                            }
                                         },
                                         modifier = Modifier.weight(1f),
                                     ) {
@@ -291,8 +298,8 @@ fun AndroidHostScreen(
                         if (zh) "被控就绪 · 局域网可发现" else "Host Ready · LAN Discoverable"
                     snapshot.hostDesiredEnabled && !snapshot.privilegeStatus.active ->
                         if (zh) "服务已运行 · 等待提权激活" else "Running · Waiting for Privilege"
-                    snapshot.serviceRunning ->
-                        if (zh) "仅常驻协同运行中" else "Sync Only Active"
+                    snapshot.hostDesiredEnabled ->
+                        if (zh) "正在启动被控" else "Starting host"
                     else ->
                         if (zh) "被控未开启" else "Host Inactive"
                 }
@@ -304,7 +311,7 @@ fun AndroidHostScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (zh) "本机被控与跨端协同" else "Android Host & Sync",
+                            text = if (zh) "本机被控" else "Android Host",
                             color = colors.textPrimary,
                             fontSize = 16.sp,
                             fontWeight = FontWeight.Bold,
@@ -332,9 +339,9 @@ fun AndroidHostScreen(
 
                 Text(
                     text = if (zh) {
-                        "开启后本手机可作为被控端被电脑/平板低延迟远控（仅支持无线 ADB 或 Root 提权，零无障碍/录屏弹窗），同时开启剪贴板与通知协同。"
+                        "开启后本手机可作为被控端被电脑/平板低延迟远控。需先通过无线 ADB 或 Root 激活，停止被控不会关闭协同。"
                     } else {
-                        "Turn this Android device into a low-latency remote host via Wireless ADB or Root, plus persistent clipboard & notification sync."
+                        "Turn this Android device into a low-latency remote host via Wireless ADB or Root. Stopping the host keeps collaboration active."
                     },
                     color = colors.textSecondary,
                     fontSize = 12.5.sp,
@@ -348,9 +355,9 @@ fun AndroidHostScreen(
                     if (snapshot.hostDesiredEnabled && snapshot.serviceRunning) {
                         Button(
                             onClick = {
-                                PrismLinkPeerService.stopAll(context)
+                                PrismLinkPeerService.startAndSyncHost(context, enableHost = false)
                                 prefs = PrismLinkPeerService.loadPrefs(context)
-                                onShowNotice(if (zh) "已停止本机被控服务" else "Android Host stopped")
+                                onShowNotice(if (zh) "正在停止本机被控" else "Stopping host")
                             },
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp),
@@ -603,7 +610,7 @@ fun AndroidHostScreen(
                 )
                 if (priv.detail.isNotBlank() && !priv.active) {
                     Text(
-                        text = priv.detail,
+                        text = if (zh && priv.detail.startsWith("Privileged host inactive")) "请先激活无线 ADB、Shizuku 或 Root。" else priv.detail,
                         color = colors.textMuted,
                         fontSize = 11.5.sp,
                     )
@@ -939,16 +946,6 @@ fun AndroidHostScreen(
                     fontWeight = FontWeight.SemiBold,
                 )
                 HostToggleRow(
-                    title = if (zh) "已配对设备免确认直连" else "Allow Paired Unattended Control",
-                    subtitle = if (zh) "默认关闭（每次远控需本机点击允许）；开启后已配对电脑可直接控制本机" else "Off by default (Ask every session); enable to let already-paired PCs connect unattended",
-                    checked = prefs.allowPairedUnattended,
-                    onCheckedChange = { v ->
-                        val next = prefs.copy(allowPairedUnattended = v)
-                        prefs = next
-                        PrismLinkPeerService.savePrefs(context, next)
-                    },
-                )
-                HostToggleRow(
                     title = if (zh) "独立虚拟屏模式" else "Independent Virtual Display",
                     subtitle = if (zh) "创建独立副屏渲染，不影响手机当前主屏幕操作" else "Render onto an off-screen VirtualDisplay independently from the physical screen",
                     checked = prefs.independentVirtualDisplay,
@@ -995,101 +992,6 @@ fun AndroidHostScreen(
             }
         }
 
-        // 4. Persistent Cross-Device Collaboration (Notifications + Clipboard + Paired Devices)
-        item(key = "collab_card") {
-            HostSectionCard(colors = colors) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Icon(PrismIcons.Bell, contentDescription = null, tint = colors.accentPrimary, modifier = Modifier.size(18.dp))
-                        Text(
-                            text = if (zh) "通知流转与剪贴板协同" else "Notifications & Clipboard Sync",
-                            color = colors.textPrimary,
-                            fontSize = 14.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                    MiniStatusPill(
-                        text = if (notifListenerEnabled) (if (zh) "通知已授权" else "Enabled") else (if (zh) "未授权" else "Not Granted"),
-                        tint = if (notifListenerEnabled) colors.statusLan else colors.statusOffline,
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = {
-                        runCatching {
-                            context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                ) {
-                    Text(
-                        text = if (notifListenerEnabled) {
-                            if (zh) "管理通知使用权设置" else "Manage Notification Access"
-                        } else {
-                            if (zh) "开启通知同步与媒体控制权限" else "Grant Notification & Media Sync Access"
-                        },
-                        fontSize = 12.5.sp,
-                    )
-                }
-
-                if (snapshot.clipboardHistory.isNotEmpty()) {
-                    HorizontalDivider(color = colors.hairlineBorder)
-                    Text(
-                        text = if (zh) "最近跨端剪贴板（自动跳过密码管理器敏感内容）" else "Recent Clipboard Sync (Sensitive items filtered)",
-                        color = colors.textSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    snapshot.clipboardHistory.take(5).forEach { item ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(colors.elevatedSurface)
-                                .clickable {
-                                    val content = item.inlineText ?: item.previewText
-                                    if (content.isNotBlank()) {
-                                        copyToClipboard(
-                                            "PrismLink Clipboard",
-                                            content,
-                                            if (zh) "已写回系统剪贴板" else "Copied to system clipboard",
-                                            suppressSync = true,
-                                        )
-                                    }
-                                }
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = item.originDeviceName,
-                                    color = colors.textMuted,
-                                    fontSize = 10.5.sp,
-                                )
-                                Text(
-                                    text = item.previewText.ifBlank { "[${item.mimeType}]" },
-                                    color = colors.textPrimary,
-                                    fontSize = 12.5.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            Icon(PrismIcons.Copy, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(15.dp))
-                        }
-                    }
-                }
-            }
-        }
-
         // 5. Authorized Remote Control Clients
         if (snapshot.authorizedClients.isNotEmpty()) {
             item(key = "authorized_clients") {
@@ -1125,9 +1027,11 @@ fun AndroidHostScreen(
                                     fontFamily = FontFamily.Monospace,
                                 )
                             }
+                            if (snapshot.pairedPeers.any { it.deviceId == dev.clientId && !it.revoked }) {
+                                TextButton(onClick = { onDevice(dev.clientId) }) { Text(if (zh) "权限" else "Access") }
+                            }
                             IconButton(onClick = {
-                                PrismLinkPeerService.revokeAuthorizedClient(dev.clientId)
-                                onShowNotice(if (zh) "已撤销 ${dev.displayName} 的信任" else "Revoked ${dev.displayName}")
+                                revokeId = dev.clientId
                             }) {
                                 Icon(PrismIcons.Trash, contentDescription = null, tint = colors.statusDanger, modifier = Modifier.size(17.dp))
                             }

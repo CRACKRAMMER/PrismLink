@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod collaboration_clipboard;
+mod collaboration_inbox;
 mod daemon_ipc;
 mod desktop_integration;
 mod discovery;
@@ -94,6 +96,11 @@ fn show_main_window(app: &tauri::AppHandle) {
 }
 
 #[tauri::command]
+fn show_collaboration_window(app: tauri::AppHandle) {
+    show_main_window(&app);
+}
+
+#[tauri::command]
 async fn check_app_update(
     mode: Option<String>,
     include_prerelease: Option<bool>,
@@ -127,10 +134,10 @@ enum CloseAction {
     Exit,
 }
 
-fn close_action(host: bool, streams: bool, to_tray: bool, tray_available: bool) -> CloseAction {
-    if (host || streams) && to_tray && tray_available {
+fn close_action(service: bool, streams: bool, to_tray: bool, tray_available: bool) -> CloseAction {
+    if (service || streams) && to_tray && tray_available {
         CloseAction::Hide
-    } else if streams || (cfg!(target_os = "linux") && host && to_tray) {
+    } else if streams || (cfg!(target_os = "linux") && service && to_tray) {
         // With no usable tray, leave a taskbar entry to restore the window.
         CloseAction::Minimize
     } else {
@@ -257,11 +264,16 @@ fn load_linux_indicator<T>(open: impl FnMut(&'static str) -> Option<T>) -> std::
     })
 }
 
-fn launcher_tray_labels(lang: TrayLocale) -> [&'static str; 4] {
+fn launcher_tray_labels(lang: TrayLocale) -> [&'static str; 9] {
     [
         lang.open(),
         lang.text("Toggle Remote Control", "切换远程控制"),
-        lang.text("Generate 6-Digit PIN && QR", "生成 6 位配对码和二维码"),
+        lang.text("Remote Access PIN && QR", "生成远控配对码和二维码"),
+        lang.text("Collaboration", "跨端协同"),
+        lang.text("Pause / Resume Collaboration", "暂停或恢复协同"),
+        lang.text("Previous Track", "上一曲"),
+        lang.text("Play / Pause", "播放或暂停"),
+        lang.text("Next Track", "下一曲"),
         #[cfg(target_os = "linux")]
         lang.text("Quit PrismLink Launcher", "退出 PrismLink 界面"),
         #[cfg(not(target_os = "linux"))]
@@ -281,16 +293,28 @@ fn setup_unified_tray(
         unsafe { libloading::Library::new(name) }.ok()
     })?;
 
-    let [open, toggle, pin, quit] = launcher_tray_labels(lang);
+    let [open, toggle, pin, hub, sync, prev, play, next, quit] = launcher_tray_labels(lang);
     let open_item = MenuItemBuilder::with_id("open", open).build(app)?;
     let toggle_host_item = MenuItemBuilder::with_id("toggle_host", toggle).build(app)?;
     let pin_item = MenuItemBuilder::with_id("pin_qr", pin).build(app)?;
+    let hub_item = MenuItemBuilder::with_id("collaboration", hub).build(app)?;
+    let sync_item = MenuItemBuilder::with_id("toggle_sync", sync).build(app)?;
+    let prev_item = MenuItemBuilder::with_id("media_previous", prev).build(app)?;
+    let play_item = MenuItemBuilder::with_id("media_play", play).build(app)?;
+    let next_item = MenuItemBuilder::with_id("media_next", next).build(app)?;
     let quit_item = MenuItemBuilder::with_id("quit", quit).build(app)?;
 
     let menu = MenuBuilder::new(app)
         .item(&open_item)
         .item(&toggle_host_item)
         .item(&pin_item)
+        .separator()
+        .item(&hub_item)
+        .item(&sync_item)
+        .separator()
+        .item(&prev_item)
+        .item(&play_item)
+        .item(&next_item)
         .separator()
         .item(&quit_item)
         .build()?;
@@ -311,6 +335,13 @@ fn setup_unified_tray(
             "pin_qr" => {
                 show_main_window(app);
                 let _ = app.emit("prismlink-tray-action", "pin_qr");
+            }
+            action @ ("collaboration" | "toggle_sync" | "media_previous" | "media_play"
+            | "media_next") => {
+                if action == "collaboration" {
+                    show_main_window(app);
+                }
+                let _ = app.emit("prismlink-tray-action", action);
             }
             "quit" => {
                 // A Linux host owns its own tray and can outlive the launcher.
@@ -337,7 +368,17 @@ fn setup_unified_tray(
         .build(app)?;
 
     // The webview reports the resolved language, including live OS language changes.
-    let items = [open_item, toggle_host_item, pin_item, quit_item];
+    let items = [
+        open_item,
+        toggle_host_item,
+        pin_item,
+        hub_item,
+        sync_item,
+        prev_item,
+        play_item,
+        next_item,
+        quit_item,
+    ];
     app.listen("prismlink-tray-locale", move |event| {
         let lang = match serde_json::from_str::<&str>(event.payload()) {
             Ok("zh-CN") => TrayLocale::Zh,
@@ -370,6 +411,17 @@ fn main() {
             return;
         }
         Some(UnifiedSubcommand::Host(args)) | Some(UnifiedSubcommand::Greeter(args)) => {
+            let default_user_host = !args.iter().any(|arg| {
+                let value = arg.to_string_lossy();
+                matches!(
+                    value.as_ref(),
+                    "--system-greeter" | "--data-dir" | "--help" | "-h" | "--version" | "-V"
+                ) || value.starts_with("--data-dir=")
+            });
+            if default_user_host && let Err(e) = daemon_ipc::initialize_device_identity() {
+                eprintln!("Failed to initialize PrismLink device identity: {e}");
+                std::process::exit(1);
+            }
             if let Err(e) = prismlink_host_bin::run_host_cli(args) {
                 eprintln!("prismlink host error: {e}");
                 std::process::exit(1);
@@ -377,6 +429,10 @@ fn main() {
             return;
         }
         Some(UnifiedSubcommand::Stream(args)) => {
+            if let Err(e) = daemon_ipc::initialize_device_identity() {
+                eprintln!("Failed to initialize PrismLink device identity: {e}");
+                std::process::exit(1);
+            }
             if let Err(e) = prismlink_client_desktop::run_stream_cli(args) {
                 eprintln!("prismlink stream error: {e}");
                 std::process::exit(1);
@@ -414,6 +470,7 @@ fn main() {
     }));
     builder
         .setup(|app| {
+            daemon_ipc::initialize_device_identity().map_err(std::io::Error::other)?;
             desktop_integration::ensure_linux_desktop_integration();
             if let Some(win) = app.get_webview_window("main")
                 && let Ok(icon) =
@@ -487,7 +544,11 @@ fn main() {
             settings::check_macos_accessibility,
             settings::request_macos_accessibility,
             settings::reset_macos_accessibility,
+            show_collaboration_window,
             daemon_ipc::daemon_get_status,
+            daemon_ipc::daemon_set_collaboration,
+            daemon_ipc::daemon_connect_peer,
+            daemon_ipc::daemon_pick_file,
             daemon_ipc::daemon_list_paired_devices,
             daemon_ipc::daemon_issue_pin,
             daemon_ipc::daemon_update_peer_acl,
@@ -504,7 +565,7 @@ fn main() {
         .on_window_event(|win, ev| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
                 let action = close_action(
-                    win.state::<local_host::LocalHostManager>().is_host_running(),
+                    win.state::<local_host::LocalHostManager>().is_host_running() || daemon_ipc::collaboration_active(),
                     !win.state::<session_ipc::SessionIpcState>().list_active().is_empty(),
                     minimize_on_close(),
                     win.state::<TrayAvailable>().0.load(std::sync::atomic::Ordering::Acquire),
@@ -562,7 +623,7 @@ fn configure_linux_webkit_compat_before_threads() {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn close_keeps_the_launcher_for_an_enabled_host_or_active_stream() {
+    fn close_keeps_the_launcher_for_enabled_services_or_active_streams() {
         use CloseAction::*;
         assert_eq!(close_action(true, false, true, true), Hide);
         assert_eq!(close_action(false, true, true, true), Hide);
@@ -582,7 +643,12 @@ mod tests {
             [
                 "打开 PrismLink",
                 "切换远程控制",
-                "生成 6 位配对码和二维码",
+                "生成远控配对码和二维码",
+                "跨端协同",
+                "暂停或恢复协同",
+                "上一曲",
+                "播放或暂停",
+                "下一曲",
                 #[cfg(target_os = "linux")]
                 "退出 PrismLink 界面",
                 #[cfg(not(target_os = "linux"))]

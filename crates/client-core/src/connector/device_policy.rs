@@ -1,0 +1,123 @@
+//! Local cross-scene blocks also apply when this device is the controller.
+//! Incoming remote control approval belongs to the other direction.
+use super::{ClientSessionPermissions, NodeId, PathBuf};
+use prismlink_plugin_core::{
+    DeviceTrustStore,
+    acl::{FileChangeStamp, file_change_stamp},
+};
+
+pub(super) struct ControllerPolicy {
+    path: Option<PathBuf>,
+    id: NodeId,
+    last: Option<FileChangeStamp>,
+    pub revoked: bool,
+    files: bool,
+    clipboard: bool,
+}
+
+impl ControllerPolicy {
+    pub fn new(path: Option<PathBuf>, id: NodeId) -> Self {
+        let mut this = Self {
+            path,
+            id,
+            last: None,
+            revoked: false,
+            files: true,
+            clipboard: true,
+        };
+        this.refresh();
+        this
+    }
+
+    pub fn active(&self) -> bool {
+        self.path.is_some()
+    }
+
+    pub fn refresh(&mut self) -> bool {
+        let Some(path) = &self.path else {
+            return false;
+        };
+        let stamp = file_change_stamp(path);
+        if stamp == self.last && (stamp.is_some() || !path.try_exists().unwrap_or(true)) {
+            return false;
+        }
+        if self.last.is_some() && stamp.is_none() {
+            self.revoked = true;
+            return true;
+        }
+        self.last = stamp;
+        let Ok(store) = DeviceTrustStore::load_from_path(path) else {
+            self.revoked = true;
+            return true;
+        };
+        let record = store.get(&self.id);
+        self.revoked = record.is_some_and(|r| r.revoked);
+        self.files = !record.is_some_and(|r| r.acl.blocked("files"));
+        self.clipboard = !record.is_some_and(|r| r.acl.blocked("clipboard"));
+        true
+    }
+
+    pub fn cap(&self, mut perms: ClientSessionPermissions) -> ClientSessionPermissions {
+        perms.allow_file_transfer &= self.files && !self.revoked;
+        perms.allow_clipboard &= self.clipboard && !self.revoked;
+        perms
+    }
+}
+
+impl ControllerPolicy {
+    /// Only a successful explicit native pairing establishes collaboration trust.
+    /// A password, an auto-approved login or a TLS certificate alone cannot do so.
+    pub fn remember_pairing(
+        &self,
+        key: &[u8; 32],
+        name: &str,
+        address: Option<std::net::IpAddr>,
+    ) -> Result<(), prismlink_plugin_core::PluginError> {
+        use prismlink_plugin_core::{
+            PairedDeviceRecord,
+            acl::{hex_encode_32, lock_store, now_unix_secs},
+        };
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let dir = path.parent().ok_or_else(|| {
+            prismlink_plugin_core::PluginError::Config("invalid device policy path".into())
+        })?;
+        if !path.try_exists()? {
+            prismlink_plugin_core::migrate_v02_config_dir(dir)?;
+        }
+        let _guard = lock_store(dir)?;
+        let mut store = DeviceTrustStore::load_from_path(path)?;
+        if let Some(record) = store.get_mut(&self.id) {
+            if record.revoked {
+                return Err(prismlink_plugin_core::PluginError::Config(
+                    "device revoked during authentication".into(),
+                ));
+            }
+            if record.trust_source == "migrated_v02_known_host" {
+                record.ed25519_pubkey_hex = hex_encode_32(key);
+                record.trust_source = "native_pairing".into();
+                record.last_seen_unix = now_unix_secs();
+                record.addresses = address.into_iter().map(|ip| ip.to_string()).collect();
+                record.tcp_port = 48990;
+                store.save_to_path(path)?;
+            }
+            return Ok(());
+        }
+        let now = now_unix_secs();
+        store.upsert(PairedDeviceRecord {
+            device_id: self.id,
+            ed25519_pubkey_hex: hex_encode_32(key),
+            display_name: name.chars().take(64).collect(),
+            platform_os: String::new(),
+            paired_at_unix: now,
+            last_seen_unix: now,
+            revoked: false,
+            trust_source: "native_pairing".into(),
+            addresses: address.into_iter().map(|ip| ip.to_string()).collect(),
+            tcp_port: 48990,
+            acl: Default::default(),
+        });
+        store.save_to_path(path)
+    }
+}

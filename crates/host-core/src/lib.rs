@@ -2,6 +2,7 @@ pub mod admin_http;
 pub mod audit;
 pub mod config;
 pub mod control_arbiter;
+mod device_policy;
 pub mod error;
 pub mod file_browser;
 pub mod hooks;

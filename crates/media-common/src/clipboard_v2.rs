@@ -90,6 +90,45 @@ pub fn is_sensitive_clipboard_metadata(meta: &ClipboardOsMetadata) -> bool {
     false
 }
 
+/// Defense-in-depth detector for PrismLink pairing URIs and WebRTC `#pin=` links that MUST NEVER
+/// be broadcast over live cross-device clipboard sync.
+pub fn is_sensitive_prismlink_payload(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("prismlink://pair?")
+        || ((lower.starts_with("http://") || lower.starts_with("https://"))
+            && lower.contains("/#pin="))
+}
+
+/// Validate inbound clipboard PNG payload magic header and bounded dimensions without full pixel decode.
+pub fn validate_clipboard_png_bytes(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("clipboard image payload is not a valid PNG".into());
+    }
+    if bytes.len() > MAX_CLIPBOARD_RAW_INPUT_BYTES {
+        return Err(format!(
+            "clipboard PNG exceeds {} MiB cap",
+            MAX_CLIPBOARD_RAW_INPUT_BYTES / (1024 * 1024)
+        ));
+    }
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_CLIPBOARD_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_CLIPBOARD_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_CLIPBOARD_IMAGE_ALLOC_BYTES);
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
+    reader.limits(limits);
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| format!("invalid PNG header: {e}"))?;
+    if w == 0 || h == 0 || w > MAX_CLIPBOARD_IMAGE_DIM || h > MAX_CLIPBOARD_IMAGE_DIM {
+        return Err(format!("clipboard PNG dimensions out of bounds: {w}x{h}"));
+    }
+    Ok((w, h))
+}
+
 /// Compute canonical 32-byte BLAKE3 content hash for Clipboard V2 deduplication & echo suppression.
 pub fn blake3_hash_bytes(data: &[u8]) -> [u8; 32] {
     *blake3::hash(data).as_bytes()
@@ -335,6 +374,7 @@ pub struct ClipboardV2History {
     last_remote_hash: Option<[u8; 32]>,
     suppression_until: Option<Instant>,
     last_local_hash: Option<[u8; 32]>,
+    suppressed_sensitive: VecDeque<([u8; 32], Instant)>,
 }
 
 impl Default for ClipboardV2History {
@@ -357,6 +397,7 @@ impl ClipboardV2History {
             last_remote_hash: None,
             suppression_until: None,
             last_local_hash: None,
+            suppressed_sensitive: VecDeque::new(),
         }
     }
 
@@ -399,6 +440,17 @@ impl ClipboardV2History {
         self.last_local_hash = None;
     }
 
+    /// Suppress a locally copied sensitive secret or UI-copied snippet (PIN, QR URI, received share)
+    /// so the OS clipboard monitor rejects it without queueing or broadcasting to peers.
+    pub fn suppress_sensitive_hash(&mut self, now: Instant, blake3_hash: [u8; 32], ttl: Duration) {
+        self.suppressed_sensitive.retain(|(_, until)| *until > now);
+        while self.suppressed_sensitive.len() >= 16 {
+            self.suppressed_sensitive.pop_front();
+        }
+        self.suppressed_sensitive
+            .push_back((blake3_hash, now + ttl));
+    }
+
     /// Record a genuine local clipboard change AFTER checking mandatory OS sensitive metadata.
     pub fn ingest_local(
         &mut self,
@@ -408,6 +460,14 @@ impl ClipboardV2History {
     ) -> LocalClipboardV2Ingest {
         // Hard security invariant: sensitive clipboard items NEVER sync, NEVER queue, NEVER cache!
         if is_sensitive_clipboard_metadata(meta) {
+            return LocalClipboardV2Ingest::RejectedSensitive;
+        }
+        self.suppressed_sensitive.retain(|(_, until)| *until > now);
+        if self
+            .suppressed_sensitive
+            .iter()
+            .any(|(hash, _)| *hash == item.blake3_hash)
+        {
             return LocalClipboardV2Ingest::RejectedSensitive;
         }
         if let Some(until) = self.suppression_until
@@ -909,5 +969,57 @@ mod tests {
             decide_remote_clipboard_action(false, true, 4, ClipboardItemKind::Text, 128, true),
             RemoteClipboardApplyAction::StoreInAppHistoryOnly
         );
+    }
+
+    #[test]
+    fn sensitive_prismlink_payloads_and_suppression_never_sync() {
+        assert!(is_sensitive_prismlink_payload(
+            "prismlink://pair?id=abc&pin=123456"
+        ));
+        assert!(is_sensitive_prismlink_payload(
+            "https://192.168.1.5:48991/#pin=654321"
+        ));
+        assert!(!is_sensitive_prismlink_payload("https://example.com/page"));
+
+        let mut hist = ClipboardV2History::new();
+        let now = Instant::now();
+        let secret = b"654321";
+        let hash = blake3_hash_bytes(secret);
+        hist.suppress_sensitive_hash(now, hash, Duration::from_secs(10));
+        let item = ClipboardHistoryItem {
+            item_id: "cb-secret".into(),
+            origin_device_id: "local".into(),
+            origin_device_name: "Local".into(),
+            created_at_ms: 1,
+            blake3_hash: hash,
+            kind: ClipboardItemKind::Text,
+            mime_type: "text/plain;charset=utf-8".into(),
+            byte_len: secret.len() as u64,
+            inline_text: Some("654321".into()),
+            preview_text: "654321".into(),
+            thumbnail_bytes: Vec::new(),
+            thumbnail_mime: String::new(),
+            image_width: 0,
+            image_height: 0,
+            blob_id: None,
+            local_blob_ready: true,
+        };
+        assert_eq!(
+            hist.ingest_local(
+                now + Duration::from_secs(1),
+                &ClipboardOsMetadata::default(),
+                item
+            ),
+            LocalClipboardV2Ingest::RejectedSensitive
+        );
+        assert!(hist.is_empty());
+
+        assert!(validate_clipboard_png_bytes(b"not-a-png").is_err());
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        assert_eq!(validate_clipboard_png_bytes(&png).unwrap(), (4, 4));
     }
 }

@@ -79,6 +79,8 @@ describe("CollaborationHub", () => {
       {
         device_id: "pl-peer-1",
         player_name: "Spotify",
+        player_id: "test-session",
+        can_play_pause: true,
         title: "Track One",
         artist: "Artist A",
         album: "Album",
@@ -90,25 +92,28 @@ describe("CollaborationHub", () => {
       },
     ];
 
-    const html = renderToStaticMarkup(
-      <PrismUiProvider initialLocale="zh-CN">
-        <CollaborationHub
-          peers={peers}
-          clipboardItems={clipboardItems}
-          notifications={notifications}
-          mediaStates={mediaStates}
-          onUpdatePeerAcl={noop}
-          onRingPeer={noop}
-          onSelectClipboardItem={noop}
-          onDismissNotification={noop}
-          onReplyNotification={noop}
-          onOpenNotificationRemote={noop}
-          onMediaControl={noop}
-          onShareUrl={noop}
-        />
-      </PrismUiProvider>,
-    );
+    const renderHub = (enabled = true) =>
+      renderToStaticMarkup(
+        <PrismUiProvider initialLocale="zh-CN">
+          <CollaborationHub
+            enabled={enabled}
+            peers={peers}
+            clipboardItems={clipboardItems}
+            notifications={notifications}
+            mediaStates={mediaStates}
+            onUpdatePeerAcl={noop}
+            onRingPeer={noop}
+            onSelectClipboardItem={noop}
+            onDismissNotification={noop}
+            onReplyNotification={noop}
+            onOpenNotificationRemote={noop}
+            onMediaControl={noop}
+            onShareUrl={noop}
+          />
+        </PrismUiProvider>,
+      );
 
+    const html = renderHub();
     expect(html).toContain("Pixel 9 Pro");
     expect(html).toContain("88%");
     expect(html).toContain("shell_adb");
@@ -121,5 +126,31 @@ describe("CollaborationHub", () => {
     expect(html).toContain("发送回复");
     expect(html).toContain("Track One");
     expect(html).toContain("推送链接");
+
+    const paused = renderHub(false);
+    expect(paused).toContain("设备与权限");
+    expect(paused).not.toContain("Hello from phone!");
+    expect(paused).not.toContain("Image 1080x2400");
+    expect(paused).not.toContain("Track One");
+
+    peers[0].acl.rules = {
+      "media.receive.state": false,
+      "notifications.hide_body": true,
+      "block.clipboard": true,
+      "remote.clipboard": true,
+    };
+    const restricted = renderHub();
+    expect(restricted).toContain("已隐藏正文");
+    expect(restricted).not.toContain("Hello from phone!");
+    expect(restricted).not.toContain("Image 1080x2400");
+    expect(restricted).not.toContain("Track One");
+    expect(restricted).toContain("查看统一禁止设置");
+
+    peers[0].acl.rules["notifications.block.com.chat"] = true;
+    expect(renderHub()).not.toContain("notif-item-0|com.chat|1");
+    expect(html).toContain("本机控制对方");
+    expect(html).toContain("对方控制本机");
+    peers[0].revoked = true;
+    expect(renderHub()).not.toContain("Pixel 9 Pro");
   });
 });

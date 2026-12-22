@@ -369,11 +369,16 @@ impl MediaSessionBroker {
 
         match self.factory.open_session(spec).await {
             Ok(handle) => {
+                let mut sessions = self.active_sessions.write().unwrap();
+                let latest = current_policy();
                 // Guard against disconnect or revocation racing with async `open_session`:
                 // drop handle immediately rather than leaking GPU/capture resources!
-                if current_policy() == IncomingRemotePolicy::Deny
+                if latest == IncomingRemotePolicy::Deny
+                    || (policy == IncomingRemotePolicy::Unattended
+                        && latest == IncomingRemotePolicy::Ask)
                     || peer_shutdown_rx.as_ref().is_some_and(|r| *r.borrow())
                 {
+                    drop(sessions);
                     drop(handle);
                     return OpenMediaSessionResponse {
                         request_id: req.request_id,
@@ -389,7 +394,7 @@ impl MediaSessionBroker {
                 let display_id = handle.assigned_display_id();
                 let audio_degraded = handle.audio_degraded();
                 self.constructed_count.fetch_add(1, Ordering::AcqRel);
-                self.active_sessions.write().unwrap().insert(
+                sessions.insert(
                     media_session_id,
                     ActiveSessionEntry {
                         peer_id,

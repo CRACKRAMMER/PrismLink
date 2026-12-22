@@ -809,7 +809,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     disabled={busy}
                     onClick={() => void decide(ap, "control")}
                   >
-                    {zh ? "允许完全控制" : "Accept"}
+                    {zh ? "按已授权权限接入" : "Accept within policy"}
                   </Button>
                   <Button
                     type="button"
@@ -1103,8 +1103,8 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                           ? "已配置固定访问密码（仅保存 Argon2id 哈希，永不明文回显）"
                           : "Configured (stored strictly as Argon2id PHC hash; never echoed)"
                         : zh
-                          ? "未配置。设置 ≥ 8 位密码后，已授权或远程设备可免一次性 PIN 无人值守接入。"
-                          : "Not set. Set an 8+ char password to allow unattended access without a 6-digit PIN."}
+                          ? "可设置至少 8 位的密码替代 PIN。仍需满足设备审批策略。"
+                          : "An optional 8+ character password replaces the PIN. Device approval still applies."}
                     </div>
                   </div>
                   <span
@@ -1191,7 +1191,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   <label className="pl-switch-row" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
                     <div>
                       <div style={{ fontWeight: 560, fontSize: "13px" }}>
-                        {zh ? "有人值守时需本机手动审批连接" : "Require Host Approval on Incoming Sessions"}
+                        {zh ? "Web 连接需本机审批" : "Require approval for web sessions"}
                       </div>
                       <div style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
                         {zh ? "弹出 30 秒倒计时通知，可选择完全控制、仅观看或拒绝" : "Prompts a 30s approval window (Accept / View-Only / Reject)"}
@@ -1206,28 +1206,6 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                           { require_session_approval: ev.target.checked },
                           zh ? "已更新连接审批策略" : "Updated approval policy",
                         )
-                      }
-                    />
-                  </label>
-                  <label
-                    className="pl-switch-row"
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: "12px",
-                      opacity: overview.settings.require_session_approval ? 1 : 0.55,
-                    }}
-                  >
-                    <span style={{ fontSize: "12.5px", color: "var(--text-secondary)" }}>
-                      {zh ? "已配对信任设备免审批直连" : "Skip Approval for Previously Paired Devices"}
-                    </span>
-                    <Switch
-                      className="pl-switch"
-                      checked={overview.settings.skip_approval_for_paired ?? true}
-                      disabled={busy || !overview.settings.require_session_approval}
-                      onChange={(ev) =>
-                        void handlePatch({ skip_approval_for_paired: ev.target.checked })
                       }
                     />
                   </label>
@@ -1309,8 +1287,8 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   </h3>
                   <p style={{ margin: "3px 0 0", fontSize: "11.5px", color: "var(--text-muted)" }}>
                     {zh
-                      ? "按单台信任设备独立控制「连入自动解锁（SDDM/锁屏）」与「免审批」权限；自动解锁需主控端为本机同时开启。"
-                      : "Grant per-device Auto-Unlock (SDDM / lock screen) and skip-approval permissions independently. Auto-Unlock requires mutual opt-in on the client."}
+                      ? "自动解锁需双方开启。原生设备默认逐次审批，可在桌面端「跨端协同 → 设备与权限」中单独调整。"
+                      : "Auto-Unlock requires mutual consent. Native devices require approval by default. Manage access under Collaboration → Devices & permissions in the desktop app."}
                   </p>
                 </div>
                 {opsOnly && onOpenSettings && (
@@ -1334,7 +1312,6 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   {devices.map((d) => {
                     const confirming = confirmRevokeId === d.client_id;
                     const allowUnlock = Boolean(d.allow_auto_unlock);
-                    const skipApproval = d.skip_approval ?? true;
                     return (
                       <div key={d.client_id} className="pl-device-card">
                         <div
@@ -1428,40 +1405,6 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                               />
                             </label>
 
-                            <label
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "12px",
-                                cursor: "pointer",
-                              }}
-                            >
-                              <div>
-                                <div style={{ fontSize: "12.5px", fontWeight: 540 }}>
-                                  {zh ? "免连接审批直连" : "Skip Connection Approval Prompt"}
-                                </div>
-                                <div style={{ fontSize: "11px", color: "var(--text-muted)" }}>
-                                  {zh
-                                    ? "开启「有人值守连接审批」时，允许此设备跳过 30 秒弹窗"
-                                    : "Bypasses the 30s approval prompt when Host approval is enabled"}
-                                </div>
-                              </div>
-                              <Switch
-                                className="pl-switch"
-                                checked={skipApproval}
-                                disabled={busy}
-                                onChange={(ev) =>
-                                  void handleUpdateDevicePolicy(
-                                    d.client_id,
-                                    { skip_approval: ev.target.checked },
-                                    zh
-                                      ? `已更新 ${d.client_name} 免审批权限`
-                                      : `Updated approval bypass for ${d.client_name}`,
-                                  )
-                                }
-                              />
-                            </label>
                           </div>
                         )}
                       </div>

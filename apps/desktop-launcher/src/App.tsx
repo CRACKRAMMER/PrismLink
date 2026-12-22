@@ -73,6 +73,7 @@ import {
   type UnifiedSettingsCategory,
 } from "@prismlink/ui";
 import { collectHostTags, filterAddressBook, type HostFilter, type HostSortMode } from "./addressBook";
+import { AndroidHostHelper } from "./components/AndroidHostHelper";
 import { DesktopCollaborationPanel } from "./components/DesktopCollaborationPanel";
 import { createSettingsQueue } from "./settingsQueue";
 import {
@@ -83,6 +84,7 @@ import {
   checkAppUpdate,
   checkMacosAccessibility,
   createLocalHostAdminAdapter,
+  daemonSuppressClipboardText,
   exportClientSettings,
   focusNativeSession,
   getAppVersion,
@@ -483,6 +485,26 @@ export const App: React.FC = () => {
       // ignore
     }
   }, [refreshLocalHostSnapshot]);
+
+  // Native and browser sessions use the Host approval queue. Their prompt
+  // remains reachable even when collaboration is paused or another page is open.
+  const announcedHostRequests = useRef(new Set<string>());
+  useEffect(() => {
+    const zh = locale === "zh-CN";
+    const requests = hostOverview?.pending_approvals ?? [];
+    const fresh = requests.some((item) => !announcedHostRequests.current.has(item.request_id));
+    announcedHostRequests.current = new Set(requests.map((item) => item.request_id));
+    if (fresh && page !== "this_device" && localHost.running) {
+      toast.pushToast({
+        tone: "info",
+        title: zh ? "收到远控接入请求" : "Remote access requested",
+        action: {
+          label: zh ? "前往审批" : "Review",
+          onClick: () => setPage("this_device"),
+        },
+      });
+    }
+  }, [hostOverview, page, localHost.running, toast, locale]);
 
   const handleRefreshHostPin = useCallback(async () => {
     setHostPinBusy(true);
@@ -1079,7 +1101,7 @@ export const App: React.FC = () => {
     },
     {
       id: "collaboration",
-      label: zh ? "跨端协同" : "Sync",
+      label: zh ? "跨端协同" : "Collaboration",
       Icon: Layers,
       badge: null,
     },
@@ -1166,7 +1188,12 @@ export const App: React.FC = () => {
 
   const copyBannerText = (field: "id" | "pin", text: string) => {
     if (!text) return;
-    void navigator.clipboard?.writeText(text).catch(() => {});
+    void (async () => {
+      if (field === "pin") {
+        await daemonSuppressClipboardText(text);
+      }
+      await navigator.clipboard?.writeText(text);
+    })().catch(() => {});
     setCopiedBannerField(field);
     window.setTimeout(() => setCopiedBannerField((cur) => (cur === field ? null : cur)), 1600);
   };
@@ -1841,8 +1868,8 @@ export const App: React.FC = () => {
                   ) : (
                     <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
                       {zh
-                        ? "默认关闭以保护本机端口；打开右侧开关后即可生成 6 位配对码供手机或其他电脑远程控制本机。"
-                        : "Off by default so no ports open silently. Turn on to generate a 6-digit PIN for incoming control."}
+                        ? "本机被控默认关闭。开启后可通过远控配对码接入。跨端协同可独立使用。"
+                        : "Remote access is off by default. Enable it for PIN pairing. Collaboration works independently."}
                     </div>
                   )}
                 </div>
@@ -2534,6 +2561,7 @@ export const App: React.FC = () => {
               </div>
             </section>
 
+            <AndroidHostHelper zh={zh} />
             {localHost.running && (
               <HostAdminConsole
                 adapter={adminAdapter}
@@ -2552,8 +2580,8 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {/* Page 3: Persistent Cross-Device Collaboration & Android ADB Helper */}
-        {page === "collaboration" && <DesktopCollaborationPanel zh={zh} />}
+        {/* Keep the approval listener active independently of the page and the local host. */}
+        <DesktopCollaborationPanel zh={zh} visible={page === "collaboration"} navigate={setPage} />
 
         {/* Page 4: Unified Settings Center */}
         {page === "settings" && (
@@ -2984,6 +3012,7 @@ export const App: React.FC = () => {
             status={hostPin}
             busy={hostPinBusy}
             onGenerate={() => void handleRefreshHostPin()}
+            onBeforeCopy={daemonSuppressClipboardText}
           />
         </div>
       </Modal>
