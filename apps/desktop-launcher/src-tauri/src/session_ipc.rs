@@ -111,6 +111,8 @@ struct SessionRegistry {
     sessions: HashMap<String, ActiveChild>,
     /// Canonical host keys currently mid-spawn (between reservation and insertion into `sessions`).
     pending_host_keys: HashSet<String>,
+    /// Session IDs currently mid-spawn so duplicate caller-supplied IDs are rejected atomically.
+    pending_session_ids: HashSet<String>,
     last_session_id: Option<String>,
 }
 
@@ -124,7 +126,10 @@ pub(crate) fn canonical_host_key(host_id: Option<&str>, target: &str) -> String 
 }
 
 impl SessionRegistry {
-    fn reserve_host_key(&mut self, host_key: &str) -> Result<(), &'static str> {
+    fn reserve_session(&mut self, host_key: &str, session_id: &str) -> Result<(), &'static str> {
+        if self.pending_session_ids.contains(session_id) || self.sessions.contains_key(session_id) {
+            return Err("session_id_already_exists");
+        }
         if self.pending_host_keys.contains(host_key) {
             return Err("session_already_connecting");
         }
@@ -135,6 +140,7 @@ impl SessionRegistry {
             });
         }
         self.pending_host_keys.insert(host_key.to_owned());
+        self.pending_session_ids.insert(session_id.to_owned());
         Ok(())
     }
 
@@ -150,6 +156,7 @@ impl SessionRegistry {
 struct PendingHostGuard {
     registry: Arc<Mutex<SessionRegistry>>,
     host_key: String,
+    session_id: String,
     armed: bool,
 }
 
@@ -165,6 +172,7 @@ impl Drop for PendingHostGuard {
             && let Ok(mut reg) = self.registry.lock()
         {
             reg.pending_host_keys.remove(&self.host_key);
+            reg.pending_session_ids.remove(&self.session_id);
         }
     }
 }
@@ -266,6 +274,7 @@ impl SessionIpcState {
             let mut reg = self.registry.lock().unwrap();
             reg.last_session_id = None;
             reg.pending_host_keys.clear();
+            reg.pending_session_ids.clear();
             reg.sessions.drain().map(|(_, v)| v).collect()
         };
         for active in drained {
@@ -332,23 +341,23 @@ pub fn start_session(
     params: LaunchSessionParams,
 ) -> Result<String, String> {
     let host_key = canonical_host_key(params.host_id.as_deref(), &params.target);
-    {
-        let mut reg = state.registry.lock().unwrap();
-        reg.reserve_host_key(&host_key)
-            .map_err(|code| code.to_owned())?;
-    }
-    let mut pending_guard = PendingHostGuard {
-        registry: state.registry.clone(),
-        host_key: host_key.clone(),
-        armed: true,
-    };
-
     let seq = state.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
     let session_id = params
         .session_id
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("sess-{seq}"));
+    {
+        let mut reg = state.registry.lock().unwrap();
+        reg.reserve_session(&host_key, &session_id)
+            .map_err(|code| code.to_owned())?;
+    }
+    let mut pending_guard = PendingHostGuard {
+        registry: state.registry.clone(),
+        host_key: host_key.clone(),
+        session_id: session_id.clone(),
+        armed: true,
+    };
 
     let (bin_path, pre_args) = resolve_stream_command();
     info!(
@@ -449,6 +458,7 @@ pub fn start_session(
     let replaced = {
         let mut reg = state.registry.lock().unwrap();
         reg.pending_host_keys.remove(&host_key);
+        reg.pending_session_ids.remove(&session_id);
         pending_guard.disarm();
         let prev = reg.sessions.insert(
             session_id.clone(),
@@ -615,6 +625,9 @@ pub fn send_session_file(
     path: String,
     session_id: Option<String>,
 ) -> Result<(), String> {
+    if path.trim().is_empty() || !crate::daemon_ipc::is_user_picked_file(&path) {
+        return Err("file must be chosen via the native file picker".into());
+    }
     state.write_cmd(
         session_id.as_deref(),
         &WireIpcCommand::SendFile { path: &path },
@@ -696,9 +709,13 @@ mod tests {
         let key = canonical_host_key(Some("host-abc"), "10.0.0.2:48989");
         {
             let mut reg = registry.lock().unwrap();
-            assert!(reg.reserve_host_key(&key).is_ok());
+            assert!(reg.reserve_session(&key, "sess-1").is_ok());
             assert_eq!(
-                reg.reserve_host_key(&key),
+                reg.reserve_session("id:other-host", "sess-1"),
+                Err("session_id_already_exists")
+            );
+            assert_eq!(
+                reg.reserve_session(&key, "sess-2"),
                 Err("session_already_connecting")
             );
         }
@@ -706,10 +723,11 @@ mod tests {
             let _guard = PendingHostGuard {
                 registry: registry.clone(),
                 host_key: key.clone(),
+                session_id: "sess-1".into(),
                 armed: true,
             };
         }
         let mut reg = registry.lock().unwrap();
-        assert!(reg.reserve_host_key(&key).is_ok());
+        assert!(reg.reserve_session(&key, "sess-1").is_ok());
     }
 }

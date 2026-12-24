@@ -60,6 +60,8 @@ export interface HostAdminConsoleProps {
   /** `"ops"` shows focused live operations (pairing, sessions, per-device trust, audit, health) for the Desktop unified app; `"full"` retains all static settings tabs for standalone Web `/admin`. */
   mode?: "full" | "ops";
   onOpenSettings?: (category?: UnifiedSettingsCategory) => void;
+  onOpenCollaboration?: (deviceId?: string) => void;
+  onPickFile?: () => Promise<string | null>;
   onAdminPortRebound?: (newPort: number, bootstrapUrl?: string | null) => void;
 }
 
@@ -69,6 +71,8 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
   showHeader = true,
   mode = "full",
   onOpenSettings,
+  onOpenCollaboration,
+  onPickFile,
   onAdminPortRebound,
 }) => {
   const { locale, t } = usePrismUi();
@@ -458,12 +462,29 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
   const filePushControls = (
     <>
       <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
+        {onPickFile && (
+          <Button
+            type="button"
+            className="pl-btn"
+            disabled={busy}
+            onClick={async () => {
+              const picked = await onPickFile();
+              if (picked) {
+                if (!sendFileSessionId && recipientId) setSendFileSessionId(recipientId);
+                setSendFilePath(picked);
+              }
+            }}
+          >
+            <FileUp size={13} aria-hidden="true" />
+            <span>{zh ? "选择文件…" : "Browse…"}</span>
+          </Button>
+        )}
         <Input
           type="text"
           className="pl-input font-mono"
           style={{ flex: "1 1 240px", minInlineSize: 0 }}
           aria-label={zh ? "本机文件路径" : "Local file path"}
-          placeholder="/tmp/sample.bin"
+          placeholder={onPickFile ? (zh ? "点击左侧「选择文件」或粘贴路径…" : "Click Browse or paste path…") : "/tmp/sample.bin"}
           value={sendFilePath}
           disabled={busy}
           onChange={(ev) => {
@@ -1343,18 +1364,31 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                               {d.client_id.slice(0, 22)}…
                             </div>
                           </div>
-                          <Button
-                            type="button"
-                            className={confirming ? "pl-btn pl-btn-danger" : "pl-btn"}
-                            disabled={busy}
-                            onClick={() => void handleRevoke(d.client_id)}
-                            style={{ fontSize: "12px", flexShrink: 0 }}
-                          >
-                            <Trash2 size={13} aria-hidden="true" />
-                            <span>
-                              {confirming ? t("admin.devices.confirm_revoke") : t("admin.devices.revoke")}
-                            </span>
-                          </Button>
+                          <div style={{ display: "flex", gap: "6px", flexShrink: 0 }}>
+                            {onOpenCollaboration && (
+                              <Button
+                                type="button"
+                                className="pl-btn"
+                                disabled={busy}
+                                onClick={() => onOpenCollaboration(d.client_id)}
+                                style={{ fontSize: "12px" }}
+                              >
+                                <span>{zh ? "协同权限" : "Sync ACL"}</span>
+                              </Button>
+                            )}
+                            <Button
+                              type="button"
+                              className={confirming ? "pl-btn pl-btn-danger" : "pl-btn"}
+                              disabled={busy}
+                              onClick={() => void handleRevoke(d.client_id)}
+                              style={{ fontSize: "12px", flexShrink: 0 }}
+                            >
+                              <Trash2 size={13} aria-hidden="true" />
+                              <span>
+                                {confirming ? t("admin.devices.confirm_revoke") : t("admin.devices.revoke")}
+                              </span>
+                            </Button>
+                          </div>
                         </div>
 
                         {adapter.updateDevicePolicy && (
@@ -2077,12 +2111,12 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                       className="pl-btn pl-btn-ghost"
                       style={{ padding: "2px 8px", fontSize: "11px" }}
                       onClick={() =>
-                        void handleCopyCommand("sddm",
+                        void handleCopyCommand("sddm-b",
                           'sudo /usr/share/prismlink/setup-sddm-unattended.sh --mode autologin-lock --user "$USER" --session plasma',
                         )
                       }
                     >
-                      {zh ? "复制方案 B" : "Copy Scheme B"}
+                      {copiedCmdId === "sddm-b" ? (zh ? "已复制方案 B" : "Copied B") : zh ? "复制方案 B" : "Copy Scheme B"}
                     </Button>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
@@ -2094,12 +2128,12 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                       className="pl-btn pl-btn-ghost"
                       style={{ padding: "2px 8px", fontSize: "11px" }}
                       onClick={() =>
-                        void handleCopyCommand("sddm",
+                        void handleCopyCommand("sddm-a",
                           'sudo /usr/share/prismlink/setup-sddm-unattended.sh --mode greeter-kms --user "$USER"',
                         )
                       }
                     >
-                      {zh ? "复制方案 A" : "Copy Scheme A"}
+                      {copiedCmdId === "sddm-a" ? (zh ? "已复制方案 A" : "Copied A") : zh ? "复制方案 A" : "Copy Scheme A"}
                     </Button>
                   </div>
                 </div>

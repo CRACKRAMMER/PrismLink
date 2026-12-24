@@ -1,1 +1,4 @@
-<paths><cache-path name="image" path="sync_clipboard/" /></paths>
+<paths>
+    <cache-path name="image" path="sync_clipboard/" />
+    <files-path name="received_files" path="received_files/" />
+</paths>

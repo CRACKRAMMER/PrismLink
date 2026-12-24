@@ -28,6 +28,8 @@ use crate::DaemonError;
 pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PENDING_APPROVALS_PER_PEER: usize = 4;
 const MAX_PENDING_APPROVALS_GLOBAL: usize = 32;
+const MAX_ACTIVE_MEDIA_SESSIONS_PER_PEER: usize = 2;
+const MAX_ACTIVE_MEDIA_SESSIONS_GLOBAL: usize = 8;
 
 /// Display target mode requested for an on-demand remote-control media session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,6 +351,26 @@ impl MediaSessionBroker {
             };
         }
 
+        // Enforce per-peer and global active media session caps BEFORE invoking `open_session`
+        // so an Unattended peer cannot exhaust GPU/VRAM/virtual displays with rapid requests.
+        {
+            let sessions = self.active_sessions.read().unwrap();
+            let peer_active = sessions.values().filter(|s| s.peer_id == peer_id).count();
+            if peer_active >= MAX_ACTIVE_MEDIA_SESSIONS_PER_PEER
+                || sessions.len() >= MAX_ACTIVE_MEDIA_SESSIONS_GLOBAL
+            {
+                return OpenMediaSessionResponse {
+                    request_id: req.request_id,
+                    status: OpenMediaSessionStatus::HostUnavailable as i32,
+                    media_session_id: 0,
+                    host_udp_port: 0,
+                    assigned_display_id: 0,
+                    message: "active media session limit reached".into(),
+                    audio_degraded: false,
+                };
+            }
+        }
+
         let media_session_id = self.next_session_id.fetch_add(1, Ordering::AcqRel);
         let spec = MediaSessionLaunchSpec {
             media_session_id,
@@ -387,6 +409,22 @@ impl MediaSessionBroker {
                         host_udp_port: 0,
                         assigned_display_id: 0,
                         message: "peer disconnected or revoked during session startup".into(),
+                        audio_degraded: false,
+                    };
+                }
+                let peer_active = sessions.values().filter(|s| s.peer_id == peer_id).count();
+                if peer_active >= MAX_ACTIVE_MEDIA_SESSIONS_PER_PEER
+                    || sessions.len() >= MAX_ACTIVE_MEDIA_SESSIONS_GLOBAL
+                {
+                    drop(sessions);
+                    drop(handle);
+                    return OpenMediaSessionResponse {
+                        request_id: req.request_id,
+                        status: OpenMediaSessionStatus::HostUnavailable as i32,
+                        media_session_id: 0,
+                        host_udp_port: 0,
+                        assigned_display_id: 0,
+                        message: "active media session limit reached".into(),
                         audio_degraded: false,
                     };
                 }

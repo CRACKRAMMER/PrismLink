@@ -180,6 +180,38 @@ export function PeerPermissions({
         const field = collaborationFeatures[feature];
         const blocked = !!acl.rules?.["block." + feature];
         const enabled = !blocked && acl[field];
+        const dirSummary = (() => {
+          if (blocked) return zh ? "始终禁止" : "Always blocked";
+          if (!enabled) return zh ? "已关闭" : "Off";
+          let localToPeer = false;
+          let peerToLocal = false;
+          for (const [action] of options) {
+            const outDir = feature === "media" && action === "state" ? "receive" : "send";
+            const inDir = feature === "media" && action === "state" ? "send" : "receive";
+            if (acl.rules?.[`${feature}.${outDir}.${action}`] !== false) localToPeer = true;
+            if (acl.rules?.[`${feature}.${inDir}.${action}`] !== false) peerToLocal = true;
+          }
+          if (localToPeer && peerToLocal) return zh ? "已开启 · 双向" : "On · Two-way";
+          if (localToPeer) {
+            return feature === "media"
+              ? zh
+                ? "已开启 · 仅控制对方"
+                : "On · Control peer"
+              : zh
+                ? "已开启 · 仅本机→对方"
+                : "On · This → Peer";
+          }
+          if (peerToLocal) {
+            return feature === "media"
+              ? zh
+                ? "已开启 · 仅对方控制"
+                : "On · Peer controls"
+              : zh
+                ? "已开启 · 仅对方→本机"
+                : "On · Peer → This";
+          }
+          return zh ? "已开启 · 无启用项" : "On · None active";
+        })();
         return (
           <details
             key={feature}
@@ -190,19 +222,7 @@ export function PeerPermissions({
           >
             <summary>
               <span>{zh ? cn : en}</span>
-              <small>
-                {blocked
-                  ? zh
-                    ? "始终禁止"
-                    : "Always blocked"
-                  : enabled
-                    ? zh
-                      ? "已开启"
-                      : "On"
-                    : zh
-                      ? "已关闭"
-                      : "Off"}
-              </small>
+              <small>{dirSummary}</small>
               <ChevronDown size={15} />
             </summary>
             <div className="pl-co-group-body">
@@ -429,8 +449,8 @@ export function PeerPermissions({
           <p>
             {confirm === "revoke"
               ? zh
-                ? `解除与 ${name} 的配对将停止所有连接和任务。重新使用时，需在协同中心再次配对。`
-                : `Unpairing stops all connections and tasks with ${name}. Pair again in Collaboration to restore access.`
+                ? `解除与 ${name} 的配对将停止所有连接和任务。恢复连接时请在协同中心重新配对，或用新远控码申请审批。`
+                : `Unpairing stops all connections and tasks with ${name}. Pair again in Collaboration or request approval with a fresh remote PIN.`
               : zh
                 ? `允许 ${name} 无需本机确认即可远程访问？`
                 : `Allow ${name} to connect without approval?`}

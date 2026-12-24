@@ -120,8 +120,20 @@ private fun PlaybackActions(zh: Boolean, peer: AndroidPairedPeer, player: Androi
     val toggle = if (player.playing) "pause" else "play"
     if (player.durationMs > 0uL) {
         var seek by remember { mutableStateOf<Float?>(null) }
+        var interpolatedMs by remember(player.playerId, player.trackId, player.positionMs, player.playing) {
+            mutableLongStateOf(player.positionMs.toLong())
+        }
+        LaunchedEffect(player.playerId, player.trackId, player.positionMs, player.playing, player.durationMs) {
+            interpolatedMs = player.positionMs.toLong()
+            if (!player.playing) return@LaunchedEffect
+            val maxMs = player.durationMs.toLong()
+            while (interpolatedMs < maxMs) {
+                kotlinx.coroutines.delay(1000)
+                interpolatedMs = (interpolatedMs + 1000L).coerceAtMost(maxMs)
+            }
+        }
         val duration = player.durationMs.toFloat()
-        val position = seek ?: (player.positionMs.toFloat() / duration).coerceIn(0f, 1f)
+        val position = seek ?: (interpolatedMs.toFloat() / duration).coerceIn(0f, 1f)
         Slider(position, { seek = it }, enabled = enabled("seek") && !waiting, onValueChangeFinished = {
             seek?.let { send("seek", (it * duration).toULong()) }
             seek = null

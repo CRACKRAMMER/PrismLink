@@ -73,6 +73,10 @@ pub trait AndroidPrivilegedInputSink: Send + Sync {
     fn release_all_inputs(&self, _display_id: u32) -> Result<(), String> {
         Ok(())
     }
+    /// Dispatch Android-specific navigation / hardware / screen-off special actions.
+    fn inject_special_action(&self, _action: &str, _display_id: u32) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 /// Thread-safe Android Host `InputInjector` bridging `host-core` to Tier 1 Binder / Tier 2 Root uinput.
@@ -84,8 +88,8 @@ pub struct AndroidInputRouter {
     root_uinput: Option<Arc<dyn InputInjector>>,
     cursor_norm: Mutex<(f32, f32)>,
     display_dims: Mutex<(f32, f32)>,
-    held_keys: Mutex<HashSet<u16>>,
-    held_buttons: Mutex<HashSet<MouseButton>>,
+    held_keys: Mutex<HashSet<(u32, u16)>>,
+    held_buttons: Mutex<HashSet<(u32, MouseButton)>>,
 }
 
 impl AndroidInputRouter {
@@ -209,15 +213,15 @@ impl InputInjector for AndroidInputRouter {
     }
 
     fn mouse_button(&self, button: MouseButton, pressed: bool) -> Result<(), HostError> {
+        let did = self.active_display_id();
         {
             let mut held = self.held_buttons.lock().unwrap();
             if pressed {
-                held.insert(button);
+                held.insert((did, button));
             } else {
-                held.remove(&button);
+                held.retain(|&(_, b)| b != button);
             }
         }
-        let did = self.active_display_id();
         match self.current_route(did) {
             InputRouteTarget::RootUinputPhysical => {
                 if let Some(ref u) = self.root_uinput {
@@ -251,15 +255,15 @@ impl InputInjector for AndroidInputRouter {
     }
 
     fn key_event(&self, hid_usage: u16, pressed: bool) -> Result<(), HostError> {
+        let did = self.active_display_id();
         {
             let mut held = self.held_keys.lock().unwrap();
             if pressed {
-                held.insert(hid_usage);
+                held.insert((did, hid_usage));
             } else {
-                held.remove(&hid_usage);
+                held.retain(|&(_, k)| k != hid_usage);
             }
         }
-        let did = self.active_display_id();
         match self.current_route(did) {
             InputRouteTarget::RootUinputPhysical => {
                 if let Some(ref u) = self.root_uinput {
@@ -276,28 +280,36 @@ impl InputInjector for AndroidInputRouter {
     }
 
     fn release_all_keys(&self) -> Result<(), HostError> {
-        let keys: Vec<u16> = self.held_keys.lock().unwrap().drain().collect();
-        let did = self.active_display_id();
+        let keys: Vec<(u32, u16)> = self.held_keys.lock().unwrap().drain().collect();
+        let active_did = self.active_display_id();
         if let Some(ref u) = self.root_uinput {
             let _ = u.release_all_keys();
         }
-        for hid in keys {
+        let mut touched_displays = HashSet::from([active_did]);
+        for (did, hid) in keys {
+            touched_displays.insert(did);
             let _ = self.binder_sink.inject_key(hid, false, did);
         }
-        let _ = self.binder_sink.release_all_inputs(did);
+        for did in touched_displays {
+            let _ = self.binder_sink.release_all_inputs(did);
+        }
         Ok(())
     }
 
     fn release_all_mouse_buttons(&self) -> Result<(), HostError> {
-        let buttons: Vec<MouseButton> = self.held_buttons.lock().unwrap().drain().collect();
-        let did = self.active_display_id();
+        let buttons: Vec<(u32, MouseButton)> = self.held_buttons.lock().unwrap().drain().collect();
+        let active_did = self.active_display_id();
         if let Some(ref u) = self.root_uinput {
             let _ = u.release_all_mouse_buttons();
         }
-        for btn in buttons {
+        let mut touched_displays = HashSet::from([active_did]);
+        for (did, btn) in buttons {
+            touched_displays.insert(did);
             let _ = self.binder_sink.inject_pointer_button(btn, false, did);
         }
-        let _ = self.binder_sink.release_all_inputs(did);
+        for did in touched_displays {
+            let _ = self.binder_sink.release_all_inputs(did);
+        }
         Ok(())
     }
 
@@ -316,6 +328,28 @@ impl InputInjector for AndroidInputRouter {
         let did = self.active_display_id();
         self.binder_sink
             .set_clipboard_and_paste(text, did)
+            .map_err(HostError::Input)
+    }
+
+    fn inject_special_action(
+        &self,
+        action: prismlink_protocol::proto::SpecialKeyAction,
+    ) -> Result<bool, HostError> {
+        use prismlink_protocol::proto::SpecialKeyAction::*;
+        let wire = match action {
+            AndroidBack => "android_back",
+            AndroidHome => "android_home",
+            AndroidRecents => "android_recents",
+            AndroidPower => "android_power",
+            AndroidVolumeUp => "android_volume_up",
+            AndroidVolumeDown => "android_volume_down",
+            AndroidNotifications => "android_notifications",
+            AndroidToggleScreenOff => "android_toggle_screen_off",
+            _ => return Ok(false),
+        };
+        let did = self.active_display_id();
+        self.binder_sink
+            .inject_special_action(wire, did)
             .map_err(HostError::Input)
     }
 }

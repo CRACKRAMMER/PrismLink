@@ -401,9 +401,11 @@ impl Win32DelayedClipboard {
                     let _ = AddClipboardFormatListener(hwnd);
                     info!("Windows Win32 HWND_MESSAGE delayed-rendering clipboard active");
                     let mut msg = MSG::default();
-                    while !stop_bg.load(std::sync::atomic::Ordering::Acquire)
-                        && GetMessageW(&mut msg, None, 0, 0).as_bool()
-                    {
+                    while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                        // GetMessageW returns >0 for normal messages, 0 for WM_QUIT, and -1 on error.
+                        if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
+                            break;
+                        }
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }

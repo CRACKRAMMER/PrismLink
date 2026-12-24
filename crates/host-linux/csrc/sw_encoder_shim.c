@@ -1062,13 +1062,15 @@ int pl_sw_enc_encode_test_frame(
         }
         enc->test_initialized = 1;
     }
-    uint32_t prev_x = ((frame_index > 0 ? frame_index - 1 : 0) * 24) % (enc->width > 64 ? enc->width - 64 : 1);
-    uint32_t bar_x = (frame_index * 24) % (enc->width > 64 ? enc->width - 64 : 1);
+    uint32_t bar_w = enc->width < 64 ? enc->width : 64;
+    uint32_t span = enc->width > bar_w ? (enc->width - bar_w) : 1;
+    uint32_t prev_x = enc->width > bar_w ? (((frame_index > 0 ? frame_index - 1 : 0) * 24) % span) : 0;
+    uint32_t bar_x = enc->width > bar_w ? ((frame_index * 24) % span) : 0;
     uint32_t bar_h = enc->height < 96 ? enc->height : 96;
     for (uint32_t y = 0; y < bar_h; y++) {
         uint8_t *row = f->data[0] + (size_t)y * (size_t)f->linesize[0];
-        memset(row + prev_x, 42, 64);
-        memset(row + bar_x, 224, 64);
+        memset(row + prev_x, 42, bar_w);
+        memset(row + bar_x, 224, bar_w);
     }
     return pl_sw_submit_and_receive(
         enc,

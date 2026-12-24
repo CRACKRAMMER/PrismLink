@@ -74,7 +74,7 @@ jobs:
             --pattern "SHA256SUMS.txt" \
             --dir release-meta \
             --clobber
-          if grep -Eq 'prismlink-macos-arm64\.dmg' release-meta/SHA256SUMS.txt; then
+          if grep -Eq 'prismlink(-v[^[:space:]]+)?-macos-arm64\.dmg' release-meta/SHA256SUMS.txt; then
             echo "has_macos_dmg=true" >> "$GITHUB_OUTPUT"
           else
             echo "::notice::No macOS DMG entry found in SHA256SUMS.txt for $TAG; skipping Homebrew tap update."

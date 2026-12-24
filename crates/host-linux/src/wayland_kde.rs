@@ -485,7 +485,9 @@ pub struct KdeVirtualDisplayBackend {
 impl KdeVirtualDisplayBackend {
     pub fn new() -> Self {
         Self {
-            next_display_id: AtomicU32::new(1),
+            // Use a disjoint high namespace so virtual displays never collide with physical
+            // monitor indices (0, 1, 2, ...).
+            next_display_id: AtomicU32::new(10_000),
             active: Mutex::new(HashMap::new()),
             supported_verified: AtomicBool::new(false),
         }

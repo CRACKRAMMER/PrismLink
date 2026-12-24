@@ -49,6 +49,11 @@ fn adb_key_path(storage_dir: &str) -> PathBuf {
 }
 
 fn parse_host_port(host: &str, port: u16) -> Result<SocketAddr, PrismLinkFfiError> {
+    if port == 0 {
+        return Err(PrismLinkFfiError::InvalidAddress {
+            reason: "ADB port must be between 1 and 65535".into(),
+        });
+    }
     let trimmed = host.trim();
     let unbracketed = trimmed
         .strip_prefix('[')
@@ -59,6 +64,11 @@ fn parse_host_port(host: &str, port: u16) -> Result<SocketAddr, PrismLinkFfiErro
         .map_err(|e| PrismLinkFfiError::InvalidAddress {
             reason: format!("invalid ADB host '{host}': {e}"),
         })?;
+    if !prismlink_adb_wireless::is_safe_adb_target_ip(ip, true) {
+        return Err(PrismLinkFfiError::InvalidAddress {
+            reason: format!("refused unsafe ADB target IP '{ip}'"),
+        });
+    }
     Ok(SocketAddr::new(ip, port))
 }
 

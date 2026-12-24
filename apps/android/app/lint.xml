@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<lint>
+    <!-- UniFFI 0.28 generates a java.lang.ref.Cleaner branch guarded by SDK_INT >= 33 at runtime. -->
+    <issue id="NewApi">
+        <ignore path="**/uniffi/prismlink_client_ffi/**" />
+    </issue>
+</lint>

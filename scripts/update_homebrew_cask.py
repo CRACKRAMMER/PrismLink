@@ -9,8 +9,13 @@ import re
 import sys
 
 DEFAULT_REPO = 'CRACKRAMMER/PrismLink'
-DMG_ASSET_NAME = 'prismlink-macos-arm64.dmg'
+DMG_ASSET_NAME = 'prismlink-v#{version}-macos-arm64.dmg'
+LEGACY_DMG_ASSET_NAME = 'prismlink-macos-arm64.dmg'
 SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+
+
+def dmg_asset_name(version: str) -> str:
+    return f'prismlink-v{normalize_version(version)}-macos-arm64.dmg'
 
 
 def normalize_version(raw: str) -> str:
@@ -99,13 +104,14 @@ def update_tap_cask(
     tap_dir: Path,
     version: str,
     sha256: str,
+    asset_name: str = DMG_ASSET_NAME,
     repo: str = DEFAULT_REPO,
 ) -> Path:
     casks_dir = tap_dir / 'Casks'
     casks_dir.mkdir(parents=True, exist_ok=True)
     cask_path = casks_dir / 'prismlink.rb'
     cask_path.write_text(
-        render_cask(version=version, sha256=sha256, repo=repo),
+        render_cask(version=version, sha256=sha256, asset_name=asset_name, repo=repo),
         encoding='utf-8',
     )
     return cask_path
@@ -117,21 +123,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--version', required=True, help='Release version (e.g. 0.1.0 or v0.1.0)')
     parser.add_argument('--repo', default=DEFAULT_REPO, help='GitHub owner/repo hosting release DMGs')
     parser.add_argument('--checksums', type=Path, default=None, help='Path to SHA256SUMS.txt containing macOS DMG')
-    parser.add_argument('--sha256', default='', help=f'Explicit SHA-256 for {DMG_ASSET_NAME}')
+    parser.add_argument('--sha256', default='', help='Explicit SHA-256 for macOS ARM64 DMG')
     args = parser.parse_args(argv)
 
     sha = args.sha256.strip()
+    asset_name = DMG_ASSET_NAME
     if args.checksums is not None and not sha:
         sums = parse_checksums_file(args.checksums)
-        sha = sums.get(DMG_ASSET_NAME, '')
+        versioned = dmg_asset_name(args.version)
+        if versioned in sums:
+            sha = sums[versioned]
+            asset_name = DMG_ASSET_NAME
+        elif LEGACY_DMG_ASSET_NAME in sums:
+            sha = sums[LEGACY_DMG_ASSET_NAME]
+            asset_name = LEGACY_DMG_ASSET_NAME
 
     if not sha:
-        raise SystemExit(f'Missing SHA-256 for {DMG_ASSET_NAME}')
+        raise SystemExit(f'Missing SHA-256 for {dmg_asset_name(args.version)} (or {LEGACY_DMG_ASSET_NAME})')
 
     written = update_tap_cask(
         tap_dir=args.tap_dir,
         version=args.version,
         sha256=sha,
+        asset_name=asset_name,
         repo=args.repo,
     )
     print(written)

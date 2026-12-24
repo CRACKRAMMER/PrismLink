@@ -524,6 +524,9 @@ const WebRemoteView: React.FC = () => {
   const [manualText, setManualText] = useState("");
   const [remoteClip, setRemoteClip] = useState("");
   const [remoteClipImgUrl, setRemoteClipImgUrl] = useState<string | null>(null);
+  const remoteClipImgUrlRef = useRef<string | null>(null);
+  remoteClipImgUrlRef.current = remoteClipImgUrl;
+  const lastCommittedLiveConfigRef = useRef<{ res: string; mbps: number } | null>(null);
   const [dragHovering, setDragHovering] = useState(false);
 
   // Session Chat state
@@ -657,7 +660,8 @@ const WebRemoteView: React.FC = () => {
       window.history.replaceState(null, "", window.location.pathname + window.location.search);
     }
     void PrismLinkWebRtcSession.fetchStatus().then(setHostInfo);
-    if (hash === "#preview=tools") {
+    const isDevBuild = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
+    if (isDevBuild && hash === "#preview=tools") {
       setPreviewTools(true);
       setToolTab("files");
       setCameraEnabled(true);
@@ -690,6 +694,70 @@ const WebRemoteView: React.FC = () => {
 
   const scheduleWbRenderRef = useRef<() => void>(() => {});
 
+  const resetSessionState = useCallback(() => {
+    releaseAllHeldWebInputs();
+    for (const { slot } of padSlots.current.values()) sessionRef.current?.detachGamepad(slot);
+    padSlots.current.clear();
+    if (videoRef.current) videoRef.current.srcObject = null;
+    setUnattendedPassword("");
+    setPin("");
+    setPinHasError(false);
+    setMicEnabled(false);
+    setCameraEnabled(false);
+    setViewOnly(false);
+    setPrivacyEnabled(false);
+    setConfirmPowerAction(null);
+    setControlState(null);
+    setPendingHandoff(null);
+    setHostPerms({
+      view_only: false,
+      allow_keyboard_mouse: true,
+      allow_clipboard: true,
+      allow_file_transfer: true,
+      allow_gamepad: true,
+      allow_remote_power: false,
+    });
+    setWhiteboardActive(false);
+    wbDrawingRef.current = false;
+    wbActivePointsRef.current = [];
+    wbStrokesRef.current = [];
+    localWbStrokeIdsRef.current.clear();
+    scheduleWbRenderRef.current();
+    setZoomScale(1);
+    setPanOffset({ x: 0, y: 0 });
+    setFileItems([]);
+    resetBrowser();
+    setManualText("");
+    setRemoteClip("");
+    setRemoteClipImgUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+    setChatMessages([]);
+    setChatDraft("");
+    setChatUnread(0);
+    lastCommittedLiveConfigRef.current = null;
+  }, [releaseAllHeldWebInputs, resetBrowser]);
+
+  useEffect(() => {
+    return () => {
+      if (remoteClipImgUrlRef.current) {
+        URL.revokeObjectURL(remoteClipImgUrlRef.current);
+        remoteClipImgUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!confirmPowerAction) return;
+    const timer = window.setTimeout(() => setConfirmPowerAction(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [confirmPowerAction]);
+
+  useEffect(() => {
+    setConfirmPowerAction(null);
+  }, [toolTab]);
+
   useEffect(() => {
     const session = new PrismLinkWebRtcSession({
       onRemoteStream(stream) {
@@ -707,9 +775,15 @@ const WebRemoteView: React.FC = () => {
         setConnState(state);
         if (state === "connected") {
           announce(zhRef.current ? "WebRTC 串流已建立" : "WebRTC stream connected");
+        } else if (state === "failed" || state === "closed") {
+          resetSessionState();
+          publishTelemetry(`WebRTC · ${state.toUpperCase()}`);
         } else if (state !== "connecting" && state !== "new") {
           publishTelemetry(`WebRTC · ${state.toUpperCase()}`);
         }
+      },
+      onDisplays(displays) {
+        setHostInfo((prev) => (prev ? { ...prev, displays } : prev));
       },
       onRemoteClipboardText(text) {
         setRemoteClip(text);
@@ -903,7 +977,7 @@ const WebRemoteView: React.FC = () => {
       releaseAllHeldWebInputs();
       session.disconnect();
     };
-  }, [announce, publishTelemetry, listFiles, resetBrowser, releaseAllHeldWebInputs]);
+  }, [announce, publishTelemetry, listFiles, resetBrowser, releaseAllHeldWebInputs, resetSessionState]);
 
   useLayoutEffect(() => {
     const bar = toolbarRef.current;
@@ -1181,6 +1255,11 @@ const WebRemoteView: React.FC = () => {
   };
 
   const applyLiveStreamConfig = (resSpec: string, mbps: number) => {
+    const prev = lastCommittedLiveConfigRef.current;
+    if (prev && prev.res === resSpec && prev.mbps === mbps) {
+      return;
+    }
+    lastCommittedLiveConfigRef.current = { res: resSpec, mbps };
     const [wh, f] = resSpec.split("@");
     const [w, h] = wh.split("x").map(Number);
     sessionRef.current?.sendControl({
@@ -1502,12 +1581,12 @@ const WebRemoteView: React.FC = () => {
           inset: 0,
           inlineSize: "100%",
           blockSize: "100%",
-          pointerEvents: whiteboardActive ? "auto" : "none",
+          pointerEvents: connState === "connected" && whiteboardActive ? "auto" : "none",
           zIndex: 18,
         }}
       />
 
-      {whiteboardActive && (
+      {connState === "connected" && whiteboardActive && (
         <div
           style={{
             position: "fixed",
@@ -2137,9 +2216,7 @@ const WebRemoteView: React.FC = () => {
                 aria-label={t("web.disconnect")}
                 onClick={() => {
                   sessionRef.current?.disconnect();
-                  if (videoRef.current) videoRef.current.srcObject = null;
-                  setMicEnabled(false);
-                  setCameraEnabled(false);
+                  resetSessionState();
                   setPreviewTools(false);
                   setConnState("idle");
                   publishTelemetry(zh ? "空闲 · WebRTC" : "Idle · WebRTC");
@@ -2311,9 +2388,7 @@ const WebRemoteView: React.FC = () => {
                 className="pl-btn pl-btn-danger"
                 onClick={() => {
                   sessionRef.current?.disconnect();
-                  if (videoRef.current) videoRef.current.srcObject = null;
-                  setMicEnabled(false);
-                  setCameraEnabled(false);
+                  resetSessionState();
                   setPreviewTools(false);
                   setConnState("idle");
                   publishTelemetry(zh ? "空闲 · WebRTC" : "Idle · WebRTC");
@@ -2347,7 +2422,10 @@ const WebRemoteView: React.FC = () => {
         className="pl-dialog pl-popover"
         popover="auto"
         onToggle={event => {
-          if (event.newState !== "open") return;
+          if (event.newState !== "open") {
+            setConfirmPowerAction(null);
+            return;
+          }
           event.currentTarget.scrollTop = 0;
           event.currentTarget.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus();
         }}
@@ -2846,43 +2924,45 @@ const WebRemoteView: React.FC = () => {
                             <span>{zh ? "下载" : "Pull"}</span>
                           </Button>
                         )}
-                        <Button
-                          type="button"
-                          disabled={!filesEnabled || remoteBrowserLoading}
-                          className={confirmDeletePath === ent.rel_path ? "pl-btn pl-btn-danger" : "pl-btn pl-btn-ghost"}
-                          style={{
-                            padding: "2px 7px",
-                            fontSize: "11px",
-                            color: confirmDeletePath === ent.rel_path ? undefined : "var(--status-danger)",
-                          }}
-                          onClick={async () => {
-                            if (confirmDeletePath !== ent.rel_path) {
-                              setConfirmDeletePath(ent.rel_path);
-                              return;
-                            }
-                            setConfirmDeletePath(null);
-                            const revision = browserRevision.current;
-                            const res = await sessionRef.current?.remoteDelete(ent.rel_path);
-                            if (revision !== browserRevision.current) return;
-                            if (res?.ok) {
-                              setRemoteBrowserError(null);
-                              void listFiles(remotePath);
-                            } else if (res) {
-                              setRemoteBrowserError(res.error ?? (zh ? "删除被拒绝" : "Delete denied"));
-                            }
-                          }}
-                        >
-                          <Trash2 size={11} aria-hidden="true" />
-                          <span>
-                            {confirmDeletePath === ent.rel_path
-                              ? zh
-                                ? "确认?"
-                                : "Confirm?"
-                              : zh
-                                ? "删"
-                                : "Del"}
-                          </span>
-                        </Button>
+                        {hostInfo?.allow_file_browser_delete !== false && (
+                          <Button
+                            type="button"
+                            disabled={!filesEnabled || remoteBrowserLoading}
+                            className={confirmDeletePath === ent.rel_path ? "pl-btn pl-btn-danger" : "pl-btn pl-btn-ghost"}
+                            style={{
+                              padding: "2px 7px",
+                              fontSize: "11px",
+                              color: confirmDeletePath === ent.rel_path ? undefined : "var(--status-danger)",
+                            }}
+                            onClick={async () => {
+                              if (confirmDeletePath !== ent.rel_path) {
+                                setConfirmDeletePath(ent.rel_path);
+                                return;
+                              }
+                              setConfirmDeletePath(null);
+                              const revision = browserRevision.current;
+                              const res = await sessionRef.current?.remoteDelete(ent.rel_path);
+                              if (revision !== browserRevision.current) return;
+                              if (res?.ok) {
+                                setRemoteBrowserError(null);
+                                void listFiles(remotePath);
+                              } else if (res) {
+                                setRemoteBrowserError(res.error ?? (zh ? "删除被拒绝" : "Delete denied"));
+                              }
+                            }}
+                          >
+                            <Trash2 size={11} aria-hidden="true" />
+                            <span>
+                              {confirmDeletePath === ent.rel_path
+                                ? zh
+                                  ? "确认?"
+                                  : "Confirm?"
+                                : zh
+                                  ? "删"
+                                  : "Del"}
+                            </span>
+                          </Button>
+                        )}
                       </div>
                     </div>
                   ))}

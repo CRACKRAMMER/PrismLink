@@ -13,7 +13,7 @@ fi
 
 TMP_FILE="$(mktemp)"
 trap 'rm -f "$TMP_FILE"' EXIT
-sed "s|^Exec=.*|Exec=${BIN_PATH}|" "$SRC" >"$TMP_FILE"
+awk -v bin="$BIN_PATH" '/^Exec=/{print "Exec=" bin; next} {print}' "$SRC" >"$TMP_FILE"
 
 echo "Installing KDE restricted desktop entry to ${DEST} (Exec=${BIN_PATH})..."
 install -Dm644 "$TMP_FILE" "$DEST"

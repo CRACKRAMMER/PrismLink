@@ -403,6 +403,8 @@ pub struct PrismLinkAndroidClient {
     /// Inbound remote clipboard text queue polled by Android UI.
     remote_clipboard_queue: Arc<Mutex<VecDeque<String>>>,
     clipboard_stop: Mutex<Option<Arc<AtomicBool>>>,
+    /// Persistent file download directory set by Android UI before or during a session (P1-6).
+    file_save_dir: Mutex<Option<PathBuf>>,
 }
 
 impl PrismLinkAndroidClient {
@@ -428,6 +430,7 @@ impl PrismLinkAndroidClient {
             last_clipboard_hash: Arc::new(Mutex::new(None)),
             remote_clipboard_queue: Arc::new(Mutex::new(VecDeque::new())),
             clipboard_stop: Mutex::new(None),
+            file_save_dir: Mutex::new(None),
         }
     }
 
@@ -795,7 +798,9 @@ impl PrismLinkAndroidClient {
         opts.unattended_password = config.unattended_password.filter(|s| !s.is_empty());
         opts.relay_server = relay_srv;
         opts.relay_key = relay_k;
-        if let Some(dir) = &self.storage_dir {
+        if let Some(custom_dir) = self.file_save_dir.lock().unwrap().clone() {
+            opts.file_save_dir = custom_dir;
+        } else if let Some(dir) = &self.storage_dir {
             opts.file_save_dir = dir.join("downloads");
         }
 
@@ -1045,10 +1050,29 @@ impl PrismLinkAndroidClient {
             "alt_f4" => proto::SpecialKeyAction::AltF4,
             "win_key" | "win_super" => proto::SpecialKeyAction::WinSuper,
             "esc" => proto::SpecialKeyAction::Esc,
+            "android_back" => proto::SpecialKeyAction::AndroidBack,
+            "android_home" => proto::SpecialKeyAction::AndroidHome,
+            "android_recents" => proto::SpecialKeyAction::AndroidRecents,
+            "android_power" => proto::SpecialKeyAction::AndroidPower,
+            "android_volume_up" => proto::SpecialKeyAction::AndroidVolumeUp,
+            "android_volume_down" => proto::SpecialKeyAction::AndroidVolumeDown,
+            "android_notifications" => proto::SpecialKeyAction::AndroidNotifications,
+            "android_toggle_screen_off" => proto::SpecialKeyAction::AndroidToggleScreenOff,
             _ => return,
         };
         if let Some(sess) = self.session.lock().unwrap().as_ref() {
             sess.send_special_key(act);
+        }
+    }
+
+    pub fn connected_host_platform(&self) -> String {
+        let guard = self.session.lock().unwrap();
+        match guard.as_ref().map(|s| s.host_platform) {
+            Some(proto::PlatformOs::Android) => "android".into(),
+            Some(proto::PlatformOs::Linux) => "linux".into(),
+            Some(proto::PlatformOs::Windows) => "windows".into(),
+            Some(proto::PlatformOs::Macos) => "macos".into(),
+            _ => "unknown".into(),
         }
     }
 
@@ -1066,8 +1090,14 @@ impl PrismLinkAndroidClient {
     }
 
     pub fn set_file_save_dir(&self, dir: String) {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let path = PathBuf::from(trimmed);
+        *self.file_save_dir.lock().unwrap() = Some(path.clone());
         if let Some(sess) = self.session.lock().unwrap().as_ref() {
-            sess.set_file_save_dir(PathBuf::from(dir));
+            sess.set_file_save_dir(path);
         }
     }
 

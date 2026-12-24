@@ -164,7 +164,9 @@ impl PerPeerAcl {
         let scope = key.split('.').next().unwrap_or_default();
         let allowed = match scope {
             "remote" => {
-                if self.incoming_remote_control == IncomingRemotePolicy::Deny {
+                if self.incoming_remote_control == IncomingRemotePolicy::Deny
+                    || self.blocked("remote")
+                {
                     return false;
                 }
                 match key {
@@ -262,6 +264,8 @@ pub struct PairedDeviceRecord {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PairedDevicesFile {
+    #[serde(default)]
+    revocation_generation: u64,
     #[serde(default = "default_schema_v2")]
     schema_version: u32,
     #[serde(default)]
@@ -275,6 +279,7 @@ fn default_schema_v2() -> u32 {
 /// Persistent unified peer trust store (`paired_devices.toml`).
 #[derive(Debug, Clone, Default)]
 pub struct DeviceTrustStore {
+    revocation_generation: u64,
     devices: BTreeMap<DeviceId, PairedDeviceRecord>,
 }
 
@@ -316,11 +321,15 @@ impl DeviceTrustStore {
             }
             devices.insert(rec.device_id, rec);
         }
-        Ok(Self { devices })
+        Ok(Self {
+            devices,
+            revocation_generation: parsed.revocation_generation,
+        })
     }
 
     pub fn to_toml_string(&self) -> Result<String, PluginError> {
         let file = PairedDevicesFile {
+            revocation_generation: self.revocation_generation,
             schema_version: 3,
             devices: self.devices.values().cloned().collect(),
         };
@@ -399,8 +408,22 @@ impl DeviceTrustStore {
         Some(rec.clone())
     }
 
+    /// Every outstanding invitation (native, Web and collaboration) predating
+    /// a revocation expires, even when the change came from a different process.
+    pub fn revocation_generation(&self) -> u64 {
+        self.revocation_generation
+    }
+
+    pub fn read_generation(path: &Path) -> Option<u64> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        Self::from_toml_str(&raw)
+            .ok()
+            .map(|s| s.revocation_generation)
+    }
+
     pub fn revoke(&mut self, device_id: &DeviceId) -> Option<PairedDeviceRecord> {
         let rec = self.devices.get_mut(device_id)?;
+        self.revocation_generation = self.revocation_generation.saturating_add(1);
         rec.revoked = true;
         Some(rec.clone())
     }
@@ -1004,4 +1027,38 @@ pub fn default_host_data_dir() -> PathBuf {
             .join("host");
     }
     PathBuf::from(".prismlink-host")
+}
+
+#[cfg(test)]
+mod phase5_acl_tests {
+    use super::*;
+
+    #[test]
+    fn block_remote_overrides_unattended_and_all_remote_subkeys() {
+        let mut acl = PerPeerAcl {
+            incoming_remote_control: IncomingRemotePolicy::Unattended,
+            ..PerPeerAcl::default()
+        };
+        acl.rules.insert("remote.input".into(), true);
+        acl.rules.insert("remote.clipboard".into(), true);
+        acl.rules.insert("remote.files".into(), true);
+        acl.rules.insert("remote.gamepad".into(), true);
+        acl.rules.insert("remote.power".into(), true);
+        assert!(acl.permits("remote.input"));
+        assert!(acl.permits("remote.power"));
+
+        acl.rules.insert("block.remote".into(), true);
+        for key in [
+            "remote.input",
+            "remote.clipboard",
+            "remote.files",
+            "remote.gamepad",
+            "remote.power",
+        ] {
+            assert!(
+                !acl.permits(key),
+                "block.remote must deny {key} even under Unattended policy"
+            );
+        }
+    }
 }

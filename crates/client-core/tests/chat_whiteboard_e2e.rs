@@ -312,7 +312,7 @@ trust_source="pairing_pin"
         enable_webrtc_gateway: false,
         enable_admin_http: false,
         issue_pin_on_start: false,
-        require_pin_always: false,
+        require_pin_always: true,
         test_pattern: true,
         data_dir: dir.clone(),
         ..Default::default()
@@ -372,4 +372,179 @@ trust_source="pairing_pin"
     session.disconnect();
     host.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn access_e2e_revocation_requires_new_pin_and_approval_and_resets_grants() {
+    use prismlink_host_core::ApprovalDecision;
+    use prismlink_plugin_core::{DeviceTrustStore, IncomingRemotePolicy};
+    let client = IdentityKeypair::generate();
+    let id = client.node_id();
+    let dir = std::env::temp_dir().join(format!("pl-repair-{id}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let host = HostServer::new_managed(
+        HostConfig {
+            host_name: "Access QA".into(),
+            bind_ip: "127.0.0.1".parse().unwrap(),
+            tcp_port: 0,
+            udp_port: 0,
+            enable_mdns: false,
+            enable_webrtc_gateway: false,
+            enable_admin_http: false,
+            issue_pin_on_start: false,
+            require_pin_always: true,
+            test_pattern: true,
+            data_dir: dir.clone(),
+            ..Default::default()
+        },
+        PlatformOs::Android,
+        Arc::new(TestPatternPipelineFactory::new(640, 360, 30)),
+        Arc::new(NoopInput),
+    )
+    .unwrap()
+    .start()
+    .await
+    .unwrap();
+    let admin = host.admin_handle();
+    let path = dir.join("paired_devices.toml");
+    let controller = dir.join("controller/paired_devices.toml");
+    let dial = |pin: Option<String>| {
+        let mut opts = ConnectOptions::direct_lan(
+            host.tcp_addr,
+            host.udp_addr.port(),
+            ScenePreset::FpsEsports,
+        );
+        opts.device_policy_path = Some(controller.clone());
+        opts.pairing_pin = pin;
+        connect_to_host(&client, opts)
+    };
+    let decide = |allow: bool, repair: bool| {
+        let admin = admin.clone();
+        async move {
+            loop {
+                if let Some(request) = admin.list_pending_approvals().first() {
+                    assert_eq!(request.via == "RePair", repair);
+                    // Stay pending across a policy-watcher tick, including during re-pair.
+                    tokio::time::sleep(Duration::from_millis(230)).await;
+                    assert!(admin.decide_pending_approval(
+                        &request.request_id,
+                        if allow {
+                            ApprovalDecision::Accept(Default::default())
+                        } else {
+                            ApprovalDecision::Reject("operator declined".into())
+                        }
+                    ));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(18), async {
+        for _ in 0..2 {
+            assert!(matches!(
+                dial(None).await.unwrap(),
+                ConnectOutcome::PinRequired { .. }
+            ));
+        }
+        assert_eq!(admin.pairing_attempts().len(), 1);
+        assert!(admin.list_pending_approvals().is_empty());
+        assert!(admin.pin_status().await.pin.is_none());
+        let code = admin.issue_pin().await.pin.unwrap();
+        let (first, ()) = tokio::join!(dial(Some(code.clone())), decide(true, false));
+        let ConnectOutcome::Connected(session) = first.unwrap() else {
+            panic!("first pairing")
+        };
+        let remote = session.host_id;
+        let mut store = DeviceTrustStore::load_from_path(&path).unwrap();
+        store.get_mut(&id).unwrap().acl.allow_notifications = true;
+        store.save_to_path(&path).unwrap();
+        let stale = admin.issue_pin().await.pin.unwrap();
+        assert!(admin.revoke_device(&id.to_string()).unwrap());
+        while !session.is_disconnected() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(matches!(
+            dial(None).await.unwrap(),
+            ConnectOutcome::PinRequired { .. }
+        ));
+        assert!(!matches!(
+            dial(Some(stale)).await,
+            Ok(ConnectOutcome::Connected(_))
+        ));
+        let pin = admin.issue_pin().await.pin.unwrap();
+        let (denied, ()) = tokio::join!(dial(Some(pin)), decide(false, true));
+        assert!(denied.is_err());
+        assert!(
+            DeviceTrustStore::load_from_path(&path)
+                .unwrap()
+                .get(&id)
+                .unwrap()
+                .revoked
+        );
+        let pin = admin.issue_pin().await.pin.unwrap();
+        let (approved, ()) = tokio::join!(dial(Some(pin)), decide(true, true));
+        let ConnectOutcome::Connected(repaired) = approved.unwrap() else {
+            panic!("repair")
+        };
+        let device = admin
+            .list_devices()
+            .into_iter()
+            .find(|d| d.client_id == id)
+            .unwrap();
+        assert!(!device.allow_auto_unlock && !device.skip_approval);
+        let fresh = DeviceTrustStore::load_from_path(&path).unwrap();
+        let record = fresh.get(&id).unwrap();
+        assert!(!record.revoked && !record.acl.allow_notifications);
+        assert_eq!(
+            record.acl.incoming_remote_control,
+            IncomingRemotePolicy::Ask
+        );
+        repaired.disconnect();
+        let (again, ()) = tokio::join!(dial(None), decide(true, false));
+        let ConnectOutcome::Connected(reconnected) = again.unwrap() else {
+            panic!("repeated PIN")
+        };
+        reconnected.disconnect();
+        let mut local = DeviceTrustStore::load_from_path(&controller).unwrap();
+        local.revoke(&remote).unwrap();
+        local.save_to_path(&controller).unwrap();
+        assert!(matches!(
+            dial(None).await.unwrap(),
+            ConnectOutcome::PinRequired { .. }
+        ));
+        assert!(!matches!(
+            dial(Some(code)).await,
+            Ok(ConnectOutcome::Connected(_))
+        ));
+        let pin = admin.issue_pin().await.pin.unwrap();
+        let (reapproved, ()) = tokio::join!(dial(Some(pin)), decide(true, false));
+        let ConnectOutcome::Connected(last) = reapproved.unwrap() else {
+            panic!("local repair")
+        };
+        assert!(
+            !DeviceTrustStore::load_from_path(&controller)
+                .unwrap()
+                .get(&remote)
+                .unwrap()
+                .revoked
+        );
+        last.disconnect();
+        while !admin.active_sessions().is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    host.shutdown().await;
+    drop(admin);
+    for retry in 0..5 {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => break,
+            Err(e) if retry < 4 && e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                tokio::time::sleep(Duration::from_millis(50)).await
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
 }

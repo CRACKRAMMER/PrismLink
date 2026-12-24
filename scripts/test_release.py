@@ -140,32 +140,40 @@ class ReleaseScriptTests(unittest.TestCase):
             downloads = root / 'downloads'
             out = root / 'out'
             sha = 'deadbeef'
+            version = '0.3.0'
 
             # Populate attempt 1 for all platforms, plus attempt 2 for linux-x64.
             for platform, suffixes in release.PLATFORMS.items():
                 folder = downloads / f'prismlink-{platform}-{sha}-1'
                 folder.mkdir(parents=True)
                 for sfx in suffixes:
-                    (folder / f'prismlink-{platform}{sfx}').write_bytes(f'v1-{platform}{sfx}'.encode())
+                    (folder / f'prismlink-v{version}-{platform}{sfx}').write_bytes(f'v1-{platform}{sfx}'.encode())
 
             folder_v2 = downloads / f'prismlink-linux-x64-{sha}-2'
             folder_v2.mkdir(parents=True)
             for sfx in release.PLATFORMS['linux-x64']:
-                (folder_v2 / f'prismlink-linux-x64{sfx}').write_bytes(f'v2-linux-x64{sfx}'.encode())
+                (folder_v2 / f'prismlink-v{version}-linux-x64{sfx}').write_bytes(f'v2-linux-x64{sfx}'.encode())
 
-            result = release.collect(downloads, out, sha)
+            result = release.collect(downloads, out, sha, version)
             checksum_file = out / 'SHA256SUMS.txt'
             self.assertIn(checksum_file, result)
-            self.assertEqual((out / 'prismlink-linux-x64.deb').read_bytes(), b'v2-linux-x64.deb')
+            self.assertEqual((out / 'prismlink-v0.3.0-linux-x64.deb').read_bytes(), b'v2-linux-x64.deb')
             sums_text = checksum_file.read_text(encoding='utf-8')
-            self.assertIn('prismlink-relay-linux-arm64.tar.gz', sums_text)
-            self.assertIn('prismlink-android-arm64.apk', sums_text)
+            self.assertIn('prismlink-v0.3.0-relay-linux-arm64.tar.gz', sums_text)
+            self.assertIn('prismlink-v0.3.0-android-arm64.apk', sums_text)
+            self.assertIn('prismlink-v0.3.0-macos-arm64.dmg', sums_text)
+
+            # Legacy unversioned asset set covers all primary platforms cleanly.
+            legacy = release.legacy_unversioned_asset_names()
+            self.assertIn('prismlink-android-arm64.apk', legacy)
+            self.assertIn('prismlink-macos-arm64.dmg', legacy)
+            self.assertNotIn('prismlink-0.3.0-1-x86_64.pkg.tar.zst', legacy)
 
             # Empty asset must fail fast.
-            (out / 'prismlink-android-arm64.apk').unlink()
-            (downloads / f'prismlink-android-arm64-{sha}-1' / 'prismlink-android-arm64.apk').write_bytes(b'')
+            (out / 'prismlink-v0.3.0-android-arm64.apk').unlink()
+            (downloads / f'prismlink-android-arm64-{sha}-1' / 'prismlink-v0.3.0-android-arm64.apk').write_bytes(b'')
             with self.assertRaisesRegex(ValueError, 'Missing or invalid package'):
-                release.collect(downloads, out, sha)
+                release.collect(downloads, out, sha, version)
 
 
 if __name__ == '__main__':

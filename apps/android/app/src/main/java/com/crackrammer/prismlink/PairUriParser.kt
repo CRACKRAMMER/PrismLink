@@ -13,6 +13,7 @@ data class ParsedPairUri(
     val pin: String?,
     val expiresUnixSecs: Long?,
     val relayServer: String? = null,
+    val scope: String? = null,
 ) {
     fun isExpired(nowUnixSecs: Long = System.currentTimeMillis() / 1000L): Boolean =
         expiresUnixSecs != null && nowUnixSecs > expiresUnixSecs
@@ -69,6 +70,7 @@ object PairUriParser {
         val pin = params["pin"]?.filter { it.isDigit() }?.takeIf { it.length == 6 }
         val exp = params["exp"]?.toLongOrNull()
         val relay = params["relay"]?.trim()?.takeIf { it.isNotEmpty() }
+        val scope = params["scope"]?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
 
         return ParsedPairUri(
             hostId = hid,
@@ -79,6 +81,7 @@ object PairUriParser {
             pin = pin,
             expiresUnixSecs = exp,
             relayServer = relay,
+            scope = scope,
         )
     }
 }

@@ -176,3 +176,129 @@ fn disconnect_interrupts_an_inflight_connection() {
     assert!(client.pending_approval().is_none());
     assert!(client.is_disconnected());
 }
+
+// A running Android Host and its independent collaboration service share the
+// same local policy file, but have their own invitation codes and sockets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn access_e2e_revocation_expires_invitations_across_services() {
+    use prismlink_peer_daemon::{PeerDaemon, PeerDaemonOptions};
+    let root = std::env::temp_dir().join(format!(
+        "pl-access-{}",
+        IdentityKeypair::generate().node_id()
+    ));
+    let dir = root.join("android");
+    let start = |path, name| {
+        let mut opts = PeerDaemonOptions::for_data_dir(path, name);
+        opts.bind_addr = "127.0.0.1:0".parse().unwrap();
+        opts.collaboration_enabled_override = Some(true);
+        PeerDaemon::start(opts)
+    };
+    let android = start(dir.clone(), "Phone").await.unwrap();
+    let computer = start(root.join("desktop"), "Desktop").await.unwrap();
+    use prismlink_host_core::pairing::{AuthorizedClient, TrustSource, TrustStore};
+    computer
+        .connect_to_peer(
+            android.listen_addr(),
+            Some(android.device_id()),
+            Some(android.issue_pairing_pin()),
+            false,
+        )
+        .await
+        .unwrap();
+    let mut legacy = TrustStore::new();
+    legacy.insert(AuthorizedClient {
+        client_id: computer.device_id(),
+        client_name: "Desktop".into(),
+        ed25519_pubkey_hex: android
+            .trust_store()
+            .read()
+            .unwrap()
+            .get(&computer.device_id())
+            .unwrap()
+            .ed25519_pubkey_hex
+            .clone(),
+        trust_source: TrustSource::PairingPin,
+        allow_auto_unlock: true,
+        skip_approval: true,
+    });
+    legacy
+        .save_to_path(&dir.join("authorized_clients.toml"))
+        .unwrap();
+    let host = HostServer::new_managed(
+        HostConfig {
+            bind_ip: "127.0.0.1".parse().unwrap(),
+            tcp_port: 0,
+            udp_port: 0,
+            enable_mdns: false,
+            enable_webrtc_gateway: false,
+            enable_admin_http: false,
+            enable_tray: false,
+            issue_pin_on_start: false,
+            require_pin_always: true,
+            test_pattern: true,
+            data_dir: dir.clone(),
+            settings_path: Some(dir.join("host.toml")),
+            ..Default::default()
+        },
+        proto::PlatformOs::Android,
+        Arc::new(TestPatternPipelineFactory::new(640, 360, 30)),
+        Arc::new(NoopInput),
+    )
+    .unwrap()
+    .start()
+    .await
+    .unwrap();
+    let admin = host.admin_handle();
+    let pair = |code| {
+        computer.connect_to_peer(
+            android.listen_addr(),
+            Some(android.device_id()),
+            Some(code),
+            false,
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(12), async {
+        assert!(admin.list_devices()[0].allow_auto_unlock);
+        assert!(admin.issue_pin().await.active);
+        android.revoke_peer(computer.device_id()).unwrap();
+        assert!(!admin.pin_status().await.active);
+        // Simulate a failed legacy purge followed by a read before re-pair.
+        legacy
+            .save_to_path(&dir.join("authorized_clients.toml"))
+            .unwrap();
+        assert!(admin.list_devices().is_empty());
+        let fresh = admin.issue_pin().await.pin.unwrap();
+        assert_eq!(admin.pin_status().await.pin.as_ref(), Some(&fresh));
+        pair(android.issue_pairing_pin()).await.unwrap();
+        assert!(
+            admin.list_devices().is_empty(),
+            "old grants survived re-pair"
+        );
+        assert!(
+            TrustStore::load_from_path(&dir.join("authorized_clients.toml"))
+                .unwrap()
+                .list()
+                .is_empty()
+        );
+        let code = android.issue_pairing_pin();
+        assert!(android.matches_active_pairing_pin(&code));
+        assert!(
+            admin
+                .revoke_device(&computer.device_id().to_string())
+                .unwrap()
+        );
+        assert!(!android.matches_active_pairing_pin(&code));
+        assert!(android.status_snapshot().pairing_generation.is_none());
+        assert!(pair(code).await.is_err());
+        let fresh = android.issue_pairing_pin();
+        assert!(android.matches_active_pairing_pin(&fresh));
+        pair(fresh).await.unwrap();
+        assert!(android.status_snapshot().pairing_generation.is_none());
+    })
+    .await
+    .unwrap();
+    host.shutdown().await;
+    drop(android);
+    drop(computer);
+    let _ = std::fs::remove_dir_all(root);
+}

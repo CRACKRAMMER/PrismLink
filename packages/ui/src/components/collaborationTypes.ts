@@ -98,12 +98,14 @@ export interface PlayerTarget {
 
 export interface CollaborationHubProps {
   zh?: boolean;
+  focusDeviceId?: string | null;
   busy?: boolean;
   mediaBusy?: boolean;
   enabled?: boolean;
   target?: PlayerTarget | null;
   onTargetChange?: (target: PlayerTarget) => void;
   onRevokePeer?: (id: string) => void;
+  onPairAgain?: (peer: PairedPeerDeviceDto) => void;
   onReconnect?: (peer: PairedPeerDeviceDto) => void;
   onShareFile?: (id: string) => void;
   sendingTo?: string | null;

@@ -99,6 +99,7 @@ pub struct AndroidPairedPeer {
     pub network_type: String,
     pub remote_host_ready: bool,
     pub remote_endpoints: Vec<String>,
+    pub collaboration_endpoints: Vec<String>,
     pub acl: AndroidPerPeerAcl,
 }
 
@@ -138,9 +139,32 @@ pub struct AndroidClipboardHistoryItem {
 /// Unified PrismLink 2.0 Android Peer Daemon handle hosted inside `ForegroundService`.
 #[derive(uniffi::Object)]
 pub struct PrismLinkPeerDaemon {
-    rt: tokio::runtime::Runtime,
+    rt: Mutex<Option<tokio::runtime::Runtime>>,
     daemon: Arc<PeerDaemon>,
     ui_queue: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl PrismLinkPeerDaemon {
+    fn block_on<F: std::future::Future>(&self, fut: F) -> Result<F::Output, PrismLinkFfiError> {
+        let guard = self.rt.lock().unwrap();
+        let rt = guard
+            .as_ref()
+            .ok_or_else(|| PrismLinkFfiError::ConnectionFailed {
+                reason: "peer daemon runtime has shut down".into(),
+            })?;
+        Ok(rt.block_on(fut))
+    }
+}
+
+impl Drop for PrismLinkPeerDaemon {
+    fn drop(&mut self) {
+        self.daemon.shutdown_connections();
+        if let Ok(mut guard) = self.rt.lock()
+            && let Some(rt) = guard.take()
+        {
+            rt.shutdown_timeout(std::time::Duration::from_millis(500));
+        }
+    }
 }
 
 #[uniffi::export]
@@ -198,7 +222,7 @@ impl PrismLinkPeerDaemon {
         });
 
         Ok(Arc::new(Self {
-            rt,
+            rt: Mutex::new(Some(rt)),
             daemon,
             ui_queue,
         }))
@@ -219,6 +243,10 @@ impl PrismLinkPeerDaemon {
 
     pub fn issue_pairing_pin(&self) -> String {
         self.daemon.issue_pairing_pin()
+    }
+
+    pub fn is_pairing_code_active(&self, code: String) -> bool {
+        self.daemon.matches_active_pairing_pin(&code)
     }
 
     pub fn connect_peer(
@@ -245,11 +273,10 @@ impl PrismLinkPeerDaemon {
             _ => None,
         };
         let (peer_id, _outcome) = self
-            .rt
             .block_on(
                 self.daemon
                     .connect_to_peer(addr, expected, pairing_pin, via_relay),
-            )
+            )?
             .map_err(|e| PrismLinkFfiError::ConnectionFailed {
                 reason: e.to_string(),
             })?;
@@ -273,18 +300,20 @@ impl PrismLinkPeerDaemon {
                     is_charging: tele.is_charging,
                     network_type: tele.network_type.as_str().to_owned(),
                     remote_host_ready: tele.remote_host_ready,
-                    remote_endpoints: p
-                        .record
-                        .addresses
-                        .iter()
-                        .filter_map(|addr| {
-                            let ip = addr
-                                .parse::<IpAddr>()
-                                .or_else(|_| addr.parse::<SocketAddr>().map(|a| a.ip()))
-                                .ok()?;
-                            Some(SocketAddr::new(ip, 48989).to_string())
-                        })
-                        .collect(),
+                    remote_endpoints: endpoints(
+                        &p.record.addresses,
+                        prismlink_net::DEFAULT_TCP_PORT,
+                    ),
+                    collaboration_endpoints: endpoints(
+                        &p.record.addresses,
+                        if p.record.tcp_port == 0
+                            || p.record.trust_source == "migrated_v02_known_host"
+                        {
+                            prismlink_peer_daemon::DEFAULT_PEER_TCP_PORT
+                        } else {
+                            p.record.tcp_port
+                        },
+                    ),
                     acl: AndroidPerPeerAcl::from(&p.record.acl),
                 }
             })
@@ -358,16 +387,15 @@ impl PrismLinkPeerDaemon {
     }
 
     pub fn send_file(&self, device_id: String, path: String) -> Result<u64, PrismLinkFfiError> {
-        self.rt
-            .block_on(self.daemon.fileshare().send_file_to_peer(
-                self.daemon.plugin_bus().context(),
-                device_id.parse().map_err(ffi_failure)?,
-                std::path::Path::new(&path),
-                None,
-                0,
-                1,
-            ))
-            .map_err(ffi_failure)
+        self.block_on(self.daemon.fileshare().send_file_to_peer(
+            self.daemon.plugin_bus().context(),
+            device_id.parse().map_err(ffi_failure)?,
+            std::path::Path::new(&path),
+            None,
+            0,
+            1,
+        ))?
+        .map_err(ffi_failure)
     }
 
     pub fn list_notifications(&self) -> Vec<AndroidSyncedNotification> {
@@ -409,12 +437,10 @@ impl PrismLinkPeerDaemon {
         let plugin = self.daemon.notification();
         let ctx = self.daemon.plugin_bus().context();
         if let Some(action) = reply_action {
-            self.rt
-                .block_on(plugin.reply_notification(ctx, id, &key, &action, &body))
+            self.block_on(plugin.reply_notification(ctx, id, &key, &action, &body))?
                 .map_err(ffi_failure)
         } else {
-            self.rt
-                .block_on(plugin.dismiss_notification(ctx, id, &key))
+            self.block_on(plugin.dismiss_notification(ctx, id, &key))?
                 .map_err(ffi_failure)
         }
     }
@@ -453,12 +479,12 @@ impl PrismLinkPeerDaemon {
             screen_locked,
             timestamp_ms: 0,
         };
-        self.rt
-            .block_on(self.daemon.telemetry().update_local_and_broadcast(
-                self.daemon.plugin_bus().context(),
-                snap,
-                false,
-            )) as u32
+        self.block_on(self.daemon.telemetry().update_local_and_broadcast(
+            self.daemon.plugin_bus().context(),
+            snap,
+            false,
+        ))
+        .unwrap_or(0) as u32
     }
 
     pub fn ring_peer(
@@ -472,17 +498,16 @@ impl PrismLinkPeerDaemon {
             .map_err(|e| PrismLinkFfiError::InvalidAddress {
                 reason: e.to_string(),
             })?;
-        self.rt
-            .block_on(self.daemon.telemetry().ring_peer(
-                self.daemon.plugin_bus().context(),
-                id,
-                duration_secs,
-                "default",
-                stop,
-            ))
-            .map_err(|e| PrismLinkFfiError::ConnectionFailed {
-                reason: e.to_string(),
-            })?;
+        self.block_on(self.daemon.telemetry().ring_peer(
+            self.daemon.plugin_bus().context(),
+            id,
+            duration_secs,
+            "default",
+            stop,
+        ))?
+        .map_err(|e| PrismLinkFfiError::ConnectionFailed {
+            reason: e.to_string(),
+        })?;
         Ok(())
     }
 
@@ -506,16 +531,15 @@ impl PrismLinkPeerDaemon {
             android_is_sensitive,
             windows_can_include_in_history: None,
         };
-        match self
-            .rt
-            .block_on(self.daemon.clipboard().broadcast_local_text(
-                self.daemon.plugin_bus().context(),
-                &text,
-                &meta,
-            )) {
-            Ok(LocalClipboardV2Ingest::RejectedSensitive) => "rejected_sensitive".into(),
-            Ok(LocalClipboardV2Ingest::SuppressedAntiLoop) => "suppressed".into(),
-            Ok(LocalClipboardV2Ingest::Accepted(_)) => "accepted".into(),
+        match self.block_on(self.daemon.clipboard().broadcast_local_text(
+            self.daemon.plugin_bus().context(),
+            &text,
+            &meta,
+        )) {
+            Ok(Ok(LocalClipboardV2Ingest::RejectedSensitive)) => "rejected_sensitive".into(),
+            Ok(Ok(LocalClipboardV2Ingest::SuppressedAntiLoop)) => "suppressed".into(),
+            Ok(Ok(LocalClipboardV2Ingest::Accepted(_))) => "accepted".into(),
+            Ok(Err(e)) => format!("error:{e}"),
             Err(e) => format!("error:{e}"),
         }
     }
@@ -530,12 +554,11 @@ impl PrismLinkPeerDaemon {
             ..Default::default()
         };
         let result = self
-            .rt
             .block_on(self.daemon.clipboard().broadcast_local_image(
                 self.daemon.plugin_bus().context(),
                 &bytes,
                 &meta,
-            ))
+            ))?
             .map_err(ffi_failure)?;
         Ok(matches!(result, LocalClipboardV2Ingest::Accepted(_)))
     }
@@ -545,15 +568,14 @@ impl PrismLinkPeerDaemon {
         device_id: String,
         item_id: String,
     ) -> Result<(), PrismLinkFfiError> {
-        self.rt
-            .block_on(self.daemon.clipboard().fetch_blob_from_peer(
-                self.daemon.plugin_bus().context(),
-                device_id.parse().map_err(ffi_failure)?,
-                &item_id,
-                true,
-            ))
-            .map(|_| ())
-            .map_err(ffi_failure)
+        self.block_on(self.daemon.clipboard().fetch_blob_from_peer(
+            self.daemon.plugin_bus().context(),
+            device_id.parse().map_err(ffi_failure)?,
+            &item_id,
+            true,
+        ))?
+        .map(|_| ())
+        .map_err(ffi_failure)
     }
 
     pub fn list_clipboard_history(&self) -> Vec<AndroidClipboardHistoryItem> {
@@ -591,18 +613,17 @@ impl PrismLinkPeerDaemon {
             .map_err(|e| PrismLinkFfiError::InvalidAddress {
                 reason: e.to_string(),
             })?;
-        self.rt
-            .block_on(self.daemon.fileshare().share_url_or_text(
-                self.daemon.plugin_bus().context(),
-                id,
-                is_url,
-                &content,
-                &title,
-                auto_open,
-            ))
-            .map_err(|e| PrismLinkFfiError::ConnectionFailed {
-                reason: e.to_string(),
-            })
+        self.block_on(self.daemon.fileshare().share_url_or_text(
+            self.daemon.plugin_bus().context(),
+            id,
+            is_url,
+            &content,
+            &title,
+            auto_open,
+        ))?
+        .map_err(|e| PrismLinkFfiError::ConnectionFailed {
+            reason: e.to_string(),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -639,11 +660,12 @@ impl PrismLinkPeerDaemon {
             actions,
             has_content_intent,
         );
-        self.rt.block_on(
+        self.block_on(
             self.daemon
                 .notification()
                 .broadcast_notification(self.daemon.plugin_bus().context(), &msg),
-        ) as u32
+        )
+        .unwrap_or(0) as u32
     }
 
     pub fn list_players(&self) -> Vec<AndroidPlayer> {
@@ -704,17 +726,29 @@ impl PrismLinkPeerDaemon {
                 });
             }
         };
-        self.rt
-            .block_on(self.daemon.media().send_control_to(
-                self.daemon.plugin_bus().context(),
-                id,
-                &player_id,
-                action,
-            ))
-            .map_err(|e| PrismLinkFfiError::ConnectionFailed {
-                reason: e.to_string(),
-            })
+        self.block_on(self.daemon.media().send_control_to(
+            self.daemon.plugin_bus().context(),
+            id,
+            &player_id,
+            action,
+        ))?
+        .map_err(|e| PrismLinkFfiError::ConnectionFailed {
+            reason: e.to_string(),
+        })
     }
+}
+
+fn endpoints(addresses: &[String], port: u16) -> Vec<String> {
+    addresses
+        .iter()
+        .filter_map(|addr| {
+            let ip = addr
+                .parse::<IpAddr>()
+                .or_else(|_| addr.parse::<SocketAddr>().map(|a| a.ip()))
+                .ok()?;
+            Some(SocketAddr::new(ip, port).to_string())
+        })
+        .collect()
 }
 
 fn ffi_failure(e: impl std::fmt::Display) -> PrismLinkFfiError {
@@ -775,6 +809,12 @@ pub trait AndroidCollaborationCallback: Send + Sync {
     fn control_player(&self, player_id: String, command: String, value: u64) -> String;
     fn dismiss_notification(&self, key: String);
     fn reply_notification(&self, key: String, action_id: String, body: String) -> bool;
+    fn open_remote_notification(
+        &self,
+        notif_key: String,
+        package_name: String,
+        prefer_virtual_display: bool,
+    );
 }
 
 struct AndroidBridge(Arc<dyn AndroidCollaborationCallback>);
@@ -825,6 +865,24 @@ impl NotificationPlatformBridge for AndroidBridge {
         .map_err(|_| "execution_failed".to_owned())?
         .then(String::new)
         .ok_or_else(|| "permission_denied".to_owned())
+    }
+    async fn handle_open_remote_request(
+        &self,
+        _from_peer: DeviceId,
+        notif_key: &str,
+        package_name: &str,
+        prefer_virtual_display: bool,
+        _virtual_width: u32,
+        _virtual_height: u32,
+        _virtual_dpi: u32,
+    ) {
+        let cb = Arc::clone(&self.0);
+        let key_owned = notif_key.to_owned();
+        let pkg_owned = package_name.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            cb.open_remote_notification(key_owned, pkg_owned, prefer_virtual_display)
+        })
+        .await;
     }
 }
 

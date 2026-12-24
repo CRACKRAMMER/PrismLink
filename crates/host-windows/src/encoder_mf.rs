@@ -763,40 +763,60 @@ impl D3d11MfEncoder {
                 self.async_have_output -= 1;
             }
 
-            let provided_sample: Option<IMFSample> = if self.mft_provides_samples {
-                None
-            } else {
-                let s: IMFSample = MFCreateSample()
-                    .map_err(|e| HostError::Encoder(format!("MFCreateSample(out) failed: {e}")))?;
-                let b: IMFMediaBuffer = MFCreateMemoryBuffer(self.output_buf_size)
-                    .map_err(|e| HostError::Encoder(format!("MFCreateMemoryBuffer failed: {e}")))?;
-                s.AddBuffer(&b)
-                    .map_err(|e| HostError::Encoder(format!("AddBuffer(out) failed: {e}")))?;
-                Some(s)
-            };
+            let mut out_guard = None;
+            for attempt in 0..2 {
+                let provided_sample: Option<IMFSample> = if self.mft_provides_samples {
+                    None
+                } else {
+                    let s: IMFSample = MFCreateSample().map_err(|e| {
+                        HostError::Encoder(format!("MFCreateSample(out) failed: {e}"))
+                    })?;
+                    let b: IMFMediaBuffer =
+                        MFCreateMemoryBuffer(self.output_buf_size).map_err(|e| {
+                            HostError::Encoder(format!("MFCreateMemoryBuffer failed: {e}"))
+                        })?;
+                    s.AddBuffer(&b)
+                        .map_err(|e| HostError::Encoder(format!("AddBuffer(out) failed: {e}")))?;
+                    Some(s)
+                };
 
-            let mut out_guard = MftOutBufGuard([MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: ManuallyDrop::new(provided_sample),
-                dwStatus: 0,
-                pEvents: ManuallyDrop::new(None),
-            }]);
-            let mut status: u32 = 0;
-            match self.mft.ProcessOutput(0, &mut out_guard.0, &mut status) {
-                Ok(()) => {}
-                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
-                    return Ok(None);
-                }
-                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    warn!("Windows MFT signaled stream change; renegotiating output type");
-                    drop(out_guard);
-                    self.renegotiate_output_type();
-                    return Ok(None);
-                }
-                Err(e) => {
-                    return Err(HostError::Encoder(format!("MFT ProcessOutput failed: {e}")));
+                let mut guard = MftOutBufGuard([MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: ManuallyDrop::new(provided_sample),
+                    dwStatus: 0,
+                    pEvents: ManuallyDrop::new(None),
+                }]);
+                let mut status: u32 = 0;
+                match self.mft.ProcessOutput(0, &mut guard.0, &mut status) {
+                    Ok(()) => {
+                        out_guard = Some(guard);
+                        break;
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                        return Ok(None);
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        warn!(
+                            attempt,
+                            "Windows MFT signaled stream change; renegotiating output type and retrying"
+                        );
+                        drop(guard);
+                        self.renegotiate_output_type();
+                        if attempt == 1 {
+                            if self.is_async {
+                                self.async_have_output = self.async_have_output.saturating_add(1);
+                            }
+                            return Ok(None);
+                        }
+                    }
+                    Err(e) => {
+                        return Err(HostError::Encoder(format!("MFT ProcessOutput failed: {e}")));
+                    }
                 }
             }
+            let Some(out_guard) = out_guard else {
+                return Ok(None);
+            };
 
             let encode_us = t_enc.elapsed().as_micros() as u32;
             let Some(sample_ref) = out_guard.0[0].pSample.as_ref() else {

@@ -238,19 +238,29 @@ async fn fetch_limited_text(
     accept: &str,
     max_bytes: usize,
 ) -> Result<(reqwest::StatusCode, String), String> {
-    let resp = client
+    let mut resp = client
         .get(url)
         .header("Accept", accept)
         .send()
         .await
         .map_err(|e| format!("network error: {e}"))?;
     let status = resp.status();
-    let bytes = resp
-        .bytes()
+    let mut buf = Vec::with_capacity(max_bytes.min(16 * 1024));
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("response read error: {e}"))?;
-    let slice = &bytes[..bytes.len().min(max_bytes)];
-    Ok((status, String::from_utf8_lossy(slice).into_owned()))
+        .map_err(|e| format!("response read error: {e}"))?
+    {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    Ok((status, String::from_utf8_lossy(&buf).into_owned()))
 }
 
 async fn fetch_latest_release(
@@ -618,5 +628,40 @@ mod tests {
 
         let (and, _) = pick_recommended_asset(&assets, "android", "aarch64", "android", false);
         assert_eq!(and.unwrap().name, "prismlink-android-arm64.apk");
+    }
+
+    #[test]
+    fn pick_recommended_asset_matches_versioned_release_assets() {
+        let assets = vec![
+            mk("prismlink-v0.3.0-macos-arm64.dmg"),
+            mk("prismlink-v0.3.0-windows-x64.msi"),
+            mk("prismlink-v0.3.0-windows-x64.zip"),
+            mk("prismlink-v0.3.0-linux-x64.AppImage"),
+            mk("prismlink-v0.3.0-linux-x64.deb"),
+            mk("prismlink-v0.3.0-linux-x64.rpm"),
+            mk("prismlink-v0.3.0-linux-x64.tar.gz"),
+            mk("prismlink-v0.3.0-relay-linux-x64.tar.gz"),
+            mk("prismlink-v0.3.0-relay-linux-arm64.tar.gz"),
+            mk("prismlink-0.3.0-1-x86_64.pkg.tar.zst"),
+            mk("prismlink-relay-0.3.0-1-x86_64.pkg.tar.zst"),
+            mk("prismlink-v0.3.0-android-arm64.apk"),
+        ];
+
+        let (mac, mac_hint) = pick_recommended_asset(&assets, "macos", "aarch64", "desktop", false);
+        assert_eq!(mac.unwrap().name, "prismlink-v0.3.0-macos-arm64.dmg");
+        assert_eq!(mac_hint.as_deref(), Some("brew upgrade --cask prismlink"));
+
+        let (arch, arch_hint) = pick_recommended_asset(&assets, "linux", "x86_64", "desktop", true);
+        assert_eq!(arch.unwrap().name, "prismlink-0.3.0-1-x86_64.pkg.tar.zst");
+        assert_eq!(arch_hint.as_deref(), Some("sudo pacman -Syu prismlink"));
+
+        let (lin, _) = pick_recommended_asset(&assets, "linux", "x86_64", "desktop", false);
+        assert_eq!(lin.unwrap().name, "prismlink-v0.3.0-linux-x64.AppImage");
+
+        let (win, _) = pick_recommended_asset(&assets, "windows", "x86_64", "desktop", false);
+        assert_eq!(win.unwrap().name, "prismlink-v0.3.0-windows-x64.msi");
+
+        let (and, _) = pick_recommended_asset(&assets, "android", "aarch64", "android", false);
+        assert_eq!(and.unwrap().name, "prismlink-v0.3.0-android-arm64.apk");
     }
 }

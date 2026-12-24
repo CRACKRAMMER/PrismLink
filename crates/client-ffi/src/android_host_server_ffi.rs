@@ -54,6 +54,7 @@ pub trait AndroidHostInputCallback: Send + Sync {
     fn on_scroll(&self, dx: f32, dy: f32, display_id: u32);
     fn on_text_paste(&self, utf8_text: String, display_id: u32);
     fn on_release_all_inputs(&self, display_id: u32);
+    fn on_special_action(&self, action: String, display_id: u32);
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -77,6 +78,14 @@ pub struct AndroidHostPinInfo {
     pub pin: String,
     pub expires_unix_secs: u64,
     pub pairing_uri: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AndroidPairingAttempt {
+    pub client_id: String,
+    pub client_name: String,
+    pub peer_addr: String,
+    pub requested_at_unix: u64,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -195,6 +204,11 @@ impl AndroidPrivilegedInputSink for FfiPrivilegedInputSink {
     fn release_all_inputs(&self, display_id: u32) -> Result<(), String> {
         self.cb.on_release_all_inputs(display_id);
         Ok(())
+    }
+
+    fn inject_special_action(&self, action: &str, display_id: u32) -> Result<bool, String> {
+        self.cb.on_special_action(action.to_owned(), display_id);
+        Ok(true)
     }
 }
 
@@ -464,6 +478,19 @@ impl PrismLinkAndroidHostServer {
         self.video_factory.fail_active_capture(reason);
     }
 
+    pub fn list_pairing_attempts(&self) -> Vec<AndroidPairingAttempt> {
+        self.admin_handle
+            .pairing_attempts()
+            .into_iter()
+            .map(|a| AndroidPairingAttempt {
+                client_id: a.client_id,
+                client_name: a.client_name,
+                peer_addr: a.peer_addr,
+                requested_at_unix: a.requested_at_unix,
+            })
+            .collect()
+    }
+
     pub fn list_pending_approvals(&self) -> Vec<AndroidHostPendingApproval> {
         self.admin_handle
             .list_pending_approvals()
@@ -632,6 +659,7 @@ mod tests {
         fn on_scroll(&self, _dx: f32, _dy: f32, _did: u32) {}
         fn on_text_paste(&self, _text: String, _did: u32) {}
         fn on_release_all_inputs(&self, _did: u32) {}
+        fn on_special_action(&self, _action: String, _did: u32) {}
     }
 
     #[test]

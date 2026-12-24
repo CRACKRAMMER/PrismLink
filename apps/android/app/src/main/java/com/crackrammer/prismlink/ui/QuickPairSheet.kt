@@ -252,7 +252,12 @@ fun QuickPairSheet(
                             OutlinedButton(
                                 onClick = {
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                                    val clip = runCatching { cm?.primaryClip }.getOrNull()
+                                    val pasted = if (clip != null && clip.itemCount > 0) {
+                                        clip.getItemAt(0)?.text?.toString()
+                                    } else {
+                                        null
+                                    }
                                     if (!pasted.isNullOrBlank()) uriDraft = pasted.trim()
                                 },
                                 modifier = Modifier.weight(1f),

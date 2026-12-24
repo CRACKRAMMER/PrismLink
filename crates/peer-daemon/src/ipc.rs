@@ -165,6 +165,8 @@ impl DaemonIpcRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatusSnapshot {
+    #[serde(default)]
+    pub pairing_generation: Option<String>,
     pub collaboration_enabled: bool,
     pub device_id: String,
     pub device_name: String,

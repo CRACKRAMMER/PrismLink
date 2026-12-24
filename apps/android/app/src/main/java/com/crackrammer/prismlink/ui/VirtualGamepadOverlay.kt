@@ -1,9 +1,13 @@
 package com.crackrammer.prismlink.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -49,6 +53,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -69,16 +74,18 @@ fun VirtualGamepadOverlay(
     onResetProfile: () -> Unit,
     onExitEditMode: () -> Unit,
     onGamepadState: (buttons: UInt, lx: Short, ly: Short, rx: Short, ry: Short, lt: UShort, rt: UShort) -> Unit,
-    onSendPcKey: (hidUsage: UShort, pressed: Boolean) -> Unit,
+    allowKeys: Boolean,
+    allowPad: Boolean,
+    onKey: (VirtualControlPlacement, Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPrismColors.current
     val density = LocalDensity.current
-    var buttonMask by remember { mutableIntStateOf(0) }
-    var leftStick by remember { mutableStateOf(Offset.Zero) }
-    var rightStick by remember { mutableStateOf(Offset.Zero) }
-    var leftTrigger by remember { mutableStateOf(false) }
-    var rightTrigger by remember { mutableStateOf(false) }
+    val bits = remember(allowPad, profile.id) { mutableMapOf<String, Int>() }
+    var leftStick by remember(allowPad, profile.id) { mutableStateOf(Offset.Zero) }
+    var rightStick by remember(allowPad, profile.id) { mutableStateOf(Offset.Zero) }
+    var leftTrigger by remember(allowPad, profile.id) { mutableStateOf(false) }
+    var rightTrigger by remember(allowPad, profile.id) { mutableStateOf(false) }
     var selectedControlId by remember(profile.id, editMode) {
         mutableStateOf(profile.controls.firstOrNull()?.id)
     }
@@ -86,7 +93,7 @@ fun VirtualGamepadOverlay(
     fun emit() {
         val toAxis = { v: Float -> (v.coerceIn(-1f, 1f) * 32767f).roundToInt().toShort() }
         onGamepadState(
-            buttonMask.toUInt(),
+            bits.values.fold(0) { mask, bit -> mask or (1 shl bit) }.toUInt(),
             toAxis(leftStick.x),
             toAxis(leftStick.y),
             toAxis(rightStick.x),
@@ -96,9 +103,15 @@ fun VirtualGamepadOverlay(
         )
     }
 
-    fun setBit(bit: Int, pressed: Boolean) {
-        buttonMask = if (pressed) buttonMask or (1 shl bit) else buttonMask and (1 shl bit).inv()
+    fun setBit(owner: String, bit: Int, pressed: Boolean) {
+        if (bit !in 0..14) return
+        if (pressed) bits[owner] = bit else bits.remove(owner)
         emit()
+    }
+
+    var mapping by remember(profile.id, editMode) { mutableStateOf(false) }
+    if (mapping) {
+        KeyMappingDialog(zh, profile, selectedControlId, { selectedControlId = it }, onProfileChange) { mapping = false }
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize().displayCutoutPadding()) {
@@ -107,16 +120,19 @@ fun VirtualGamepadOverlay(
 
         for (ctrl in profile.controls) {
             if (!ctrl.visible && !editMode) continue
-            key(ctrl.id) {
+            val isKey = ctrl.kind == VirtualControlKind.PC_KEY || ctrl.kind == VirtualControlKind.MOUSE_BUTTON
+            val interactive = !editMode && if (isKey) allowKeys else allowPad
+            if (!editMode && !interactive) continue
+            key(profile.id, ctrl.id, ctrl.code, ctrl.kind) {
                 val baseDp: Dp = when (ctrl.kind) {
                     VirtualControlKind.STICK_LEFT, VirtualControlKind.STICK_RIGHT -> 112.dp
                     VirtualControlKind.DPAD -> 110.dp
                     VirtualControlKind.TRIGGER_LEFT, VirtualControlKind.TRIGGER_RIGHT -> 58.dp
-                    VirtualControlKind.PC_KEY -> 54.dp
+                    VirtualControlKind.PC_KEY, VirtualControlKind.MOUSE_BUTTON -> 54.dp
                     VirtualControlKind.GAMEPAD_BUTTON -> if (ctrl.label.length > 2) 54.dp else 46.dp
                 }
                 val heightDp: Dp = when (ctrl.kind) {
-                    VirtualControlKind.TRIGGER_LEFT, VirtualControlKind.TRIGGER_RIGHT, VirtualControlKind.PC_KEY -> 36.dp
+                    VirtualControlKind.TRIGGER_LEFT, VirtualControlKind.TRIGGER_RIGHT, VirtualControlKind.PC_KEY, VirtualControlKind.MOUSE_BUTTON -> 36.dp
                     VirtualControlKind.GAMEPAD_BUTTON -> if (ctrl.label.length > 2) 34.dp else 46.dp
                     else -> baseDp
                 }
@@ -174,7 +190,7 @@ fun VirtualGamepadOverlay(
                         VirtualControlKind.STICK_LEFT -> VirtualThumbstick(
                             label = ctrl.label,
                             sizeDp = scaledW,
-                            interactive = !editMode,
+                            interactive = interactive,
                             onMoved = { vec ->
                                 leftStick = vec
                                 emit()
@@ -183,7 +199,7 @@ fun VirtualGamepadOverlay(
                         VirtualControlKind.STICK_RIGHT -> VirtualThumbstick(
                             label = ctrl.label,
                             sizeDp = scaledW,
-                            interactive = !editMode,
+                            interactive = interactive,
                             onMoved = { vec ->
                                 rightStick = vec
                                 emit()
@@ -191,14 +207,14 @@ fun VirtualGamepadOverlay(
                         )
                         VirtualControlKind.DPAD -> VirtualDpad(
                             sizeDp = scaledW,
-                            interactive = !editMode,
-                            onDirChange = { bit, pressed -> setBit(bit, pressed) },
+                            interactive = interactive,
+                            onDirChange = { bit, pressed -> setBit("${ctrl.id}-$bit", bit, pressed) },
                         )
                         VirtualControlKind.TRIGGER_LEFT -> PadControlPill(
                             label = ctrl.label,
                             widthDp = scaledW,
                             heightDp = scaledH,
-                            interactive = !editMode,
+                            interactive = interactive,
                             onPressChange = { p ->
                                 leftTrigger = p
                                 emit()
@@ -208,7 +224,7 @@ fun VirtualGamepadOverlay(
                             label = ctrl.label,
                             widthDp = scaledW,
                             heightDp = scaledH,
-                            interactive = !editMode,
+                            interactive = interactive,
                             onPressChange = { p ->
                                 rightTrigger = p
                                 emit()
@@ -219,26 +235,26 @@ fun VirtualGamepadOverlay(
                                 PadControlCircle(
                                     label = ctrl.label,
                                     sizeDp = scaledW,
-                                    interactive = !editMode,
-                                    onPressChange = { p -> setBit(ctrl.code, p) },
+                                    interactive = interactive,
+                                    onPressChange = { p -> setBit(ctrl.id, ctrl.code, p) },
                                 )
                             } else {
                                 PadControlPill(
                                     label = ctrl.label,
                                     widthDp = scaledW,
                                     heightDp = scaledH,
-                                    interactive = !editMode,
-                                    onPressChange = { p -> setBit(ctrl.code, p) },
+                                    interactive = interactive,
+                                    onPressChange = { p -> setBit(ctrl.id, ctrl.code, p) },
                                 )
                             }
                         }
-                        VirtualControlKind.PC_KEY -> PadControlPill(
+                        VirtualControlKind.PC_KEY, VirtualControlKind.MOUSE_BUTTON -> PadControlPill(
                             label = ctrl.label,
                             widthDp = scaledW,
                             heightDp = scaledH,
                             accent = true,
-                            interactive = !editMode,
-                            onPressChange = { p -> onSendPcKey(ctrl.code.toUShort(), p) },
+                            interactive = interactive,
+                            onPressChange = { p -> onKey(ctrl, p) },
                         )
                     }
                 }
@@ -250,12 +266,13 @@ fun VirtualGamepadOverlay(
             val selected = profile.controls.firstOrNull { it.id == selectedControlId }
             Column(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
+                    .align(if ((selected?.normY ?: 0f) > 0.55f) Alignment.TopCenter else Alignment.BottomCenter)
                     .padding(horizontal = 12.dp, vertical = 12.dp)
                     .widthIn(max = 720.dp)
                     .clip(RoundedCornerShape(14.dp))
                     .background(colors.hudGlass)
                     .border(1.dp, colors.accentPrimary, RoundedCornerShape(14.dp))
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -279,6 +296,11 @@ fun VirtualGamepadOverlay(
                             onClick = { onSwitchProfile(p.id) },
                         )
                     }
+                    EditorChip(
+                        label = zh.tr("按键映射", "Map buttons"),
+                        active = false,
+                        onClick = { mapping = true },
+                    )
                     EditorChip(
                         label = if (zh) "重置" else "Reset",
                         active = false,
@@ -377,32 +399,41 @@ private fun VirtualThumbstick(
                 if (interactive) {
                     val latestOnMoved by rememberUpdatedState(onMoved)
                     Modifier.pointerInput(sizeDp) {
-                        val radius = size.width * 0.38f
-                        detectDragGestures(
-                            onDragStart = { active = true },
-                            onDragEnd = {
-                                active = false
-                                knob = Offset.Zero
-                                latestOnMoved(Offset.Zero)
-                            },
-                            onDragCancel = {
-                                active = false
-                                knob = Offset.Zero
-                                latestOnMoved(Offset.Zero)
-                            },
-                            onDrag = { change, dragAmount ->
-                                change.consume()
-                                val next = knob + dragAmount
-                                val dist = hypot(next.x, next.y)
-                                val clamped = if (dist > radius && dist > 0.001f) {
-                                    Offset(next.x / dist * radius, next.y / dist * radius)
-                                } else {
-                                    next
+                        val radius = (size.width * 0.38f).coerceAtLeast(1f)
+                        val center = Offset(size.width / 2f, size.height / 2f)
+                        fun updateFor(pos: Offset) {
+                            val raw = pos - center
+                            val dist = hypot(raw.x, raw.y)
+                            val clamped = if (dist > radius && dist > 0.001f) {
+                                Offset(raw.x / dist * radius, raw.y / dist * radius)
+                            } else {
+                                raw
+                            }
+                            knob = clamped
+                            latestOnMoved(Offset(clamped.x / radius, clamped.y / radius))
+                        }
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = true)
+                            down.consume()
+                            active = true
+                            updateFor(down.position)
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!change.pressed) {
+                                        change.consume()
+                                        break
+                                    }
+                                    change.consume()
+                                    updateFor(change.position)
                                 }
-                                knob = clamped
-                                latestOnMoved(Offset(clamped.x / radius, clamped.y / radius))
-                            },
-                        )
+                            } finally {
+                                active = false
+                                knob = Offset.Zero
+                                latestOnMoved(Offset.Zero)
+                            }
+                        }
                     }
                 } else {
                     Modifier
@@ -473,6 +504,22 @@ private fun VirtualThumbstick(
     }
 }
 
+/**
+ * Compute an 8-way D-pad bitmask (bits 11=Up, 12=Down, 13=Left, 14=Right) from pointer
+ * offset `(dx, dy)` relative to the D-pad center. Returns `0` inside `deadzonePx`.
+ */
+internal fun computeDpadMask(dx: Float, dy: Float, deadzonePx: Float): Int {
+    val dist = hypot(dx, dy)
+    if (dist < deadzonePx) return 0
+    val deg = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble()))
+    var mask = 0
+    if (deg in -157.5..-22.5) mask = mask or (1 shl 11) // Up
+    if (deg in 22.5..157.5) mask = mask or (1 shl 12) // Down
+    if (deg > 112.5 || deg < -112.5) mask = mask or (1 shl 13) // Left
+    if (deg in -67.5..67.5) mask = mask or (1 shl 14) // Right
+    return mask
+}
+
 @Composable
 private fun VirtualDpad(
     sizeDp: Dp,
@@ -480,18 +527,64 @@ private fun VirtualDpad(
     onDirChange: (bit: Int, pressed: Boolean) -> Unit,
 ) {
     val btnSize = sizeDp * 0.35f
-    Box(modifier = Modifier.size(sizeDp)) {
+    var activeMask by remember { mutableIntStateOf(0) }
+    val latestOnDirChange by rememberUpdatedState(onDirChange)
+    val dpadBits = remember { intArrayOf(11, 12, 13, 14) }
+
+    Box(
+        modifier = Modifier
+            .size(sizeDp)
+            .then(
+                if (interactive) {
+                    Modifier.pointerInput(sizeDp) {
+                        val center = Offset(size.width / 2f, size.height / 2f)
+                        val deadzone = size.width * 0.14f
+                        fun applyMask(nextMask: Int) {
+                            val prev = activeMask
+                            if (prev == nextMask) return
+                            activeMask = nextMask
+                            for (bit in dpadBits) {
+                                val wasOn = (prev and (1 shl bit)) != 0
+                                val isOn = (nextMask and (1 shl bit)) != 0
+                                if (wasOn != isOn) latestOnDirChange(bit, isOn)
+                            }
+                        }
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = true)
+                            down.consume()
+                            applyMask(computeDpadMask(down.position.x - center.x, down.position.y - center.y, deadzone))
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!change.pressed) {
+                                        change.consume()
+                                        break
+                                    }
+                                    change.consume()
+                                    applyMask(computeDpadMask(change.position.x - center.x, change.position.y - center.y, deadzone))
+                                }
+                            } finally {
+                                applyMask(0)
+                            }
+                        }
+                    }
+                } else {
+                    Modifier
+                },
+            ),
+    ) {
         Box(modifier = Modifier.align(Alignment.TopCenter)) {
-            PadIconKey(PrismIcons.ArrowUp, "Up", btnSize, interactive) { onDirChange(11, it) }
+            PadIconKey(PrismIcons.ArrowUp, "Up", btnSize, pressed = (activeMask and (1 shl 11)) != 0)
         }
         Box(modifier = Modifier.align(Alignment.BottomCenter)) {
-            PadIconKey(PrismIcons.ArrowDown, "Down", btnSize, interactive) { onDirChange(12, it) }
+            PadIconKey(PrismIcons.ArrowDown, "Down", btnSize, pressed = (activeMask and (1 shl 12)) != 0)
         }
         Box(modifier = Modifier.align(Alignment.CenterStart)) {
-            PadIconKey(PrismIcons.ArrowLeft, "Left", btnSize, interactive) { onDirChange(13, it) }
+            PadIconKey(PrismIcons.ArrowLeft, "Left", btnSize, pressed = (activeMask and (1 shl 13)) != 0)
         }
         Box(modifier = Modifier.align(Alignment.CenterEnd)) {
-            PadIconKey(PrismIcons.ArrowRight, "Right", btnSize, interactive) { onDirChange(14, it) }
+            PadIconKey(PrismIcons.ArrowRight, "Right", btnSize, pressed = (activeMask and (1 shl 14)) != 0)
         }
     }
 }
@@ -501,11 +594,9 @@ private fun PadIconKey(
     icon: ImageVector,
     contentDesc: String,
     sizeDp: Dp,
-    interactive: Boolean,
-    onPressChange: (Boolean) -> Unit,
+    pressed: Boolean,
 ) {
     val colors = LocalPrismColors.current
-    var pressed by remember { mutableStateOf(false) }
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
@@ -516,27 +607,6 @@ private fun PadIconKey(
                 width = 1.dp,
                 color = if (pressed) Color.White.copy(alpha = 0.7f) else colors.hairlineBorder,
                 shape = RoundedCornerShape(9.dp),
-            )
-            .then(
-                if (interactive) {
-                    val latestPress by rememberUpdatedState(onPressChange)
-                    Modifier.pointerInput(contentDesc) {
-                        detectTapGestures(
-                            onPress = {
-                                pressed = true
-                                try {
-                                    latestPress(true)
-                                    tryAwaitRelease()
-                                } finally {
-                                    pressed = false
-                                    latestPress(false)
-                                }
-                            },
-                        )
-                    }
-                } else {
-                    Modifier
-                },
             ),
     ) {
         Icon(

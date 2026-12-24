@@ -156,17 +156,23 @@ impl ControlArbiter {
     /// including those held by this session, belong to their original owners.
     pub(crate) fn inject_special_key(&self, id: u64, action: proto::SpecialKeyAction) {
         use proto::SpecialKeyAction::*;
+        if action == Unspecified {
+            return;
+        }
+        let _gate = self.discrete_gate.lock().unwrap();
+        if !self.can_inject(id) {
+            return;
+        }
+        if self.input.inject_special_action(action).unwrap_or(false) {
+            return;
+        }
         let chord: &[u16] = match action {
             CtrlAltDel => &[0xe0, 0xe2, 0x4c],
             AltF4 => &[0xe2, 0x3d],
             WinSuper => &[0xe3],
             Esc => &[0x29],
-            Unspecified => return,
+            _ => return,
         };
-        let _gate = self.discrete_gate.lock().unwrap();
-        if !self.can_inject(id) {
-            return;
-        }
         let missing: Vec<_> = {
             let inner = self.inner.lock().unwrap();
             chord
@@ -1331,10 +1337,13 @@ impl ControlArbiter {
                 }
             }
 
+            let shared = self.shared_control_mode.load(Ordering::Acquire);
             self.controller_session_id
                 .store(target_sid, Ordering::Release);
 
-            if old_ctrl != 0
+            if !shared
+                && old_ctrl != 0
+                && old_ctrl != target_sid
                 && let Some(old_rec) = inner.participants.get(&old_ctrl)
             {
                 let eff_old = Self::compute_effective(old_rec.base_permissions, false);
@@ -1367,7 +1376,6 @@ impl ControlArbiter {
                     .event_tx
                     .send(ControlArbiterEvent::HandoffResolved(notice.clone()));
             }
-            let shared = self.shared_control_mode.load(Ordering::Acquire);
             if shared {
                 self.shared_controllers.write().unwrap().insert(target_sid);
             }
@@ -1376,9 +1384,10 @@ impl ControlArbiter {
                 old_controller = format_args!("0x{old_ctrl:016x}"),
                 new_controller = format_args!("0x{target_sid:016x}"),
                 client = %target_name,
+                shared,
                 "Host admin transferred control"
             );
-            old_ctrl != 0
+            !shared && old_ctrl != 0 && old_ctrl != target_sid
         };
 
         if need_input_release {
@@ -1815,5 +1824,42 @@ mod tests {
             saw_promoted,
             "promoted observer must receive BecameController"
         );
+    }
+
+    #[test]
+    fn shared_mode_admin_grant_preserves_existing_controllers() {
+        let input = Arc::new(CountingInput::default());
+        let arbiter = Arc::new(ControlArbiter::new(input.clone()));
+        arbiter.set_shared_control_mode(true, true);
+
+        let (ptx1, prx1) = watch::channel(SessionPermissions::default());
+        let _ = arbiter.register(
+            1,
+            "A".into(),
+            SessionPermissions::default(),
+            false,
+            ptx1,
+            true,
+        );
+        let (ptx2, prx2) = watch::channel(SessionPermissions::default());
+        let _ = arbiter.register(
+            2,
+            "B".into(),
+            SessionPermissions::default(),
+            false,
+            ptx2,
+            true,
+        );
+        assert!(arbiter.is_controller(1));
+        assert!(arbiter.is_controller(2));
+
+        // Admin granting control to B in shared mode must NOT demote A or reset held inputs.
+        arbiter.admin_grant_control(2, true).expect("grant control");
+        assert!(arbiter.is_controller(1));
+        assert!(arbiter.is_controller(2));
+        assert!(!prx1.borrow().view_only);
+        assert!(!prx2.borrow().view_only);
+        assert_eq!(input.keys_released.load(Ordering::Acquire), 0);
+        assert_eq!(input.buttons_released.load(Ordering::Acquire), 0);
     }
 }

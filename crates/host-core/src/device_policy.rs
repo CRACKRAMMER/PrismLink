@@ -32,6 +32,22 @@ pub(crate) fn limit(mut p: SessionPermissions, acl: &PerPeerAcl) -> SessionPermi
     p
 }
 
+fn native_record(id: NodeId, key: &[u8; 32], name: &str) -> PairedDeviceRecord {
+    PairedDeviceRecord {
+        device_id: id,
+        ed25519_pubkey_hex: hex_encode_32(key),
+        display_name: name.chars().take(64).collect(),
+        platform_os: String::new(),
+        paired_at_unix: now_unix_secs(),
+        last_seen_unix: now_unix_secs(),
+        revoked: false,
+        trust_source: "native_pairing".into(),
+        addresses: Vec::new(),
+        tcp_port: 48990,
+        acl: PerPeerAcl::default(),
+    }
+}
+
 impl HostAdminState {
     pub(crate) fn peer_policy(&self, id: &NodeId) -> Result<Option<PerPeerAcl>, HostError> {
         let Some(path) = &self.device_policy_path else {
@@ -75,6 +91,29 @@ impl HostAdminState {
             }))
     }
 
+    pub(crate) fn restore_revoked(
+        &self,
+        id: NodeId,
+        key: &[u8; 32],
+        name: &str,
+        stamp: FileChangeStamp,
+    ) -> Result<bool, HostError> {
+        let Some(path) = &self.device_policy_path else {
+            return Ok(false);
+        };
+        let _lock = lock_store(path.parent().unwrap()).map_err(config)?;
+        if file_change_stamp(path) != Some(stamp) {
+            return Ok(false);
+        }
+        let mut store = load(path)?;
+        if !store.get(&id).is_some_and(|r| r.revoked) {
+            return Ok(false);
+        }
+        store.upsert(native_record(id, key, name));
+        store.save_to_path(path).map_err(config)?;
+        Ok(true)
+    }
+
     pub(crate) fn remember_client(
         &self,
         id: NodeId,
@@ -95,19 +134,7 @@ impl HostAdminState {
                 store.save_to_path(path).map_err(config)?;
             }
         } else {
-            store.upsert(PairedDeviceRecord {
-                device_id: id,
-                ed25519_pubkey_hex: hex_encode_32(key),
-                display_name: name.chars().take(64).collect(),
-                platform_os: String::new(),
-                paired_at_unix: now_unix_secs(),
-                last_seen_unix: now_unix_secs(),
-                revoked: false,
-                trust_source: "native_pairing".into(),
-                addresses: Vec::new(),
-                tcp_port: 48990,
-                acl: PerPeerAcl::default(),
-            });
+            store.upsert(native_record(id, key, name));
             store.save_to_path(path).map_err(config)?;
         }
         Ok(())
@@ -165,6 +192,9 @@ pub(crate) fn watch(state: &Arc<HostAdminState>) {
                 None => true,
             };
             s.pending_approvals.lock().unwrap().retain(|_, v| {
+                if let Some(expected) = v.repair_stamp {
+                    return stamp == Some(expected) && result.is_some();
+                }
                 v.info
                     .client_id
                     .parse::<NodeId>()

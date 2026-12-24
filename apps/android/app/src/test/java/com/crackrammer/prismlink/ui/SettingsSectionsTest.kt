@@ -37,6 +37,16 @@ class SettingsSectionsTest {
     }
 
     @Test
+    fun streamPreferencesCanBeFoundFromOtherTabs() {
+        listOf("触摸模拟", "按键映射", "鼠标", "游戏", "pointer", "gamepad").forEach { term ->
+            assertEquals(listOf(SettingsSection.Input), visibleSettingsSections(AndroidSettingsCategory.Audio, term))
+        }
+        listOf("自动横屏", "自定义", "画质", "orientation").forEach { term ->
+            assertEquals(listOf(SettingsSection.Display), visibleSettingsSections(AndroidSettingsCategory.General, term))
+        }
+    }
+
+    @Test
     fun matchesAllTokensInTheSameCard() {
         assertEquals(
             listOf(SettingsSection.Relay),

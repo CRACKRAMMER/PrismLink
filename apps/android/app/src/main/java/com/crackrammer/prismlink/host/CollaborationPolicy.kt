@@ -44,7 +44,8 @@ internal fun AndroidPlayer.supports(command: String): Boolean =
     }
 
 internal fun syncEndpoint(raw: String): String {
-    val addr = raw.trim()
+    val addr = raw.trim().replace('：', ':').replace('。', '.').replace('．', '.')
+        .filterNot(Char::isWhitespace)
     return when {
         addr.startsWith('[') && addr.endsWith(']') -> "$addr:48990"
         addr.startsWith('[') -> addr
@@ -67,3 +68,77 @@ internal fun AndroidPerPeerAcl.withValues(prefix: String, values: List<String>):
 internal fun validSyncFolder(value: String) = value.isEmpty() ||
     (value.length <= 64 && value == value.trim() && !value.startsWith('.') && !value.endsWith('.') &&
         value.none { it.isISOControl() || it in "/\\:*?\"<>|" })
+
+internal enum class CollaborationPreset {
+    MY_DEVICE,
+    PARTNER,
+    GUEST,
+}
+
+/**
+ * Explicit opt-in per-device scenario preset. Initial pairing remains fail-closed (`Ask`,
+ * clipboard/notifications off) and presets never silently escalate to `unattended`.
+ */
+internal fun AndroidPerPeerAcl.applyPreset(preset: CollaborationPreset): AndroidPerPeerAcl = when (preset) {
+    CollaborationPreset.MY_DEVICE -> copy(
+        allowTelemetry = true,
+        allowMediaControl = true,
+        allowFileShare = true,
+        allowClipboard = true,
+        allowNotifications = true,
+    )
+    CollaborationPreset.PARTNER -> copy(
+        allowTelemetry = true,
+        allowMediaControl = true,
+        allowFileShare = true,
+        allowClipboard = false,
+        allowNotifications = false,
+        incomingRemoteControl = "ask",
+    )
+    CollaborationPreset.GUEST -> copy(
+        allowTelemetry = false,
+        allowMediaControl = false,
+        allowFileShare = true,
+        allowClipboard = false,
+        allowNotifications = false,
+        incomingRemoteControl = "deny",
+    )
+}
+
+internal fun AndroidPerPeerAcl.directionSummary(
+    zh: Boolean,
+    group: String,
+    actions: List<String>,
+): String {
+    val enabled = when (group) {
+        "media" -> allowMediaControl
+        "clipboard" -> allowClipboard
+        "files" -> allowFileShare
+        "notifications" -> allowNotifications
+        else -> false
+    }
+    if (rules["block.$group"] == true) return if (zh) "始终禁止" else "Always blocked"
+    if (!enabled) return if (zh) "关闭" else "Off"
+    var localToPeer = false
+    var peerToLocal = false
+    for (op in actions) {
+        val outDir = if (group == "media" && op == "state") "receive" else "send"
+        val inDir = if (group == "media" && op == "state") "send" else "receive"
+        if (rules["$group.$outDir.$op"] != false) localToPeer = true
+        if (rules["$group.$inDir.$op"] != false) peerToLocal = true
+    }
+    return when {
+        localToPeer && peerToLocal -> if (zh) "开启 · 双向" else "On · Two-way"
+        localToPeer -> if (group == "media") {
+            if (zh) "开启 · 仅控制对方" else "On · Control peer"
+        } else {
+            if (zh) "开启 · 仅本机→对方" else "On · Phone → Peer"
+        }
+        peerToLocal -> if (group == "media") {
+            if (zh) "开启 · 仅对方控制" else "On · Peer controls"
+        } else {
+            if (zh) "开启 · 仅对方→本机" else "On · Peer → Phone"
+        }
+        else -> if (zh) "开启 · 无启用项" else "On · None active"
+    }
+}

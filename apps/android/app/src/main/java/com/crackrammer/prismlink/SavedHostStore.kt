@@ -19,18 +19,30 @@ data class SavedHostItem(
     val overrideHeight: Int? = null,
     val overrideFps: Int? = null,
     val overrideCodec: String? = null,
+    val overrideBitrateMbps: Int? = null,
+    val overrideOrientation: String? = null,
+    val overrideTouchMode: String? = null,
+    val overrideChroma444: Boolean? = null,
     val id: String = computeStableId(hostId, tcpAddr, relayServer, displayName),
 ) {
     fun hasOverrides(): Boolean =
         autoUnlockOnConnect ||
             (overrideWidth != null && overrideHeight != null) ||
             overrideFps != null ||
-            !overrideCodec.isNullOrBlank()
+            !overrideCodec.isNullOrBlank() ||
+            overrideBitrateMbps != null ||
+            !overrideOrientation.isNullOrBlank() ||
+            !overrideTouchMode.isNullOrBlank() ||
+            overrideChroma444 != null
 
     fun effectiveSpecBadge(global: AndroidClientSettings): String {
+        val effW = overrideWidth ?: global.width
         val effH = overrideHeight ?: global.height
         val effFps = overrideFps ?: global.fps
+        val effChroma444 = overrideChroma444 ?: global.chroma444
         val resTag = when {
+            effW == 3840 && effH == 2160 -> "4K"
+            effW * 9 != effH * 16 -> "${effW}×${effH}"
             effH >= 2160 -> "4K"
             effH >= 1440 -> "1440p"
             effH >= 1080 -> "1080p"
@@ -38,7 +50,8 @@ data class SavedHostItem(
         }
         val extra = buildList {
             if (!overrideCodec.isNullOrBlank() && overrideCodec != "auto") add(overrideCodec.uppercase())
-            if (global.chroma444) add("4:4:4")
+            if (overrideBitrateMbps != null) add("${overrideBitrateMbps}M")
+            if (effChroma444) add("4:4:4")
             if (global.hdr10) add("HDR")
         }
         val suffix = if (extra.isNotEmpty()) " · ${extra.joinToString("/")}" else ""
@@ -66,8 +79,19 @@ object SavedHostStore {
     private const val KEY_HOSTS_JSON = "saved_hosts_v3_json"
     private const val LEGACY_V2_KEY = "saved_hosts_v2_json"
 
+    internal fun isTailscaleCgnatAddr(tcpAddr: String): Boolean {
+        val host = tcpAddr.trim().substringBeforeLast(':').removePrefix("[").removeSuffix("]")
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        val first = parts[0].toIntOrNull() ?: return false
+        val second = parts[1].toIntOrNull() ?: return false
+        val third = parts[2].toIntOrNull() ?: return false
+        val fourth = parts[3].toIntOrNull() ?: return false
+        return first == 100 && second in 64..127 && third in 0..255 && fourth in 0..255
+    }
+
     fun inferLinkBadge(tcpAddr: String, relayServer: String? = null): String = when {
-        tcpAddr.startsWith("100.") -> "Tailscale P2P"
+        isTailscaleCgnatAddr(tcpAddr) -> "Tailscale P2P"
         tcpAddr.isBlank() && !relayServer.isNullOrBlank() -> "Relay"
         else -> "LAN"
     }
@@ -97,11 +121,21 @@ object SavedHostStore {
                         val storedId = o.optString("id", "").ifBlank {
                             SavedHostItem.computeStableId(hid, addr, relay, name)
                         }
-                        val ow = o.optInt("overrideWidth", 0).takeIf { it in 640..3840 }
-                        val oh = o.optInt("overrideHeight", 0).takeIf { it in 360..2160 }
+                        val ow = o.optInt("overrideWidth", 0).takeIf { it in 360..3840 }
+                        val oh = o.optInt("overrideHeight", 0).takeIf { it in 360..3840 }
                         val ofps = o.optInt("overrideFps", 0).takeIf { it in 30..240 }
                         val ocodec = o.optString("overrideCodec", "").trim().lowercase()
                             .takeIf { it in setOf("auto", "h264", "hevc", "av1") }
+                        val obit = o.optInt("overrideBitrateMbps", 0).takeIf { it in 5..150 }
+                        val oorient = o.optString("overrideOrientation", "").trim()
+                            .takeIf { name -> StreamOrientation.entries.any { it.name == name } }
+                        val otouch = o.optString("overrideTouchMode", "").trim()
+                            .takeIf { name -> TouchControlMode.entries.any { it.name == name } }
+                        val ochroma = if (o.has("overrideChroma444") && !o.isNull("overrideChroma444")) {
+                            o.optBoolean("overrideChroma444")
+                        } else {
+                            null
+                        }
                         add(
                             SavedHostItem(
                                 displayName = name,
@@ -118,6 +152,10 @@ object SavedHostStore {
                                 overrideHeight = if (ow != null && oh != null) oh else null,
                                 overrideFps = ofps,
                                 overrideCodec = ocodec,
+                                overrideBitrateMbps = obit,
+                                overrideOrientation = oorient,
+                                overrideTouchMode = otouch,
+                                overrideChroma444 = ochroma,
                                 id = storedId,
                             ),
                         )
@@ -147,6 +185,10 @@ object SavedHostStore {
                     }
                     if (it.overrideFps != null) put("overrideFps", it.overrideFps)
                     if (!it.overrideCodec.isNullOrBlank()) put("overrideCodec", it.overrideCodec)
+                    if (it.overrideBitrateMbps != null) put("overrideBitrateMbps", it.overrideBitrateMbps)
+                    if (!it.overrideOrientation.isNullOrBlank()) put("overrideOrientation", it.overrideOrientation)
+                    if (!it.overrideTouchMode.isNullOrBlank()) put("overrideTouchMode", it.overrideTouchMode)
+                    if (it.overrideChroma444 != null) put("overrideChroma444", it.overrideChroma444)
                     val cands = JSONArray()
                     it.candidateAddrs.forEach { c -> cands.put(c) }
                     put("candidateAddrs", cands)
@@ -186,6 +228,10 @@ object SavedHostStore {
             overrideHeight = item.overrideHeight ?: prev?.overrideHeight,
             overrideFps = item.overrideFps ?: prev?.overrideFps,
             overrideCodec = item.overrideCodec ?: prev?.overrideCodec,
+            overrideBitrateMbps = item.overrideBitrateMbps ?: prev?.overrideBitrateMbps,
+            overrideOrientation = item.overrideOrientation ?: prev?.overrideOrientation,
+            overrideTouchMode = item.overrideTouchMode ?: prev?.overrideTouchMode,
+            overrideChroma444 = item.overrideChroma444 ?: prev?.overrideChroma444,
             id = SavedHostItem.computeStableId(mergedHostId, mergedTcp, mergedRelay, item.displayName),
         )
         val remaining = current.filterNot { sameHost(it, item) || sameHost(it, merged) }

@@ -107,3 +107,26 @@ EOF""")
         self.build('appimage', success=False)
         self.assertEqual(dest.read_bytes(), b'previous')
         self.assertEqual(list(dest.parent.iterdir()), [dest])
+
+    def test_polkit_auto_unlock_rule_is_never_auto_installed_active(self) -> None:
+        # Phase 1 security hardening: 50-prismlink-unlock.rules must only be shipped as an
+        # opt-in template under /usr/share/prismlink/, never auto-installed into
+        # /usr/share/polkit-1/rules.d/ by packages.
+        for rel in (
+            'packaging/linux/build-deb.sh',
+            'packaging/linux/build-rpm.sh',
+            'packaging/linux/prismlink.spec',
+            'packaging/arch/prismlink/PKGBUILD',
+            'packaging/aur/prismlink-git/PKGBUILD',
+        ):
+            text = (ROOT / rel).read_text(encoding='utf-8')
+            self.assertNotIn(
+                'polkit-1/rules.d/50-prismlink-unlock.rules',
+                text,
+                f'{rel} must not auto-install active Polkit auto-unlock rule',
+            )
+            self.assertIn(
+                '50-prismlink-unlock.rules',
+                text,
+                f'{rel} should still ship opt-in Polkit template',
+            )

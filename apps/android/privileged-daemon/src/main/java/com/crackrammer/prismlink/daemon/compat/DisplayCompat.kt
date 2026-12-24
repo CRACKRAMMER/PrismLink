@@ -82,6 +82,10 @@ object DisplayCompat {
 
         // Independent VirtualDisplay and Android 14+ physical mirror use DisplayManager VirtualDisplay.
         if (independentVirtual || selectStrategy(sdkInt) == DisplayApiStrategy.DISPLAY_MANAGER_VIRTUAL_API_34_PLUS) {
+            if (!independentVirtual) {
+                // Release any prior physical mirror handle so repeated restarts/rotations never leak VirtualDisplays.
+                activeDisplays.values.filter { !it.independentVirtual }.map { it.displayId }.forEach { releaseDisplay(it) }
+            }
             val created = createViaDisplayManager(name, safeW, safeH, safeDpi, surface, independentVirtual, isRootUid)
             if (created != null) {
                 activeDisplays[created.displayId] = created

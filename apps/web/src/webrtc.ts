@@ -30,6 +30,7 @@ export interface HostStatusInfo {
   require_session_approval?: boolean;
   privacy_supported?: boolean;
   gamepad_supported?: boolean;
+  allow_file_browser_delete?: boolean;
   displays?: HostDisplaySummary[];
   active_peers?: number;
 }
@@ -328,8 +329,16 @@ export class PrismLinkWebRtcSession {
 
     pc.onconnectionstatechange = () => {
       if (isStale()) return;
-      if (pc.connectionState === "closed" || pc.connectionState === "failed") this.endFileRequests();
-      this.callbacks.onStateChange(pc.connectionState);
+      const st = pc.connectionState;
+      if (st === "closed" || st === "failed" || st === "disconnected") {
+        // Release mic/webcam tracks and polling timers immediately so media devices never stay
+        // actively recording after an unexpected disconnect or kick (P1-7).
+        if (st === "closed" || st === "failed") {
+          this.stopLocalMediaAndTimers();
+          this.endFileRequests();
+        }
+      }
+      this.callbacks.onStateChange(st);
     };
 
     const videoTransceiver = pc.addTransceiver("video", { direction: "recvonly" });
@@ -963,8 +972,7 @@ export class PrismLinkWebRtcSession {
     }
   }
 
-  disconnect(): void {
-    this.connectGen += 1;
+  private stopLocalMediaAndTimers(): void {
     if (this.mouseFlushRaf !== null) {
       window.cancelAnimationFrame(this.mouseFlushRaf);
       this.mouseFlushRaf = null;
@@ -984,6 +992,11 @@ export class PrismLinkWebRtcSession {
     this.micStream?.getTracks().forEach((t) => t.stop());
     this.micStream = null;
     this.micSender = null;
+  }
+
+  disconnect(): void {
+    this.connectGen += 1;
+    this.stopLocalMediaAndTimers();
     this.fastInputDc?.close();
     this.fastInputDc = null;
     this.controlDc?.close();

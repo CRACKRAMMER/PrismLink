@@ -106,6 +106,10 @@ class SavedHostStoreTest {
             overrideHeight = 1440,
             overrideFps = 120,
             overrideCodec = "av1",
+            overrideBitrateMbps = 80,
+            overrideOrientation = StreamOrientation.Portrait.name,
+            overrideTouchMode = TouchControlMode.DirectTouch.name,
+            overrideChroma444 = true,
         )
         val hostB = SavedHostItem(
             displayName = "Office-PC",
@@ -123,6 +127,10 @@ class SavedHostStoreTest {
         assertEquals(1440, parsed[0].overrideHeight)
         assertEquals(120, parsed[0].overrideFps)
         assertEquals("av1", parsed[0].overrideCodec)
+        assertEquals(80, parsed[0].overrideBitrateMbps)
+        assertEquals(StreamOrientation.Portrait.name, parsed[0].overrideOrientation)
+        assertEquals(TouchControlMode.DirectTouch.name, parsed[0].overrideTouchMode)
+        assertEquals(true, parsed[0].overrideChroma444)
         assertTrue(parsed[0].hasOverrides())
         assertFalse(parsed[1].autoUnlockOnConnect)
         assertFalse(parsed[1].hasOverrides())
@@ -142,6 +150,10 @@ class SavedHostStoreTest {
         assertTrue(reconnectedA.autoUnlockOnConnect)
         assertEquals(120, reconnectedA.overrideFps)
         assertEquals("av1", reconnectedA.overrideCodec)
+        assertEquals(80, reconnectedA.overrideBitrateMbps)
+        assertEquals(StreamOrientation.Portrait.name, reconnectedA.overrideOrientation)
+        assertEquals(TouchControlMode.DirectTouch.name, reconnectedA.overrideTouchMode)
+        assertEquals(true, reconnectedA.overrideChroma444)
 
         // Explicit updateList allows disabling autoUnlock and clearing video overrides
         val afterEdit = SavedHostStore.updateList(
@@ -153,12 +165,29 @@ class SavedHostStoreTest {
                 overrideHeight = null,
                 overrideFps = null,
                 overrideCodec = null,
+                overrideBitrateMbps = null,
+                overrideOrientation = null,
+                overrideTouchMode = null,
+                overrideChroma444 = null,
             ),
         )
         val editedA = afterEdit.first { it.hostId == "pl-game-1" }
         assertFalse(editedA.autoUnlockOnConnect)
         assertNull(editedA.overrideWidth)
         assertNull(editedA.overrideFps)
+        assertNull(editedA.overrideBitrateMbps)
+        assertNull(editedA.overrideChroma444)
         assertFalse(editedA.hasOverrides())
+    }
+
+    @Test
+    fun tailscaleCgnatClassifierStrictlyMatches100Dot64Slash10() {
+        assertTrue(SavedHostStore.isTailscaleCgnatAddr("100.64.0.1:48989"))
+        assertTrue(SavedHostStore.isTailscaleCgnatAddr("100.127.255.254:48989"))
+        assertEquals("Tailscale P2P", SavedHostStore.inferLinkBadge("100.100.10.2:48989"))
+        assertFalse(SavedHostStore.isTailscaleCgnatAddr("100.63.255.255:48989"))
+        assertFalse(SavedHostStore.isTailscaleCgnatAddr("100.128.0.1:48989"))
+        assertFalse(SavedHostStore.isTailscaleCgnatAddr("100.1.2.3:48989"))
+        assertEquals("LAN", SavedHostStore.inferLinkBadge("100.1.2.3:48989"))
     }
 }

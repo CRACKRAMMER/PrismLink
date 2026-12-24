@@ -121,7 +121,20 @@ def validate_version(root: Path, tag: str) -> str:
     return expected
 
 
-def collect(downloads: Path, output: Path, sha: str) -> list[Path]:
+def asset_filename(platform: str, suffix: str, version: str | None = None) -> str:
+    clean = version.strip().lstrip('vV') if version else ''
+    return f'prismlink-v{clean}-{platform}{suffix}' if clean else f'prismlink-{platform}{suffix}'
+
+
+def legacy_unversioned_asset_names() -> set[str]:
+    return {
+        f'prismlink-{platform}{suffix}'
+        for platform, suffixes in PLATFORMS.items()
+        for suffix in suffixes
+    }
+
+
+def collect(downloads: Path, output: Path, sha: str, version: str | None = None) -> list[Path]:
     selected: list[Path] = []
     for platform, suffixes in PLATFORMS.items():
         pattern = re.compile(rf'prismlink-{re.escape(platform)}-{re.escape(sha)}-(\d+)')
@@ -134,7 +147,7 @@ def collect(downloads: Path, output: Path, sha: str) -> list[Path]:
             raise ValueError(f'Missing artifact folder for {platform} ({sha}) under {downloads}')
         folder = max(candidates, key=lambda item: item[0])[1]
         for suffix in suffixes:
-            asset = folder / f'prismlink-{platform}{suffix}'
+            asset = folder / asset_filename(platform, suffix, version)
             if not asset.is_file() or asset.is_symlink() or asset.stat().st_size == 0:
                 raise ValueError(f'Missing or invalid package: {asset}')
             selected.append(asset)
@@ -164,7 +177,7 @@ def main() -> int:
     root = Path(__file__).resolve().parents[1]
     tag = os.environ['GITHUB_REF_NAME']
     sha = os.environ.get('GITHUB_SHA', '')
-    validate_version(root, tag)
+    version = validate_version(root, tag)
     if os.environ.get('RELEASE_VALIDATE_ONLY') == '1':
         print(f'Validated all manifest versions match {tag}')
         return 0
@@ -181,17 +194,18 @@ def main() -> int:
         ],
         check=True,
     )
-    assets = collect(downloaded, output, sha)
+    assets = collect(downloaded, output, sha, version)
     notes = output / 'RELEASE_NOTES.md'
     notes.write_text(
         f'PrismLink {tag}\n\n'
         f'Source commit: {sha}\n\n'
         'Packages:\n'
-        '- Desktop Suite (`prismlink-host`, `prismlink-client`, `prismlink-launcher`): '
+        f'- Desktop Suite (`prismlink-v{version}-*`): '
         'Linux x64 (`.tar.gz`, `.deb`, `.rpm`, `.AppImage`), Windows x64 (`.msi`, `.zip`), '
         'macOS ARM64 (`.dmg` with `PrismLinkVirtualMic.driver` HAL plugin).\n'
-        '- Standalone Zero-Knowledge Relay (`prismlink-relay`): Linux x64 & ARM64 `.tar.gz`.\n'
-        '- Android ARM64 (`prismlink-android-arm64.apk`): Signed Release APK with 16 KB ELF page-aligned '
+        f'- Standalone Zero-Knowledge Relay (`prismlink-v{version}-relay-linux-{{x64,arm64}}.tar.gz`): '
+        'Linux x64 & ARM64.\n'
+        f'- Android ARM64 (`prismlink-v{version}-android-arm64.apk`): Signed Release APK with 16 KB ELF page-aligned '
         'UniFFI + static `libopus` + lock-free AAudio.\n'
         '- Arch Linux native packages (`prismlink` & `prismlink-relay`) are built via `arch-repo.yml`.\n\n'
         'Verify downloads against `SHA256SUMS.txt` before publishing.\n',
@@ -199,12 +213,13 @@ def main() -> int:
     )
 
     existing = subprocess.run(
-        ['gh', 'release', 'view', tag, '--repo', repo, '--json', 'isDraft'],
+        ['gh', 'release', 'view', tag, '--repo', repo, '--json', 'isDraft,assets'],
         capture_output=True,
         text=True,
     )
     if existing.returncode == 0:
-        if not json.loads(existing.stdout)['isDraft']:
+        existing_info = json.loads(existing.stdout)
+        if not existing_info['isDraft']:
             raise RuntimeError(f'Refusing to modify an already published release ({tag})')
         subprocess.run(
             [
@@ -217,6 +232,15 @@ def main() -> int:
             ['gh', 'release', 'upload', tag, '--repo', repo, '--clobber', *map(str, assets)],
             check=True,
         )
+        new_names = {asset.name for asset in assets}
+        stale_legacy = legacy_unversioned_asset_names() - new_names
+        for old_asset in existing_info.get('assets', []):
+            old_name = old_asset.get('name', '')
+            if old_name in stale_legacy:
+                subprocess.run(
+                    ['gh', 'release', 'delete-asset', tag, old_name, '--repo', repo, '--yes'],
+                    check=True,
+                )
     else:
         subprocess.run(
             [

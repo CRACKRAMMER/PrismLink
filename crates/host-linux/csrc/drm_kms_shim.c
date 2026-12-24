@@ -321,7 +321,12 @@ int pl_drm_kms_grab_frame(
             out_desc->fds[p] = dmabuf_fd;
             out_desc->offsets[p] = fb2->offsets[p];
             out_desc->strides[p] = fb2->pitches[p];
-            out_desc->sizes[p] = fb2->pitches[p] * fb2->height;
+            /* Semi-planar 4:2:0 chroma plane (NV12 / P010 plane 1) is half height. */
+            uint32_t plane_h = fb2->height;
+            if (p > 0 && (fb2->pixel_format == DRM_FORMAT_NV12 || fb2->pixel_format == DRM_FORMAT_P010)) {
+                plane_h = (fb2->height + 1U) / 2U;
+            }
+            out_desc->sizes[p] = fb2->pitches[p] * plane_h;
         }
         uint32_t saved_handles[4] = {
             fb2->handles[0], fb2->handles[1], fb2->handles[2], fb2->handles[3]
@@ -366,7 +371,7 @@ int pl_drm_kms_grab_frame(
         return -1;
     }
 
-    uint32_t fourcc = (fb->bpp == 32) ? DRM_FORMAT_XRGB8888 : DRM_FORMAT_XRGB8888;
+    uint32_t fourcc = (fb->bpp == 32 && fb->depth == 32) ? DRM_FORMAT_ARGB8888 : DRM_FORMAT_XRGB8888;
     int dmabuf_fd = -1;
     int rc = drmPrimeHandleToFD(cap->card_fd, fb->handle, DRM_CLOEXEC, &dmabuf_fd);
     if (rc != 0 || dmabuf_fd < 0) {

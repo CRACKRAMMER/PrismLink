@@ -14,13 +14,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use prismlink_net::relay_client::{
-    MAGIC_PUNCH_HINT, MAGIC_PUNCH_REQ, MAGIC_REG_ACK, MAGIC_REG_REQ, MAGIC_RELAY_RESPONSE,
-    MAGIC_RELAY_UDP, MAGIC_STUN_REQ, MAGIC_STUN_RESP, RELAY_UDP_HEADER_LEN, constant_time_eq,
-    decode_hex, decode_relay_response, decode_udp_addr, encode_hex, encode_relay_challenge,
-    encode_udp_addr, read_line_unbuffered, relay_accept_tunnel_signing_bytes,
-    relay_register_canonical_digest, relay_udp_register_signing_bytes, unwrap_relay_udp_packet,
-    verify_relay_hmac,
+    LineReader, MAGIC_PUNCH_HINT, MAGIC_PUNCH_REQ, MAGIC_REG_ACK, MAGIC_REG_REQ,
+    MAGIC_RELAY_RESPONSE, MAGIC_RELAY_UDP, MAGIC_STUN_REQ, MAGIC_STUN_RESP, RELAY_UDP_HEADER_LEN,
+    constant_time_eq, decode_hex, decode_relay_response, decode_udp_addr, encode_hex,
+    encode_relay_challenge, encode_udp_addr, read_line_unbuffered,
+    relay_accept_tunnel_signing_bytes, relay_register_canonical_digest,
+    relay_udp_register_signing_bytes, unwrap_relay_udp_packet, verify_relay_hmac,
 };
+use prismlink_net::{RECOMMENDED_UDP_BUF_BYTES, bind_tuned_udp_socket};
 use prismlink_protocol::{IdentityKeypair, NodeId};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,7 @@ const MAX_SEEN_PUNCH_NONCES: usize = 8_192;
 const MAX_OPEN_RELAY_HOSTS_PER_IP: usize = 16;
 const NONCE_TTL: Duration = Duration::from_secs(610);
 const MAX_TCP_CONNS_PER_IP: usize = 32;
+const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct RelayConfig {
@@ -73,15 +75,22 @@ struct RegisteredHost {
     udp_port: u16,
     local_addrs: Vec<String>,
     public_udp_addr: Option<SocketAddr>,
+    registered_ip: IpAddr,
     last_seen: Instant,
     conn_gen: u64,
     control_tx: Option<mpsc::Sender<String>>,
 }
 
+struct AcceptedHostTunnel {
+    stream: TcpStream,
+    _conn_permit: tokio::sync::OwnedSemaphorePermit,
+    _ip_guard: PerIpTcpGuard,
+}
+
 struct PendingTcpTunnel {
     expected_host_id: NodeId,
     expected_host_pubkey: [u8; 32],
-    host_stream_tx: Option<oneshot::Sender<TcpStream>>,
+    host_stream_tx: Option<oneshot::Sender<AcceptedHostTunnel>>,
     created_at: Instant,
 }
 
@@ -383,9 +392,12 @@ impl RunningRelayServer {
 pub async fn start_relay_server(config: RelayConfig) -> std::io::Result<RunningRelayServer> {
     let tcp_listener = TcpListener::bind(config.bind_addr).await?;
     let tcp_addr = tcp_listener.local_addr()?;
-    // Bind UDP on the exact same port as TCP (even when port == 0 ephemeral in tests!).
+    // Bind UDP on the exact same port as TCP (even when port == 0 ephemeral in tests!)
+    // with enlarged 4-8 MiB buffers per AGENTS.md §2.1.
     let udp_bind = SocketAddr::new(tcp_addr.ip(), tcp_addr.port());
-    let udp_sock = Arc::new(UdpSocket::bind(udp_bind).await?);
+    let (udp_sock, _buf_report) = bind_tuned_udp_socket(udp_bind, RECOMMENDED_UDP_BUF_BYTES)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let udp_sock = Arc::new(udp_sock);
     let udp_addr = udp_sock.local_addr()?;
 
     let state = Arc::new(RelayState::new(config));
@@ -452,9 +464,8 @@ pub async fn start_relay_server(config: RelayConfig) -> std::io::Result<RunningR
                         let _ = stream.set_nodelay(true);
                         let st_c = st.clone();
                         tokio::spawn(async move {
-                            let _permit = conn_permit;
-                            let _ip_guard = per_ip_guard;
-                            handle_tcp_connection(st_c, stream, peer).await;
+                            handle_tcp_connection(st_c, stream, peer, conn_permit, per_ip_guard)
+                                .await;
                         });
                     }
                 }
@@ -547,7 +558,10 @@ async fn handle_udp_packet(state: &RelayState, sock: &UdpSocket, pkt: &[u8], fro
                     || state.has_relay_key()
                     || hosts
                         .values()
-                        .filter(|h| h.public_udp_addr.is_some_and(|a| a.ip() == from.ip()))
+                        .filter(|h| {
+                            h.registered_ip == from.ip()
+                                || h.public_udp_addr.is_some_and(|a| a.ip() == from.ip())
+                        })
                         .count()
                         < MAX_OPEN_RELAY_HOSTS_PER_IP;
                 if per_ip_ok && (hosts.len() < state.config.max_hosts || is_existing) {
@@ -563,6 +577,7 @@ async fn handle_udp_packet(state: &RelayState, sock: &UdpSocket, pkt: &[u8], fro
                             udp_port: 48990,
                             local_addrs: Vec::new(),
                             public_udp_addr: Some(from),
+                            registered_ip: from.ip(),
                             last_seen: Instant::now(),
                             conn_gen: 0,
                             control_tx: None,
@@ -570,6 +585,7 @@ async fn handle_udp_packet(state: &RelayState, sock: &UdpSocket, pkt: &[u8], fro
                     entry.pubkey = pk;
                     entry.host_node_id = node_id;
                     entry.public_udp_addr = Some(from);
+                    entry.registered_ip = from.ip();
                     entry.last_seen = Instant::now();
                 }
             }
@@ -771,7 +787,22 @@ async fn handle_udp_packet(state: &RelayState, sock: &UdpSocket, pkt: &[u8], fro
     }
 }
 
-async fn handle_tcp_connection(state: Arc<RelayState>, mut stream: TcpStream, peer: SocketAddr) {
+async fn write_all_timeout<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    data: &[u8],
+) -> std::io::Result<()> {
+    tokio::time::timeout(CONTROL_WRITE_TIMEOUT, writer.write_all(data))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "relay write timed out"))?
+}
+
+async fn handle_tcp_connection(
+    state: Arc<RelayState>,
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    conn_permit: tokio::sync::OwnedSemaphorePermit,
+    per_ip_guard: PerIpTcpGuard,
+) {
     let Ok(Ok(line)) = tokio::time::timeout(
         Duration::from_secs(5),
         read_line_unbuffered(&mut stream, MAX_CONTROL_LINE_BYTES),
@@ -891,11 +922,23 @@ async fn handle_tcp_connection(state: Arc<RelayState>, mut stream: TcpStream, pe
                         && !addr.ip().is_multicast()
                         && !addr.ip().is_unspecified()
                 });
-            let registry_full = {
+            let registry_err: Option<&'static str> = {
                 let mut hosts = state.hosts.lock().unwrap();
-                if hosts.len() >= state.config.max_hosts && !hosts.contains_key(&canonical_host_id)
-                {
-                    true
+                let is_existing = hosts.contains_key(&canonical_host_id);
+                let per_ip_ok = is_existing
+                    || state.has_relay_key()
+                    || hosts
+                        .values()
+                        .filter(|h| {
+                            h.registered_ip == peer.ip()
+                                || h.public_udp_addr.is_some_and(|a| a.ip() == peer.ip())
+                        })
+                        .count()
+                        < MAX_OPEN_RELAY_HOSTS_PER_IP;
+                if !per_ip_ok {
+                    Some("rate_limited")
+                } else if hosts.len() >= state.config.max_hosts && !is_existing {
+                    Some("host_registry_full")
                 } else {
                     let prev_udp = hosts
                         .get(&canonical_host_id)
@@ -912,29 +955,28 @@ async fn handle_tcp_connection(state: Arc<RelayState>, mut stream: TcpStream, pe
                             udp_port: req.udp_port,
                             local_addrs: req.local_addrs.into_iter().take(8).collect(),
                             public_udp_addr: prev_udp.or(validated_pub_udp),
+                            registered_ip: peer.ip(),
                             last_seen: Instant::now(),
                             conn_gen,
                             control_tx: Some(tx),
                         },
                     );
-                    false
+                    None
                 }
             };
-            if registry_full {
-                let _ = stream
-                    .write_all(b"{\"ok\":false,\"error\":\"host_registry_full\"}\n")
-                    .await;
+            if let Some(err_code) = registry_err {
+                let msg = format!("{{\"ok\":false,\"error\":\"{err_code}\"}}\n");
+                let _ = write_all_timeout(&mut stream, msg.as_bytes()).await;
                 return;
             }
-            let (mut read_half, mut write_half) = stream.into_split();
+            let (read_half, mut write_half) = stream.into_split();
             let ack = serde_json::json!({
                 "ok": true,
                 "op": "registered",
                 "observed_ip": peer.ip().to_string(),
             })
             .to_string();
-            if write_half
-                .write_all(format!("{ack}\n").as_bytes())
+            if write_all_timeout(&mut write_half, format!("{ack}\n").as_bytes())
                 .await
                 .is_err()
             {
@@ -947,19 +989,22 @@ async fn handle_tcp_connection(state: Arc<RelayState>, mut stream: TcpStream, pe
                 return;
             }
             let host_id = canonical_host_id;
+            let mut line_reader = LineReader::new(read_half, MAX_KEEPALIVE_LINE_BYTES);
+            let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
             loop {
                 tokio::select! {
                     Some(msg) = rx.recv() => {
-                        if write_half.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
+                        if write_all_timeout(&mut write_half, format!("{msg}\n").as_bytes())
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
-                    read_res = tokio::time::timeout(
-                        Duration::from_secs(45),
-                        read_line_split(&mut read_half, MAX_KEEPALIVE_LINE_BYTES),
-                    ) => {
+                    read_res = tokio::time::timeout_at(idle_deadline, line_reader.next_line()) => {
                         match read_res {
                             Ok(Ok(line)) if !line.is_empty() && line.len() <= MAX_KEEPALIVE_LINE_BYTES => {
+                                idle_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
                                 if let Some(h) = state.hosts.lock().unwrap().get_mut(&host_id)
                                     && h.conn_gen == conn_gen
                                 {
@@ -980,25 +1025,33 @@ async fn handle_tcp_connection(state: Arc<RelayState>, mut stream: TcpStream, pe
         "lookup_host" => {
             let scope = format!("{}:{}", req.host_id, req.nonce_hex);
             if !state.verify_auth("lookup_host", &scope, req.ts, req.sig_hex.as_deref()) {
-                let _ = stream
-                    .write_all(b"{\"ok\":false,\"error\":\"unauthorized\"}\n")
-                    .await;
+                let _ =
+                    write_all_timeout(&mut stream, b"{\"ok\":false,\"error\":\"unauthorized\"}\n")
+                        .await;
                 return;
             }
-            let nonce_tag = format!("lookup:{}:{}:{}", req.host_id, req.ts, req.nonce_hex);
-            match state.check_and_record_nonce(nonce_tag.as_bytes()) {
-                NonceCheckResult::Accepted => {}
-                NonceCheckResult::Replayed => {
-                    let _ = stream
-                        .write_all(b"{\"ok\":false,\"error\":\"replayed_request\"}\n")
+            // Only record replay nonces for read-only lookups when relay_key HMAC auth is enabled;
+            // on open relays, unauthenticated lookup traffic must never fill the global `seen_nonces` table.
+            if state.has_relay_key() {
+                let nonce_tag = format!("lookup:{}:{}:{}", req.host_id, req.ts, req.nonce_hex);
+                match state.check_and_record_nonce(nonce_tag.as_bytes()) {
+                    NonceCheckResult::Accepted => {}
+                    NonceCheckResult::Replayed => {
+                        let _ = write_all_timeout(
+                            &mut stream,
+                            b"{\"ok\":false,\"error\":\"replayed_request\"}\n",
+                        )
                         .await;
-                    return;
-                }
-                NonceCheckResult::CapacityFull => {
-                    let _ = stream
-                        .write_all(b"{\"ok\":false,\"error\":\"rate_limited\"}\n")
+                        return;
+                    }
+                    NonceCheckResult::CapacityFull => {
+                        let _ = write_all_timeout(
+                            &mut stream,
+                            b"{\"ok\":false,\"error\":\"rate_limited\"}\n",
+                        )
                         .await;
-                    return;
+                        return;
+                    }
                 }
             }
             let canonical_lookup = NodeId::from_str(req.host_id.trim())
@@ -1038,33 +1091,13 @@ async fn handle_tcp_connection(state: Arc<RelayState>, mut stream: TcpStream, pe
         "open_tunnel" => {
             let scope = format!("{}:{}", req.host_id, req.nonce_hex);
             if !state.verify_auth("open_tunnel", &scope, req.ts, req.sig_hex.as_deref()) {
-                let _ = stream
-                    .write_all(b"{\"ok\":false,\"error\":\"unauthorized\"}\n")
-                    .await;
+                let _ =
+                    write_all_timeout(&mut stream, b"{\"ok\":false,\"error\":\"unauthorized\"}\n")
+                        .await;
                 return;
             }
-            let nonce_tag = format!("open:{}:{}:{}", req.host_id, req.ts, req.nonce_hex);
-            match state.check_and_record_nonce(nonce_tag.as_bytes()) {
-                NonceCheckResult::Accepted => {}
-                NonceCheckResult::Replayed => {
-                    let _ = stream
-                        .write_all(b"{\"ok\":false,\"error\":\"replayed_request\"}\n")
-                        .await;
-                    return;
-                }
-                NonceCheckResult::CapacityFull => {
-                    let _ = stream
-                        .write_all(b"{\"ok\":false,\"error\":\"rate_limited\"}\n")
-                        .await;
-                    return;
-                }
-            }
-            let Ok(tunnel_permit) = state.active_tunnel_sem.clone().try_acquire_owned() else {
-                let _ = stream
-                    .write_all(b"{\"ok\":false,\"error\":\"relay_capacity_reached\"}\n")
-                    .await;
-                return;
-            };
+            // Verify target host is online BEFORE recording the nonce so probes for nonexistent
+            // host IDs cannot exhaust the global `seen_nonces` table on an open relay.
             let canonical_open = NodeId::from_str(req.host_id.trim())
                 .map(|id| id.to_string())
                 .unwrap_or_else(|_| req.host_id.clone());
@@ -1079,15 +1112,45 @@ async fn handle_tcp_connection(state: Arc<RelayState>, mut stream: TcpStream, pe
                         .map(|tx| (tx, h.host_node_id, h.pubkey))
                 });
             let Some((host_tx, target_host_node_id, target_host_pubkey)) = host_info else {
-                let _ = stream
-                    .write_all(b"{\"ok\":false,\"error\":\"host_offline\"}\n")
+                let _ =
+                    write_all_timeout(&mut stream, b"{\"ok\":false,\"error\":\"host_offline\"}\n")
+                        .await;
+                return;
+            };
+            let nonce_tag = format!("open:{}:{}:{}", req.host_id, req.ts, req.nonce_hex);
+            match state.check_and_record_nonce(nonce_tag.as_bytes()) {
+                NonceCheckResult::Accepted => {}
+                NonceCheckResult::Replayed => {
+                    let _ = write_all_timeout(
+                        &mut stream,
+                        b"{\"ok\":false,\"error\":\"replayed_request\"}\n",
+                    )
                     .await;
+                    return;
+                }
+                NonceCheckResult::CapacityFull => {
+                    let _ = write_all_timeout(
+                        &mut stream,
+                        b"{\"ok\":false,\"error\":\"rate_limited\"}\n",
+                    )
+                    .await;
+                    return;
+                }
+            }
+            let Ok(tunnel_permit) = state.active_tunnel_sem.clone().try_acquire_owned() else {
+                let _ = write_all_timeout(
+                    &mut stream,
+                    b"{\"ok\":false,\"error\":\"relay_capacity_reached\"}\n",
+                )
+                .await;
                 return;
             };
             if state.pending_tunnels.lock().unwrap().len() >= state.config.max_tunnels {
-                let _ = stream
-                    .write_all(b"{\"ok\":false,\"error\":\"relay_capacity_reached\"}\n")
-                    .await;
+                let _ = write_all_timeout(
+                    &mut stream,
+                    b"{\"ok\":false,\"error\":\"relay_capacity_reached\"}\n",
+                )
+                .await;
                 return;
             }
             let ticket_id = rand::rngs::OsRng.next_u64() | 1;
@@ -1096,7 +1159,7 @@ async fn handle_tcp_connection(state: Arc<RelayState>, mut stream: TcpStream, pe
             rand::rngs::OsRng.fill_bytes(&mut client_udp_token);
             rand::rngs::OsRng.fill_bytes(&mut host_udp_token);
 
-            let (host_stream_tx, host_stream_rx) = oneshot::channel::<TcpStream>();
+            let (host_stream_tx, host_stream_rx) = oneshot::channel::<AcceptedHostTunnel>();
             state.pending_tunnels.lock().unwrap().insert(
                 ticket_id,
                 PendingTcpTunnel {
@@ -1135,22 +1198,30 @@ async fn handle_tcp_connection(state: Arc<RelayState>, mut stream: TcpStream, pe
             if host_tx.try_send(invite).is_err() {
                 state.pending_tunnels.lock().unwrap().remove(&ticket_id);
                 state.udp_pairs.lock().unwrap().remove(&ticket_id);
-                let _ = stream
-                    .write_all(b"{\"ok\":false,\"error\":\"host_control_closed\"}\n")
-                    .await;
+                let _ = write_all_timeout(
+                    &mut stream,
+                    b"{\"ok\":false,\"error\":\"host_control_closed\"}\n",
+                )
+                .await;
                 return;
             }
 
-            let Ok(Ok(mut host_stream)) =
-                tokio::time::timeout(TUNNEL_WAIT_TIMEOUT, host_stream_rx).await
+            let Ok(Ok(accepted)) = tokio::time::timeout(TUNNEL_WAIT_TIMEOUT, host_stream_rx).await
             else {
                 state.pending_tunnels.lock().unwrap().remove(&ticket_id);
                 state.udp_pairs.lock().unwrap().remove(&ticket_id);
-                let _ = stream
-                    .write_all(b"{\"ok\":false,\"error\":\"host_accept_timeout\"}\n")
-                    .await;
+                let _ = write_all_timeout(
+                    &mut stream,
+                    b"{\"ok\":false,\"error\":\"host_accept_timeout\"}\n",
+                )
+                .await;
                 return;
             };
+            let AcceptedHostTunnel {
+                stream: mut host_stream,
+                _conn_permit: _host_conn_permit,
+                _ip_guard: _host_ip_guard,
+            } = accepted;
 
             let client_ready = serde_json::json!({
                 "ok": true,
@@ -1165,29 +1236,29 @@ async fn handle_tcp_connection(state: Arc<RelayState>, mut stream: TcpStream, pe
                 "ticket_id": ticket_id,
             })
             .to_string();
-            if stream
-                .write_all(format!("{client_ready}\n").as_bytes())
+            if write_all_timeout(&mut stream, format!("{client_ready}\n").as_bytes())
                 .await
                 .is_err()
             {
                 state.udp_pairs.lock().unwrap().remove(&ticket_id);
                 return;
             }
-            if host_stream
-                .write_all(format!("{host_ready}\n").as_bytes())
+            if write_all_timeout(&mut host_stream, format!("{host_ready}\n").as_bytes())
                 .await
                 .is_err()
             {
                 state.udp_pairs.lock().unwrap().remove(&ticket_id);
                 return;
             }
-            // Hold `tunnel_permit` and keep `udp_pairs[ticket_id]` pinned across the entire live
-            // TCP tunnel lifetime so idle static-desktop periods never lose UDP relay state (M-4).
+            // Hold both client & host connection permits, `tunnel_permit`, and `udp_pairs[ticket_id]`
+            // across the entire live TCP tunnel lifetime so neither side leaks accounting.
             if let Some(pair) = state.udp_pairs.lock().unwrap().get_mut(&ticket_id) {
                 pair.tcp_tunnel_active = true;
                 pair.last_activity = Instant::now();
             }
             let _hold_permit = tunnel_permit;
+            let _hold_client_conn = conn_permit;
+            let _hold_client_ip = per_ip_guard;
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut host_stream).await;
             drop(_udp_pair_guard);
         }
@@ -1254,35 +1325,18 @@ async fn handle_tcp_connection(state: Arc<RelayState>, mut stream: TcpStream, pe
                 .remove(&req.ticket_id)
                 .and_then(|mut p| p.host_stream_tx.take());
             if let Some(tx) = pending {
-                let _ = tx.send(stream);
+                let _ = tx.send(AcceptedHostTunnel {
+                    stream,
+                    _conn_permit: conn_permit,
+                    _ip_guard: per_ip_guard,
+                });
             }
         }
         _ => {
-            let _ = stream
-                .write_all(b"{\"ok\":false,\"error\":\"unknown_op\"}\n")
-                .await;
+            let _ =
+                write_all_timeout(&mut stream, b"{\"ok\":false,\"error\":\"unknown_op\"}\n").await;
         }
     }
-}
-
-async fn read_line_split(
-    stream: &mut tokio::net::tcp::OwnedReadHalf,
-    max_len: usize,
-) -> std::io::Result<String> {
-    use tokio::io::AsyncReadExt as _;
-    let mut out = Vec::with_capacity(128);
-    let mut b = [0u8; 1];
-    while out.len() < max_len {
-        let n = stream.read(&mut b).await?;
-        if n == 0 {
-            break;
-        }
-        out.push(b[0]);
-        if b[0] == b'\n' {
-            break;
-        }
-    }
-    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 #[allow(dead_code)]
@@ -1703,5 +1757,32 @@ mod tests {
             !state.udp_pairs.lock().unwrap().contains_key(&ticket_id),
             "UDP pair must be immediately reclaimed when TCP tunnel guard drops"
         );
+    }
+
+    #[test]
+    fn per_ip_tcp_cap_enforces_limit_and_releases_on_drop() {
+        let state = Arc::new(RelayState::new(RelayConfig::default()));
+        let ip_a: IpAddr = "198.51.100.7".parse().unwrap();
+        let ip_b: IpAddr = "198.51.100.8".parse().unwrap();
+
+        let mut guards = Vec::new();
+        for _ in 0..MAX_TCP_CONNS_PER_IP {
+            guards.push(
+                state
+                    .try_acquire_per_ip_tcp(ip_a)
+                    .expect("within per-IP TCP cap"),
+            );
+        }
+        assert!(
+            state.try_acquire_per_ip_tcp(ip_a).is_none(),
+            "connections past MAX_TCP_CONNS_PER_IP must be rejected"
+        );
+        // Different IP remains completely unaffected
+        let _guard_b = state
+            .try_acquire_per_ip_tcp(ip_b)
+            .expect("distinct IP has its own quota");
+        // Dropping one guard for ip_a immediately frees a slot
+        guards.pop();
+        assert!(state.try_acquire_per_ip_tcp(ip_a).is_some());
     }
 }

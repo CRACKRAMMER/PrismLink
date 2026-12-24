@@ -34,15 +34,23 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.activity.compose.BackHandler
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import kotlinx.coroutines.delay
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -131,6 +139,10 @@ private data class OrbTileDef(
 @Composable
 fun FloatingControlOrb(
     zh: Boolean,
+    onExpanded: (Boolean) -> Unit,
+    showPointer: Boolean,
+    onTogglePointer: () -> Unit,
+    onOptions: () -> Unit,
     touchMode: TouchControlMode,
     onToggleTouchMode: () -> Unit,
     showGamepad: Boolean,
@@ -141,7 +153,6 @@ fun FloatingControlOrb(
     onToggleMic: () -> Unit,
     showPcKeyboard: Boolean,
     onTogglePcKeyboard: () -> Unit,
-    onToggleKeyboardDictation: () -> Unit,
     onPushClipboard: () -> Unit,
     showWhiteboard: Boolean,
     onToggleWhiteboard: () -> Unit,
@@ -151,15 +162,33 @@ fun FloatingControlOrb(
     onOpenControls: () -> Unit,
     onSendEscape: () -> Unit,
     onDisconnect: () -> Unit,
+    isAndroidHost: Boolean = false,
+    onAndroidNavAction: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPrismColors.current
     val density = LocalDensity.current
     var expanded by remember { mutableStateOf(false) }
+    BackHandler(enabled = expanded) { expanded = false }
+    SideEffect { onExpanded(expanded) }
     var dragging by remember { mutableStateOf(false) }
+    var interactionNonce by remember { mutableIntStateOf(0) }
+    var idleDimmed by remember { mutableStateOf(false) }
     var targetX by remember { mutableFloatStateOf(-1f) }
     var targetY by remember { mutableFloatStateOf(-1f) }
     var panelSize by remember { mutableStateOf(IntSize.Zero) }
+
+    LaunchedEffect(expanded, dragging, chatUnread, interactionNonce) {
+        idleDimmed = false
+        if (!expanded && !dragging && chatUnread == 0) {
+            delay(4000L)
+            idleDimmed = true
+        }
+    }
+    val orbAlpha by animateFloatAsState(
+        targetValue = if (idleDimmed) 0.45f else 1f,
+        label = "orbAlpha",
+    )
 
     BoxWithConstraints(
         modifier = modifier
@@ -195,6 +224,7 @@ fun FloatingControlOrb(
             Box(
                 modifier = Modifier
                     .offset { IntOffset(animX.roundToInt(), animY.roundToInt()) }
+                    .alpha(orbAlpha)
                     .size(48.dp)
                     .clip(CircleShape)
                     .background(colors.hudGlass)
@@ -205,14 +235,19 @@ fun FloatingControlOrb(
                     )
                     .pointerInput(orbMaxX, orbMaxY, marginPx) {
                         detectDragGestures(
-                            onDragStart = { dragging = true },
+                            onDragStart = {
+                                dragging = true
+                                interactionNonce++
+                            },
                             onDragCancel = {
                                 dragging = false
+                                interactionNonce++
                                 val snapRight = targetX > (marginPx + orbMaxX) * 0.5f
                                 targetX = if (snapRight) orbMaxX else marginPx
                             },
                             onDragEnd = {
                                 dragging = false
+                                interactionNonce++
                                 val snapRight = targetX > (marginPx + orbMaxX) * 0.5f
                                 targetX = if (snapRight) orbMaxX else marginPx
                             },
@@ -223,7 +258,11 @@ fun FloatingControlOrb(
                             },
                         )
                     }
-                    .clickable { expanded = true },
+                    .semantics { contentDescription = zh.tr("快捷控制中心", "Quick controls") }
+                    .clickable {
+                        interactionNonce++
+                        expanded = true
+                    },
                 contentAlignment = Alignment.Center,
             ) {
                 PrismLinkMark(size = 26.dp)
@@ -252,40 +291,26 @@ fun FloatingControlOrb(
             val panelX = animX.coerceIn(marginPx, (maxW - estW - marginPx).coerceAtLeast(marginPx))
             val panelY = animY.coerceIn(marginPx, (maxH - estH - marginPx).coerceAtLeast(marginPx))
 
-            val tiles = listOf(
-                OrbTileDef(
-                    icon = PrismIcons.Touchpad,
-                    label = if (touchMode == TouchControlMode.Trackpad) {
-                        if (zh) "触控板" else "Trackpad"
-                    } else {
-                        if (zh) "触屏直点" else "Direct"
-                    },
-                    active = true,
-                    onClick = onToggleTouchMode,
-                ),
-                OrbTileDef(
-                    icon = PrismIcons.Gamepad,
-                    label = if (zh) "虚拟手柄" else "Gamepad",
-                    active = showGamepad,
-                    onClick = onToggleGamepad,
-                ),
-                OrbTileDef(
-                    icon = PrismIcons.Edit,
-                    label = if (zh) "编辑键位" else "Edit Keys",
-                    active = editGamepadLayout,
-                    onClick = {
-                        expanded = false
-                        onToggleEditGamepadLayout()
-                    },
-                ),
+            val quickTiles = listOf(
+                OrbTileDef(PrismIcons.Monitor, zh.tr("画质方向", "Quality")) {
+                    expanded = false
+                    onOptions()
+                },
+                OrbTileDef(PrismIcons.Touchpad, touchMode.label(zh), active = true, onClick = onToggleTouchMode),
                 OrbTileDef(
                     icon = PrismIcons.Keyboard,
-                    label = if (zh) "PC 键盘" else "PC Keys",
+                    label = if (zh) "键盘输入" else "Keyboard",
                     active = showPcKeyboard,
                     onClick = {
                         expanded = false
                         onTogglePcKeyboard()
                     },
+                ),
+                OrbTileDef(
+                    icon = PrismIcons.Gamepad,
+                    label = if (zh) "游戏按键" else "Game keys",
+                    active = showGamepad,
+                    onClick = { expanded = false; onToggleGamepad() },
                 ),
                 OrbTileDef(
                     icon = if (micEnabled) PrismIcons.Mic else PrismIcons.MicOff,
@@ -294,19 +319,31 @@ fun FloatingControlOrb(
                     onClick = onToggleMic,
                 ),
                 OrbTileDef(
-                    icon = PrismIcons.Send,
-                    label = if (zh) "文本注入" else "Type",
-                    onClick = {
-                        expanded = false
-                        onToggleKeyboardDictation()
-                    },
-                ),
-                OrbTileDef(
                     icon = PrismIcons.Clipboard,
                     label = if (zh) "推剪贴板" else "Clipboard",
                     onClick = {
                         expanded = false
                         onPushClipboard()
+                    },
+                ),
+                OrbTileDef(PrismIcons.ArrowForward, zh.tr("鼠标指针", "Pointer"), active = showPointer, onClick = onTogglePointer),
+                OrbTileDef(
+                    icon = PrismIcons.ArrowLeft,
+                    label = if (isAndroidHost) (if (zh) "返回" else "Back") else "Esc",
+                    onClick = {
+                        if (isAndroidHost && onAndroidNavAction != null) onAndroidNavAction("android_back")
+                        else onSendEscape()
+                    },
+                ),
+            )
+            val toolTiles = listOf(
+                OrbTileDef(
+                    icon = PrismIcons.Edit,
+                    label = if (zh) "按键映射" else "Mapping",
+                    active = editGamepadLayout,
+                    onClick = {
+                        expanded = false
+                        onToggleEditGamepadLayout()
                     },
                 ),
                 OrbTileDef(
@@ -342,11 +379,6 @@ fun FloatingControlOrb(
                         expanded = false
                         onOpenControls()
                     },
-                ),
-                OrbTileDef(
-                    icon = PrismIcons.ArrowLeft,
-                    label = "Esc",
-                    onClick = onSendEscape,
                 ),
             )
 
@@ -396,17 +428,85 @@ fun FloatingControlOrb(
                     }
                 }
 
-                // 4-column frosted icon-tile grid (3 clean rows x 4 tiles)
-                tiles.chunked(4).forEach { rowTiles ->
+                if (isAndroidHost && onAndroidNavAction != null) {
+                    Text(
+                        text = if (zh) "手机导航键" else "Android Navigation",
+                        color = colors.textMuted,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            "android_back" to (if (zh) "返回" else "Back"),
+                            "android_home" to (if (zh) "主页" else "Home"),
+                            "android_recents" to (if (zh) "多任务" else "Recents"),
+                            "android_notifications" to (if (zh) "通知栏" else "Shade"),
+                            "android_toggle_screen_off" to (if (zh) "息屏" else "Screen"),
+                        ).forEach { (action, label) ->
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(colors.accentSoft)
+                                    .border(1.dp, colors.accentPrimary.copy(alpha = 0.55f), RoundedCornerShape(9.dp))
+                                    .clickable { onAndroidNavAction(action) }
+                                    .padding(vertical = 7.dp, horizontal = 2.dp),
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = colors.accentPrimary,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Section 1: Quick Actions
+                Text(
+                    text = if (zh) "常用操作" else "Quick Actions",
+                    color = colors.textMuted,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                quickTiles.chunked(4).forEach { rowTiles ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         rowTiles.forEach { tile ->
-                            OrbActionTile(
-                                tile = tile,
-                                modifier = Modifier.weight(1f),
-                            )
+                            OrbActionTile(tile = tile, modifier = Modifier.weight(1f))
+                        }
+                        repeat(4 - rowTiles.size) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+
+                // Section 2: Tools & System
+                Text(
+                    text = if (zh) "工具与系统" else "Tools & System",
+                    color = colors.textMuted,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                toolTiles.chunked(4).forEach { rowTiles ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        rowTiles.forEach { tile ->
+                            OrbActionTile(tile = tile, modifier = Modifier.weight(1f))
+                        }
+                        repeat(4 - rowTiles.size) {
+                            Spacer(modifier = Modifier.weight(1f))
                         }
                     }
                 }

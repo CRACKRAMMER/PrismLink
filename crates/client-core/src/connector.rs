@@ -20,11 +20,11 @@ use prismlink_media_common::{
 };
 use prismlink_net::{
     CandidateEndpoint, EndpointSource, LinkWarning, PathProber, PeerTrustPolicy,
-    RECOMMENDED_UDP_BUF_BYTES, RelayUdpTicket, bind_tuned_udp_socket, build_tls13_client_config,
-    decode_relay_challenge, encode_relay_response, export_udp_session_secrets,
-    extract_peer_ed25519_identity, open_client_relay_tunnel, prime_relay_udp_binding,
-    read_tcp_mux_frame, read_tcp_mux_frame_limited, resolve_relay_addr, unwrap_relay_udp_packet,
-    wrap_relay_udp_packet, write_tcp_mux_frame,
+    RECOMMENDED_UDP_BUF_BYTES, RelayUdpTicket, TcpMuxReader, bind_tuned_udp_socket,
+    build_tls13_client_config, decode_relay_challenge, encode_relay_response,
+    export_udp_session_secrets, extract_peer_ed25519_identity, open_client_relay_tunnel,
+    prime_relay_udp_binding, read_tcp_mux_frame_limited, resolve_relay_addr,
+    unwrap_relay_udp_packet, wrap_relay_udp_packet, write_tcp_mux_frame,
 };
 use prismlink_protocol::proto::{
     self, AuthStatus, Capabilities, ClientAuthClaim, ClientHello, ControlEnvelope, HostHello,
@@ -654,6 +654,7 @@ type AudioRecorderTapSlot = Arc<Mutex<Option<Sender<(Bytes, u64)>>>>;
 pub struct ActiveClientSession {
     pub host_id: NodeId,
     pub host_name: String,
+    pub host_platform: proto::PlatformOs,
     pub host_tcp_addr: SocketAddr,
     pub session_id: u64,
     /// Initial handshake snapshot. Read `active_link_profile` for live settings.
@@ -1772,9 +1773,24 @@ pub async fn connect_to_host_with_progress(
     let mut local_policy =
         device_policy::ControllerPolicy::new(options.device_policy_path.clone(), host_node_id);
     if local_policy.revoked {
-        return Err(ClientError::AuthRejected(
-            "Device revoked or policy unavailable. Pair again in Collaboration.".into(),
-        ));
+        if !local_policy.can_repair {
+            return Err(ClientError::AuthRejected(
+                "Local device policy unavailable".into(),
+            ));
+        }
+        if options.resume_session_id != 0
+            || !options
+                .pairing_pin
+                .as_ref()
+                .is_some_and(|pin| pin.len() == 6 && pin.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Ok(ConnectOutcome::PinRequired {
+                host_id: host_node_id,
+                host_name: target_ep.tcp_addr.to_string(),
+                host_fingerprint: host_node_id.short_fingerprint(),
+                unattended_password_accepted: false,
+            });
+        }
     }
     let (mut tcp_rx, mut tcp_tx) = tokio::io::split(tls);
 
@@ -1912,11 +1928,22 @@ pub async fn connect_to_host_with_progress(
     {
         let direct =
             (target_ep.source != EndpointSource::RelayTunnel).then_some(target_ep.tcp_addr.ip());
+        if local_policy.can_repair && !host_hello.pairing_pin_verified {
+            return Err(ClientError::AuthRejected(
+                "Pair again in Collaboration with a new code from the other device".into(),
+            ));
+        }
         local_policy
             .remember_pairing(&host_key, &host_hello.host_name, direct)
             .map_err(|error| {
                 ClientError::AuthRejected(format!("cannot persist pairing: {error}"))
             })?;
+        local_policy.refresh();
+        if local_policy.revoked {
+            return Err(ClientError::AuthRejected(
+                "Device revoked during pairing".into(),
+            ));
+        }
     }
     // Sync client LinkProfile & MTU shard alignment from Host's negotiated decision BEFORE initializing
     // UdpCipherSession, MouseCoalescer, VideoConfig, and TelemetryHudModel (H18).
@@ -3017,6 +3044,7 @@ pub async fn connect_to_host_with_progress(
         let mut host_files = tx_session_perms.read().unwrap().can_transfer_files();
         const FILES_DISABLED: &str = "file transfer disabled by client settings";
         const FILES_REVOKED: &str = "file transfer disabled by host permissions";
+        let mut tcp_mux_reader = TcpMuxReader::new(tcp_rx);
 
         loop {
             tokio::select! {
@@ -3208,7 +3236,7 @@ pub async fn connect_to_host_with_progress(
                         break;
                     }
                 }
-                frame_res = read_tcp_mux_frame(&mut tcp_rx) => {
+                frame_res = tcp_mux_reader.next_frame() => {
                     let Ok(tcp_frame) = frame_res else {
                         warn!("Host TCP control stream closed");
                         break;
@@ -4833,9 +4861,12 @@ pub async fn connect_to_host_with_progress(
         let _ = tx_shutdown_sender.send(true);
     });
 
+    let host_platform =
+        proto::PlatformOs::try_from(host_hello.platform).unwrap_or(proto::PlatformOs::Unspecified);
     Ok(ConnectOutcome::Connected(Box::new(ActiveClientSession {
         host_id: host_node_id,
         host_name: host_hello.host_name,
+        host_platform,
         host_tcp_addr: target_ep.tcp_addr,
         session_id: secrets.session_id,
         link_profile,

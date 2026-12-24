@@ -47,7 +47,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.crackrammer.prismlink.AndroidClientSettings
 import com.crackrammer.prismlink.SavedHostItem
+import com.crackrammer.prismlink.StreamOrientation
+import com.crackrammer.prismlink.TouchControlMode
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -57,6 +60,7 @@ fun HostSettingsBottomSheet(
     formatEndpoint: (String) -> String,
     onDismiss: () -> Unit,
     onSave: (SavedHostItem) -> Unit,
+    globalSettings: AndroidClientSettings = AndroidClientSettings(),
 ) {
     val colors = LocalPrismColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -72,6 +76,10 @@ fun HostSettingsBottomSheet(
     var ovHeight by remember(host.id) { mutableStateOf(host.overrideHeight) }
     var ovFps by remember(host.id) { mutableStateOf(host.overrideFps) }
     var ovCodec by remember(host.id) { mutableStateOf(host.overrideCodec) }
+    var ovBitrate by remember(host.id) { mutableStateOf(host.overrideBitrateMbps) }
+    var ovOrientation by remember(host.id) { mutableStateOf(host.overrideOrientation) }
+    var ovTouchMode by remember(host.id) { mutableStateOf(host.overrideTouchMode) }
+    var ovChroma444 by remember(host.id) { mutableStateOf(host.overrideChroma444) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -113,7 +121,9 @@ fun HostSettingsBottomSheet(
                         fontFamily = FontFamily.Monospace,
                     )
                 }
-                if (autoUnlock || ovWidth != null || ovFps != null || !ovCodec.isNullOrBlank()) {
+                if (autoUnlock || ovWidth != null || ovFps != null || !ovCodec.isNullOrBlank() ||
+                    ovBitrate != null || !ovOrientation.isNullOrBlank() || !ovTouchMode.isNullOrBlank() || ovChroma444 != null
+                ) {
                     TextButton(
                         onClick = {
                             autoUnlock = false
@@ -121,6 +131,10 @@ fun HostSettingsBottomSheet(
                             ovHeight = null
                             ovFps = null
                             ovCodec = null
+                            ovBitrate = null
+                            ovOrientation = null
+                            ovTouchMode = null
+                            ovChroma444 = null
                         },
                     ) {
                         Text(if (zh) "重置覆写" else "Reset", color = colors.textSecondary, fontSize = 12.sp)
@@ -200,19 +214,14 @@ fun HostSettingsBottomSheet(
                     verticalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
                     SheetChoicePill(
-                        label = if (zh) "跟随全局" else "Global",
+                        label = if (zh) "跟随全局 (${globalSettings.width}×${globalSettings.height})" else "Global (${globalSettings.width}×${globalSettings.height})",
                         selected = ovWidth == null || ovHeight == null,
                         onClick = {
                             ovWidth = null
                             ovHeight = null
                         },
                     )
-                    listOf(
-                        Triple("720p", 1280, 720),
-                        Triple("1080p", 1920, 1080),
-                        Triple("1440p", 2560, 1440),
-                        Triple("4K", 3840, 2160),
-                    ).forEach { (lbl, w, h) ->
+                    streamResolutions.forEach { (lbl, w, h) ->
                         SheetChoicePill(
                             label = lbl,
                             selected = ovWidth == w && ovHeight == h,
@@ -234,15 +243,38 @@ fun HostSettingsBottomSheet(
                     verticalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
                     SheetChoicePill(
-                        label = if (zh) "跟随全局" else "Global",
+                        label = if (zh) "跟随全局 (${globalSettings.fps} FPS)" else "Global (${globalSettings.fps} FPS)",
                         selected = ovFps == null,
                         onClick = { ovFps = null },
                     )
-                    listOf(60, 90, 120).forEach { f ->
+                    streamFps.forEach { f ->
                         SheetChoicePill(
                             label = "$f FPS",
                             selected = ovFps == f,
                             onClick = { ovFps = f },
+                        )
+                    }
+                }
+
+                Text(
+                    text = if (zh) "码率上限" else "Bitrate Cap",
+                    color = colors.textMuted,
+                    fontSize = 11.5.sp,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    SheetChoicePill(
+                        label = if (zh) "跟随全局 (${globalSettings.bitrateMbps} Mbps)" else "Global (${globalSettings.bitrateMbps} Mbps)",
+                        selected = ovBitrate == null,
+                        onClick = { ovBitrate = null },
+                    )
+                    listOf(10, 25, 45, 80, 120).forEach { mbps ->
+                        SheetChoicePill(
+                            label = "$mbps Mbps",
+                            selected = ovBitrate == mbps,
+                            onClick = { ovBitrate = mbps },
                         )
                     }
                 }
@@ -257,7 +289,7 @@ fun HostSettingsBottomSheet(
                     verticalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
                     SheetChoicePill(
-                        label = if (zh) "跟随全局" else "Global",
+                        label = if (zh) "跟随全局 (${globalSettings.codec.uppercase()})" else "Global (${globalSettings.codec.uppercase()})",
                         selected = ovCodec.isNullOrBlank(),
                         onClick = { ovCodec = null },
                     )
@@ -271,6 +303,82 @@ fun HostSettingsBottomSheet(
                             label = lbl,
                             selected = ovCodec == code,
                             onClick = { ovCodec = code },
+                        )
+                    }
+                }
+
+                Text(
+                    text = if (zh) "YUV 4:4:4 锐利文字" else "YUV 4:4:4 Sharp Text",
+                    color = colors.textMuted,
+                    fontSize = 11.5.sp,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    SheetChoicePill(
+                        label = if (zh) {
+                            "跟随全局 (${if (globalSettings.chroma444) "开" else "关"})"
+                        } else {
+                            "Global (${if (globalSettings.chroma444) "On" else "Off"})"
+                        },
+                        selected = ovChroma444 == null,
+                        onClick = { ovChroma444 = null },
+                    )
+                    SheetChoicePill(
+                        label = if (zh) "开启 4:4:4" else "Force On",
+                        selected = ovChroma444 == true,
+                        onClick = { ovChroma444 = true },
+                    )
+                    SheetChoicePill(
+                        label = if (zh) "关闭 4:4:4" else "Force Off",
+                        selected = ovChroma444 == false,
+                        onClick = { ovChroma444 = false },
+                    )
+                }
+
+                Text(
+                    text = if (zh) "屏幕方向" else "Stream Orientation",
+                    color = colors.textMuted,
+                    fontSize = 11.5.sp,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    SheetChoicePill(
+                        label = if (zh) "跟随全局 (${globalSettings.streamOrientation.label(true)})" else "Global (${globalSettings.streamOrientation.label(false)})",
+                        selected = ovOrientation.isNullOrBlank(),
+                        onClick = { ovOrientation = null },
+                    )
+                    StreamOrientation.entries.forEach { mode ->
+                        SheetChoicePill(
+                            label = mode.label(zh),
+                            selected = ovOrientation == mode.name,
+                            onClick = { ovOrientation = mode.name },
+                        )
+                    }
+                }
+
+                Text(
+                    text = if (zh) "默认触控模式" else "Touch Mode",
+                    color = colors.textMuted,
+                    fontSize = 11.5.sp,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    SheetChoicePill(
+                        label = if (zh) "跟随全局 (${globalSettings.defaultTouchMode.label(true)})" else "Global (${globalSettings.defaultTouchMode.label(false)})",
+                        selected = ovTouchMode.isNullOrBlank(),
+                        onClick = { ovTouchMode = null },
+                    )
+                    TouchControlMode.entries.forEach { mode ->
+                        SheetChoicePill(
+                            label = mode.label(zh),
+                            selected = ovTouchMode == mode.name,
+                            onClick = { ovTouchMode = mode.name },
                         )
                     }
                 }
@@ -353,6 +461,10 @@ fun HostSettingsBottomSheet(
                             overrideHeight = ovHeight,
                             overrideFps = ovFps,
                             overrideCodec = ovCodec,
+                            overrideBitrateMbps = ovBitrate,
+                            overrideOrientation = ovOrientation,
+                            overrideTouchMode = ovTouchMode,
+                            overrideChroma444 = ovChroma444,
                         )
                         onSave(updated)
                     },

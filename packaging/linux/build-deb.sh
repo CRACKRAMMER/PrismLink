@@ -28,7 +28,6 @@ mkdir -p "$STAGE/DEBIAN" \
   "$STAGE/usr/bin" \
   "$STAGE/usr/share/applications" \
   "$STAGE/usr/share/icons/hicolor/128x128/apps" \
-  "$STAGE/usr/share/polkit-1/rules.d" \
   "$STAGE/usr/share/prismlink" \
   "$STAGE/usr/lib/systemd/user" \
   "$STAGE/usr/lib/systemd/system" \
@@ -46,7 +45,7 @@ install -Dm644 "$ROOT_DIR/packaging/linux/prismlink.service" \
 install -Dm644 "$ROOT_DIR/packaging/linux/prismlink-greeter.service" \
   "$STAGE/usr/lib/systemd/system/prismlink-greeter.service"
 install -Dm644 "$ROOT_DIR/packaging/linux/50-prismlink-unlock.rules" \
-  "$STAGE/usr/share/polkit-1/rules.d/50-prismlink-unlock.rules"
+  "$STAGE/usr/share/prismlink/50-prismlink-unlock.rules"
 install -Dm755 "$ROOT_DIR/packaging/linux/setup-sddm-unattended.sh" \
   "$STAGE/usr/share/prismlink/setup-sddm-unattended.sh"
 install -Dm644 "$ROOT_DIR/packaging/relay/prismlink-relay.service" \

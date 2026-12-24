@@ -11,6 +11,7 @@ pub(super) struct ControllerPolicy {
     id: NodeId,
     last: Option<FileChangeStamp>,
     pub revoked: bool,
+    pub can_repair: bool,
     files: bool,
     clipboard: bool,
 }
@@ -22,6 +23,7 @@ impl ControllerPolicy {
             id,
             last: None,
             revoked: false,
+            can_repair: false,
             files: true,
             clipboard: true,
         };
@@ -41,6 +43,7 @@ impl ControllerPolicy {
         if stamp == self.last && (stamp.is_some() || !path.try_exists().unwrap_or(true)) {
             return false;
         }
+        self.can_repair = false;
         if self.last.is_some() && stamp.is_none() {
             self.revoked = true;
             return true;
@@ -52,6 +55,7 @@ impl ControllerPolicy {
         };
         let record = store.get(&self.id);
         self.revoked = record.is_some_and(|r| r.revoked);
+        self.can_repair = self.revoked && stamp.is_some();
         self.files = !record.is_some_and(|r| r.acl.blocked("files"));
         self.clipboard = !record.is_some_and(|r| r.acl.blocked("clipboard"));
         true
@@ -88,13 +92,25 @@ impl ControllerPolicy {
         }
         let _guard = lock_store(dir)?;
         let mut store = DeviceTrustStore::load_from_path(path)?;
+        if self.can_repair
+            && (!store.get(&self.id).is_some_and(|r| r.revoked)
+                || file_change_stamp(path) != self.last)
+        {
+            return Err(prismlink_plugin_core::PluginError::Config(
+                "device policy changed during re-pairing".into(),
+            ));
+        }
         if let Some(record) = store.get_mut(&self.id) {
-            if record.revoked {
+            if record.revoked && self.can_repair && file_change_stamp(path) == self.last {
+                record.revoked = false;
+                record.acl = Default::default();
+                record.paired_at_unix = now_unix_secs();
+            } else if record.revoked {
                 return Err(prismlink_plugin_core::PluginError::Config(
                     "device revoked during authentication".into(),
                 ));
             }
-            if record.trust_source == "migrated_v02_known_host" {
+            if self.can_repair || record.trust_source == "migrated_v02_known_host" {
                 record.ed25519_pubkey_hex = hex_encode_32(key);
                 record.trust_source = "native_pairing".into();
                 record.last_seen_unix = now_unix_secs();

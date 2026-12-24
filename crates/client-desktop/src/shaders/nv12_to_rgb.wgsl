@@ -7,6 +7,11 @@ struct ColorUniform {
     transfer_fn: u32,
     // 0 = NV12 (8-bit 4:2:0), 1 = P010 (10-bit 4:2:0), 2 = YUV444P (3-plane 4:4:4), 3 = YUV420P (3-plane 4:2:0)
     pixel_layout: u32,
+    // Clockwise 90-degree quarter turns: 0 = 0deg, 1 = 90deg CW, 2 = 180deg, 3 = 270deg CW
+    rotation_quarter_turns: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 @group(0) @binding(0) var tex_y: texture_2d<f32>;
@@ -67,19 +72,32 @@ fn linear_to_srgb(lin: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, lin <= vec3<f32>(0.0031308));
 }
 
+fn rotate_uv(uv: vec2<f32>, quarter_turns: u32) -> vec2<f32> {
+    let q = quarter_turns & 3u;
+    if (q == 1u) {
+        return vec2<f32>(uv.y, 1.0 - uv.x);
+    } else if (q == 2u) {
+        return vec2<f32>(1.0 - uv.x, 1.0 - uv.y);
+    } else if (q == 3u) {
+        return vec2<f32>(1.0 - uv.y, uv.x);
+    }
+    return uv;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let y_raw = textureSample(tex_y, samp_linear, in.uv).r;
+    let uv = rotate_uv(in.uv, color_cfg.rotation_quarter_turns);
+    let y_raw = textureSample(tex_y, samp_linear, uv).r;
     var u_raw: f32;
     var v_raw: f32;
 
     if (color_cfg.pixel_layout == 2u || color_cfg.pixel_layout == 3u) {
         // 3-plane YUV444P (full-res) or YUV420P (half-res hardware linear filtering — zero CPU interleave!)
-        u_raw = textureSample(tex_uv, samp_linear, in.uv).r;
-        v_raw = textureSample(tex_v, samp_linear, in.uv).r;
+        u_raw = textureSample(tex_uv, samp_linear, uv).r;
+        v_raw = textureSample(tex_v, samp_linear, uv).r;
     } else {
         // NV12 (8-bit) or P010 (10-bit MSB-aligned R16Unorm/Rg16Unorm)
-        let uv_raw = textureSample(tex_uv, samp_linear, in.uv).rg;
+        let uv_raw = textureSample(tex_uv, samp_linear, uv).rg;
         u_raw = uv_raw.x;
         v_raw = uv_raw.y;
     }

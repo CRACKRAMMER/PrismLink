@@ -1805,26 +1805,76 @@ impl SdlMicRecorder {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_wl_paste_has_png() -> bool {
-    let Ok(out) = std::process::Command::new("wl-paste")
-        .arg("--list-types")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-    else {
-        return false;
+fn linux_clipboard_types() -> Option<Vec<String>> {
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let out = if is_wayland {
+        std::process::Command::new("wl-paste")
+            .arg("--list-types")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?
+    } else {
+        std::process::Command::new("xclip")
+            .args(["-o", "-selection", "clipboard", "-t", "TARGETS"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?
     };
     if !out.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn platform_clipboard_is_sensitive() -> bool {
+    let Some(types) = linux_clipboard_types() else {
+        return false;
+    };
+    types.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "x-kde-passwordmanagerhint"
+                | "application/x-kde-passwordmanagerhint"
+                | "org.freedesktop.portal.clipboard.sensitive"
+                | "x-password-manager-hint"
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_wl_paste_has_png() -> bool {
+    let Some(types) = linux_clipboard_types() else {
+        return false;
+    };
+    if types.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "x-kde-passwordmanagerhint"
+                | "application/x-kde-passwordmanagerhint"
+                | "org.freedesktop.portal.clipboard.sensitive"
+                | "x-password-manager-hint"
+        )
+    }) {
         return false;
     }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .any(|l| l.trim().eq_ignore_ascii_case("image/png"))
+    types.iter().any(|t| t == "image/png")
 }
 
 #[cfg(target_os = "linux")]
 fn linux_wl_paste_png(max_bytes: usize) -> Option<Vec<u8>> {
     use std::io::Read;
+    if platform_clipboard_is_sensitive() {
+        return None;
+    }
     let mut child = std::process::Command::new("wl-paste")
         .args(["--no-newline", "--type", "image/png"])
         .stdin(std::process::Stdio::null())
@@ -1876,10 +1926,64 @@ fn platform_clipboard_copy_png(png_bytes: &[u8]) -> bool {
     linux_wl_copy_png(png_bytes)
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn private_clipboard_temp_file(prefix: &str) -> Option<std::path::PathBuf> {
+    let dir = prismlink_client_core::default_client_config_dir().join("clip-tmp");
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    for _ in 0..8 {
+        let candidate = dir.join(format!(
+            "{prefix}-{}-{:016x}.png",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if opts.open(&candidate).is_ok() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn platform_clipboard_is_sensitive() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = "Add-Type -AssemblyName System.Windows.Forms; \
+        $d = [System.Windows.Forms.Clipboard]::GetDataObject(); \
+        if ($d -ne $null) { \
+            $f = $d.GetFormats(); \
+            if (($f -contains 'ExcludeClipboardContentFromMonitorProcessing') -or \
+                ($f -contains 'CanIncludeInClipboardHistory') -or \
+                ($f -contains 'Clipboard Viewer Ignore') -or \
+                ($f -contains 'CanUploadToCloudClipboard')) { '1' } \
+        }";
+    std::process::Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "1")
+}
+
 #[cfg(target_os = "windows")]
 fn platform_clipboard_has_png() -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if platform_clipboard_is_sensitive() {
+        return false;
+    }
     std::process::Command::new("powershell")
         .creation_flags(CREATE_NO_WINDOW)
         .args([
@@ -1899,12 +2003,10 @@ fn platform_clipboard_has_png() -> bool {
 fn platform_clipboard_paste_png(max_bytes: usize) -> Option<Vec<u8>> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let tmp = std::env::temp_dir().join(format!(
-        "prismlink-clip-in-{}-{:016x}.png",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    let _ = std::fs::remove_file(&tmp);
+    if platform_clipboard_is_sensitive() {
+        return None;
+    }
+    let tmp = private_clipboard_temp_file("clip-in")?;
     let path_str = tmp.to_string_lossy().replace('\'', "''");
     let script = format!(
         "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
@@ -1930,12 +2032,11 @@ fn platform_clipboard_paste_png(max_bytes: usize) -> Option<Vec<u8>> {
 fn platform_clipboard_copy_png(png_bytes: &[u8]) -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let tmp = std::env::temp_dir().join(format!(
-        "prismlink-clip-out-{}-{:016x}.png",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
+    let Some(tmp) = private_clipboard_temp_file("clip-out") else {
+        return false;
+    };
     if std::fs::write(&tmp, png_bytes).is_err() {
+        let _ = std::fs::remove_file(&tmp);
         return false;
     }
     let path_str = tmp.to_string_lossy().replace('\'', "''");
@@ -1957,8 +2058,34 @@ fn platform_clipboard_copy_png(png_bytes: &[u8]) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+fn platform_clipboard_is_sensitive() -> bool {
+    let script = "ObjC.import('AppKit'); \
+        const pb = $.NSPasteboard.generalPasteboard; \
+        const types = pb.types; \
+        const sensitive = ['org.nspasteboard.ConcealedType','org.nspasteboard.TransientType','org.nspasteboard.AutoGeneratedType','de.petermaurer.transientpasteboardtype','com.agilebits.onepassword']; \
+        let hit = false; \
+        if (types) { \
+            const n = types.count; \
+            for (let i = 0; i < n; i++) { \
+                const s = ObjC.unwrap(types.objectAtIndex(i)); \
+                if (sensitive.includes(s)) { hit = true; break; } \
+            } \
+        } \
+        hit ? '1' : '0';";
+    std::process::Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", script])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "1")
+}
+
+#[cfg(target_os = "macos")]
 fn platform_clipboard_has_png() -> bool {
-    std::process::Command::new("osascript")
+    if platform_clipboard_is_sensitive() {
+        return false;
+    }
+    std::process::Command::new("/usr/bin/osascript")
         .args(["-e", "clipboard info"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1968,17 +2095,15 @@ fn platform_clipboard_has_png() -> bool {
 
 #[cfg(target_os = "macos")]
 fn platform_clipboard_paste_png(max_bytes: usize) -> Option<Vec<u8>> {
-    let tmp = std::env::temp_dir().join(format!(
-        "prismlink-clip-in-{}-{:016x}.png",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    let _ = std::fs::remove_file(&tmp);
+    if platform_clipboard_is_sensitive() {
+        return None;
+    }
+    let tmp = private_clipboard_temp_file("clip-in")?;
     let path_str = tmp.to_string_lossy().replace('"', "\\\"");
     let script = format!(
         "try\nset d to the clipboard as «class PNGf»\nset f to open for access POSIX file \"{path_str}\" with write permission\nset eof f to 0\nwrite d to f\nclose access f\nend try"
     );
-    let ok = std::process::Command::new("osascript")
+    let ok = std::process::Command::new("/usr/bin/osascript")
         .args(["-e", &script])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -1994,17 +2119,16 @@ fn platform_clipboard_paste_png(max_bytes: usize) -> Option<Vec<u8>> {
 
 #[cfg(target_os = "macos")]
 fn platform_clipboard_copy_png(png_bytes: &[u8]) -> bool {
-    let tmp = std::env::temp_dir().join(format!(
-        "prismlink-clip-out-{}-{:016x}.png",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
+    let Some(tmp) = private_clipboard_temp_file("clip-out") else {
+        return false;
+    };
     if std::fs::write(&tmp, png_bytes).is_err() {
+        let _ = std::fs::remove_file(&tmp);
         return false;
     }
     let path_str = tmp.to_string_lossy().replace('"', "\\\"");
     let script = format!("set the clipboard to (read (POSIX file \"{path_str}\") as «class PNGf»)");
-    let ok = std::process::Command::new("osascript")
+    let ok = std::process::Command::new("/usr/bin/osascript")
         .args(["-e", &script])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -2013,6 +2137,11 @@ fn platform_clipboard_copy_png(png_bytes: &[u8]) -> bool {
         .is_ok_and(|s| s.success());
     let _ = std::fs::remove_file(&tmp);
     ok
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+fn platform_clipboard_is_sensitive() -> bool {
+    false
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
@@ -2036,6 +2165,9 @@ fn platform_clipboard_paste_text_timeout(
     timeout: Duration,
 ) -> (Option<Vec<u8>>, bool) {
     use std::io::Read;
+    if platform_clipboard_is_sensitive() {
+        return (None, false);
+    }
     let Ok(mut child) = std::process::Command::new("/usr/bin/pbpaste")
         .env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
@@ -2212,6 +2344,11 @@ impl ClientClipboardBridge {
 
     fn offer_local_utf8(&mut self, bytes: Vec<u8>, sess: &ActiveClientSession) -> bool {
         if bytes.is_empty() || bytes.len() > self.max_item_bytes {
+            return false;
+        }
+        if let Ok(text) = std::str::from_utf8(&bytes)
+            && prismlink_media_common::is_sensitive_prismlink_payload(text)
+        {
             return false;
         }
         if bytes.as_slice() == self.cached_local_utf8.as_slice() {
@@ -2426,11 +2563,14 @@ impl ClientClipboardBridge {
                 };
                 if should_poll_text {
                     self.text_clipboard_dirty = false;
-                    let cb = video.clipboard();
-                    if cb.has_clipboard_text()
-                        && let Ok(text) = cb.clipboard_text()
-                    {
-                        sent_text_offer = self.offer_local_utf8(text.into_bytes(), sess);
+                    // Guardrail §2.4: skip password-manager concealed/sensitive clipboard entries.
+                    if !platform_clipboard_is_sensitive() {
+                        let cb = video.clipboard();
+                        if cb.has_clipboard_text()
+                            && let Ok(text) = cb.clipboard_text()
+                        {
+                            sent_text_offer = self.offer_local_utf8(text.into_bytes(), sess);
+                        }
                     }
                 }
             }
@@ -3614,6 +3754,9 @@ where
     let mut prev_control_role: Option<ClientControlRole> = None;
     let mut smart_hybrid = SmartHybridMouseState::default();
     let mut expect_non_retryable_disconnect = false;
+    let mut video_rotation_quarter_turns: u32 = 0;
+    let mut android_touch_swipe_mode = true;
+    let mut android_autofit_session_id: Option<u64> = None;
 
     // Optional local ASR engine via safe `PRISMLINK_ASR_CMD` template (no shell injection)
     let asr_engine: Option<Arc<SubprocessLocalAsrEngine>> =
@@ -4423,10 +4566,17 @@ where
                         && let Some(sess) = &active_session
                     {
                         if !mouse_captured {
-                            let (ww, wh) = window.size();
-                            let (nx, ny) = renderer.map_logical_point_to_video_norm(x, y, ww, wh);
-                            let did = sess.active_video_config.read().unwrap().display_id as u8;
-                            sess.send_absolute_mouse(nx, ny, did);
+                            let suppress_hover = sess.host_platform
+                                == prismlink_protocol::proto::PlatformOs::Android
+                                && android_touch_swipe_mode
+                                && !pressed_mouse_buttons.contains(&1);
+                            if !suppress_hover {
+                                let (ww, wh) = window.size();
+                                let (nx, ny) =
+                                    renderer.map_logical_point_to_video_norm(x, y, ww, wh);
+                                let did = sess.active_video_config.read().unwrap().display_id as u8;
+                                sess.send_absolute_mouse(nx, ny, did);
+                            }
                         } else if !sdl_mouse.should_ignore_warp_spike(xrel, yrel, Instant::now()) {
                             let dx =
                                 xrel.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
@@ -4608,6 +4758,58 @@ where
                 Event::ClipboardUpdate { .. } => {
                     clipboard_bridge.notify_os_clipboard_changed();
                 }
+                Event::FingerDown { x, y, .. } => {
+                    if can_send_host_input
+                        && !pointer_over_hud
+                        && !client_settings.input.touchscreen_trackpad
+                        && let Some(sess) = &active_session
+                    {
+                        let (ww, wh) = window.size();
+                        let (nx, ny) = renderer.map_logical_point_to_video_norm(
+                            x * ww as f32,
+                            y * wh as f32,
+                            ww,
+                            wh,
+                        );
+                        let cur_display_id =
+                            sess.active_video_config
+                                .read()
+                                .unwrap()
+                                .display_id
+                                .min(u32::from(u8::MAX)) as u8;
+                        sess.send_absolute_mouse(nx, ny, cur_display_id);
+                        sess.send_discrete(DiscreteEventKind::MouseButton {
+                            button: 1,
+                            pressed: true,
+                        });
+                    }
+                }
+                Event::FingerUp { x, y, .. } => {
+                    if can_send_host_input
+                        && !pointer_over_hud
+                        && !client_settings.input.touchscreen_trackpad
+                        && let Some(sess) = &active_session
+                    {
+                        let (ww, wh) = window.size();
+                        let (nx, ny) = renderer.map_logical_point_to_video_norm(
+                            x * ww as f32,
+                            y * wh as f32,
+                            ww,
+                            wh,
+                        );
+                        let cur_display_id =
+                            sess.active_video_config
+                                .read()
+                                .unwrap()
+                                .display_id
+                                .min(u32::from(u8::MAX)) as u8;
+                        sess.send_absolute_mouse(nx, ny, cur_display_id);
+                        sess.send_discrete(DiscreteEventKind::MouseButton {
+                            button: 1,
+                            pressed: false,
+                        });
+                    }
+                }
                 Event::FingerMotion { dx, dy, x, y, .. } => {
                     if can_send_host_input
                         && !pointer_over_hud
@@ -4620,17 +4822,20 @@ where
                                 sess.send_relative_mouse(rel_x, rel_y);
                             }
                         } else {
+                            let (ww, wh) = window.size();
+                            let (nx, ny) = renderer.map_logical_point_to_video_norm(
+                                x * ww as f32,
+                                y * wh as f32,
+                                ww,
+                                wh,
+                            );
                             let cur_display_id =
                                 sess.active_video_config
                                     .read()
                                     .unwrap()
                                     .display_id
                                     .min(u32::from(u8::MAX)) as u8;
-                            sess.send_absolute_mouse(
-                                x.clamp(0.0, 1.0),
-                                y.clamp(0.0, 1.0),
-                                cur_display_id,
-                            );
+                            sess.send_absolute_mouse(nx, ny, cur_display_id);
                         }
                     }
                 }
@@ -5411,6 +5616,9 @@ where
                     ClientAnnotationAction::Stroke => {
                         let [a, r, g, b] = ann.color_argb.to_be_bytes();
                         let col = egui::Color32::from_rgba_unmultiplied(r, g, b, a.max(200));
+                        if whiteboard_ui.strokes.len() >= 2000 {
+                            whiteboard_ui.strokes.remove(0);
+                        }
                         whiteboard_ui.strokes.push(WhiteboardStroke {
                             stroke_id: ann.stroke_id,
                             color: col,
@@ -5784,6 +5992,30 @@ where
                 warn!(error = %e, "GPU video frame upload failed");
             } else {
                 has_new_video_frame = true;
+                // Auto-fit desktop window to portrait aspect once when first connecting to an Android Host
+                if sess.host_platform == prismlink_protocol::proto::PlatformOs::Android
+                    && android_autofit_session_id != Some(sess.session_id)
+                {
+                    android_autofit_session_id = Some(sess.session_id);
+                    sdl_mouse.set_desired(false);
+                    if !is_fullscreen && frame_h > frame_w {
+                        let (vw, vh) = renderer.video_dimensions();
+                        if vw > 0 && vh > 0 {
+                            let max_h = window
+                                .get_display()
+                                .ok()
+                                .and_then(|d| d.get_usable_bounds().ok())
+                                .map(|r| ((r.height() as f32) * 0.84) as u32)
+                                .unwrap_or(900)
+                                .clamp(560, 1280);
+                            let target_w = ((max_h as f32 * vw as f32 / vh as f32).round() as u32)
+                                .clamp(360, 1280);
+                            let _ = window.set_size(target_w, max_h);
+                            let (pw, ph) = window.size_in_pixels();
+                            renderer.resize(pw, ph);
+                        }
+                    }
+                }
                 // Propagate latched DMA-BUF fallback to decode thread so it skips av_hwframe_map
                 dec.set_want_drm_prime(renderer.wants_drm_prime());
                 let upload_ms = t_upload.elapsed().as_secs_f32() * 1000.0;
@@ -6681,6 +6913,9 @@ where
                             chat_open: chat_ui.open,
                             chat_unread: chat_ui.unread_count,
                             whiteboard_active: whiteboard_ui.active,
+                            host_platform: sess.host_platform,
+                            video_rotation_quarter_turns,
+                            android_touch_swipe_mode,
                             hotkey_hint: &hotkey_hint,
                         };
                         if osd_mode != OsdDisplayMode::Hidden || !pending_file_offers.is_empty() {
@@ -7033,7 +7268,7 @@ where
                     active_preset = p;
                     if client_settings.input.mouse_mode != MouseMode::SmartHybrid {
                         match p {
-                            ScenePreset::Studio444 => {
+                            ScenePreset::Studio444 | ScenePreset::MobileEco => {
                                 client_settings.input.mouse_mode = MouseMode::AbsoluteDesktop;
                                 sdl_mouse.set_desired(false);
                             }
@@ -7188,6 +7423,49 @@ where
                     if let Some(sess) = &active_session {
                         sess.send_special_key(action);
                     }
+                }
+                UiAction::RotateVideoCw => {
+                    video_rotation_quarter_turns = (video_rotation_quarter_turns + 1) & 3;
+                    renderer.set_rotation_quarter_turns(video_rotation_quarter_turns);
+                    ui_dirty = true;
+                }
+                UiAction::FitWindowToVideoAspect => {
+                    if !is_fullscreen {
+                        let (vw, vh) = renderer.video_dimensions();
+                        if vw > 0 && vh > 0 {
+                            let (max_w, max_h) = window
+                                .get_display()
+                                .ok()
+                                .and_then(|d| d.get_usable_bounds().ok())
+                                .map(|r| {
+                                    (
+                                        ((r.width() as f32) * 0.86) as u32,
+                                        ((r.height() as f32) * 0.86) as u32,
+                                    )
+                                })
+                                .unwrap_or((1440, 900));
+                            let aspect = vw as f32 / vh as f32;
+                            let (tw, th) = if aspect < 1.0 {
+                                let h = max_h.clamp(560, 1280);
+                                let w =
+                                    ((h as f32 * aspect).round() as u32).clamp(360, max_w.max(360));
+                                (w, h)
+                            } else {
+                                let w = (vw.min(max_w)).clamp(640, max_w.max(640));
+                                let h =
+                                    ((w as f32 / aspect).round() as u32).clamp(360, max_h.max(360));
+                                (w, h)
+                            };
+                            let _ = window.set_size(tw, th);
+                            let (pw, ph) = window.size_in_pixels();
+                            renderer.resize(pw, ph);
+                            ui_dirty = true;
+                        }
+                    }
+                }
+                UiAction::ToggleAndroidTouchSwipe(enabled) => {
+                    android_touch_swipe_mode = enabled;
+                    ui_dirty = true;
                 }
                 UiAction::SendRemotePower { action, dry_run } => {
                     if let Some(sess) = &active_session {
@@ -7475,8 +7753,8 @@ where
                             .iter()
                             .find(|d| d.display_id == display_id)
                         {
-                            vcfg.width = dinfo.width.clamp(640, 3840) & !1;
-                            vcfg.height = dinfo.height.clamp(480, 2160) & !1;
+                            vcfg.width = dinfo.width.clamp(360, 3840) & !1;
+                            vcfg.height = dinfo.height.clamp(360, 3840) & !1;
                         }
                         match sess.open_display_stream(display_id, vcfg.clone()) {
                             Ok((stream_id, sec_rx)) => {

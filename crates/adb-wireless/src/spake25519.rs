@@ -18,20 +18,20 @@ use crate::AdbError;
 /// Exact BoringSSL `spake25519` M generator point derived from
 /// `"edwards25519 point generation seed (M)"` (`crypto/curve25519/spake25519.cc`).
 pub const BORINGSSL_SPAKE2_M_BYTES: [u8; 32] = [
-    0xd0, 0x48, 0x03, 0x2c, 0x6e, 0xa0, 0xb6, 0xd6, 0x97, 0xdd, 0xc2, 0xe8, 0x6b, 0xda, 0x85, 0xa3,
-    0x3a, 0xda, 0xc9, 0x20, 0xf1, 0xbf, 0x18, 0xe1, 0xb0, 0xc6, 0xd1, 0x66, 0xa5, 0xce, 0xcd, 0xaf,
+    0x5a, 0xda, 0x7e, 0x4b, 0xf6, 0xdd, 0xd9, 0xad, 0xb6, 0x62, 0x6d, 0x32, 0x13, 0x1c, 0x6b, 0x5c,
+    0x51, 0xa1, 0xe3, 0x47, 0xa3, 0x47, 0x8f, 0x53, 0xcf, 0xcf, 0x44, 0x1b, 0x88, 0xee, 0xd1, 0x2e,
 ];
 
 /// Exact BoringSSL `spake25519` N generator point derived from
 /// `"edwards25519 point generation seed (N)"` (`crypto/curve25519/spake25519.cc`).
 pub const BORINGSSL_SPAKE2_N_BYTES: [u8; 32] = [
-    0xd3, 0xbf, 0xb5, 0x18, 0xf4, 0x4f, 0x34, 0x30, 0xf2, 0x9d, 0x0c, 0x92, 0xaf, 0x50, 0x38, 0x65,
-    0xa1, 0xed, 0x32, 0x81, 0xdc, 0x69, 0xb3, 0x5d, 0xd8, 0x68, 0xba, 0x85, 0xf8, 0x86, 0xc4, 0xab,
+    0x10, 0xe3, 0xdf, 0x0a, 0xe3, 0x7d, 0x8e, 0x7a, 0x99, 0xb5, 0xfe, 0x74, 0xb4, 0x46, 0x72, 0x10,
+    0x3d, 0xbd, 0xdc, 0xbd, 0x06, 0xaf, 0x68, 0x0d, 0x71, 0x32, 0x9a, 0x11, 0x69, 0x3b, 0xc7, 0x78,
 ];
 
-/// AOSP `adb/pairing_auth/pairing_auth.cpp` fixed SPAKE2 role names (15 bytes, no trailing NUL).
-pub const ADB_CLIENT_NAME: &[u8] = b"adb pair client";
-pub const ADB_SERVER_NAME: &[u8] = b"adb pair server";
+/// AOSP `adb/pairing_auth/pairing_auth.cpp` uses sizeof on both C arrays, including the final NUL.
+pub const ADB_CLIENT_NAME: &[u8] = b"adb pair client\0";
+pub const ADB_SERVER_NAME: &[u8] = b"adb pair server\0";
 
 /// AOSP `adb/pairing_auth/aes_128_gcm.cpp` HKDF-SHA256 info string.
 pub const ADB_HKDF_INFO: &[u8] = b"adb pairing_auth aes-128-gcm key";
@@ -105,16 +105,23 @@ impl BoringSslSpake2 {
         Self::new(Spake2Role::Bob, ADB_SERVER_NAME, ADB_CLIENT_NAME)
     }
 
-    fn point_m() -> EdwardsPoint {
-        CompressedEdwardsY(BORINGSSL_SPAKE2_M_BYTES)
+    // Use BoringSSL's published M/N encodings. BoringSSL uses a multiple
+    // of eight congruent to the password scalar modulo L. Dalek reduces
+    // scalars modulo L, so apply that convention to the two fixed public
+    // points first. Both masks remain in the prime-order subgroup.
+    fn mask_point(encoded: [u8; 32]) -> EdwardsPoint {
+        let point = CompressedEdwardsY(encoded)
             .decompress()
-            .expect("BORINGSSL_SPAKE2_M_BYTES is a valid Edwards25519 point")
+            .expect("fixed SPAKE2 point");
+        point.mul_by_cofactor() * Scalar::from(8u64).invert()
+    }
+
+    fn point_m() -> EdwardsPoint {
+        Self::mask_point(BORINGSSL_SPAKE2_M_BYTES)
     }
 
     fn point_n() -> EdwardsPoint {
-        CompressedEdwardsY(BORINGSSL_SPAKE2_N_BYTES)
-            .decompress()
-            .expect("BORINGSSL_SPAKE2_N_BYTES is a valid Edwards25519 point")
+        Self::mask_point(BORINGSSL_SPAKE2_N_BYTES)
     }
 
     /// Generate the 32-byte SPAKE2 public message (`SPAKE2_generate_msg`) using OS CSPRNG.
@@ -321,13 +328,12 @@ impl AdbPairingCipher {
 }
 
 /// Verify BoringSSL's iterative SHA-256 hash-to-curve derivation of M & N from seed strings:
-/// hashes iteratively until the digest decodes to a non-identity torsion-free (order L) point.
+/// use the first decodable digest, as in BoringSSL genpoint. Mask normalization happens separately.
 pub fn derive_boringssl_spake2_point(seed: &[u8]) -> [u8; 32] {
     let mut hash: [u8; 32] = Sha256::digest(seed).into();
     loop {
         if let Some(pt) = CompressedEdwardsY(hash).decompress()
             && !pt.is_small_order()
-            && pt.is_torsion_free()
         {
             return pt.compress().to_bytes();
         }

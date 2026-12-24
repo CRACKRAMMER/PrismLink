@@ -76,7 +76,7 @@ package() {
   install -Dm644 packaging/linux/prismlink-greeter.service \
     "$pkgdir/usr/lib/systemd/system/prismlink-greeter.service"
   install -Dm644 packaging/linux/50-prismlink-unlock.rules \
-    "$pkgdir/usr/share/polkit-1/rules.d/50-prismlink-unlock.rules"
+    "$pkgdir/usr/share/prismlink/50-prismlink-unlock.rules"
   install -Dm755 packaging/linux/setup-sddm-unattended.sh \
     "$pkgdir/usr/share/prismlink/setup-sddm-unattended.sh"
   install -Dm644 packaging/linux/99-prismlink-uinput.rules \

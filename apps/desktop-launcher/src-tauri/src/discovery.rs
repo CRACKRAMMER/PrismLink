@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -368,8 +368,8 @@ pub async fn update_known_host(params: UpdateKnownHostParams) -> Result<Vec<Host
             SocketAddr::new(sock.ip(), params.tcp_port)
         } else {
             let host_port = format!("{cleaned_host}:{}", params.tcp_port);
-            host_port
-                .to_socket_addrs()
+            tokio::net::lookup_host(host_port)
+                .await
                 .map_err(|e| format!("Invalid host address '{addr_trim}': {e}"))?
                 .next()
                 .ok_or_else(|| format!("Could not resolve host address '{addr_trim}'"))?
@@ -395,7 +395,7 @@ pub async fn update_known_host(params: UpdateKnownHostParams) -> Result<Vec<Host
         tcp_addr,
         (params.udp_port > 0).then_some(params.udp_port),
         if params.wol_mac.is_some() {
-            Some(wol_mac_norm)
+            Some(wol_mac_norm.clone())
         } else {
             None
         },
@@ -422,14 +422,9 @@ pub async fn update_known_host(params: UpdateKnownHostParams) -> Result<Vec<Host
             params.udp_port,
             prismlink_media_common::ScenePreset::FpsEsports,
         );
-        if let Some(mac) = params
-            .wol_mac
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if params.wol_mac.is_some() {
             let _ =
-                store.update_host_endpoint(host_id, None, None, None, Some(Some(mac.to_owned())));
+                store.update_host_endpoint(host_id, None, None, None, Some(wol_mac_norm.clone()));
         }
     }
     let _ = store.update_metadata(

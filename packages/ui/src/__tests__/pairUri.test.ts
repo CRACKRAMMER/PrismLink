@@ -24,6 +24,15 @@ describe("parsePairUri", () => {
 });
 
 describe("translateErrorToGuide", () => {
+  it("offers explicit re-pairing for revoked peers without suggesting an approval bypass", () => {
+    const guide = translateErrorToGuide("authentication rejected: Device revoked. Pair again in Collaboration.", "zh-CN");
+    expect(guide.code).toBe("DEVICE_REVOKED");
+    expect(guide.primaryActionKind).toBe("open_collaboration");
+    expect(guide.fixSteps.join(" ")).toContain("审批");
+    expect(translateErrorToGuide("generate a new PIN", "en").code).not.toBe("PIN_RATE_LIMITED");
+    expect(translateErrorToGuide("RateLimited", "en").code).toBe("PIN_RATE_LIMITED");
+  });
+
   it("maps security, approval, password, and network errors accurately", () => {
     expect(translateErrorToGuide("HTTP 429 too_many_attempts", "en").code).toBe("PIN_RATE_LIMITED");
     expect(translateErrorToGuide("approval_denied: operator declined", "zh-CN").code).toBe("APPROVAL_DENIED");

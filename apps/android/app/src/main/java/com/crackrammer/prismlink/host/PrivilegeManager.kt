@@ -45,7 +45,11 @@ data class PrivilegeStatus(
     val tier: PrivilegeTier,
     val uid: Int,
     val detail: String,
-)
+) {
+    val rootActive: Boolean get() = active && tier == PrivilegeTier.TIER2_ROOT && uid == 0
+
+    fun preferRoot(suDetected: Boolean): Boolean = suDetected && !active
+}
 
 /**
  * Unified Android Host privilege orchestrator supporting:
@@ -125,30 +129,87 @@ object PrivilegeManager {
         else -> PrivilegeTier.NONE
     }
 
-    fun findSuBinary(): String? {
-        val suPaths = listOf(
-            "/system/bin/su",
-            "/system/xbin/su",
-            "/sbin/su",
-            "/su/bin/su",
-            "/data/adb/ksu/bin/su",
-            "/data/adb/magisk/su",
-        )
-        return suPaths.firstOrNull { File(it).canExecute() }
+    // Passive discovery only. Executing su, even for an id check, can open a consent dialog.
+    internal fun findSuBinary(
+        path: String? = System.getenv("PATH"),
+        executable: (File) -> Boolean = { it.isFile && it.canExecute() },
+    ): String? {
+        val known = listOf("/system/bin", "/system/xbin", "/sbin", "/su/bin", "/data/adb/ksu/bin", "/data/adb/magisk")
+        val systemDirs = path.orEmpty().split(File.pathSeparatorChar).filter { dir ->
+            dir.startsWith("/") &&
+                dir.substring(1).substringBefore('/') in setOf("system", "system_ext", "vendor", "product", "odm", "apex") &&
+                ".." !in dir.split('/')
+        }
+        return (known + systemDirs).distinct().map { File(it, "su") }.firstOrNull(executable)?.path
     }
 
     fun isRootAvailable(): Boolean = findSuBinary() != null
 
     /**
-     * Detect whether Shizuku service is running on-device without needing external Maven artifacts.
+     * Detect whether Shizuku / Sui service is running on-device (zero external Maven artifacts).
      */
-    fun isShizukuRunning(context: Context): Boolean {
-        return runCatching {
-            val uri = Uri.parse("content://$SHIZUKU_PROVIDER_AUTHORITY")
-            val reply: Bundle? = context.contentResolver.call(uri, "getBinder", null, null)
-            val binder: IBinder? = reply?.getBinder("moe.shizuku.privileged.api.intent.extra.BINDER")
-            binder != null && binder.pingBinder()
-        }.getOrDefault(false)
+    fun isShizukuRunning(context: Context): Boolean = ShizukuBridge.isAvailable(context)
+
+    /**
+     * Tier 1 (or Tier 2 if Shizuku runs as Root) activation via Shizuku / Sui Binder bridge.
+     */
+    fun activateViaShizuku(context: Context, timeoutMs: Long = 15_000): PrivilegeStatus = synchronized(activationLock) {
+        if (currentStatus.active && activeBinder() != null &&
+            (currentStatus.tier == PrivilegeTier.TIER1_SHIZUKU || currentStatus.rootActive)
+        ) {
+            return@synchronized currentStatus
+        }
+        val token = issueBinderToken()
+        val apkPath = context.applicationInfo.sourceDir
+        val pkg = context.packageName
+        val cmd = buildSafeRootLaunchCmd(apkPath, pkg, token)
+        if (cmd == null) {
+            PrismLinkBinderProvider.clearExpectedToken()
+            return@synchronized updateStatus(
+                PrivilegeStatus(
+                    active = false,
+                    tier = PrivilegeTier.NONE,
+                    uid = -1,
+                    detail = "Shizuku launch aborted: unsafe APK path or package parameters",
+                ),
+            )
+        }
+        lastRequestedSourceTier = PrivilegeTier.TIER1_SHIZUKU
+        val latch = CountDownLatch(1)
+        pendingLatch = latch
+
+        val launchRes = ShizukuBridge.launchShellCommand(context, cmd, timeoutMs)
+        if (launchRes.isFailure || !latch.await(6_000L, TimeUnit.MILLISECONDS)) {
+            PrismLinkBinderProvider.clearExpectedToken()
+            pendingLatch = null
+            if (currentStatus.active && activeBinder() != null) return@synchronized currentStatus
+            return@synchronized updateStatus(
+                PrivilegeStatus(
+                    active = false,
+                    tier = PrivilegeTier.NONE,
+                    uid = -1,
+                    detail = "Shizuku activation failed: ${launchRes.exceptionOrNull()?.message ?: "timeout"}",
+                ),
+            )
+        }
+        pendingLatch = null
+        currentStatus
+    }
+
+    /**
+     * Guided best-effort auto-activation: Root (if detected) -> Shizuku (if running) -> Wireless ADB.
+     */
+    fun autoActivateBestAvailable(context: Context): PrivilegeStatus {
+        if (currentStatus.active && activeBinder() != null) return currentStatus
+        if (isRootAvailable()) {
+            val r = activateViaRoot(context)
+            if (r.active) return r
+        }
+        if (isShizukuRunning(context)) {
+            val s = activateViaShizuku(context)
+            if (s.active) return s
+        }
+        return tryAutoReconnectWirelessAdb(context)
     }
 
     /**
@@ -170,16 +231,19 @@ object PrivilegeManager {
         if (!safeApkRegex.matches(apkPath) || apkPath.contains("..")) return null
         if (!safePkgRegex.matches(pkg)) return null
         if (!safeTokenRegex.matches(token)) return null
-        return "CLASSPATH='$apkPath' nohup app_process /system/bin " +
+        return "trap '' HUP; CLASSPATH='$apkPath' nohup app_process /system/bin " +
             "com.crackrammer.prismlink.daemon.PrivilegedMain " +
-            "--package '$pkg' --token '$token' >/dev/null 2>&1 &"
+            "--package '$pkg' --token '$token' </dev/null >/dev/null 2>&1 &"
     }
 
     /**
      * Tier 2 Root / KernelSU activation: launches the exact same `:privileged-daemon` DEX
      * under UID 0 via `su`, reusing Binder `Surface` zero-copy and unlocking `FLAG_SECURE` + `/dev/uinput`.
      */
-    fun activateViaRoot(context: Context, timeoutMs: Long = 5_000): PrivilegeStatus = synchronized(activationLock) {
+    fun activateViaRoot(context: Context, timeoutMs: Long = 12_000): PrivilegeStatus = synchronized(activationLock) {
+        if (currentStatus.rootActive && activeBinder() != null) return@synchronized currentStatus
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs.coerceIn(1L, PrismLinkBinderProvider.TOKEN_TTL_MS)
+        fun remainingMs() = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
         val suBin = findSuBinary() ?: "su"
         val token = issueBinderToken()
         val apkPath = context.applicationInfo.sourceDir
@@ -210,13 +274,16 @@ object PrivilegeManager {
                 isDaemon = true
                 start()
             }
-            val exited = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+            val exited = proc.waitFor(remainingMs(), TimeUnit.MILLISECONDS)
+            if (!exited) proc.destroy()
             exited && proc.exitValue() == 0
         }.getOrDefault(false)
 
-        if (!launched || !latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+        if (!launched || !latch.await(remainingMs(), TimeUnit.MILLISECONDS)) {
             PrismLinkBinderProvider.clearExpectedToken()
             pendingLatch = null
+            // A failed switch must not invalidate a previously active wireless backend.
+            if (currentStatus.active && activeBinder() != null) return@synchronized currentStatus
             return@synchronized updateStatus(
                 PrivilegeStatus(
                     active = false,
@@ -270,6 +337,8 @@ object PrivilegeManager {
         if (res.isFailure || !latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
             PrismLinkBinderProvider.clearExpectedToken()
             pendingLatch = null
+            // Preserve a previously active privileged daemon if a retry/reconnect fails.
+            if (currentStatus.active && activeBinder() != null) return@synchronized currentStatus
             return@synchronized updateStatus(
                 PrivilegeStatus(
                     active = false,
@@ -435,10 +504,11 @@ object PrivilegeManager {
         ) {
             return false
         }
+        val zh = isZhLocale(context)
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return false
         val channel = NotificationChannel(
             PAIRING_NOTIFICATION_CHANNEL,
-            "Wireless ADB Pairing",
+            if (zh) "无线 ADB 配对" else "Wireless ADB Pairing",
             NotificationManager.IMPORTANCE_HIGH,
         )
         nm.createNotificationChannel(channel)
@@ -454,7 +524,7 @@ object PrivilegeManager {
         )
 
         val remoteInput = RemoteInput.Builder(KEY_PAIRING_CODE_REPLY)
-            .setLabel("Enter 6-digit Wireless Debugging pairing code")
+            .setLabel(if (zh) "输入 6 位无线调试配对码" else "Enter 6-digit Wireless Debugging pairing code")
             .build()
         val replyIntent = Intent(context, AdbPairingReplyReceiver::class.java)
         val pendingIntent = PendingIntent.getBroadcast(
@@ -465,19 +535,31 @@ object PrivilegeManager {
         )
         val action = NotificationCompat.Action.Builder(
             android.R.drawable.ic_menu_send,
-            "Enter Pairing Code",
+            if (zh) "输入配对码" else "Enter Pairing Code",
             pendingIntent,
         ).addRemoteInput(remoteInput).build()
 
         val notification = NotificationCompat.Builder(context, PAIRING_NOTIFICATION_CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setContentTitle("PrismLink Wireless ADB Pairing Ready")
-            .setContentText("Found pairing service at $host:$pairingPort. Tap to enter 6-digit code.")
+            .setSmallIcon(com.crackrammer.prismlink.R.drawable.ic_stat_prismlink)
+            .setContentTitle(if (zh) "PrismLink 无线调试配对就绪" else "PrismLink Wireless ADB Pairing Ready")
+            .setContentText(
+                if (zh) "已发现本机配对端口 $host:$pairingPort，点下方直接输入 6 位配对码"
+                else "Found pairing service at $host:$pairingPort. Tap below to enter 6-digit code.",
+            )
             .addAction(action)
             .setAutoCancel(true)
             .build()
         nm.notify(PAIRING_NOTIFICATION_ID, notification)
         return true
+    }
+
+    internal fun isZhLocale(context: Context): Boolean {
+        val sp = context.applicationContext.getSharedPreferences("prismlink_ui_prefs", Context.MODE_PRIVATE)
+        return when (sp.getString("lang", null)) {
+            "ZhCn" -> true
+            "En" -> false
+            else -> java.util.Locale.getDefault().language == "zh"
+        }
     }
 
     internal fun onPrivilegedBinderRegistered(service: IPrismLinkPrivileged, callingUid: Int) {
@@ -492,7 +574,7 @@ object PrivilegeManager {
                 PrivilegeTier.TIER1_WIRELESS_ADB
             }
         }
-        synchronized(binderLock) {
+        val replacedSvc = synchronized(binderLock) {
             // Unlink prior daemon death recipient so a departing old daemon NEVER wipes the new active one.
             val prevSvc = activeService
             val prevDeath = activeDeathRecipient
@@ -523,6 +605,12 @@ object PrivilegeManager {
             activeService = service
             activeDeathRecipient = deathRecipient
             runCatching { service.asBinder().linkToDeath(deathRecipient, 0) }
+            if (prevSvc != null && prevSvc !== service) prevSvc else null
+        }
+        // Shut down superseded daemon asynchronously so ADB -> Root upgrades never leave orphans.
+        if (replacedSvc != null) {
+            Thread({ runCatching { replacedSvc.shutdown() } }, "prismlink-prev-daemon-stop")
+                .apply { isDaemon = true; start() }
         }
         updateStatus(
             PrivilegeStatus(

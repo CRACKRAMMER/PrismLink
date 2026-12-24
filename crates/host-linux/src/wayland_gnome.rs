@@ -129,7 +129,30 @@ pub async fn try_acquire_gnome_mutter_native() -> Result<AcquiredWaylandSession,
         .map_err(|e| HostError::Capture(format!("deserialize Mutter RD session path: {e}")))?;
 
     // Read `SessionId` property to couple ScreenCast + RemoteDesktop atomically
-    let rd_sid_reply = conn
+    let stop_mutter_sessions = async |rd: &OwnedObjectPath, sc: Option<&OwnedObjectPath>| {
+        if let Some(sc_path) = sc {
+            let _ = conn
+                .call_method(
+                    Some(MUTTER_SC_BUS),
+                    sc_path,
+                    Some(MUTTER_SC_SESSION_IFACE),
+                    "Stop",
+                    &(),
+                )
+                .await;
+        }
+        let _ = conn
+            .call_method(
+                Some(MUTTER_RD_BUS),
+                rd,
+                Some(MUTTER_RD_SESSION_IFACE),
+                "Stop",
+                &(),
+            )
+            .await;
+    };
+
+    let rd_sid_reply = match conn
         .call_method(
             Some(MUTTER_RD_BUS),
             &rd_session,
@@ -138,15 +161,33 @@ pub async fn try_acquire_gnome_mutter_native() -> Result<AcquiredWaylandSession,
             &(MUTTER_RD_SESSION_IFACE, "SessionId"),
         )
         .await
-        .map_err(|e| {
-            HostError::Capture(format!("Mutter RD SessionId property read failed: {e}"))
-        })?;
-    let rd_sid_val: zbus::zvariant::OwnedValue = rd_sid_reply
-        .body()
-        .deserialize()
-        .map_err(|e| HostError::Capture(format!("deserialize Mutter RD SessionId: {e}")))?;
-    let rd_session_id = String::try_from(rd_sid_val)
-        .map_err(|e| HostError::Capture(format!("Mutter RD SessionId not string: {e}")))?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            stop_mutter_sessions(&rd_session, None).await;
+            return Err(HostError::Capture(format!(
+                "Mutter RD SessionId property read failed: {e}"
+            )));
+        }
+    };
+    let rd_sid_val: zbus::zvariant::OwnedValue = match rd_sid_reply.body().deserialize() {
+        Ok(v) => v,
+        Err(e) => {
+            stop_mutter_sessions(&rd_session, None).await;
+            return Err(HostError::Capture(format!(
+                "deserialize Mutter RD SessionId: {e}"
+            )));
+        }
+    };
+    let rd_session_id = match String::try_from(rd_sid_val) {
+        Ok(s) => s,
+        Err(e) => {
+            stop_mutter_sessions(&rd_session, None).await;
+            return Err(HostError::Capture(format!(
+                "Mutter RD SessionId not string: {e}"
+            )));
+        }
+    };
 
     // Step 2: ScreenCast.CreateSession bound to the RemoteDesktop session
     let mut sc_props: HashMap<&str, Value<'_>> = HashMap::new();
@@ -168,24 +209,21 @@ pub async fn try_acquire_gnome_mutter_native() -> Result<AcquiredWaylandSession,
     {
         Ok(r) => r,
         Err(e) => {
-            let _ = conn
-                .call_method(
-                    Some(MUTTER_RD_BUS),
-                    &rd_session,
-                    Some(MUTTER_RD_SESSION_IFACE),
-                    "Stop",
-                    &(),
-                )
-                .await;
+            stop_mutter_sessions(&rd_session, None).await;
             return Err(HostError::PermissionDenied(format!(
                 "GNOME Mutter ScreenCast.CreateSession failed: {e}"
             )));
         }
     };
-    let sc_session: OwnedObjectPath = sc_reply
-        .body()
-        .deserialize()
-        .map_err(|e| HostError::Capture(format!("deserialize Mutter SC session path: {e}")))?;
+    let sc_session: OwnedObjectPath = match sc_reply.body().deserialize() {
+        Ok(p) => p,
+        Err(e) => {
+            stop_mutter_sessions(&rd_session, None).await;
+            return Err(HostError::Capture(format!(
+                "deserialize Mutter SC session path: {e}"
+            )));
+        }
+    };
 
     // Query all logical monitor geometries via `org.gnome.Mutter.DisplayConfig.GetCurrentState`
     // (avoids mutter#3903 Direct Scanout freeze AND populates real multi-monitor DisplayInfo!)
@@ -195,7 +233,7 @@ pub async fn try_acquire_gnome_mutter_native() -> Result<AcquiredWaylandSession,
     let area = areas.first().copied().unwrap_or_default();
     let record_opts = build_mutter_record_area_options();
 
-    let stream_reply = conn
+    let stream_reply = match conn
         .call_method(
             Some(MUTTER_SC_BUS),
             &sc_session,
@@ -204,31 +242,51 @@ pub async fn try_acquire_gnome_mutter_native() -> Result<AcquiredWaylandSession,
             &(area.x, area.y, area.width, area.height, record_opts),
         )
         .await
-        .map_err(|e| {
-            HostError::Capture(format!("GNOME Mutter ScreenCast.RecordArea failed: {e}"))
-        })?;
-    let stream_path: OwnedObjectPath = stream_reply
-        .body()
-        .deserialize()
-        .map_err(|e| HostError::Capture(format!("deserialize Mutter stream path: {e}")))?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            stop_mutter_sessions(&rd_session, Some(&sc_session)).await;
+            return Err(HostError::Capture(format!(
+                "GNOME Mutter ScreenCast.RecordArea failed: {e}"
+            )));
+        }
+    };
+    let stream_path: OwnedObjectPath = match stream_reply.body().deserialize() {
+        Ok(p) => p,
+        Err(e) => {
+            stop_mutter_sessions(&rd_session, Some(&sc_session)).await;
+            return Err(HostError::Capture(format!(
+                "deserialize Mutter stream path: {e}"
+            )));
+        }
+    };
 
     // Subscribe to `PipeWireStreamAdded(u)` BEFORE calling Start so we never miss the signal
-    let rule = MatchRule::builder()
+    let rule = match MatchRule::builder()
         .msg_type(MessageType::Signal)
         .interface(MUTTER_SC_STREAM_IFACE)
-        .map_err(|e| HostError::Capture(e.to_string()))?
-        .member("PipeWireStreamAdded")
-        .map_err(|e| HostError::Capture(e.to_string()))?
-        .path(stream_path.as_str())
-        .map_err(|e| HostError::Capture(e.to_string()))?
-        .build();
-    let mut sig_stream = zbus::MessageStream::for_match_rule(rule, &conn, Some(8))
-        .await
-        .map_err(|e| HostError::Capture(format!("subscribe Mutter PipeWireStreamAdded: {e}")))?;
+        .and_then(|b| b.member("PipeWireStreamAdded"))
+        .and_then(|b| b.path(stream_path.as_str()))
+    {
+        Ok(b) => b.build(),
+        Err(e) => {
+            stop_mutter_sessions(&rd_session, Some(&sc_session)).await;
+            return Err(HostError::Capture(e.to_string()));
+        }
+    };
+    let mut sig_stream = match zbus::MessageStream::for_match_rule(rule, &conn, Some(8)).await {
+        Ok(s) => s,
+        Err(e) => {
+            stop_mutter_sessions(&rd_session, Some(&sc_session)).await;
+            return Err(HostError::Capture(format!(
+                "subscribe Mutter PipeWireStreamAdded: {e}"
+            )));
+        }
+    };
 
     // Step 3: ConnectToEIS on RemoteDesktop session
     let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
-    let eis_reply = conn
+    let eis_reply = match conn
         .call_method(
             Some(MUTTER_RD_BUS),
             &rd_session,
@@ -237,14 +295,23 @@ pub async fn try_acquire_gnome_mutter_native() -> Result<AcquiredWaylandSession,
             &(empty_opts,),
         )
         .await
-        .map_err(|e| {
+    {
+        Ok(r) => r,
+        Err(e) => {
             warn!(error = %e, "GNOME Mutter ConnectToEIS failed");
-            HostError::Input(format!("GNOME Mutter ConnectToEIS failed: {e}"))
-        })?;
-    let eis_zfd: ZbusOwnedFd = eis_reply
-        .body()
-        .deserialize()
-        .map_err(|e| HostError::Input(format!("deserialize Mutter EIS fd: {e}")))?;
+            stop_mutter_sessions(&rd_session, Some(&sc_session)).await;
+            return Err(HostError::Input(format!(
+                "GNOME Mutter ConnectToEIS failed: {e}"
+            )));
+        }
+    };
+    let eis_zfd: ZbusOwnedFd = match eis_reply.body().deserialize() {
+        Ok(f) => f,
+        Err(e) => {
+            stop_mutter_sessions(&rd_session, Some(&sc_session)).await;
+            return Err(HostError::Input(format!("deserialize Mutter EIS fd: {e}")));
+        }
+    };
     let eis_fd = OwnedFd::from(eis_zfd);
 
     // Step 3b: Enable GNOME Mutter D-Bus clipboard BEFORE RemoteDesktop.Start() (Mutter protocol spec).
@@ -260,17 +327,23 @@ pub async fn try_acquire_gnome_mutter_native() -> Result<AcquiredWaylandSession,
         .await;
 
     // Step 4: Start the unified session and wait for PipeWireStreamAdded(node_id)
-    conn.call_method(
-        Some(MUTTER_RD_BUS),
-        &rd_session,
-        Some(MUTTER_RD_SESSION_IFACE),
-        "Start",
-        &(),
-    )
-    .await
-    .map_err(|e| HostError::Capture(format!("GNOME Mutter RemoteDesktop.Start failed: {e}")))?;
+    if let Err(e) = conn
+        .call_method(
+            Some(MUTTER_RD_BUS),
+            &rd_session,
+            Some(MUTTER_RD_SESSION_IFACE),
+            "Start",
+            &(),
+        )
+        .await
+    {
+        stop_mutter_sessions(&rd_session, Some(&sc_session)).await;
+        return Err(HostError::Capture(format!(
+            "GNOME Mutter RemoteDesktop.Start failed: {e}"
+        )));
+    }
 
-    let node_id = tokio::time::timeout(Duration::from_secs(5), async {
+    let node_id = match tokio::time::timeout(Duration::from_secs(5), async {
         use futures_util::StreamExt;
         while let Some(msg_res) = sig_stream.next().await {
             if let Ok(msg) = msg_res
@@ -284,7 +357,19 @@ pub async fn try_acquire_gnome_mutter_native() -> Result<AcquiredWaylandSession,
         ))
     })
     .await
-    .map_err(|_| HostError::Capture("timed out waiting for Mutter PipeWireStreamAdded".into()))??;
+    {
+        Ok(Ok(nid)) => nid,
+        Ok(Err(e)) => {
+            stop_mutter_sessions(&rd_session, Some(&sc_session)).await;
+            return Err(e);
+        }
+        Err(_) => {
+            stop_mutter_sessions(&rd_session, Some(&sc_session)).await;
+            return Err(HostError::Capture(
+                "timed out waiting for Mutter PipeWireStreamAdded".into(),
+            ));
+        }
+    };
 
     let rt_handle_opener = tokio::runtime::Handle::current();
     let rt_handle_guard = rt_handle_opener.clone();

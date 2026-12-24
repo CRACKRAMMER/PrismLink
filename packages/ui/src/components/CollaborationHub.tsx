@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Bell, ChevronDown, Clipboard, FileUp, Link2, MonitorSmartphone, Smartphone } from "lucide-react";
+import { Bell, ChevronDown, Clipboard, FileUp, Laptop, Link2, Monitor, MonitorSmartphone, Smartphone } from "lucide-react";
 import { Button, Input, Select } from "../controls";
 import { CollaborationMedia } from "./CollaborationMedia";
 import { PeerPermissions } from "./PeerPermissions";
@@ -8,6 +8,17 @@ import { permits, shareableUrl } from "./collaborationPolicy";
 
 export * from "./collaborationTypes";
 export { mediaAllowed, mediaFailure, selectPlayer } from "./collaborationPolicy";
+
+function PeerPlatformIcon({ os }: { os: string }) {
+  const lower = (os || "").toLowerCase();
+  if (lower.includes("android") || lower.includes("ios") || lower.includes("phone")) {
+    return <Smartphone size={16} aria-hidden="true" />;
+  }
+  if (lower.includes("mac") || lower.includes("darwin")) {
+    return <Laptop size={16} aria-hidden="true" />;
+  }
+  return <Monitor size={16} aria-hidden="true" />;
+}
 
 export function CollaborationHub(props: CollaborationHubProps) {
   const {
@@ -28,6 +39,7 @@ export function CollaborationHub(props: CollaborationHubProps) {
     onShareText,
     onRevokePeer,
     onReconnect,
+    onPairAgain,
     sendingTo,
   } = props;
   // Pin a draft to a device so a reconnect can never redirect it to another peer.
@@ -35,6 +47,7 @@ export function CollaborationHub(props: CollaborationHubProps) {
   const [shareType, setShareType] = useState<"url" | "text">("url");
   const [target, setTarget] = useState("");
   const [reply, setReply] = useState<Record<string, string>>({});
+  const revoked = onPairAgain ? peers.filter((p) => p.revoked) : [];
   const paired = peers.filter((p) => !p.revoked);
   const online = enabled ? paired.filter((p) => p.connected) : [];
   const allowed = online.filter(
@@ -93,11 +106,50 @@ export function CollaborationHub(props: CollaborationHubProps) {
                 : "Enable collaboration to add devices."}
           </small>
         )}
+        {revoked.length > 0 && (
+          <details className="pl-co-device">
+            <summary>
+              <span className="pl-co-grow">
+                <b>
+                  {zh ? "已解除配对" : "Unpaired devices"} ({revoked.length})
+                </b>
+                <small>
+                  {enabled
+                    ? zh
+                      ? "使用新的协同配对码恢复连接"
+                      : "Use a fresh collaboration PIN to reconnect"
+                    : zh
+                      ? "启用协同后可重新配对"
+                      : "Enable collaboration to pair again"}
+                </small>
+              </span>
+              <ChevronDown size={16} />
+            </summary>
+            {revoked.map((p) => (
+              <div key={p.device_id} className="pl-co-row">
+                <div className="pl-co-grow">
+                  <bdi>{p.display_name}</bdi>
+                  <small>
+                    <bdi>{p.device_id}</bdi>
+                  </small>
+                </div>
+                <Button className="pl-btn" disabled={busy || !enabled} onClick={() => onPairAgain?.(p)}>
+                  {zh ? "重新配对" : "Pair again"}
+                </Button>
+              </div>
+            ))}
+          </details>
+        )}
         {paired.map((p) => (
-          <details key={p.device_id} data-testid={`peer-acl-card-${p.device_id}`} className="pl-co-device">
+          <details
+            key={p.device_id}
+            open={props.focusDeviceId === p.device_id || undefined}
+            data-testid={`peer-acl-card-${p.device_id}`}
+            className="pl-co-device"
+          >
             <summary>
               <span className="pl-section-icon">
-                <Smartphone size={16} />
+                <PeerPlatformIcon os={p.platform_os} />
               </span>
               <span className="pl-co-grow">
                 <b>{p.display_name || p.device_id}</b>
@@ -111,9 +163,13 @@ export function CollaborationHub(props: CollaborationHubProps) {
                       : zh
                         ? "在线"
                         : "Online"
-                    : zh
-                      ? "离线"
-                      : "Offline"}
+                    : !enabled
+                      ? zh
+                        ? "已暂停"
+                        : "Paused"
+                      : zh
+                        ? "离线 · 展开后重新连接"
+                        : "Offline · Expand to reconnect"}
                   {p.connected && enabled && p.telemetry && p.acl.allow_telemetry && (
                     <>
                       {p.telemetry.battery_percent <= 100 && " · " + p.telemetry.battery_percent + "%"}
@@ -137,6 +193,11 @@ export function CollaborationHub(props: CollaborationHubProps) {
               {enabled && !p.connected && onReconnect && (
                 <Button className="pl-btn" disabled={busy} onClick={() => onReconnect(p)}>
                   {zh ? "重新连接" : "Reconnect"}
+                </Button>
+              )}
+              {enabled && !p.connected && onPairAgain && (
+                <Button className="pl-btn pl-btn-ghost" disabled={busy} onClick={() => onPairAgain(p)}>
+                  {zh ? "重新配对" : "Pair again"}
                 </Button>
               )}
             </div>

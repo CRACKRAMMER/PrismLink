@@ -399,6 +399,9 @@ pub struct PairingManager {
     require_pin_always: bool,
     trust_store: TrustStore,
     active_pin: Option<ActivePinChallenge>,
+    pub(crate) policy_path: Option<std::path::PathBuf>,
+    clients_generation: Option<u64>,
+    pin_generation: Option<u64>,
     active_pin_failed_attempts: usize,
     last_pin_consumed: bool,
     rate_limiter: PinRateLimiter,
@@ -413,12 +416,45 @@ impl PairingManager {
             require_pin_always,
             trust_store,
             active_pin: None,
+            policy_path: None,
+            clients_generation: None,
+            pin_generation: None,
             active_pin_failed_attempts: 0,
             last_pin_consumed: false,
             rate_limiter: PinRateLimiter::default(),
             global_password_failures: VecDeque::new(),
             global_pin_failures: VecDeque::new(),
         }
+    }
+
+    // The peer daemon can remove a legacy client while this Host keeps running.
+    // Hold the shared file lock across refresh + save to avoid resurrecting grants
+    // when an unrelated device is updated concurrently.
+    pub(crate) fn sync_clients(&mut self) -> Result<Option<std::fs::File>, HostError> {
+        let Some(path) = &self.policy_path else {
+            return Ok(None);
+        };
+        let lock = prismlink_plugin_core::acl::lock_store(path.parent().unwrap())
+            .map_err(|e| HostError::Config(e.to_string()))?;
+        let policy =
+            prismlink_plugin_core::DeviceTrustStore::from_toml_str(&std::fs::read_to_string(path)?)
+                .map_err(|e| HostError::Config(e.to_string()))?;
+        let generation = policy.revocation_generation();
+        if self.clients_generation != Some(generation) {
+            self.trust_store =
+                TrustStore::load_from_path(&path.with_file_name("authorized_clients.toml"))?;
+            // A failed legacy file cleanup must not leave usable old grants.
+            self.trust_store
+                .clients
+                .retain(|id, _| !policy.get(id).is_some_and(|r| r.revoked));
+            self.clients_generation = Some(generation);
+        }
+        Ok(Some(lock))
+    }
+
+    pub(crate) fn current_client(&mut self, id: &NodeId) -> Option<&AuthorizedClient> {
+        let _guard = self.sync_clients().ok()?;
+        self.get_client(id)
     }
 
     pub fn trust_store(&self) -> &TrustStore {
@@ -431,6 +467,17 @@ impl PairingManager {
 
     pub fn set_require_pin_always(&mut self, require_pin_always: bool) {
         self.require_pin_always = require_pin_always;
+    }
+
+    pub(crate) fn record_repaired_client(&mut self, key: &[u8; 32], name: &str) {
+        self.trust_store.insert(AuthorizedClient {
+            client_id: NodeId::from_ed25519_pubkey(key),
+            client_name: name.chars().take(64).collect(),
+            ed25519_pubkey_hex: hex_encode_32(key),
+            trust_source: TrustSource::PairingPin,
+            allow_auto_unlock: false,
+            skip_approval: false,
+        });
     }
 
     pub fn revoke_client(&mut self, client_id: &NodeId) -> Option<AuthorizedClient> {
@@ -676,14 +723,35 @@ impl PairingManager {
             qr_payload,
             web_qr_payload,
         };
-        self.active_pin = Some(challenge.clone());
+        self.pin_generation = self.current_generation();
+        if self.pin_generation.is_none() {
+            tracing::warn!(
+                policy_path = ?self.policy_path,
+                "Cannot read paired_devices.toml generation; issued pairing PIN will remain inactive until policy file is readable"
+            );
+        }
+        self.active_pin = self.pin_generation.map(|_| challenge.clone());
         self.active_pin_failed_attempts = 0;
         self.last_pin_consumed = false;
         challenge
     }
 
+    fn current_generation(&self) -> Option<u64> {
+        match &self.policy_path {
+            None => Some(0),
+            Some(path) => prismlink_plugin_core::DeviceTrustStore::read_generation(path),
+        }
+    }
+
+    fn expire_revoked_pin(&mut self) {
+        if self.active_pin.is_some() && self.pin_generation != self.current_generation() {
+            self.invalidate_pin();
+        }
+    }
+
     /// Inspect current PIN countdown and single-use consumption state.
     pub fn pin_status(&mut self, now: Instant) -> PinStatusSnapshot {
+        self.expire_revoked_pin();
         if let Some(active) = &self.active_pin {
             if now >= active.expires_at {
                 self.active_pin = None;
@@ -727,6 +795,7 @@ impl PairingManager {
                 retry_after_secs: self.rate_limiter.retry_after_secs(peer_ip, now),
             };
         }
+        self.expire_revoked_pin();
         let Some(active) = &self.active_pin else {
             self.rate_limiter.record_failure(peer_ip, now);
             return WebPinResult::Invalid;
@@ -882,59 +951,78 @@ impl PairingManager {
         // 3. One-time 6-digit PIN verification (TOFU) with unified dual-bucket rate limiting & 5-failure burn.
         match claim {
             AuthClaim::PairingPin(submitted_pin) => {
-                if let Some(retry_after_secs) =
-                    self.check_pin_rate_limit(peer_ip, secondary_ip, now)
-                {
-                    return AuthDecision::RateLimited { retry_after_secs };
-                }
-                let Some(active) = &self.active_pin else {
-                    self.record_pin_failure(peer_ip, secondary_ip, now);
-                    return AuthDecision::PinRequired;
-                };
-                if now > active.expires_at {
-                    self.active_pin = None;
-                    self.active_pin_failed_attempts = 0;
-                    self.record_pin_failure(peer_ip, secondary_ip, now);
-                    return AuthDecision::PinInvalid;
-                }
-                if constant_time_eq_str(submitted_pin.trim(), &active.pin) {
-                    // Consume one-time PIN immediately
-                    self.active_pin = None;
-                    self.active_pin_failed_attempts = 0;
-                    self.last_pin_consumed = true;
-                    self.rate_limiter.record_success(peer_ip);
-                    if let Some(sec) = secondary_ip
-                        && sec != peer_ip
-                    {
-                        self.rate_limiter.record_success(sec);
+                match self.consume_native_pin(now, peer_ip, secondary_ip, submitted_pin) {
+                    accepted @ AuthDecision::Accepted { .. } => {
+                        self.trust_store.insert(AuthorizedClient {
+                            client_id,
+                            client_name: client_name.to_owned(),
+                            ed25519_pubkey_hex: hex_encode_32(client_pubkey),
+                            trust_source: TrustSource::PairingPin,
+                            allow_auto_unlock: false,
+                            skip_approval: true,
+                        });
+                        accepted
                     }
-                    self.trust_store.insert(AuthorizedClient {
-                        client_id,
-                        client_name: client_name.to_owned(),
-                        ed25519_pubkey_hex: hex_encode_32(client_pubkey),
-                        trust_source: TrustSource::PairingPin,
-                        allow_auto_unlock: false,
-                        skip_approval: true,
-                    });
-                    AuthDecision::Accepted {
-                        newly_paired: true,
-                        already_paired: false,
-                        via: TrustSource::PairingPin,
-                    }
-                } else {
-                    self.record_pin_failure(peer_ip, secondary_ip, now);
-                    self.active_pin_failed_attempts += 1;
-                    if self.active_pin_failed_attempts >= MAX_GLOBAL_PIN_FAILURES {
-                        self.active_pin = None;
-                        self.active_pin_failed_attempts = 0;
-                    }
-                    AuthDecision::PinInvalid
+                    other => other,
                 }
             }
             AuthClaim::AlreadyPaired
             | AuthClaim::TailscaleWhoIs
             | AuthClaim::UnattendedPassword(_) => AuthDecision::PinRequired,
         }
+    }
+
+    // Consume a fresh PIN without granting trust while the operator is still deciding.
+    pub(crate) fn consume_native_pin(
+        &mut self,
+        now: Instant,
+        peer_ip: IpAddr,
+        secondary_ip: Option<IpAddr>,
+        submitted_pin: &str,
+    ) -> AuthDecision {
+        if let Some(retry_after_secs) = self.check_pin_rate_limit(peer_ip, secondary_ip, now) {
+            return AuthDecision::RateLimited { retry_after_secs };
+        }
+        self.expire_revoked_pin();
+        let Some(active) = &self.active_pin else {
+            self.record_pin_failure(peer_ip, secondary_ip, now);
+            return AuthDecision::PinRequired;
+        };
+        if now > active.expires_at {
+            self.active_pin = None;
+            self.active_pin_failed_attempts = 0;
+            self.record_pin_failure(peer_ip, secondary_ip, now);
+            return AuthDecision::PinInvalid;
+        }
+        if constant_time_eq_str(submitted_pin.trim(), &active.pin) {
+            // Consume one-time PIN immediately
+            self.active_pin = None;
+            self.active_pin_failed_attempts = 0;
+            self.last_pin_consumed = true;
+            self.rate_limiter.record_success(peer_ip);
+            if let Some(sec) = secondary_ip
+                && sec != peer_ip
+            {
+                self.rate_limiter.record_success(sec);
+            }
+            AuthDecision::Accepted {
+                newly_paired: true,
+                already_paired: false,
+                via: TrustSource::PairingPin,
+            }
+        } else {
+            self.record_pin_failure(peer_ip, secondary_ip, now);
+            self.active_pin_failed_attempts += 1;
+            if self.active_pin_failed_attempts >= MAX_GLOBAL_PIN_FAILURES {
+                self.active_pin = None;
+                self.active_pin_failed_attempts = 0;
+            }
+            AuthDecision::PinInvalid
+        }
+    }
+    pub(crate) fn invalidate_pin(&mut self) {
+        self.active_pin = None;
+        self.active_pin_failed_attempts = 0;
     }
 }
 

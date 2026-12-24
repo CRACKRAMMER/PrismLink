@@ -84,11 +84,11 @@ pwsh -File scripts/package-local.ps1
 
 | 平台 Job | 产出文件名 |
 | :--- | :--- |
-| `package-linux` (`ubuntu-latest`) | `prismlink-linux-x64.tar.gz`、`prismlink-linux-x64.deb`、`prismlink-linux-x64.rpm`、`prismlink-linux-x64.AppImage` |
-| `package-windows` (`windows-latest`) | `prismlink-windows-x64.msi`、`prismlink-windows-x64.zip` |
-| `package-macos` (`macos-latest`) | `prismlink-macos-arm64.dmg`（内含 `PrismLink.app` + `PrismLinkVirtualMic.driver`） |
-| `package-relay` (`ubuntu-24.04`) | `prismlink-relay-linux-x64.tar.gz`、`prismlink-relay-linux-arm64.tar.gz` |
-| `package-android` (`ubuntu-24.04`) | `prismlink-android-arm64.apk`（仅 `arm64-v8a` 瘦身正式签名包） |
+| `package-linux` (`ubuntu-latest`) | `prismlink-v<ver>-linux-x64.tar.gz`、`prismlink-v<ver>-linux-x64.deb`、`prismlink-v<ver>-linux-x64.rpm`、`prismlink-v<ver>-linux-x64.AppImage` |
+| `package-windows` (`windows-latest`) | `prismlink-v<ver>-windows-x64.msi`、`prismlink-v<ver>-windows-x64.zip` |
+| `package-macos` (`macos-latest`) | `prismlink-v<ver>-macos-arm64.dmg`（内含 `PrismLink.app` + `PrismLinkVirtualMic.driver`） |
+| `package-relay` (`ubuntu-24.04`) | `prismlink-v<ver>-relay-linux-x64.tar.gz`、`prismlink-v<ver>-relay-linux-arm64.tar.gz` |
+| `package-android` (`ubuntu-24.04`) | `prismlink-v<ver>-android-arm64.apk`（仅 `arm64-v8a` 瘦身正式签名包） |
 | `arch-repo.yml` (`archlinux:base-devel`) | `prismlink-<ver>-1-x86_64.pkg.tar.zst`、`prismlink-relay-<ver>-1-x86_64.pkg.tar.zst` |
 
 ---
@@ -117,4 +117,4 @@ keyPassword=your-key-password
 ## 4. AUR 源码构建模板与无头中继部署
 
 - AUR 模板位于 [packaging/aur/prismlink-git/PKGBUILD](../packaging/aur/prismlink-git/PKGBUILD) 与 [packaging/aur/prismlink-relay-git/PKGBUILD](../packaging/aur/prismlink-relay-git/PKGBUILD)，桌面包与中继包文件完全隔离，可共存安装（`pacman -S prismlink prismlink-relay`）。
-- 独立中继压缩包（`prismlink-relay-linux-{x64,arm64}.tar.gz`）包含对应架构的二进制、systemd 服务、[部署说明](../packaging/relay/README.md)和直接使用二进制的 Dockerfile。在解压目录执行 `docker build -t prismlink-relay .`。从源码构建时，在仓库根目录使用 `docker build -f packaging/relay/Dockerfile -t prismlink-relay .`。Linux 本地单独打包只需执行 `python3 scripts/build_local_release.py --targets relay`，无需构建桌面端。
+- 独立中继压缩包（`prismlink-v<ver>-relay-linux-{x64,arm64}.tar.gz`）包含对应架构的二进制、systemd 服务、[部署说明](../packaging/relay/README.md)和直接使用二进制的 Dockerfile。在解压目录执行 `docker build -t prismlink-relay .`。从源码构建时，在仓库根目录使用 `docker build -f packaging/relay/Dockerfile -t prismlink-relay .`。Linux 本地单独打包只需执行 `python3 scripts/build_local_release.py --targets relay`，无需构建桌面端。

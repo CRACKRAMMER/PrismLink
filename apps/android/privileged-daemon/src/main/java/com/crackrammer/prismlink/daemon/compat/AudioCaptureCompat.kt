@@ -79,10 +79,14 @@ object AudioCaptureCompat {
         }
 
         // Enforce O_NONBLOCK on the write FD so backpressure NEVER stalls AudioRecord.
+        // Android 10 (API 29) callers create the socketpair with SOCK_NONBLOCK directly; on API 30+
+        // we also defensively ensure O_NONBLOCK via Os.fcntlInt.
         val rawFd: FileDescriptor = writeFd.fileDescriptor
-        runCatching {
-            val flags = Os.fcntlInt(rawFd, OsConstants.F_GETFL, 0)
-            Os.fcntlInt(rawFd, OsConstants.F_SETFL, flags or OsConstants.O_NONBLOCK)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                val flags = Os.fcntlInt(rawFd, OsConstants.F_GETFL, 0)
+                Os.fcntlInt(rawFd, OsConstants.F_SETFL, flags or OsConstants.O_NONBLOCK)
+            }
         }
 
         val sessionRunning = AtomicBoolean(true)

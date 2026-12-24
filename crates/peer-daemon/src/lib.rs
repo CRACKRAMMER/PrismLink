@@ -281,19 +281,19 @@ impl PeerDaemon {
             media_broker,
         ));
 
-        let enabled = opts
-            .collaboration_enabled_override
-            .unwrap_or(!opts.data_dir.join("collaboration.paused").try_exists()?);
-        core.enabled
-            .store(enabled, std::sync::atomic::Ordering::Release);
-        let (listen_addr, server_task) = core.bind_and_spawn(opts.bind_addr).await?;
-
         if opts.ipc_path.is_some() {
             return Err(DaemonError::Ipc(
                 "use PeerDaemon::start_with_ipc(opts, ipc_path) when binding a local IPC socket"
                     .into(),
             ));
         }
+
+        let enabled = opts
+            .collaboration_enabled_override
+            .unwrap_or(!opts.data_dir.join("collaboration.paused").try_exists()?);
+        core.enabled
+            .store(enabled, std::sync::atomic::Ordering::Release);
+        let (listen_addr, server_task) = core.bind_and_spawn(opts.bind_addr).await?;
 
         let daemon = Arc::new(Self {
             core,
@@ -449,6 +449,7 @@ impl PeerDaemon {
 
     pub fn status_snapshot(&self) -> DaemonStatusSnapshot {
         DaemonStatusSnapshot {
+            pairing_generation: self.core.pairing_generation(),
             collaboration_enabled: self.core.enabled(),
             device_id: self.device_id().to_string(),
             device_name: self.core.config.device_name.clone(),
@@ -797,9 +798,13 @@ impl DaemonIpcHandler for PeerDaemon {
                 message: "collaboration is paused".into(),
             },
             DaemonIpcRequest::IssuePairingPin => {
-                let pin = self.issue_pairing_pin();
+                let Some((pin, generation)) = self.core.issue_invitation() else {
+                    return DaemonIpcResponse::Error {
+                        message: "device policy unavailable".into(),
+                    };
+                };
                 DaemonIpcResponse::Ok {
-                    data: serde_json::json!({ "pin": pin, "ttl_secs": 60 }),
+                    data: serde_json::json!({ "pin": pin, "ttl_secs": 60, "pairing_generation":generation }),
                 }
             }
             DaemonIpcRequest::UpdatePeerAcl { device_id, acl } => {
@@ -1252,6 +1257,17 @@ mod tests {
         match pin_resp {
             DaemonIpcResponse::Ok { data } => {
                 assert_eq!(data["pin"].as_str().unwrap().len(), 6);
+                let id = data["pairing_generation"].as_str().unwrap();
+                assert_eq!(id.len(), 32);
+                assert_eq!(
+                    daemon.status_snapshot().pairing_generation.as_deref(),
+                    Some(id)
+                );
+                daemon.issue_pairing_pin();
+                assert_ne!(
+                    daemon.status_snapshot().pairing_generation.as_deref(),
+                    Some(id)
+                );
             }
             DaemonIpcResponse::Error { message } => panic!("unexpected IPC error: {message}"),
         }
@@ -1753,7 +1769,9 @@ mod tests {
         );
 
         // 3. Revoking Peer B on A MUST immediately disconnect B, drop B's media session, and block reconnect!
+        let old_code = daemon_a.issue_pairing_pin();
         daemon_a.revoke_peer(daemon_b.device_id()).unwrap();
+        assert!(!daemon_a.matches_active_pairing_pin(&old_code));
         for _ in 0..30 {
             if live_media.load(Ordering::Acquire) == 0
                 && !daemon_a.connections().is_connected(&daemon_b.device_id())

@@ -3,6 +3,7 @@ package com.crackrammer.prismlink.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -20,7 +22,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -28,17 +33,23 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
@@ -58,6 +69,7 @@ private data class PcKeyDef(
     val label: String,
     val hidUsage: UShort,
     val icon: ImageVector? = null,
+    val repeatable: Boolean = false,
 )
 
 private data class FullKeyDef(
@@ -65,21 +77,22 @@ private data class FullKeyDef(
     val shifted: String,
     val hidUsage: UShort,
     val weight: Float = 1f,
+    val repeatable: Boolean = false,
 )
 
 private val PC_MAIN_KEYS = listOf(
     PcKeyDef("Esc", 0x29u),
     PcKeyDef("Tab", 0x2Bu),
-    PcKeyDef("Up", 0x52u, PrismIcons.ArrowUp),
-    PcKeyDef("Down", 0x51u, PrismIcons.ArrowDown),
-    PcKeyDef("Left", 0x50u, PrismIcons.ArrowLeft),
-    PcKeyDef("Right", 0x4Fu, PrismIcons.ArrowRight),
+    PcKeyDef("Up", 0x52u, PrismIcons.ArrowUp, repeatable = true),
+    PcKeyDef("Down", 0x51u, PrismIcons.ArrowDown, repeatable = true),
+    PcKeyDef("Left", 0x50u, PrismIcons.ArrowLeft, repeatable = true),
+    PcKeyDef("Right", 0x4Fu, PrismIcons.ArrowRight, repeatable = true),
     PcKeyDef("Home", 0x4Au),
     PcKeyDef("End", 0x4Du),
     PcKeyDef("PgUp", 0x4Bu),
     PcKeyDef("PgDn", 0x4Eu),
-    PcKeyDef("Del", 0x4Cu),
-    PcKeyDef("Bksp", 0x2Au),
+    PcKeyDef("Del", 0x4Cu, repeatable = true),
+    PcKeyDef("Bksp", 0x2Au, repeatable = true),
     PcKeyDef("Enter", 0x28u),
 )
 
@@ -102,7 +115,7 @@ private val FULL_PC_ROWS: List<List<FullKeyDef>> = listOf(
         FullKeyDef("0", ")", 0x27u),
         FullKeyDef("-", "_", 0x2Du),
         FullKeyDef("=", "+", 0x2Eu),
-        FullKeyDef("⌫", "⌫", 0x2Au, 1.45f),
+        FullKeyDef("⌫", "⌫", 0x2Au, 1.45f, repeatable = true),
     ),
     listOf(
         FullKeyDef("q", "Q", 0x14u),
@@ -163,11 +176,15 @@ fun PcVirtualKeyboardBar(
     onSendText: (String) -> Unit,
     onClose: () -> Unit,
     zh: Boolean = true,
+    isAndroidHost: Boolean = false,
+    onAndroidNavAction: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPrismColors.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val imeFocusRequester = remember { FocusRequester() }
+    val batchFocusRequester = remember { FocusRequester() }
+    val repeatScope = rememberCoroutineScope()
 
     var ctrlSticky by remember { mutableStateOf(false) }
     var altSticky by remember { mutableStateOf(false) }
@@ -175,6 +192,8 @@ fun PcVirtualKeyboardBar(
     var winSticky by remember { mutableStateOf(false) }
     var showFnRow by remember { mutableStateOf(false) }
     var fullPcMode by remember { mutableStateOf(false) }
+    var batchInjectMode by remember { mutableStateOf(false) }
+    var batchText by remember { mutableStateOf("") }
     var imeField by remember { mutableStateOf(TextFieldValue(IME_SENTINEL, TextRange(1))) }
 
     fun releaseStickyModifiers() {
@@ -225,9 +244,12 @@ fun PcVirtualKeyboardBar(
         flushNonAscii()
     }
 
-    LaunchedEffect(fullPcMode) {
+    LaunchedEffect(fullPcMode, batchInjectMode) {
         if (fullPcMode) {
             keyboardController?.hide()
+        } else if (batchInjectMode) {
+            runCatching { batchFocusRequester.requestFocus() }
+            keyboardController?.show()
         } else {
             runCatching { imeFocusRequester.requestFocus() }
             keyboardController?.show()
@@ -268,6 +290,16 @@ fun PcVirtualKeyboardBar(
                     active = fullPcMode,
                 ) {
                     fullPcMode = !fullPcMode
+                    if (fullPcMode) batchInjectMode = false
+                }
+            }
+            item {
+                KeyCap(
+                    label = if (zh) "批量注入/听写" else "Paste/Dictate",
+                    active = batchInjectMode,
+                ) {
+                    batchInjectMode = !batchInjectMode
+                    if (batchInjectMode) fullPcMode = false
                 }
             }
             item {
@@ -299,14 +331,23 @@ fun PcVirtualKeyboardBar(
                     showFnRow = !showFnRow
                 }
             }
-            item {
-                KeyCap("Ctrl+Alt+Del", false, danger = true) {
-                    onSendKey(0xE0u, true)
-                    onSendKey(0xE2u, true)
-                    onSendKey(0x4Cu, true)
-                    onSendKey(0x4Cu, false)
-                    onSendKey(0xE2u, false)
-                    onSendKey(0xE0u, false)
+            if (isAndroidHost && onAndroidNavAction != null) {
+                item {
+                    KeyCap(if (zh) "返回" else "Back", false) { onAndroidNavAction("android_back") }
+                }
+                item {
+                    KeyCap(if (zh) "主页" else "Home", false) { onAndroidNavAction("android_home") }
+                }
+            } else {
+                item {
+                    KeyCap("Ctrl+Alt+Del", false, danger = true) {
+                        onSendKey(0xE0u, true)
+                        onSendKey(0xE2u, true)
+                        onSendKey(0x4Cu, true)
+                        onSendKey(0x4Cu, false)
+                        onSendKey(0xE2u, false)
+                        onSendKey(0xE0u, false)
+                    }
                 }
             }
             item {
@@ -318,10 +359,15 @@ fun PcVirtualKeyboardBar(
             }
         }
 
-        // Row 2: Navigation & Editing keys
+        // Row 2: Navigation & Editing keys (arrows, Bksp, Del support hold-to-repeat)
         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             items(PC_MAIN_KEYS) { k ->
-                KeyCap(k.label, false, icon = k.icon) { tapKeyWithModifiers(k.hidUsage) }
+                KeyCap(
+                    label = k.label,
+                    active = false,
+                    icon = k.icon,
+                    repeatable = k.repeatable,
+                ) { tapKeyWithModifiers(k.hidUsage) }
             }
         }
 
@@ -333,7 +379,44 @@ fun PcVirtualKeyboardBar(
             }
         }
 
-        if (!fullPcMode) {
+        if (batchInjectMode) {
+            // Integrated batch UTF-8 / voice-dictation injection strip (unified with keyboard bar)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = batchText,
+                    onValueChange = { batchText = it },
+                    placeholder = {
+                        Text(
+                            if (zh) "粘贴多字文本或语音听写，一次性 UTF-8 注入远端焦点…" else "Paste or dictate UTF-8 text to inject…",
+                            fontSize = 12.sp,
+                        )
+                    },
+                    singleLine = true,
+                    modifier = Modifier
+                        .weight(1f)
+                        .focusRequester(batchFocusRequester),
+                )
+                Button(
+                    enabled = batchText.isNotEmpty(),
+                    onClick = {
+                        if (batchText.isNotEmpty()) {
+                            onSendText(batchText)
+                            batchText = ""
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.accentPrimary,
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Text(if (zh) "注入" else "Inject", fontSize = 12.5.sp)
+                }
+            }
+        } else if (!fullPcMode) {
             // System IME real-time capture strip (ASCII -> true HID keycodes, CJK/Emoji -> UTF-8)
             val composingPreview = imeField.text.replace(IME_SENTINEL, "")
             Box(
@@ -431,20 +514,45 @@ fun PcVirtualKeyboardBar(
                     ) {
                         rowKeys.forEach { k ->
                             val lbl = if (shiftSticky) k.shifted else k.normal
+                            val latestTap by rememberUpdatedState { tapKeyWithModifiers(k.hidUsage) }
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
                                     .weight(k.weight)
-                                    .height(34.dp)
-                                    .clip(RoundedCornerShape(7.dp))
+                                    .height(40.dp)
+                                    .clip(RoundedCornerShape(8.dp))
                                     .background(colors.elevatedSurface)
-                                    .border(1.dp, colors.hairlineBorder, RoundedCornerShape(7.dp))
-                                    .clickable { tapKeyWithModifiers(k.hidUsage) },
+                                    .border(1.dp, colors.hairlineBorder, RoundedCornerShape(8.dp))
+                                    .then(
+                                        if (k.repeatable) {
+                                            Modifier.pointerInput(k.hidUsage) {
+                                                detectTapGestures(
+                                                    onPress = {
+                                                        latestTap()
+                                                        val job = repeatScope.launch {
+                                                            delay(420L)
+                                                            while (true) {
+                                                                latestTap()
+                                                                delay(65L)
+                                                            }
+                                                        }
+                                                        try {
+                                                            tryAwaitRelease()
+                                                        } finally {
+                                                            job.cancel()
+                                                        }
+                                                    },
+                                                )
+                                            }
+                                        } else {
+                                            Modifier.clickable { latestTap() }
+                                        },
+                                    ),
                             ) {
                                 Text(
                                     text = lbl,
                                     color = colors.textPrimary,
-                                    fontSize = if (lbl.length > 2) 10.sp else 12.sp,
+                                    fontSize = if (lbl.length > 2) 10.5.sp else 12.5.sp,
                                     fontWeight = FontWeight.Medium,
                                     fontFamily = FontFamily.Monospace,
                                     maxLines = 1,
@@ -464,9 +572,12 @@ private fun KeyCap(
     active: Boolean,
     danger: Boolean = false,
     icon: ImageVector? = null,
+    repeatable: Boolean = false,
     onClick: () -> Unit,
 ) {
     val colors = LocalPrismColors.current
+    val scope = rememberCoroutineScope()
+    val latestClick by rememberUpdatedState(onClick)
     val bg = when {
         danger -> colors.statusDanger.copy(alpha = 0.16f)
         active -> colors.accentSoft
@@ -486,11 +597,36 @@ private fun KeyCap(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
+            .heightIn(min = 40.dp)
+            .clip(RoundedCornerShape(9.dp))
             .background(bg)
-            .border(1.dp, border, RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 7.dp),
+            .border(1.dp, border, RoundedCornerShape(9.dp))
+            .then(
+                if (repeatable) {
+                    Modifier.pointerInput(label) {
+                        detectTapGestures(
+                            onPress = {
+                                latestClick()
+                                val job = scope.launch {
+                                    delay(420L)
+                                    while (true) {
+                                        latestClick()
+                                        delay(65L)
+                                    }
+                                }
+                                try {
+                                    tryAwaitRelease()
+                                } finally {
+                                    job.cancel()
+                                }
+                            },
+                        )
+                    }
+                } else {
+                    Modifier.clickable(onClick = { latestClick() })
+                },
+            )
+            .padding(horizontal = 11.dp, vertical = 8.dp),
     ) {
         if (icon != null) {
             Icon(

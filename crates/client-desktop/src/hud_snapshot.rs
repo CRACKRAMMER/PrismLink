@@ -526,6 +526,9 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
                     chat_open: chat_state.open,
                     chat_unread: 0,
                     whiteboard_active: false,
+                    host_platform: prismlink_protocol::proto::PlatformOs::Linux,
+                    video_rotation_quarter_turns: 0,
+                    android_touch_swipe_mode: false,
                     hotkey_hint: if locale.is_zh() {
                         "快捷键：Ctrl+Alt+Shift+P 展开面板 · Ctrl+Alt+Shift+V 语音听写 · Ctrl+Alt+Shift+Z 锁定鼠标 · Ctrl+Alt+Shift+Q 断开"
                     } else {

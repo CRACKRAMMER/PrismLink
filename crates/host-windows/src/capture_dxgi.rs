@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Texture2D,
+    ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
@@ -176,6 +176,11 @@ impl DxgiCaptureSource {
             let device = device.ok_or_else(|| HostError::Capture("null ID3D11Device".into()))?;
             let context =
                 context.ok_or_else(|| HostError::Capture("null ID3D11DeviceContext".into()))?;
+            // P0-7: Enable D3D11 multithread protection because this device/context is shared
+            // between the DXGI capture thread and asynchronous Media Foundation HW MFT workers.
+            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
 
             let backend = match output1.DuplicateOutput(&device) {
                 Ok(dupl) => {

@@ -568,7 +568,11 @@ PlVaapiEncoder *pl_vaapi_enc_create(
     frames_ctx->format = AV_PIX_FMT_VAAPI;
     if (enc->chroma_444) {
 #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 30, 100)
+#ifdef AV_PIX_FMT_XV30
+        frames_ctx->sw_format = enc->hdr10 ? AV_PIX_FMT_XV30 : AV_PIX_FMT_VUYX;
+#else
         frames_ctx->sw_format = enc->hdr10 ? AV_PIX_FMT_P010 : AV_PIX_FMT_VUYX;
+#endif
 #else
         frames_ctx->sw_format = enc->hdr10 ? AV_PIX_FMT_P010 : AV_PIX_FMT_0RGB;
 #endif
@@ -1008,15 +1012,17 @@ int pl_vaapi_enc_encode_test_frame(
         enc->test_sw_frame = sw;
     }
 
-    /* Update only a fast moving 64x96 latency marker bar in Y plane (<0.05ms CPU) */
+    /* Update only a fast moving latency marker bar in Y plane (<0.05ms CPU), safely clamped to width. */
     AVFrame *sw = enc->test_sw_frame;
-    uint32_t prev_x = ((frame_index > 0 ? frame_index - 1 : 0) * 24) % (enc->width > 64 ? enc->width - 64 : 1);
-    uint32_t bar_x = (frame_index * 24) % (enc->width > 64 ? enc->width - 64 : 1);
+    uint32_t bar_w = enc->width < 64 ? enc->width : 64;
+    uint32_t span = enc->width > bar_w ? (enc->width - bar_w) : 1;
+    uint32_t prev_x = enc->width > bar_w ? (((frame_index > 0 ? frame_index - 1 : 0) * 24) % span) : 0;
+    uint32_t bar_x = enc->width > bar_w ? ((frame_index * 24) % span) : 0;
     uint32_t bar_h = enc->height < 96 ? enc->height : 96;
     if (enc->hdr10) {
         for (uint32_t y = 0; y < bar_h; y++) {
             uint16_t *row = (uint16_t *)(sw->data[0] + (size_t)y * (size_t)sw->linesize[0]);
-            for (uint32_t k = 0; k < 64; k++) {
+            for (uint32_t k = 0; k < bar_w; k++) {
                 row[prev_x + k] = 0x2000U;
                 row[bar_x + k] = 0xD000U;
             }
@@ -1024,8 +1030,8 @@ int pl_vaapi_enc_encode_test_frame(
     } else {
         for (uint32_t y = 0; y < bar_h; y++) {
             uint8_t *row = sw->data[0] + (size_t)y * (size_t)sw->linesize[0];
-            memset(row + prev_x, 32, 64);
-            memset(row + bar_x, 224, 64);
+            memset(row + prev_x, 32, bar_w);
+            memset(row + bar_x, 224, bar_w);
         }
     }
 

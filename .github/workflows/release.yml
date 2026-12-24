@@ -36,9 +36,12 @@ jobs:
           RELEASE_VALIDATE_ONLY: "1"
         run: python3 scripts/release.py
       - id: meta
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            TAG="${{ github.ref_name }}"
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
             VERSION="${TAG#v}"
           else
             VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p}' Cargo.toml | head -n 1)"
@@ -75,9 +78,10 @@ jobs:
             libwayland-dev libxkbcommon-dev libdbus-1-dev \
             libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
             libsdl3-dev
-          sudo curl -fsSL \
-            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" \
-            -o /usr/local/bin/appimagetool
+          APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
+          APPIMAGETOOL_SHA256="e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03"
+          sudo curl -fsSL "$APPIMAGETOOL_URL" -o /usr/local/bin/appimagetool
+          echo "${APPIMAGETOOL_SHA256}  /usr/local/bin/appimagetool" | sha256sum -c -
           sudo chmod +x /usr/local/bin/appimagetool
       - name: Build Linux desktop binaries and installers
         env:
@@ -98,13 +102,14 @@ jobs:
           python3 scripts/package_artifacts.py \
             --platform linux-x64 \
             --target x86_64-unknown-linux-gnu \
+            --version "$PRISMLINK_VERSION" \
             --source-dir releases
       - id: upload_linux
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: prismlink-linux-x64-${{ github.sha }}-${{ github.run_attempt }}
-          path: artifacts/prismlink-linux-x64.*
+          path: artifacts/prismlink-v${{ needs.version.outputs.version }}-linux-x64.*
           if-no-files-found: error
           retention-days: 14
       - name: Wait before retrying Linux artifact upload
@@ -115,7 +120,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: prismlink-linux-x64-${{ github.sha }}-${{ github.run_attempt }}
-          path: artifacts/prismlink-linux-x64.*
+          path: artifacts/prismlink-v${{ needs.version.outputs.version }}-linux-x64.*
           if-no-files-found: error
           retention-days: 14
           overwrite: true
@@ -147,12 +152,19 @@ jobs:
           "OPUS_DIR=C:\vcpkg\installed\x64-windows-static-md" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
           $ffZip = "$env:RUNNER_TEMP\ffmpeg-win64-lgpl-shared.zip"
+          $ffChecksums = "$env:RUNNER_TEMP\ffmpeg-checksums.sha256"
           $ffExtract = "$env:RUNNER_TEMP\ffmpeg-extract"
-          $ffUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip"
-          try {
-            Invoke-WebRequest -Uri $ffUrl -OutFile $ffZip
-          } catch {
-            Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip" -OutFile $ffZip
+          $ffFile = "ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip"
+          $ffBase = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest"
+          Invoke-WebRequest -Uri "$ffBase/$ffFile" -OutFile $ffZip
+          Invoke-WebRequest -Uri "$ffBase/checksums.sha256" -OutFile $ffChecksums
+          $expectedFfHash = (Get-Content $ffChecksums | Where-Object { $_ -match "\s+\*?$([regex]::Escape($ffFile))$" } | Select-Object -First 1) -replace "\s+.*$", ""
+          if (-not $expectedFfHash) {
+            throw "Failed to locate expected SHA-256 entry for $ffFile in checksums.sha256"
+          }
+          $actualFfHash = (Get-FileHash -Path $ffZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualFfHash -ne $expectedFfHash.ToLowerInvariant()) {
+            throw "FFmpeg archive SHA-256 mismatch: expected $expectedFfHash, got $actualFfHash"
           }
           Expand-Archive -Path $ffZip -DestinationPath $ffExtract -Force
           $ffRoot = Get-ChildItem -Path $ffExtract -Directory | Select-Object -First 1
@@ -165,7 +177,12 @@ jobs:
 
           $sdlZip = "$env:RUNNER_TEMP\SDL3-devel-3.4.20-VC.zip"
           $sdlExtract = "$env:RUNNER_TEMP\sdl3-extract"
+          $sdlExpectedSha256 = "1ec3009655ee37b1f73e52b3b120acc5afd8abaf9532f3303b1bf1dfe91b5969"
           Invoke-WebRequest -Uri "https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-devel-3.4.20-VC.zip" -OutFile $sdlZip
+          $sdlActualSha256 = (Get-FileHash -Path $sdlZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sdlActualSha256 -ne $sdlExpectedSha256) {
+            throw "SDL3 archive SHA-256 mismatch: expected $sdlExpectedSha256, got $sdlActualSha256"
+          }
           Expand-Archive -Path $sdlZip -DestinationPath $sdlExtract -Force
           $sdlRoot = Get-ChildItem -Path $sdlExtract -Directory | Select-Object -First 1
           if (-not $sdlRoot -or -not (Test-Path (Join-Path $sdlRoot.FullName "lib\x64\SDL3.lib"))) {
@@ -186,19 +203,21 @@ jobs:
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
           WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+          PRISMLINK_VERSION: ${{ needs.version.outputs.version }}
+          WORKSPACE_DIR: ${{ github.workspace }}
         run: |
           $ErrorActionPreference = "Stop"
           if (-not $env:WINDOWS_CERTIFICATE) {
             Write-Host "WINDOWS_CERTIFICATE secret not configured; falling back to unsigned MSI/ZIP."
           }
           powershell -ExecutionPolicy Bypass -File packaging\windows\build-msi.ps1 `
-            -Version "${{ needs.version.outputs.version }}" `
-            -OutDir "${{ github.workspace }}\releases" `
-            -CanonicalNames
+            -Version "$env:PRISMLINK_VERSION" `
+            -OutDir "$env:WORKSPACE_DIR\releases"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts\package_artifacts.py `
             --platform windows-x64 `
             --target x86_64-pc-windows-msvc `
+            --version "$env:PRISMLINK_VERSION" `
             --source-dir releases
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - id: upload_windows
@@ -206,7 +225,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: prismlink-windows-x64-${{ github.sha }}-${{ github.run_attempt }}
-          path: artifacts/prismlink-windows-x64.*
+          path: artifacts/prismlink-v${{ needs.version.outputs.version }}-windows-x64.*
           if-no-files-found: error
           retention-days: 14
       - name: Wait before retrying Windows artifact upload
@@ -217,7 +236,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: prismlink-windows-x64-${{ github.sha }}-${{ github.run_attempt }}
-          path: artifacts/prismlink-windows-x64.*
+          path: artifacts/prismlink-v${{ needs.version.outputs.version }}-windows-x64.*
           if-no-files-found: error
           retention-days: 14
           overwrite: true
@@ -308,11 +327,10 @@ jobs:
         env:
           PRISMLINK_VERSION: ${{ needs.version.outputs.version }}
           PRISMLINK_OUT_DIR: ${{ github.workspace }}/releases
-          PRISMLINK_CANONICAL_NAMES: "1"
         run: |
           set -euo pipefail
           ./packaging/macos/build-dmg.sh
-          DMG_FILE="${PRISMLINK_OUT_DIR}/prismlink-macos-arm64.dmg"
+          DMG_FILE="${PRISMLINK_OUT_DIR}/prismlink-v${PRISMLINK_VERSION}-macos-arm64.dmg"
           if [ "${APPLE_SIGNING_MODE:-}" = "developer-id" ] && [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
             echo "Submitting ${DMG_FILE} for Apple notarization..."
             xcrun notarytool submit "$DMG_FILE" \
@@ -325,6 +343,7 @@ jobs:
           python3 scripts/package_artifacts.py \
             --platform macos-arm64 \
             --target aarch64-apple-darwin \
+            --version "$PRISMLINK_VERSION" \
             --source-dir releases
       - name: Scrub temporary macOS signing keychain
         if: always()
@@ -336,7 +355,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: prismlink-macos-arm64-${{ github.sha }}-${{ github.run_attempt }}
-          path: artifacts/prismlink-macos-arm64.*
+          path: artifacts/prismlink-v${{ needs.version.outputs.version }}-macos-arm64.*
           if-no-files-found: error
           retention-days: 14
       - name: Wait before retrying macOS artifact upload
@@ -347,7 +366,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: prismlink-macos-arm64-${{ github.sha }}-${{ github.run_attempt }}
-          path: artifacts/prismlink-macos-arm64.*
+          path: artifacts/prismlink-v${{ needs.version.outputs.version }}-macos-arm64.*
           if-no-files-found: error
           retention-days: 14
           overwrite: true
@@ -370,19 +389,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends protobuf-compiler gcc-aarch64-linux-gnu libc6-dev-arm64-cross
       - name: Build standalone relay archives
+        env:
+          PRISMLINK_VERSION: ${{ needs.version.outputs.version }}
         run: |
-          python3 scripts/build_relay.py --target x86_64-unknown-linux-gnu --platform linux-x64 --output-dir artifacts
-          python3 scripts/build_relay.py --target aarch64-unknown-linux-gnu --platform linux-arm64 --output-dir artifacts
+          python3 scripts/build_relay.py --target x86_64-unknown-linux-gnu --platform linux-x64 --version "$PRISMLINK_VERSION" --output-dir artifacts
+          python3 scripts/build_relay.py --target aarch64-unknown-linux-gnu --platform linux-arm64 --version "$PRISMLINK_VERSION" --output-dir artifacts
       - uses: actions/upload-artifact@v4
         with:
           name: prismlink-relay-linux-x64-${{ github.sha }}-${{ github.run_attempt }}
-          path: artifacts/prismlink-relay-linux-x64.tar.gz
+          path: artifacts/prismlink-v${{ needs.version.outputs.version }}-relay-linux-x64.tar.gz
           if-no-files-found: error
           retention-days: 14
       - uses: actions/upload-artifact@v4
         with:
           name: prismlink-relay-linux-arm64-${{ github.sha }}-${{ github.run_attempt }}
-          path: artifacts/prismlink-relay-linux-arm64.tar.gz
+          path: artifacts/prismlink-v${{ needs.version.outputs.version }}-relay-linux-arm64.tar.gz
           if-no-files-found: error
           retention-days: 14
 
@@ -461,9 +482,9 @@ jobs:
             echo "Gradle build attempt ${attempt} failed (likely transient Maven Central rate limit); retrying in 20s..."
             sleep 20
           done
-          python3 scripts/package_artifacts.py --platform android-arm64 --target aarch64-linux-android
+          python3 scripts/package_artifacts.py --platform android-arm64 --target aarch64-linux-android --version "$VERSION"
           APKSIGNER="$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
-          "$APKSIGNER" verify --verbose artifacts/prismlink-android-arm64.apk
+          "$APKSIGNER" verify --verbose "artifacts/prismlink-v${VERSION}-android-arm64.apk"
       - name: Scrub temporary Android keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/prismlink-release.jks"
@@ -472,7 +493,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: prismlink-android-arm64-${{ github.sha }}-${{ github.run_attempt }}
-          path: artifacts/prismlink-android-arm64.*
+          path: artifacts/prismlink-v${{ needs.version.outputs.version }}-android-arm64.*
           if-no-files-found: error
           retention-days: 14
       - name: Wait before retrying Android artifact upload
@@ -483,7 +504,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: prismlink-android-arm64-${{ github.sha }}-${{ github.run_attempt }}
-          path: artifacts/prismlink-android-arm64.*
+          path: artifacts/prismlink-v${{ needs.version.outputs.version }}-android-arm64.*
           if-no-files-found: error
           retention-days: 14
           overwrite: true

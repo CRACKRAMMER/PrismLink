@@ -236,6 +236,29 @@ fun AndroidSettingsScreen(
                 }
             }
 
+            if (!searching && selectedCategory == AndroidSettingsCategory.General) {
+                item {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        listOf(
+                            AndroidSettingsCategory.Display to (zh.tr("串流画质", "Quality") to "${settings.width}×${settings.height} · ${settings.fps.coerceAtMost(120)} FPS"),
+                            AndroidSettingsCategory.Input to (zh.tr("触摸与按键映射", "Touch & mapping") to settings.defaultTouchMode.label(zh)),
+                        ).forEach { (target, labels) ->
+                            Surface(
+                                onClick = { selectedCategory = target },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(14.dp),
+                                color = colors.cardSurface,
+                            ) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(labels.first, color = colors.accentPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(labels.second, color = colors.textSecondary, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Group 1A: General — Appearance, Language & Device Identity
             if (SettingsSection.Appearance in sections) {
                 item {
@@ -311,6 +334,7 @@ fun AndroidSettingsScreen(
                             OutlinedButton(
                                 onClick = {
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    com.crackrammer.prismlink.host.PrismLinkPeerService.suppressNextClipboardHash(clientNodeId)
                                     cm?.setPrimaryClip(ClipData.newPlainText("PrismLink Client ID", clientNodeId))
                                     copiedId = true
                                 },
@@ -500,38 +524,10 @@ fun AndroidSettingsScreen(
                         icon = PrismIcons.Monitor,
                         title = if (zh) "默认串流画质与解码" else "Default Video & Decoding",
                     ) {
-                        SettingLabel(if (zh) "目标分辨率（可在单台主机卡片单独覆写）" else "Target Resolution (overridable per host)")
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            listOf(
-                                Triple("720p", 1280, 720),
-                                Triple("1080p", 1920, 1080),
-                                Triple("1440p", 2560, 1440),
-                                Triple("4K", 3840, 2160),
-                            ).forEach { (lbl, w, h) ->
-                                SelectablePill(
-                                    label = lbl,
-                                    selected = settings.width == w && settings.height == h,
-                                    onClick = { onChange(settings.copy(width = w, height = h)) },
-                                )
-                            }
-                        }
-
-                        SettingLabel(if (zh) "目标帧率 (FPS)" else "Target Frame Rate")
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            listOf(60, 90, 120).forEach { fps ->
-                                SelectablePill(
-                                    label = "$fps FPS",
-                                    selected = settings.fps == fps,
-                                    onClick = { onChange(settings.copy(fps = fps)) },
-                                )
-                            }
-                        }
+                        StreamOrientationOptions(zh, settings.streamOrientation) { onChange(settings.copy(streamOrientation = it)) }
+                        StreamQualityOptions(zh, settings, onChange)
+                        SyncDetail(zh.tr("默认请求 1080p · 60 FPS。主机单独设置优先，实际画面受主机能力和网络影响。",
+                            "Defaults to 1080p at 60 FPS. Per-host settings take priority. Actual quality depends on the host and network."))
 
                         SettingLabel(if (zh) "视频编码偏好" else "Video Codec")
                         FlowRow(
@@ -637,22 +633,20 @@ fun AndroidSettingsScreen(
                         icon = PrismIcons.Touchpad,
                         title = if (zh) "触控与操控体验" else "Touch & Controls",
                     ) {
-                        SettingLabel(if (zh) "默认触屏模式" else "Default Touch Mode")
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            SelectablePill(
-                                label = if (zh) "触控板模式" else "Trackpad",
-                                selected = settings.defaultTouchMode == TouchControlMode.Trackpad,
-                                onClick = { onChange(settings.copy(defaultTouchMode = TouchControlMode.Trackpad)) },
-                            )
-                            SelectablePill(
-                                label = if (zh) "触屏直点模式" else "Direct Touch",
-                                selected = settings.defaultTouchMode == TouchControlMode.DirectTouch,
-                                onClick = { onChange(settings.copy(defaultTouchMode = TouchControlMode.DirectTouch)) },
-                            )
-                        }
+                        TouchOptions(zh, settings.defaultTouchMode) { onChange(settings.copy(defaultTouchMode = it)) }
+                        SettingsSwitchRow(
+                            title = zh.tr("显示本地鼠标指针", "Show local pointer"),
+                            subtitle = zh.tr("触控板和直触按指针定位，相对模式显示估计位置。", "Trackpad and touch use absolute positioning. Relative mode shows an estimate."),
+                            checked = settings.showPointer,
+                            onCheckedChange = { onChange(settings.copy(showPointer = it)) },
+                        )
+                        SettingsSwitchRow(
+                            title = zh.tr("触摸模拟拖动", "Simulate mouse drag"),
+                            subtitle = zh.tr("直触滑动即拖动。触控板先按住再滑动。", "Drag directly in touch mode. Hold before moving in trackpad mode."),
+                            checked = settings.dragEnabled,
+                            onCheckedChange = { onChange(settings.copy(dragEnabled = it)) },
+                        )
+                        MappingSettings(zh)
 
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Row(
@@ -780,7 +774,7 @@ private fun SettingsCard(
 }
 
 @Composable
-private fun SettingLabel(text: String) {
+internal fun SettingLabel(text: String) {
     val colors = LocalPrismColors.current
     Text(
         text = text,
@@ -791,7 +785,7 @@ private fun SettingLabel(text: String) {
 }
 
 @Composable
-private fun SelectablePill(
+internal fun SelectablePill(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,

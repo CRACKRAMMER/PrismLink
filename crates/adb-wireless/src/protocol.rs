@@ -30,7 +30,7 @@ pub const PEER_INFO_TYPE_ADB_RSA_PUB_KEY: u8 = 0;
 pub const PEER_INFO_TYPE_ADB_DEVICE_GUID: u8 = 1;
 
 // Standard ADB wire commands (little-endian ASCII)
-pub const A_CNXN: u32 = 0x4e58_434e;
+pub const A_CNXN: u32 = u32::from_le_bytes(*b"CNXN");
 pub const A_OPEN: u32 = 0x4e45_504f;
 pub const A_OKAY: u32 = 0x5941_4b4f;
 pub const A_CLSE: u32 = 0x4553_4c43;
@@ -154,6 +154,11 @@ pub async fn pair_wireless_adb(
     keypair: &AdbRsaKeypair,
     client_label: &str,
 ) -> Result<AdbPairingResult, AdbError> {
+    if addr.port() == 0 || !crate::discovery::is_safe_adb_target_ip(addr.ip(), true) {
+        return Err(AdbError::Protocol(format!(
+            "refused unsafe wireless ADB pairing target '{addr}'"
+        )));
+    }
     let pin = pairing_code.trim();
     if pin.len() != 6 || !pin.bytes().all(|b| b.is_ascii_digit()) {
         return Err(AdbError::Protocol(
@@ -334,6 +339,40 @@ impl AdbWirePacket {
     }
 }
 
+// Unlike the pairing socket, the connect socket starts with an ADB transport
+// negotiation. Only the host banner and the two STLS frames precede TLS.
+const A_STLS_VERSION: u32 = 0x0100_0000;
+
+async fn negotiate_stls<S: AsyncRead + AsyncWrite + Unpin>(io: &mut S) -> Result<(), AdbError> {
+    let banner = AdbWirePacket::new(
+        A_CNXN,
+        ADB_PROTOCOL_VERSION,
+        ADB_MAX_DATA,
+        b"host::features=shell_v2,cmd\0".to_vec(),
+    );
+    io.write_all(&banner.encode()).await?;
+    io.flush().await?;
+
+    let request = AdbWirePacket::read_from(io).await.map_err(|e| {
+        AdbError::Protocol(format!(
+            "ADB STLS negotiation failed; check the wireless debugging connection port: {e}"
+        ))
+    })?;
+    if request.command != A_STLS
+        || request.arg0 != A_STLS_VERSION
+        || request.arg1 != 0
+        || !request.data.is_empty()
+    {
+        return Err(AdbError::Protocol(
+            "expected ADB STLS v1 on the wireless debugging connection port".into(),
+        ));
+    }
+    io.write_all(&AdbWirePacket::new(A_STLS, A_STLS_VERSION, 0, Vec::new()).encode())
+        .await?;
+    io.flush().await?;
+    Ok(())
+}
+
 /// Connect to an already-paired Android device's `_adb-tls-connect._tcp` TLS port and execute a
 /// shell command (used to launch `app_process` for PrismLink's Tier 1 privileged daemon).
 pub async fn run_wireless_adb_shell(
@@ -341,10 +380,16 @@ pub async fn run_wireless_adb_shell(
     keypair: &AdbRsaKeypair,
     shell_cmd: &str,
 ) -> Result<String, AdbError> {
+    if addr.port() == 0 || !crate::discovery::is_safe_adb_target_ip(addr.ip(), true) {
+        return Err(AdbError::Protocol(format!(
+            "refused unsafe wireless ADB target '{addr}'"
+        )));
+    }
     let cfg = build_adb_tls13_client_config(keypair)?;
     tokio::time::timeout(ADB_IO_TIMEOUT, async {
-        let tcp = TcpStream::connect(addr).await?;
+        let mut tcp = TcpStream::connect(addr).await?;
         let _ = tcp.set_nodelay(true);
+        negotiate_stls(&mut tcp).await?;
         let server_name =
             ServerName::try_from("localhost").map_err(|e| AdbError::Tls(e.to_string()))?;
         let mut tls = TlsConnector::from(cfg)
@@ -352,17 +397,12 @@ pub async fn run_wireless_adb_shell(
             .await
             .map_err(|e| AdbError::Tls(format!("ADB connect TLS 1.3 handshake failed: {e}")))?;
 
-        // Send CNXN
-        let cnxn = AdbWirePacket::new(
-            A_CNXN,
-            ADB_PROTOCOL_VERSION,
-            ADB_MAX_DATA,
-            b"host::features=shell_v2,cmd\0".to_vec(),
-        );
-        tls.write_all(&cnxn.encode()).await?;
-        tls.flush().await?;
-
-        let resp = AdbWirePacket::read_from(&mut tls).await?;
+        // adbd sends the authenticated CNXN after TLS. Never retry in cleartext.
+        let resp = AdbWirePacket::read_from(&mut tls).await.map_err(|e| {
+            AdbError::Protocol(format!(
+                "ADB post-TLS CNXN failed; check device pairing: {e}"
+            ))
+        })?;
         if resp.command != A_CNXN {
             return Err(AdbError::Protocol(format!(
                 "expected ADB CNXN response, got 0x{:08x}",
@@ -443,21 +483,102 @@ pub fn build_privileged_daemon_launch_cmd(
             "invalid Android package_name (must be com.crackrammer.prismlink)".into(),
         ));
     }
-    // Android 11–16 randomized APK paths look like `/data/app/~~abc==/com.pkg-xyz==/base.apk`.
-    // Restrict strictly to installed `/data/app/.../*.apk` paths (forbidding `/data/local/tmp/...`,
-    // `..`, and `:` so `~` is strictly literal with zero POSIX expansion).
+    // Android 11–16 randomized APK paths look like `/data/app/~~abc==/com.crackrammer.prismlink-xyz==/base.apk`.
+    // Restrict strictly to PrismLink's own installed `/data/app/.../com.crackrammer.prismlink.../base.apk`
+    // (forbidding arbitrary 3rd-party APKs, `/data/local/tmp/...`, `..`, and `:`).
+    let belongs_to_pkg = apk_path.split('/').any(|seg| {
+        seg == package_name
+            || seg
+                .strip_prefix(package_name)
+                .is_some_and(|rest| rest.starts_with('-'))
+    });
     let valid_apk = apk_path.starts_with("/data/app/")
         && apk_path.ends_with(".apk")
+        && belongs_to_pkg
         && !apk_path.contains("..")
         && apk_path
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | '=' | '~'));
     if !valid_apk {
         return Err(AdbError::Protocol(
-            "invalid APK path for app_process launch (must be /data/app/.../*.apk)".into(),
+            "invalid APK path for app_process launch (must belong to com.crackrammer.prismlink under /data/app/)"
+                .into(),
         ));
     }
+    // ADB closes the PTY as soon as the parent shell exits. Ignore SIGHUP
+    // before forking so the child survives even if nohup has not run yet.
     Ok(format!(
-        "nohup sh -c 'CLASSPATH={apk_path} app_process /system/bin com.crackrammer.prismlink.daemon.PrivilegedMain --package {package_name} --token {binder_token}' >/dev/null 2>&1 &"
+        "trap '' HUP; nohup sh -c 'CLASSPATH={apk_path} app_process /system/bin com.crackrammer.prismlink.daemon.PrivilegedMain --package {package_name} --token {binder_token}' </dev/null >/dev/null 2>&1 &"
     ))
+}
+
+/// Parse `pm path com.crackrammer.prismlink` stdout and extract the validated base APK path.
+pub fn parse_pm_path_for_prismlink(stdout: &str) -> Result<String, AdbError> {
+    for line in stdout.lines() {
+        let Some(raw) = line.trim().strip_prefix("package:") else {
+            continue;
+        };
+        let path = raw.trim();
+        if path.ends_with("/base.apk")
+            && build_privileged_daemon_launch_cmd(path, "com.crackrammer.prismlink", "probe")
+                .is_ok()
+        {
+            return Ok(path.to_owned());
+        }
+    }
+    for line in stdout.lines() {
+        let Some(raw) = line.trim().strip_prefix("package:") else {
+            continue;
+        };
+        let path = raw.trim();
+        if build_privileged_daemon_launch_cmd(path, "com.crackrammer.prismlink", "probe").is_ok() {
+            return Ok(path.to_owned());
+        }
+    }
+    Err(AdbError::Protocol(
+        "could not resolve installed com.crackrammer.prismlink APK path on Android device".into(),
+    ))
+}
+
+/// Resolve PrismLink's installed APK path directly on the target Android device over Wireless ADB.
+pub async fn resolve_prismlink_apk_path_over_adb(
+    addr: SocketAddr,
+    keypair: &AdbRsaKeypair,
+) -> Result<String, AdbError> {
+    let stdout = run_wireless_adb_shell(addr, keypair, "pm path com.crackrammer.prismlink").await?;
+    parse_pm_path_for_prismlink(&stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn connect_rejects_downgrade_and_malformed_upgrade_without_sending_more_data() {
+        for response in [
+            AdbWirePacket::new(
+                A_CNXN,
+                ADB_PROTOCOL_VERSION,
+                ADB_MAX_DATA,
+                b"device::\0".to_vec(),
+            ),
+            AdbWirePacket::new(A_STLS, 0, 0, vec![]),
+            AdbWirePacket::new(A_STLS, A_STLS_VERSION, 1, vec![]),
+            AdbWirePacket::new(A_STLS, A_STLS_VERSION, 0, vec![0]),
+        ] {
+            let (mut host, mut daemon) = tokio::io::duplex(256);
+            daemon.write_all(&response.encode()).await.unwrap();
+            assert!(matches!(
+                negotiate_stls(&mut host).await,
+                Err(AdbError::Protocol(_))
+            ));
+            drop(host);
+            assert_eq!(
+                AdbWirePacket::read_from(&mut daemon).await.unwrap().command,
+                A_CNXN
+            );
+            let mut extra = Vec::new();
+            assert_eq!(daemon.read_to_end(&mut extra).await.unwrap(), 0);
+        }
+    }
 }

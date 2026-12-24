@@ -84,6 +84,7 @@ import {
   checkAppUpdate,
   checkMacosAccessibility,
   createLocalHostAdminAdapter,
+  daemonPickFile,
   daemonSuppressClipboardText,
   exportClientSettings,
   focusNativeSession,
@@ -99,7 +100,9 @@ import {
   listLocalCameras,
   listLocalMonitors,
   listenSessionEvents,
+  listenHostAccess,
   listenTrayActions,
+  openExternalUrl,
   setTrayLocale,
   removeKnownHost,
   requestMacosAccessibility,
@@ -214,6 +217,7 @@ export const App: React.FC = () => {
   );
   const [updateRequest, setUpdateRequest] = useState<"show" | "check" | null>(null);
   const [adminInitialTab] = useState<AdminTab | undefined>(initialNav.adminTab);
+  const [collabFocusDeviceId, setCollabFocusDeviceId] = useState<string | null>(null);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
     () => readLocalPref("prismlink-sidebar-collapsed", "0") === "1",
@@ -486,25 +490,48 @@ export const App: React.FC = () => {
     }
   }, [refreshLocalHostSnapshot]);
 
-  // Native and browser sessions use the Host approval queue. Their prompt
-  // remains reachable even when collaboration is paused or another page is open.
-  const announcedHostRequests = useRef(new Set<string>());
+  // The native observer stays awake in the tray. This action only opens
+  // the relevant UI. The host operator explicitly issues each one-time PIN.
   useEffect(() => {
     const zh = locale === "zh-CN";
-    const requests = hostOverview?.pending_approvals ?? [];
-    const fresh = requests.some((item) => !announcedHostRequests.current.has(item.request_id));
-    announcedHostRequests.current = new Set(requests.map((item) => item.request_id));
-    if (fresh && page !== "this_device" && localHost.running) {
+    let active = true;
+    const subscription = listenHostAccess(({ kind, name, address, remaining_secs }) => {
+      if (!active) return;
+      const pair = kind === "pair";
+      const approve = kind === "approve";
+      // A native dialog makes the toast viewport inert. Once the PIN has
+      // led to a request, let the host operator act on the approval toast.
+      if (approve) setHostQrOpen(false);
+      const hint = pair
+        ? zh ? "核对设备后，可生成一次性远控配对码。" : "Verify the device before issuing a one-time remote PIN."
+        : approve ? (zh ? "请及时审批" : "Review now") + " · " + remaining_secs + "s" : "";
+      void refreshLocalHost();
       toast.pushToast({
-        tone: "info",
-        title: zh ? "收到远控接入请求" : "Remote access requested",
+        id: "host-access-" + kind,
+        tone: approve ? "warn" : "info",
+        title: pair
+          ? zh ? "收到远控配对请求" : "Remote pairing requested"
+          : approve
+            ? zh ? "远控连接等待审批" : "Remote access requested"
+            : zh ? "设备已接入本机" : "Remote session connected",
+        message: [address, name, hint].filter(Boolean).join(" · "),
         action: {
-          label: zh ? "前往审批" : "Review",
-          onClick: () => setPage("this_device"),
+          label: pair
+            ? zh ? "查看配对" : "View pairing"
+            : approve ? zh ? "前往审批" : "Review" : zh ? "查看会话" : "View sessions",
+          onClick: () => {
+            void refreshLocalHost();
+            setPage(pair ? "hosts" : "this_device");
+            setHostQrOpen(pair);
+          },
         },
       });
-    }
-  }, [hostOverview, page, localHost.running, toast, locale]);
+    });
+    return () => {
+      active = false;
+      void subscription.then((unlisten) => unlisten());
+    };
+  }, [refreshLocalHost, toast, locale]);
 
   const handleRefreshHostPin = useCallback(async () => {
     setHostPinBusy(true);
@@ -518,9 +545,10 @@ export const App: React.FC = () => {
     }
   }, [adminAdapter, locale]);
 
+  const hostPinCountdownActive = Boolean(localHost.running && hostPin?.active && hostPin.remaining_secs > 0);
   // Tick active pairing PIN countdown smoothly every second on the workbench card.
   useEffect(() => {
-    if (!localHost.running || !hostPin?.active || hostPin.remaining_secs <= 0) {
+    if (!hostPinCountdownActive) {
       return;
     }
     const timer = window.setInterval(() => {
@@ -535,7 +563,7 @@ export const App: React.FC = () => {
       });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [localHost.running, hostPin?.active, hostPin?.remaining_secs]);
+  }, [hostPinCountdownActive]);
 
   useEffect(() => {
     void getHostAutostart().then(setHostAutostart).catch(() => {});
@@ -648,8 +676,9 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("keydown", onKey);
   }, [openSearch]);
 
-  // Preview hash hooks for automated visual testing
+  // Preview hash hooks for automated visual testing (dev builds only)
   useEffect(() => {
+    if (!import.meta.env.DEV) return;
     const h = window.location.hash;
     if (h === "#modal=pin") {
       setPinChallenge({
@@ -912,11 +941,12 @@ export const App: React.FC = () => {
 
   const handleQuickPairSubmit = async (overridePin?: string) => {
     const raw = quickInput.trim();
-    const parsed = parsePairUri(raw);
-    const pinToUse = (overridePin ?? quickPin).replace(/\D/g, "") || parsed?.pin || null;
+    const parsed = quickParsed ?? parsePairUri(raw);
+    const pinToUse = (overridePin ?? quickPin).replace(/\D/g, "") || null;
+    if (pinToUse && pinToUse.length !== 6) return;
 
     if (parsed) {
-      if (parsed.expired) {
+      if (parsed.expired || (parsed.expiresUnixSecs !== undefined && Math.floor(Date.now() / 1000) > parsed.expiresUnixSecs)) {
         setErrorGuide(translateErrorToGuide("invalid_pin expired", locale));
         return;
       }
@@ -1013,6 +1043,48 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleOpenRemotePeer = (deviceId: string, preferredAddr?: string) => {
+    const existing = activeSessionsRef.current.find(
+      (s) => s.hostKey === deviceId || (preferredAddr && s.target.includes(preferredAddr)),
+    );
+    if (existing) {
+      void focusNativeSession(existing.sessionId).catch(() => {});
+      return;
+    }
+    const matched = hosts.find((h) => h.hostId === deviceId);
+    if (matched) {
+      void handleConnectHost(matched);
+      return;
+    }
+    if (preferredAddr) {
+      const parsed = parseHostAndPort(preferredAddr, 48989);
+      if (parsed) {
+        const transientHost: UnifiedHostCardDto = {
+          hostId: deviceId,
+          shortFingerprint: deviceId.slice(-8).toUpperCase(),
+          displayName: parsed.host,
+          platformOs: "android",
+          linkKind: "lan",
+          primaryTcpAddr: parsed.formatted,
+          candidateAddrs: [parsed.formatted],
+          udpPort: 48989,
+          online: true,
+          paired: true,
+          favorite: false,
+          tags: [],
+          notes: "",
+        };
+        void handleConnectHost(transientHost);
+        return;
+      }
+    }
+    setPage("hosts");
+    toast.pushToast({
+      tone: "info",
+      title: zh ? "请先在「我的设备」中扫描或添加该设备" : "Scan or add this device in My Devices",
+    });
+  };
+
   const handlePinSubmit = async (sixDigits: string) => {
     if (sixDigits.length !== 6) return;
     setPinBusy(true);
@@ -1050,6 +1122,11 @@ export const App: React.FC = () => {
   const onlineCount = hosts.filter((h) => h.online).length;
   const offlineCount = hosts.length - onlineCount;
   const zh = locale === "zh-CN";
+  const hostAutostartSupported = hostOverview?.platform_os
+    ? hostOverview.platform_os === "linux"
+    : typeof navigator !== "undefined" &&
+      /linux/i.test(`${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`) &&
+      !/android/i.test(navigator.userAgent ?? "");
 
   const pinTitle = pinAuthMode === "password"
     ? zh ? "输入无人值守访问密码" : "Enter Unattended Password"
@@ -1150,18 +1227,15 @@ export const App: React.FC = () => {
             adminAdapter.getPinStatus().catch(() => null),
           ]);
           if (ov) setHostOverview(ov);
-          if (pin && pin.active) {
-            setHostPin(pin);
-          } else {
-            const fresh = await adminAdapter.issuePin().catch(() => pin);
-            if (fresh) setHostPin(fresh);
-          }
+          setHostPin(pin);
         } else {
           setHostOverview(null);
           setHostPin(null);
         }
+        return nextStatus.running;
       } catch (err) {
         setErrorGuide(translateErrorToGuide(err instanceof Error ? err.message : String(err), locale));
+        return false;
       } finally {
         setHostActionBusy(false);
       }
@@ -1213,11 +1287,8 @@ export const App: React.FC = () => {
       } else if (action === "pin_qr") {
         setPage("hosts");
         void (async () => {
-          if (!localHost.running) {
-            await toggleLocalHostCore(true);
-          } else {
-            await handleRefreshHostPin();
-          }
+          if (!localHost.running && !(await toggleLocalHostCore(true))) return;
+          await handleRefreshHostPin();
           setHostQrOpen(true);
         })();
       }
@@ -1237,6 +1308,7 @@ export const App: React.FC = () => {
   const lastConfigWarnRef = useRef<string | null>(null);
   const openQuickPair = useCallback(() => {
     setQuickInput("");
+    setQuickUdpPort("48990");
     setQuickPin("");
     setQuickPassword("");
     setQuickParsed(null);
@@ -1279,6 +1351,8 @@ export const App: React.FC = () => {
           });
         } else if (kind === "open_health") {
           setPage("this_device");
+        } else if (kind === "open_collaboration") {
+          setPage("collaboration");
         } else if (kind === "open_pin") {
           openQuickPair();
         } else {
@@ -2180,6 +2254,8 @@ export const App: React.FC = () => {
                           setQuickInput(v.trim());
                           setQuickParsed(parsed);
                           setQuickPin(parsed.pin ?? "");
+                          setQuickPassword("");
+                          setQuickUdpPort(String(parsed.udpPort));
                           setSearch("");
                           setQuickPairOpen(true);
                           return;
@@ -2421,7 +2497,24 @@ export const App: React.FC = () => {
                       }}
                       onConfigure={(h) => setEditingHost(h)}
                       onWake={(h) => {
-                        if (h.wolMac) void wakeHostByMac(h.wolMac);
+                        if (!h.wolMac) return;
+                        void wakeHostByMac(h.wolMac)
+                          .then(() => {
+                            toast.pushToast({
+                              id: `wol-ok-${h.hostId}`,
+                              tone: "success",
+                              title: zh ? "已发送局域网唤醒包 (WoL)" : "Wake-on-LAN packet sent",
+                              message: `${h.customAlias?.trim() || h.displayName} (${h.wolMac})`,
+                            });
+                          })
+                          .catch((err) => {
+                            toast.pushToast({
+                              id: `wol-err-${h.hostId}`,
+                              tone: "error",
+                              title: zh ? "WoL 唤醒失败" : "Wake-on-LAN failed",
+                              message: err instanceof Error ? err.message : String(err),
+                            });
+                          });
                       }}
                       onRemoveHost={(h) => {
                         void removeKnownHost(h.hostId)
@@ -2440,6 +2533,7 @@ export const App: React.FC = () => {
                 })}
               </div>
             )}
+            <AndroidHostHelper zh={zh} />
           </div>
         )}
 
@@ -2512,31 +2606,33 @@ export const App: React.FC = () => {
               </div>
 
               <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
-                <Button
-                  type="button"
-                  className="pl-btn"
-                  role="switch"
-                  aria-checked={hostAutostart}
-                  disabled={hostAutostartBusy}
-                  onClick={() => void handleToggleAutostart()}
-                  title={
-                    zh
-                      ? "控制 systemd --user prismlink.service 开机自动启动本机被控服务"
-                      : "Enable or disable systemd --user prismlink.service autostart on login"
-                  }
-                  style={{ fontSize: "12.5px" }}
-                >
-                  <span>{zh ? "开机自动被控" : "Autostart Host"}</span>
-                  <span
-                    className="font-mono"
-                    style={{
-                      fontSize: "11px",
-                      color: hostAutostart ? "var(--status-lan)" : "var(--text-muted)",
-                    }}
+                {hostAutostartSupported && (
+                  <Button
+                    type="button"
+                    className="pl-btn"
+                    role="switch"
+                    aria-checked={hostAutostart}
+                    disabled={hostAutostartBusy}
+                    onClick={() => void handleToggleAutostart()}
+                    title={
+                      zh
+                        ? "控制 systemd --user prismlink.service 开机自动启动本机被控服务"
+                        : "Enable or disable systemd --user prismlink.service autostart on login"
+                    }
+                    style={{ fontSize: "12.5px" }}
                   >
-                    {hostAutostart ? (zh ? "已开" : "ON") : zh ? "关闭" : "OFF"}
-                  </span>
-                </Button>
+                    <span>{zh ? "开机自动被控" : "Autostart Host"}</span>
+                    <span
+                      className="font-mono"
+                      style={{
+                        fontSize: "11px",
+                        color: hostAutostart ? "var(--status-lan)" : "var(--text-muted)",
+                      }}
+                    >
+                      {hostAutostart ? (zh ? "已开" : "ON") : zh ? "关闭" : "OFF"}
+                    </span>
+                  </Button>
+                )}
                 {localHost.running ? (
                   <Button
                     type="button"
@@ -2561,7 +2657,6 @@ export const App: React.FC = () => {
               </div>
             </section>
 
-            <AndroidHostHelper zh={zh} />
             {localHost.running && (
               <HostAdminConsole
                 adapter={adminAdapter}
@@ -2572,6 +2667,11 @@ export const App: React.FC = () => {
                   if (cat) setSettingsCategory(cat);
                   setPage("settings");
                 }}
+                onOpenCollaboration={(deviceId) => {
+                  setCollabFocusDeviceId(deviceId ?? null);
+                  setPage("collaboration");
+                }}
+                onPickFile={daemonPickFile}
                 onAdminPortRebound={() => {
                   window.setTimeout(() => void refreshLocalHost(), 250);
                 }}
@@ -2581,7 +2681,14 @@ export const App: React.FC = () => {
         )}
 
         {/* Keep the approval listener active independently of the page and the local host. */}
-        <DesktopCollaborationPanel zh={zh} visible={page === "collaboration"} navigate={setPage} />
+        <DesktopCollaborationPanel
+          zh={zh}
+          visible={page === "collaboration"}
+          navigate={setPage}
+          discoveredHosts={hosts}
+          focusDeviceId={collabFocusDeviceId}
+          onOpenRemotePeer={handleOpenRemotePeer}
+        />
 
         {/* Page 4: Unified Settings Center */}
         {page === "settings" && (
@@ -2635,7 +2742,7 @@ export const App: React.FC = () => {
               onEnableLocalHost={() => void toggleLocalHostCore(true)}
               hostAutostart={hostAutostart}
               hostAutostartBusy={hostAutostartBusy}
-              onToggleHostAutostart={() => void handleToggleAutostart()}
+              onToggleHostAutostart={hostAutostartSupported ? () => void handleToggleAutostart() : undefined}
               adminAdapter={adminAdapter}
               onNavigateToTrustedDevices={() => setPage("this_device")}
               onAdminPortRebound={() => {
@@ -2652,6 +2759,7 @@ export const App: React.FC = () => {
               }}
               appVersion={appVersion}
               onCheckAppUpdate={(includePre) => checkAppUpdate(includePre, "desktop")}
+              onOpenExternalUrl={openExternalUrl}
             />
           </div>
         )}
@@ -2889,7 +2997,8 @@ export const App: React.FC = () => {
                   setQuickInput(v);
                   const parsed = parsePairUri(v);
                   setQuickParsed(parsed);
-                  if (parsed?.pin) setQuickPin(parsed.pin);
+                  setQuickPin(parsed?.pin ?? "");
+                  setQuickPassword("");
                   if (parsed?.udpPort) setQuickUdpPort(String(parsed.udpPort));
                 }}
                 placeholder={
@@ -2932,35 +3041,57 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          <div style={{ display: "grid", gap: "7px" }}>
-            <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
-              {zh ? "6 位配对码（若设备已互信可留空）" : "6-Digit PIN (optional if already trusted)"}
-            </span>
-            <PinSixBox
-              value={quickPin}
-              onChange={setQuickPin}
-              onPairUriPasted={(parsed) => {
-                setQuickParsed(parsed);
-                if (parsed.addrs[0]) setQuickInput(`${parsed.addrs[0]}:${parsed.tcpPort}`);
-              }}
-              autoFocus={false}
-            />
-          </div>
+          <details key={quickParsed ? "uri" : "manual"} open={!!quickParsed?.pin}>
+            <summary style={{ cursor: "pointer", fontSize: "13px" }}>
+              {zh ? "填写配对码或访问密码（可选）" : "Enter a PIN or password (optional)"}
+            </summary>
+            <div style={{ display: "grid", gap: "12px", marginTop: "10px" }}>
+              <div style={{ display: "grid", gap: "7px" }}>
+                <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
+                  {zh ? "远控配对码" : "Remote access PIN"}
+                </span>
+                <PinSixBox
+                  value={quickPin}
+                  onChange={(value) => {
+                    setQuickPin(value);
+                    if (value) setQuickPassword("");
+                  }}
+                  onPairUriPasted={(parsed) => {
+                    setQuickParsed(parsed);
+                    setQuickPin(parsed.pin ?? "");
+                    setQuickPassword("");
+                    setQuickUdpPort(String(parsed.udpPort));
+                    if (!parsed.addrs.length) setQuickInput("");
+                    else setQuickInput(`${parsed.addrs[0]}:${parsed.tcpPort}`);
+                  }}
+                  autoFocus={false}
+                />
+              </div>
 
-          <label style={{ display: "grid", gap: "5px" }}>
-            <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
-              {zh ? "无人值守密码（可选，与 6 位 PIN 二选一）" : "Unattended Password (optional alternative to PIN)"}
-            </span>
-            <Input
-              type="password"
-              visibilityToggle={false}
-              nativeAppearance
-              className="pl-input"
-              value={quickPassword}
-              onChange={(ev) => setQuickPassword(ev.target.value)}
-              placeholder={zh ? "若主机配置了固定密码可直接输入…" : "Optional host unattended password…"}
-            />
-          </label>
+              <label style={{ display: "grid", gap: "5px" }}>
+                <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-secondary)" }}>
+                  {zh ? "无人值守密码（可选，与 6 位 PIN 二选一）" : "Unattended Password (optional alternative to PIN)"}
+                </span>
+                <Input
+                  type="password"
+                  visibilityToggle={false}
+                  nativeAppearance
+                  className="pl-input"
+                  value={quickPassword}
+                  onChange={(ev) => {
+                    setQuickPassword(ev.target.value);
+                    if (ev.target.value) setQuickPin("");
+                  }}
+                  placeholder={zh ? "若主机配置了固定密码可直接输入…" : "Optional host unattended password…"}
+                />
+              </label>
+            </div>
+          </details>
+          <small style={{ color: "var(--text-secondary)" }}>
+            {zh
+              ? "已配对的设备可直接连接。首次连接或解除配对后，按对方提示完成验证。"
+              : "Connect directly to paired devices. Complete verification if prompted for a new or revoked pairing."}
+          </small>
 
           <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}>
             <Button type="button" className="pl-btn" onClick={() => setQuickPairOpen(false)}>
@@ -2969,7 +3100,7 @@ export const App: React.FC = () => {
             <Button
               type="button"
               className="pl-btn pl-btn-primary"
-              disabled={!quickInput.trim()}
+              disabled={!quickInput.trim() || (quickPin.length > 0 && quickPin.length !== 6)}
               onClick={() => void handleQuickPairSubmit()}
             >
               {t("hosts.connect")}

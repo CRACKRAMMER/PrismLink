@@ -17,11 +17,11 @@ use prismlink_media_common::{
     decode_audio_datagram, decode_high_freq_batch, encode_audio_datagram, encode_haptics_datagram,
 };
 use prismlink_net::{
-    MdnsDiscoveryProvider, PeerTrustPolicy, RECOMMENDED_UDP_BUF_BYTES, RelayUdpTicket,
-    TailscaleLocalApi, bind_tuned_udp_socket, build_tls13_server_config, clone_std_udp_socket,
-    compute_relay_hmac_hex, decode_hex, decode_relay_challenge, detect_primary_lan_mac, encode_hex,
-    encode_relay_response, export_udp_session_secrets, extract_peer_ed25519_identity,
-    handle_probe_datagram_with_info, read_line_unbuffered, read_tcp_mux_frame,
+    LineReader, MdnsDiscoveryProvider, PeerTrustPolicy, RECOMMENDED_UDP_BUF_BYTES, RelayUdpTicket,
+    TailscaleLocalApi, TcpMuxReader, bind_tuned_udp_socket, build_tls13_server_config,
+    clone_std_udp_socket, compute_relay_hmac_hex, decode_hex, decode_relay_challenge,
+    detect_primary_lan_mac, encode_hex, encode_relay_response, export_udp_session_secrets,
+    extract_peer_ed25519_identity, handle_probe_datagram_with_info, read_line_unbuffered,
     read_tcp_mux_frame_limited, relay_accept_tunnel_signing_bytes, relay_register_canonical_digest,
     resolve_relay_addr, send_host_udp_keepalive, send_udp_batch_std, unwrap_relay_udp_packet,
     wrap_relay_udp_packet, wrap_relay_udp_packet_into, write_tcp_mux_frame,
@@ -285,6 +285,10 @@ impl HostServer {
             config.require_pin_always,
             trust_store,
         )));
+        let policy = config.data_dir.join("paired_devices.toml");
+        if policy.try_exists()? {
+            pairing.lock().unwrap().policy_path = Some(policy);
+        }
 
         Ok(Self {
             config,
@@ -1083,6 +1087,7 @@ fn spawn_host_relay_registrar(
 
             let mut ka_tick = tokio::time::interval(Duration::from_secs(20));
             ka_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut relay_line_reader = LineReader::new(rh, 8192);
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => return,
@@ -1103,7 +1108,7 @@ fn spawn_host_relay_registrar(
                         )
                         .await;
                     }
-                    read_res = read_line_unbuffered(&mut rh, 8192) => {
+                    read_res = relay_line_reader.next_line() => {
                         let Ok(line) = read_res else { break };
                         if line.is_empty() {
                             break;
@@ -1385,9 +1390,15 @@ async fn handle_client_connection(
     };
     // Optional seamless 30-second session resume token verification preserving original trust & permissions (C-1)
     let mut resume_only = replacing_live;
+    shared.pairing.lock().unwrap().sync_clients()?;
     let trusted_peer = shared
         .admin_state
         .collaboration_trusted(&client_node_id, &client_pubkey)?;
+    let policy_stamp = shared
+        .admin_state
+        .device_policy_path
+        .as_deref()
+        .and_then(prismlink_plugin_core::acl::file_change_stamp);
     let device_revoked = if let Some(path) = &shared.admin_state.device_policy_path {
         prismlink_plugin_core::DeviceTrustStore::load_from_path(path)
             .map_err(|e| HostError::Config(e.to_string()))?
@@ -1475,8 +1486,32 @@ async fn handle_client_connection(
     let resumed_perms = resumed_entry.as_ref().map(|e| e.permissions);
 
     let mut newly_paired_in_trust_store = false;
-    let mut auth_decision = if device_revoked {
-        AuthDecision::Rejected("Device revoked. Pair again in Collaboration.".into())
+    let repair_stamp = policy_stamp.filter(|_| device_revoked);
+    // A tombstone denies passwords, prior credentials and resume tokens. Only an
+    // explicit new PIN followed by a new operator decision can replace it.
+    let explicit_pin =
+        matches!(claim, AuthClaim::PairingPin(_)) && client_hello.resume_session_id == 0;
+    let mut auth_decision = if device_revoked && (!explicit_pin || repair_stamp.is_none()) {
+        AuthDecision::PinRequired
+    } else if explicit_pin
+        && (device_revoked
+            || trusted_peer
+            || shared
+                .pairing
+                .lock()
+                .unwrap()
+                .trust_store()
+                .is_authorized(&client_node_id, &client_pubkey))
+    {
+        let AuthClaim::PairingPin(pin) = &claim else {
+            unreachable!()
+        };
+        shared.pairing.lock().unwrap().consume_native_pin(
+            Instant::now(),
+            auth_rate_bucket_ip,
+            relayed_client_ip,
+            pin,
+        )
     } else if let Some(ref entry) = resumed_entry {
         let already_paired = trusted_peer
             || shared
@@ -1495,7 +1530,9 @@ async fn handle_client_connection(
         // invalidate the entry while retiring the previous connection.
         // Return the usual pairing prompt without accepting a fresh login.
         AuthDecision::PinRequired
-    } else if trusted_peer && !shared.pairing.lock().unwrap().require_pin_always() {
+    } else if trusted_peer {
+        // Same as authorized_clients: require_pin_always disables implicit
+        // Tailscale trust, not a prior explicit pairing with the same public key.
         AuthDecision::Accepted {
             newly_paired: false,
             already_paired: true,
@@ -1644,7 +1681,11 @@ async fn handle_client_connection(
     };
 
     use prismlink_plugin_core::IncomingRemotePolicy;
-    let policy = shared.admin_state.peer_policy(&client_node_id)?;
+    let policy = if device_revoked {
+        Some(prismlink_plugin_core::PerPeerAcl::default())
+    } else {
+        shared.admin_state.peer_policy(&client_node_id)?
+    };
     if !device_revoked
         && policy
             .as_ref()
@@ -1693,7 +1734,7 @@ async fn handle_client_connection(
             .pairing
             .lock()
             .unwrap()
-            .get_client(&client_node_id)
+            .current_client(&client_node_id)
             .is_some_and(|c| c.skip_approval);
         // Validated 30-second `resume_token` reconnects inherit their already-approved session
         // unless the host downgraded policy from Unattended -> Ask after an unapproved connect.
@@ -1713,7 +1754,7 @@ async fn handle_client_connection(
                     Some(IncomingRemotePolicy::Ask)
                 )
         });
-        if ask && !resume_satisfies_approval {
+        if device_revoked || (ask && !resume_satisfies_approval) {
             let pending_hello = HostHello {
                 protocol_version: u32::from(PROTOCOL_VERSION),
                 host_id: Bytes::copy_from_slice(shared.identity.node_id().as_bytes()),
@@ -1723,7 +1764,8 @@ async fn handle_client_connection(
                 auth_status: AuthStatus::PendingApproval as i32,
                 auth_message: "awaiting host operator approval (30s)".into(),
                 session: None,
-                unattended_password_accepted: stored_pw_hash.is_some(),
+                pairing_pin_verified: false,
+                unattended_password_accepted: !device_revoked && stored_pw_hash.is_some(),
                 resume_token: Bytes::new(),
             };
             {
@@ -1742,8 +1784,13 @@ async fn handle_client_connection(
                 &client_node_id,
                 &client_display_name,
                 peer_addr,
-                &format!("{via:?}"),
+                &if device_revoked {
+                    "RePair".to_owned()
+                } else {
+                    format!("{via:?}")
+                },
                 Duration::from_secs(30),
+                repair_stamp,
             );
             // The client waits for the final HostHello before sending any
             // application data. EOF, transport failure or premature input
@@ -1805,6 +1852,28 @@ async fn handle_client_connection(
             }
         }
     }
+    if let Some(stamp) = repair_stamp
+        && session_was_explicitly_approved
+        && explicit_pin
+        && matches!(auth_decision, AuthDecision::Accepted { .. })
+        && approval_denied_reason.is_none()
+    {
+        if !shared.admin_state.restore_revoked(
+            client_node_id,
+            &client_pubkey,
+            &client_display_name,
+            stamp,
+        )? {
+            approval_denied_reason = Some("device permissions changed".into());
+        } else {
+            // Do not carry forward legacy unattended or auto-unlock grants.
+            let mut mgr = shared.pairing.lock().unwrap();
+            let _guard = mgr.sync_clients()?;
+            mgr.record_repaired_client(&client_pubkey, &client_display_name);
+            mgr.trust_store()
+                .save_to_path(&shared.config.authorized_clients_path())?;
+        }
+    }
     // A policy can change while the operator is answering an approval request.
     if matches!(auth_decision, AuthDecision::Accepted { .. })
         && let Some(current) = shared.admin_state.peer_policy(&client_node_id)?
@@ -1829,14 +1898,15 @@ async fn handle_client_connection(
                 .revoke_client(&client_node_id);
         }
     } else if newly_paired_in_trust_store {
-        if let Err(e) = shared
-            .pairing
-            .lock()
-            .unwrap()
-            .trust_store()
-            .save_to_path(&shared.config.authorized_clients_path())
         {
-            warn!(error = %e, "failed to persist newly paired client to authorized_clients.toml");
+            let mut mgr = shared.pairing.lock().unwrap();
+            let _guard = mgr.sync_clients()?;
+            if let Err(e) = mgr
+                .trust_store()
+                .save_to_path(&shared.config.authorized_clients_path())
+            {
+                warn!(error = %e, "failed to persist newly paired client to authorized_clients.toml");
+            }
         }
         if matches!(
             auth_decision,
@@ -1899,6 +1969,16 @@ async fn handle_client_connection(
                     (!client_hello.tailscale_derp_region.is_empty())
                         .then_some(client_hello.tailscale_derp_region.clone()),
                 );
+                // Enforce AGENTS.md §2.2 redline: never let a peer connecting over a relayed
+                // tunnel escalate past the RelayTunnel ceiling (1150B UDP payload / 15 Mbps).
+                if relay_tunnel.is_some()
+                    && !matches!(
+                        profile.kind,
+                        LinkProfileKind::RelayTunnel | LinkProfileKind::TailscaleDerp
+                    )
+                {
+                    profile = LinkProfile::relay_tunnel(profile.derp_region.clone());
+                }
                 // Apply Host transport overrides (Link Profile / MTU / Max Bitrate / Manual FEC floor)
                 {
                     let hset = shared.admin_state.settings.read().unwrap();
@@ -1966,6 +2046,13 @@ async fn handle_client_connection(
                 )
             }
             AuthDecision::PinRequired => {
+                if client_hello.resume_session_id == 0 {
+                    HostAdminHandle::new(shared.admin_state.clone()).notify_pairing_attempt(
+                        client_node_id,
+                        &client_display_name,
+                        peer_addr,
+                    );
+                }
                 shared.admin_state.audit_log.record(
                     "auth_rejected",
                     client_hello.client_name.clone(),
@@ -2049,7 +2136,10 @@ async fn handle_client_connection(
         auth_status: auth_status as i32,
         auth_message,
         session: negotiated_session,
-        unattended_password_accepted: stored_pw_hash.is_some(),
+        pairing_pin_verified: explicit_pin
+            && auth_status == AuthStatus::Accepted
+            && matches!(auth_trust_source, Some(TrustSource::PairingPin)),
+        unattended_password_accepted: !device_revoked && stored_pw_hash.is_some(),
         resume_token: if active_profile.is_some() {
             Bytes::copy_from_slice(&session_resume_token)
         } else {
@@ -2664,7 +2754,12 @@ async fn handle_client_connection(
                     }
                 }
                 Ok(ChannelId::CameraUplink) => {
-                    if allow_vcam && let Some(frame) = cam_reasm.push_datagram(&plaintext) {
+                    let owns_vcam = input_settings.vcam_owner_session_id.load(Ordering::Acquire)
+                        == input_session_id;
+                    if allow_vcam
+                        && owns_vcam
+                        && let Some(frame) = cam_reasm.push_datagram(&plaintext)
+                    {
                         if frame.codec_tag == CAMERA_WIRE_CODEC_RAW_I420 {
                             // Strictly bound frame dimensions & use checked arithmetic to prevent
                             // huge allocations or integer overflow on untrusted I420 headers (M-6).
@@ -2864,6 +2959,7 @@ async fn handle_client_connection(
     let mut disconnect_reason = "client_disconnected".to_owned();
     let mut clean_stop_requested = false;
     let mut did_auto_unlock = false;
+    let mut replaced_by_resume = false;
     let mut termination_notice: Option<(proto::DisconnectReason, String)> = None;
     let mut cursor_hysteresis = CursorCaptureHysteresis::default();
     let mut cursor_probe_inflight: Option<
@@ -2871,6 +2967,7 @@ async fn handle_client_connection(
     > = None;
     let mut cursor_probe_tick = tokio::time::interval(Duration::from_millis(50));
     cursor_probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut tcp_mux_reader = TcpMuxReader::new(tcp_rx);
 
     // TCP Control, Clipboard, VirtualDisplay & FileTransfer loop
     loop {
@@ -2905,6 +3002,8 @@ async fn handle_client_connection(
                 }
             }
             Ok(()) = retire_rx.changed() => {
+                replaced_by_resume = true;
+                disconnect_reason = "session_replaced".to_owned();
                 termination_notice = Some((
                     proto::DisconnectReason::SessionReplaced,
                     "session resumed on another connection".to_owned(),
@@ -3007,10 +3106,29 @@ async fn handle_client_connection(
                     }
                     crate::ControlArbiterEvent::BecameObserver => {
                         // The arbiter already released this session's virtual gamepads.
+                        // Also restore privacy black screen, virtual camera ownership, and speaker mute
+                        // because an observer can no longer send control messages to turn them off.
                         let mixer = shared.admin_state.vmic_mixer.clone();
                         let _ =
                             tokio::task::spawn_blocking(move || mixer.remove_session(session_id))
                                 .await;
+                        if shared
+                            .admin_state
+                            .vcam_owner_session_id
+                            .compare_exchange(session_id, 0, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            let vcam = shared.virtual_camera.clone();
+                            let _ = tokio::task::spawn_blocking(move || vcam.stop()).await;
+                        }
+                        if privacy_engaged {
+                            privacy_engaged = false;
+                            let priv_be = shared.privacy.clone();
+                            let _ = tokio::task::spawn_blocking(move || priv_be.restore()).await;
+                        }
+                        if let Some(guard) = speaker_mute_guard.take() {
+                            let _ = tokio::task::spawn_blocking(move || guard.restore()).await;
+                        }
                     }
                     crate::ControlArbiterEvent::BecameController => {
                         cursor_hysteresis.reset();
@@ -3325,7 +3443,7 @@ async fn handle_client_connection(
                     });
                 }
             }
-            frame_res = read_tcp_mux_frame(&mut tcp_rx) => {
+            frame_res = tcp_mux_reader.next_frame() => {
                 let Ok(frame) = frame_res else { break };
                 if frame.channel != ChannelId::ControlSignaling
                     && frame.channel != ChannelId::Clipboard
@@ -3413,7 +3531,7 @@ async fn handle_client_connection(
                             .pairing
                             .lock()
                             .unwrap()
-                            .get_client(&client_node_id)
+                            .current_client(&client_node_id)
                             .is_some_and(|c| c.allow_auto_unlock);
                         if !did_auto_unlock
                             && should_auto_unlock_session(
@@ -4239,6 +4357,26 @@ async fn handle_client_connection(
                         }
                         let vcam = shared.virtual_camera.clone();
                         if cam.enabled {
+                            let cur_owner = shared
+                                .admin_state
+                                .vcam_owner_session_id
+                                .load(Ordering::Acquire);
+                            let owner_alive = cur_owner != 0
+                                && cur_owner != session_id
+                                && shared
+                                    .admin_state
+                                    .active_sessions
+                                    .read()
+                                    .unwrap()
+                                    .contains_key(&cur_owner);
+                            if owner_alive {
+                                debug!(
+                                    session_id = format_args!("0x{session_id:016x}"),
+                                    owner = format_args!("0x{cur_owner:016x}"),
+                                    "CameraUplinkConfig ignored: another active session owns the virtual camera"
+                                );
+                                continue;
+                            }
                             let w = cam.width.clamp(320, 1920);
                             let h = cam.height.clamp(240, 1080);
                             let fps = cam.fps.clamp(10, 60);
@@ -5475,6 +5613,20 @@ async fn handle_client_connection(
                                 .min(new_prof.max_udp_payload_bytes);
                             new_prof.set_max_udp_payload_bytes(clamped);
                         }
+                        // Enforce AGENTS.md §2.2 redline: while the active UDP egress still routes
+                        // through a relay ticket, never allow PathMigrationOffer to escalate above
+                        // the RelayTunnel ceiling (1150B / 15 Mbps).
+                        if peer_udp_addr
+                            .read()
+                            .unwrap()
+                            .is_some_and(|p| p.relay_ticket.is_some())
+                            && !matches!(
+                                new_prof.kind,
+                                LinkProfileKind::RelayTunnel | LinkProfileKind::TailscaleDerp
+                            )
+                        {
+                            new_prof = LinkProfile::relay_tunnel(new_prof.derp_region.clone());
+                        }
                         // Enforce Host admin transport policy overrides on mid-session migration too
                         // so a client can NEVER escalate bitrate/MTU/FEC/profile past admin bounds.
                         {
@@ -5786,7 +5938,7 @@ async fn handle_client_connection(
     if !clean_stop_requested
         && !*kick_rx.borrow()
         && !*shutdown_rx.borrow()
-        && disconnect_reason == "client_disconnected"
+        && (disconnect_reason == "client_disconnected" || replaced_by_resume)
         && let Some(via) = auth_trust_source
     {
         let mut reg = shared.admin_state.resumable_sessions.lock().unwrap();
@@ -5827,7 +5979,10 @@ async fn handle_client_connection(
     if let Some(guard) = speaker_mute_guard.take() {
         let _ = tokio::task::spawn_blocking(move || guard.restore()).await;
     }
-    if quit_app_on_disconnect && let Some(pgid) = launched_app_pgid.take() {
+    if !replaced_by_resume
+        && quit_app_on_disconnect
+        && let Some(pgid) = launched_app_pgid.take()
+    {
         terminate_launched_app_group(pgid);
         shared.admin_state.audit_log.record(
             "app_terminated",
@@ -5838,7 +5993,8 @@ async fn handle_client_connection(
             format!("quit_app_on_disconnect terminated pgid={pgid}"),
         );
     }
-    if is_last_session
+    if !replaced_by_resume
+        && is_last_session
         && let Some((hook_ctx, app_undo, app_cwd, global_undo)) = active_hook_ctx.take()
     {
         if let Some(ref u) = app_undo {
@@ -5864,7 +6020,8 @@ async fn handle_client_connection(
             );
         }
     }
-    if is_last_session
+    if !replaced_by_resume
+        && is_last_session
         && shared
             .admin_state
             .settings
@@ -5883,13 +6040,15 @@ async fn handle_client_connection(
         link_label,
         disconnect_reason.clone(),
     );
-    shared
-        .admin_state
-        .emit_event_notification(crate::HostEventNotification::ClientDisconnected {
-            client_name: client_display_name.clone(),
-            reason: disconnect_reason,
-        });
-    if !active_virtual_display_ids.is_empty() {
+    if !replaced_by_resume {
+        shared.admin_state.emit_event_notification(
+            crate::HostEventNotification::ClientDisconnected {
+                client_name: client_display_name.clone(),
+                reason: disconnect_reason,
+            },
+        );
+    }
+    if !replaced_by_resume && !active_virtual_display_ids.is_empty() {
         let vd_be = shared.virtual_display.clone();
         let _ = tokio::task::spawn_blocking(move || {
             for vd_id in active_virtual_display_ids {

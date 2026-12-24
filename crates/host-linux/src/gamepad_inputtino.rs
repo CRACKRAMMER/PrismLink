@@ -434,10 +434,15 @@ impl VirtualPadDevice {
                 let mut buf = vec![0u8; 4380];
                 while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
                     match reader.read(&mut buf) {
-                        Ok(n) if n >= 10 => {
+                        Ok(n) if n >= 4102 => {
                             let ev_type = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
                             if ev_type == UHID_OUTPUT {
                                 // struct uhid_output_req: data[4096] at offset 4, size(u16) at 4100
+                                let payload_size =
+                                    usize::from(u16::from_ne_bytes([buf[4100], buf[4101]]));
+                                if !(4..=4096).contains(&payload_size) {
+                                    continue;
+                                }
                                 let low = u16::from(buf[4]) * 257;
                                 let high = u16::from(buf[5]) * 257;
                                 let lt = u16::from(buf[6]) * 257;

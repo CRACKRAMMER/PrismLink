@@ -535,6 +535,13 @@ async fn proxy_admin_http(
 
 pub(crate) async fn live_host_session() -> Option<AdminSessionStateFile> {
     let session = AdminSessionStateFile::read_from(&default_admin_session_path()).ok()?;
+    let pid = session.pid;
+    let pid_ok = tokio::task::spawn_blocking(move || verify_local_host_pid(pid).is_ok())
+        .await
+        .ok()?;
+    if !pid_ok {
+        return None;
+    }
     tokio::time::timeout(
         Duration::from_millis(250),
         TcpStream::connect(("127.0.0.1", session.port)),
@@ -813,6 +820,20 @@ pub async fn local_admin_request(
     let m = method.to_ascii_uppercase();
     if !matches!(m.as_str(), "GET" | "POST" | "PATCH" | "DELETE") {
         return Err(format!("Unsupported HTTP method: {m}"));
+    }
+    // Enforce native file-picker authorization before proxying Host file push so a compromised
+    // WebView cannot exfiltrate arbitrary local files via `/admin/api/files/send`.
+    if m == "POST"
+        && (path == "/admin/api/files/send" || path.starts_with("/admin/api/files/send?"))
+    {
+        let raw_path = body
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|v| v["path"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        if raw_path.trim().is_empty() || !crate::daemon_ipc::is_user_picked_file(&raw_path) {
+            return Err("file must be chosen via the native file picker".into());
+        }
     }
     proxy_admin_http(&m, &path, body.as_deref()).await
 }

@@ -167,4 +167,6 @@ message HostHello {
   NegotiatedSession session = 8;
   bool unattended_password_accepted = 9;
   bytes resume_token = 10;
+  // Explicit one-time PIN consumed for this accepted connection. Never set for resume.
+  bool pairing_pin_verified = 11;
 }

@@ -17,7 +17,7 @@ internal enum class SettingsSection(val category: AndroidSettingsCategory, val k
     ),
     Display(
         AndroidSettingsCategory.Display,
-        "画面 画质 解码 分辨率 720p 1080p 1440p 4k 帧率 fps 编码 codec h264 hevc av1 码率 bitrate 444 4:4:4 hdr hdr10 display video decoding resolution",
+        "横屏 自动横屏 竖屏 方向 屏幕 画面 画质 自定义 orientation rotation landscape portrait quality 画面 解码 分辨率 720p 1080p 1440p 4k 帧率 fps 编码 codec h264 hevc av1 码率 bitrate 444 4:4:4 hdr hdr10 display video decoding resolution",
     ),
     Audio(
         AndroidSettingsCategory.Audio,
@@ -25,7 +25,7 @@ internal enum class SettingsSection(val category: AndroidSettingsCategory, val k
     ),
     Input(
         AndroidSettingsCategory.Input,
-        "触控 触控板 直点 灵敏度 操控 touch trackpad direct sensitivity controls",
+        "指针 鼠标 拖动 拖拽 游戏 手柄 按键映射 键位 键盘 触摸模拟 映射 布局 touch mouse pointer drag gamepad mapping layout keyboard 触控 触控板 直点 灵敏度 操控 touch trackpad direct sensitivity controls",
     ),
     AutoUnlock(
         AndroidSettingsCategory.Network,

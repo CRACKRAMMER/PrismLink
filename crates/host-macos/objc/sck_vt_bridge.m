@@ -291,9 +291,9 @@ static void vt_output_callback(
                 sampleBuffer, &ablSize, NULL, 0, NULL, NULL, 0, NULL) != noErr || ablSize == 0) {
             return;
         }
-        uint8_t stackBuf[512];
+        _Alignas(AudioBufferList) uint8_t stackBuf[512];
         AudioBufferList *abl = (ablSize <= sizeof(stackBuf))
-            ? (AudioBufferList *)stackBuf
+            ? (AudioBufferList *)(void *)stackBuf
             : (AudioBufferList *)malloc(ablSize);
         if (!abl) return;
 
@@ -469,11 +469,35 @@ void *pl_sck_vt_create(
         dispatch_queue_t q = dispatch_queue_create("com.crackrammer.prismlink.sck.capture", DISPATCH_QUEUE_SERIAL);
         NSError *addErr = nil;
         if (video_cb) {
-            [stream addStreamOutput:del type:SCStreamOutputTypeScreen sampleHandlerQueue:q error:&addErr];
+            if (![stream addStreamOutput:del type:SCStreamOutputTypeScreen sampleHandlerQueue:q error:&addErr]) {
+                atomic_store_explicit(&del->_stopped, 1, memory_order_release);
+                del.vtSession = NULL;
+                del.videoCb = NULL;
+                del.audioCb = NULL;
+                del.videoUserdata = NULL;
+                del.audioUserdata = NULL;
+                if (vt) {
+                    VTCompressionSessionInvalidate(vt);
+                    CFRelease(vt);
+                }
+                return NULL;
+            }
         }
         if (@available(macOS 13.0, *)) {
             if (audio_cb) {
-                [stream addStreamOutput:del type:SCStreamOutputTypeAudio sampleHandlerQueue:q error:&addErr];
+                if (![stream addStreamOutput:del type:SCStreamOutputTypeAudio sampleHandlerQueue:q error:&addErr]) {
+                    atomic_store_explicit(&del->_stopped, 1, memory_order_release);
+                    del.vtSession = NULL;
+                    del.videoCb = NULL;
+                    del.audioCb = NULL;
+                    del.videoUserdata = NULL;
+                    del.audioUserdata = NULL;
+                    if (vt) {
+                        VTCompressionSessionInvalidate(vt);
+                        CFRelease(vt);
+                    }
+                    return NULL;
+                }
             }
         }
 
@@ -485,6 +509,22 @@ void *pl_sck_vt_create(
         }];
         dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
         if (!started) {
+            // Stop capture and drain the serial sample queue BEFORE releasing `vt` and returning
+            // NULL so late frames after a 3s timeout can NEVER touch freed VT/Rust callbacks (P0-6).
+            atomic_store_explicit(&del->_stopped, 1, memory_order_release);
+            dispatch_semaphore_t stopSem = dispatch_semaphore_create(0);
+            [stream stopCaptureWithCompletionHandler:^(NSError *err) {
+                (void)err;
+                dispatch_semaphore_signal(stopSem);
+            }];
+            dispatch_semaphore_wait(stopSem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+            dispatch_sync(q, ^{
+                del.vtSession = NULL;
+                del.videoCb = NULL;
+                del.audioCb = NULL;
+                del.videoUserdata = NULL;
+                del.audioUserdata = NULL;
+            });
             if (vt) {
                 VTCompressionSessionInvalidate(vt);
                 CFRelease(vt);

@@ -18,6 +18,59 @@ struct ColorUniform {
     full_range: u32,
     transfer_fn: u32,
     pixel_layout: u32,
+    rotation_quarter_turns: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+pub(crate) fn compute_viewport_rect(
+    surface_w: u32,
+    surface_h: u32,
+    video_w: u32,
+    video_h: u32,
+    scale_mode: ScaleMode,
+    rotation_quarter_turns: u32,
+) -> (f32, f32, f32, f32) {
+    let sw = surface_w.max(1) as f32;
+    let sh = surface_h.max(1) as f32;
+    let (disp_w, disp_h) = if (rotation_quarter_turns & 1) == 1 {
+        (video_h.max(1) as f32, video_w.max(1) as f32)
+    } else {
+        (video_w.max(1) as f32, video_h.max(1) as f32)
+    };
+    match scale_mode {
+        ScaleMode::Stretch => (0.0, 0.0, sw, sh),
+        ScaleMode::Native1To1 => {
+            // Preserve aspect ratio even when portrait/high-res frames exceed window bounds.
+            let scale = (sw / disp_w).min(sh / disp_h).min(1.0);
+            let w = (disp_w * scale).max(1.0);
+            let h = (disp_h * scale).max(1.0);
+            (((sw - w) * 0.5).max(0.0), ((sh - h) * 0.5).max(0.0), w, h)
+        }
+        ScaleMode::AspectFit => {
+            let src_aspect = disp_w / disp_h;
+            let dst_aspect = sw / sh;
+            if (src_aspect - dst_aspect).abs() < 0.002 {
+                (0.0, 0.0, sw, sh)
+            } else if src_aspect > dst_aspect {
+                let h = (sw / src_aspect).max(1.0).min(sh);
+                (0.0, ((sh - h) * 0.5).max(0.0), sw, h)
+            } else {
+                let w = (sh * src_aspect).max(1.0).min(sw);
+                (((sw - w) * 0.5).max(0.0), 0.0, w, sh)
+            }
+        }
+    }
+}
+
+pub(crate) fn unrotate_norm_point(nx: f32, ny: f32, rotation_quarter_turns: u32) -> (f32, f32) {
+    match rotation_quarter_turns & 3 {
+        1 => (ny, 1.0 - nx),
+        2 => (1.0 - nx, 1.0 - ny),
+        3 => (1.0 - ny, nx),
+        _ => (nx, ny),
+    }
 }
 
 /// Optional `egui` overlay pass data. When `None`, the renderer completely skips all `egui`
@@ -53,6 +106,7 @@ pub struct WgpuVideoRenderer {
     present_mode: wgpu::PresentMode,
     supported_present_modes: Vec<wgpu::PresentMode>,
     scale_mode: ScaleMode,
+    rotation_quarter_turns: u32,
     supports_16bit_norm: bool,
 
     // Video -> RGB pipeline (NV12 / P010 HDR10 PQ / YUV444P)
@@ -265,6 +319,10 @@ impl WgpuVideoRenderer {
             full_range: 0,
             transfer_fn: TransferFn::SdrBt709 as u32,
             pixel_layout: PixelLayout::Nv12 as u32,
+            rotation_quarter_turns: 0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         };
         let color_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("video-color-uniform"),
@@ -329,6 +387,7 @@ impl WgpuVideoRenderer {
             present_mode,
             supported_present_modes: caps.present_modes,
             scale_mode: ScaleMode::AspectFit,
+            rotation_quarter_turns: 0,
             supports_16bit_norm,
             pipeline,
             bind_group_layout,
@@ -408,9 +467,27 @@ impl WgpuVideoRenderer {
         self.scale_mode = mode;
     }
 
+    pub fn set_rotation_quarter_turns(&mut self, quarter_turns: u32) {
+        let q = quarter_turns & 3;
+        if self.rotation_quarter_turns != q {
+            self.rotation_quarter_turns = q;
+            let mut u = self.last_color_uniform;
+            u.rotation_quarter_turns = q;
+            self.write_color_uniform_if_changed(u);
+        }
+    }
+
+    pub fn video_dimensions(&self) -> (u32, u32) {
+        if (self.rotation_quarter_turns & 1) == 1 {
+            (self.video_height, self.video_width)
+        } else {
+            (self.video_width, self.video_height)
+        }
+    }
+
     /// Map a logical SDL window point `(x, y)` inside `(win_w, win_h)` to normalized `[0.0, 1.0]`
     /// coordinates within the active letterboxed/pillarboxed video viewport (pixel-accurate across
-    /// AspectFit, Native1To1, Stretch, and HiDPI fractional scaling).
+    /// AspectFit, Native1To1, Stretch, rotation, and HiDPI fractional scaling).
     pub fn map_logical_point_to_video_norm(
         &self,
         x: f32,
@@ -421,7 +498,9 @@ impl WgpuVideoRenderer {
         let lw = win_w.max(1) as f32;
         let lh = win_h.max(1) as f32;
         if self.video_width == 0 || self.video_height == 0 {
-            return ((x / lw).clamp(0.0, 1.0), (y / lh).clamp(0.0, 1.0));
+            let nx = (x / lw).clamp(0.0, 1.0);
+            let ny = (y / lh).clamp(0.0, 1.0);
+            return unrotate_norm_point(nx, ny, self.rotation_quarter_turns);
         }
         let (vx, vy, vw, vh) = self.compute_video_viewport();
         let sx = self.config.width.max(1) as f32 / lw;
@@ -430,7 +509,7 @@ impl WgpuVideoRenderer {
         let py = y * sy;
         let nx = ((px - vx) / vw.max(1.0)).clamp(0.0, 1.0);
         let ny = ((py - vy) / vh.max(1.0)).clamp(0.0, 1.0);
-        (nx, ny)
+        unrotate_norm_point(nx, ny, self.rotation_quarter_turns)
     }
 
     /// Returns true if a logical SDL window point `(x, y)` lies strictly inside the rendered video
@@ -454,31 +533,14 @@ impl WgpuVideoRenderer {
     }
 
     fn compute_video_viewport(&self) -> (f32, f32, f32, f32) {
-        let sw = self.config.width.max(1) as f32;
-        let sh = self.config.height.max(1) as f32;
-        let vw = self.video_width.max(1) as f32;
-        let vh = self.video_height.max(1) as f32;
-        match self.scale_mode {
-            ScaleMode::Stretch => (0.0, 0.0, sw, sh),
-            ScaleMode::Native1To1 => {
-                let w = vw.min(sw);
-                let h = vh.min(sh);
-                (((sw - w) * 0.5).max(0.0), ((sh - h) * 0.5).max(0.0), w, h)
-            }
-            ScaleMode::AspectFit => {
-                let src_aspect = vw / vh;
-                let dst_aspect = sw / sh;
-                if (src_aspect - dst_aspect).abs() < 0.002 {
-                    (0.0, 0.0, sw, sh)
-                } else if src_aspect > dst_aspect {
-                    let h = (sw / src_aspect).max(1.0).min(sh);
-                    (0.0, ((sh - h) * 0.5).max(0.0), sw, h)
-                } else {
-                    let w = (sh * src_aspect).max(1.0).min(sw);
-                    (((sw - w) * 0.5).max(0.0), 0.0, w, sh)
-                }
-            }
-        }
+        compute_viewport_rect(
+            self.config.width,
+            self.config.height,
+            self.video_width,
+            self.video_height,
+            self.scale_mode,
+            self.rotation_quarter_turns,
+        )
     }
 
     /// Active GPU ingestion path label for OSD & diagnostics (`Zero-Copy DMA-BUF` vs `Multi-Plane Upload (...)`).
@@ -601,6 +663,10 @@ impl WgpuVideoRenderer {
                     full_range,
                     transfer_fn,
                     pixel_layout: frame_layout as u32,
+                    rotation_quarter_turns: self.rotation_quarter_turns,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
                 });
 
                 self.active_zero_copy_pin = Some(imported);
@@ -651,6 +717,10 @@ impl WgpuVideoRenderer {
                     full_range,
                     transfer_fn,
                     pixel_layout: PixelLayout::Nv12 as u32,
+                    rotation_quarter_turns: self.rotation_quarter_turns,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
                 });
                 self.upload_2d_plane(
                     self.tex_y.as_ref().unwrap(),
@@ -680,6 +750,10 @@ impl WgpuVideoRenderer {
                         full_range,
                         transfer_fn,
                         pixel_layout: PixelLayout::P010 as u32,
+                        rotation_quarter_turns: self.rotation_quarter_turns,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
                     });
                     self.upload_2d_plane(
                         self.tex_y.as_ref().unwrap(),
@@ -708,6 +782,10 @@ impl WgpuVideoRenderer {
                         full_range,
                         transfer_fn,
                         pixel_layout: PixelLayout::Nv12 as u32,
+                        rotation_quarter_turns: self.rotation_quarter_turns,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
                     });
                     let w_u = planes.width as usize;
                     let h_u = planes.height as usize;
@@ -776,6 +854,10 @@ impl WgpuVideoRenderer {
                     full_range,
                     transfer_fn,
                     pixel_layout: PixelLayout::Yuv444p as u32,
+                    rotation_quarter_turns: self.rotation_quarter_turns,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
                 });
                 self.upload_2d_plane(
                     self.tex_y.as_ref().unwrap(),
@@ -813,6 +895,10 @@ impl WgpuVideoRenderer {
                     full_range,
                     transfer_fn,
                     pixel_layout: PixelLayout::Yuv420p as u32,
+                    rotation_quarter_turns: self.rotation_quarter_turns,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
                 });
                 self.upload_2d_plane(
                     self.tex_y.as_ref().unwrap(),
@@ -1238,6 +1324,10 @@ pub fn sample_zero_copy_textures_gpu(
             full_range: u32::from(full_range),
             transfer_fn: transfer_fn as u32,
             pixel_layout: layout as u32,
+            rotation_quarter_turns: 0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         },
         wgpu::FilterMode::Linear,
     );
@@ -1752,6 +1842,10 @@ pub(crate) mod tests {
                 full_range: 0,
                 transfer_fn: TransferFn::SdrBt709 as u32,
                 pixel_layout: PixelLayout::Nv12 as u32,
+                rotation_quarter_turns: 0,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             },
             wgpu::FilterMode::Linear,
         );
@@ -1879,6 +1973,10 @@ pub(crate) mod tests {
                 full_range: 0,
                 transfer_fn: TransferFn::Hdr10Pq as u32,
                 pixel_layout: PixelLayout::P010 as u32,
+                rotation_quarter_turns: 0,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             },
             wgpu::FilterMode::Linear,
         );
@@ -1969,6 +2067,10 @@ pub(crate) mod tests {
                 full_range: 0,
                 transfer_fn: TransferFn::SdrBt709 as u32,
                 pixel_layout: PixelLayout::Yuv444p as u32,
+                rotation_quarter_turns: 0,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             },
             wgpu::FilterMode::Nearest,
         );
@@ -1984,5 +2086,42 @@ pub(crate) mod tests {
             "odd 1px column must stay crisp BLUE (zero chroma bleed!), got {:?}",
             odd_px
         );
+    }
+
+    #[test]
+    fn viewport_rect_preserves_portrait_aspect_in_native1to1_and_rotation() {
+        // Portrait Android frame (1080x2400) inside landscape 1280x720 desktop window in Native1To1
+        let (x, y, w, h) = compute_viewport_rect(1280, 720, 1080, 2400, ScaleMode::Native1To1, 0);
+        assert!(
+            (h - 720.0).abs() < 1.0,
+            "portrait frame must fit window height, got h={h}"
+        );
+        assert!(
+            (w - 324.0).abs() < 1.0,
+            "portrait frame must preserve 9:20 aspect in Native1To1, got w={w}"
+        );
+        assert!(x > 0.0 && y.abs() < 1.0);
+
+        // Rotating the 1080x2400 portrait frame by 90 degrees (quarter_turns=1) makes it 2400x1080 landscape
+        let (_, _, rw, rh) = compute_viewport_rect(1280, 720, 1080, 2400, ScaleMode::AspectFit, 1);
+        assert!(
+            rw > rh && (rw / rh - (2400.0 / 1080.0)).abs() < 0.02,
+            "rotated aspect should be 2400:1080, got {rw}x{rh}"
+        );
+    }
+
+    #[test]
+    fn unrotate_norm_point_inverts_all_quarter_turns() {
+        let (x0, y0) = unrotate_norm_point(0.2, 0.7, 0);
+        assert!((x0 - 0.2).abs() < 1e-5 && (y0 - 0.7).abs() < 1e-5);
+
+        let (x1, y1) = unrotate_norm_point(0.2, 0.7, 1);
+        assert!((x1 - 0.7).abs() < 1e-5 && (y1 - 0.8).abs() < 1e-5);
+
+        let (x2, y2) = unrotate_norm_point(0.2, 0.7, 2);
+        assert!((x2 - 0.8).abs() < 1e-5 && (y2 - 0.3).abs() < 1e-5);
+
+        let (x3, y3) = unrotate_norm_point(0.2, 0.7, 3);
+        assert!((x3 - 0.3).abs() < 1e-5 && (y3 - 0.2).abs() < 1e-5);
     }
 }

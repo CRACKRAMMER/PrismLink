@@ -14,6 +14,7 @@ import {
   Power,
   ShieldCheck,
   SlidersHorizontal,
+  Smartphone,
   Star,
   Terminal,
   Trash2,
@@ -48,10 +49,17 @@ function osVisuals(os: HostOsKind, online: boolean): {
       bg: "var(--status-offline-soft)",
       fg: "var(--text-muted)",
       border: "var(--border-subtle)",
-      Icon: os === "linux" ? Terminal : os === "macos" ? Laptop : Monitor,
+      Icon: os === "linux" ? Terminal : os === "macos" ? Laptop : os === "android" ? Smartphone : Monitor,
     };
   }
   switch (os) {
+    case "android":
+      return {
+        bg: "var(--status-lan-soft)",
+        fg: "var(--status-lan)",
+        border: "rgb(16 185 129 / 0.28)",
+        Icon: Smartphone,
+      };
     case "linux":
       return {
         bg: "var(--status-lan-soft)",

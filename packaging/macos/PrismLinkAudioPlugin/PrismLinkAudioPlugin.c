@@ -54,21 +54,36 @@ static void pl_vmic_map_shm(void) {
     if (atomic_load_explicit(&g_shm, memory_order_acquire) != NULL) {
         return;
     }
+    int dir_flags = O_RDONLY;
+#ifdef O_DIRECTORY
+    dir_flags |= O_DIRECTORY;
+#endif
+#ifdef O_NOFOLLOW
+    dir_flags |= O_NOFOLLOW;
+#endif
+    int dir_fd = open(PL_VMIC_SHM_DIR, dir_flags);
+    if (dir_fd < 0) {
+        return;
+    }
     struct stat dir_st;
-    if (lstat(PL_VMIC_SHM_DIR, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode) || (dir_st.st_mode & S_IWOTH) != 0) {
-        /* Refuse world-writable or missing SHM directory to prevent local audio injection. */
+    if (fstat(dir_fd, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode) ||
+        (dir_st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        /* Refuse group/world-writable or missing SHM directory to prevent local audio injection. */
+        close(dir_fd);
         return;
     }
     int flags = O_RDONLY;
 #ifdef O_NOFOLLOW
     flags |= O_NOFOLLOW;
 #endif
-    int fd = open(PL_VMIC_SHM_PATH, flags);
+    int fd = openat(dir_fd, "vmic.shm", flags);
+    close(dir_fd);
     if (fd < 0) {
         return;
     }
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink > 1U ||
+        (st.st_mode & (S_IWGRP | S_IWOTH)) != 0 ||
         st.st_size < (off_t)sizeof(PlVmicShmLayout) ||
         (st.st_uid != dir_st.st_uid && st.st_uid != (uid_t)0)) {
         close(fd);

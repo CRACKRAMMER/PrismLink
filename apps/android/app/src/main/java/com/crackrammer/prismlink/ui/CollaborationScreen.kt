@@ -1,13 +1,18 @@
 package com.crackrammer.prismlink.ui
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.PersistableBundle
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -16,6 +21,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -33,18 +40,39 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.prismlink_client_ffi.AndroidDiscoveredHost
 import uniffi.prismlink_client_ffi.AndroidPairedPeer
 import uniffi.prismlink_client_ffi.PrismLinkPeerDaemon
+import java.net.URLEncoder
 
 internal fun Boolean.tr(zh: String, en: String): String = if (this) zh else en
 
-internal fun collaborationError(zh: Boolean, failure: String): String = when {
-    "permission_denied" in failure -> zh.tr("对方未授权，请检查设备权限", "Check access on the other device")
-    "player_unavailable" in failure -> zh.tr("播放器已退出或没有活动播放器", "No active player")
-    "unsupported" in failure -> zh.tr("该播放器不支持此操作", "Unsupported by this player")
-    "timeout" in failure -> zh.tr("对方未确认，请检查实际状态", "No confirmation. Check the device.")
-    "pin" in failure.lowercase() -> zh.tr("检查配对码和有效期", "Check pairing code and expiration")
-    else -> zh.tr("操作未完成，请检查连接和权限", "Check the connection and permissions")
+internal fun collaborationError(zh: Boolean, failure: String): String {
+    val reason = failure.lowercase()
+    return when {
+        "invalid tcp_addr" in reason || "invalid peer address" in reason ->
+            zh.tr("请输入对方的 IP 地址，可附加协同端口，例如 192.168.1.5:48990", "Use the peer IP and optional sync port, e.g. 192.168.1.5:48990")
+        "rate" in reason && "limit" in reason -> zh.tr("尝试过于频繁，请稍后生成新协同码", "Too many attempts. Wait before generating a new code.")
+        "mismatch" in reason || "identity" in reason && "expected" in reason ->
+            zh.tr("设备身份与原配对不符，请核对地址。若已更换设备，请使用配对新设备。", "Device identity changed. Check the address or pair a new device.")
+        "revoked" in reason || "pinrequired" in reason ->
+            zh.tr("需要重新配对。请在对方协同页生成新码。", "Pair again with a new code from the other device’s Sync page.")
+        "pin" in reason -> zh.tr("协同码不正确或已过期。请在对方协同页生成新码，60 秒内输入。", "Wrong or expired code. Generate a new Sync code and enter it within 60 seconds.")
+        "not connected" in reason || "offline" in reason -> zh.tr("设备已离线，请在设备详情中重新连接", "Device offline. Reconnect in device details.")
+        "paused" in reason || "daemon unavailable" in reason -> zh.tr("协同服务未就绪，请确认两端都已开启后台协同", "Enable background sync on both devices and try again.")
+        "permission denied by" in reason || "permission_denied" in reason || "acl" in reason ->
+            zh.tr("当前操作未获授权，请核对两端设备详情中的发送和接收权限", "Check send and receive permissions on both devices.")
+        "player_unavailable" in reason -> zh.tr("播放器已退出或没有活动播放器", "No active player")
+        "unsupported" in reason -> zh.tr("对方不支持此操作", "This operation is unsupported")
+        "timeout" in reason || "timed out" in reason || "unreachable" in reason || "no route" in reason ->
+            zh.tr("连接超时，请核对局域网地址、网络隔离和对方协同 TCP 端口", "Timed out. Check the LAN address, network isolation and peer sync TCP port.")
+        "refused" in reason || "os error 111" in reason ->
+            zh.tr("对方拒绝连接。请开启对方后台协同，确认协同端口（默认 TCP 48990）允许访问。", "Connection refused. Enable sync on the peer and check its TCP port (default 48990).")
+        "tls" in reason || "alpn" in reason || "eof" in reason || "reset by peer" in reason ->
+            zh.tr("协同握手失败。请核对两端版本和协同端口（默认 48990），并确认对方未暂停协同。", "Handshake failed. Check versions, the sync port (default 48990), and whether sync is paused.")
+        "security policy" in reason -> zh.tr("安全策略阻止了此操作，请检查分享的内容或文件", "Security policy blocked this operation. Check the shared content.")
+        else -> zh.tr("协同服务没有返回有效结果，请重启后台协同后重试", "No valid response. Restart background sync and try again.")
+    }
 }
 
 @Composable
@@ -104,7 +132,7 @@ internal suspend fun peerAction(
     action: (PrismLinkPeerDaemon) -> Unit,
 ): Boolean {
     val result = withContext(Dispatchers.IO) {
-        runCatching { action(checkNotNull(PrismLinkPeerService.activeDaemon)) }
+        runCatching { action(checkNotNull(PrismLinkPeerService.activeDaemon) { "daemon unavailable" }) }
     }
     PrismLinkPeerService.refreshSnapshot()
     result.exceptionOrNull()?.let { notice(collaborationError(zh, it.message.orEmpty())) }
@@ -135,8 +163,14 @@ private fun DeviceRow(zh: Boolean, peer: AndroidPairedPeer, onRemote: ((AndroidP
 }
 
 @Composable
-internal fun PairedDeviceSection(zh: Boolean, onRemote: (AndroidPairedPeer) -> Unit, onSelect: (String) -> Unit, onOpen: () -> Unit) {
-    val peers = rememberPeerSnapshot().pairedPeers.filterNot { it.revoked }
+internal fun PairedDeviceSection(
+    zh: Boolean,
+    excludeIds: Set<String> = emptySet(),
+    onRemote: (AndroidPairedPeer) -> Unit,
+    onSelect: (String) -> Unit,
+    onOpen: () -> Unit,
+) {
+    val peers = rememberPeerSnapshot().pairedPeers.filter { !it.revoked && it.deviceId !in excludeIds }
     if (peers.isEmpty()) return
     SyncCard {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -154,6 +188,7 @@ internal fun CollaborationScreen(
     onSelect: (String?) -> Unit,
     requestPair: Boolean,
     onPairVisible: (Boolean) -> Unit,
+    discoveredHosts: List<AndroidDiscoveredHost> = emptyList(),
     onRemote: (AndroidPairedPeer) -> Unit,
     notice: (String) -> Unit,
     modifier: Modifier,
@@ -161,6 +196,9 @@ internal fun CollaborationScreen(
     val context = LocalContext.current
     val sync = rememberPeerSnapshot()
     val peers = sync.pairedPeers.filterNot { it.revoked }
+    val revoked = sync.pairedPeers.filter { it.revoked }
+    var pairTarget by remember { mutableStateOf<AndroidPairedPeer?>(null) }
+    var reconnecting by remember { mutableStateOf(false) }
     val selected = peers.singleOrNull { it.deviceId == selectedId }
     val running = sync.collaborationRunning
     val scope = rememberCoroutineScope()
@@ -179,6 +217,14 @@ internal fun CollaborationScreen(
         if (selectedId != null) onSelect(null) else onPairVisible(false)
     }
     val listState = key(selectedId) { androidx.compose.foundation.lazy.rememberLazyListState() }
+    fun repair(peer: AndroidPairedPeer) {
+        pairTarget = peer
+        onSelect(null)
+        onPairVisible(true)
+    }
+    LaunchedEffect(requestPair, pairTarget?.deviceId) {
+        if (!requestPair) pairTarget = null else if (selectedId == null) listState.scrollToItem(0)
+    }
     val offers = sync.pendingFiles.filter { selectedId == null || it.deviceId == selectedId }
     LazyColumn(
         modifier.fillMaxSize(),
@@ -201,6 +247,38 @@ internal fun CollaborationScreen(
                         SyncTitle(selected.displayName)
                         SyncDetail(selected.deviceId)
                         SyncDetail(if (selected.connected) zh.tr("在线", "Online") else zh.tr("离线 · 可管理本机授权", "Offline · Local permissions available"))
+                        if (running && !selected.connected) {
+                            val address = selected.collaborationEndpoints.firstOrNull()
+                            if (address != null) {
+                                SyncDetail(address)
+                                Button(enabled = !reconnecting, onClick = {
+                                    reconnecting = true
+                                    scope.launch {
+                                        try {
+                                            val ok = peerAction(zh, notice) { it.connectPeer(address, selected.deviceId, null, false) }
+                                            if (ok) notice(zh.tr("协同已重新连接", "Sync reconnected"))
+                                        } finally { reconnecting = false }
+                                    }
+                                }) { Text(zh.tr("重新连接协同", "Reconnect sync")) }
+                            }
+                            OutlinedButton(onClick = { repair(selected) }) { Text(zh.tr("使用新码重新配对", "Pair again with a new code")) }
+                        }
+                        if (running && selected.connected && selected.acl.allowTelemetry) {
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        if (peerAction(zh, notice) { it.ringPeer(selected.deviceId, 10u, false) }) {
+                                            notice(zh.tr("已发送响铃找设备请求", "Ring request sent"))
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(PrismIcons.Bell, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(zh.tr("响铃找设备", "Ring / Find device"))
+                            }
+                        }
                         OutlinedButton(onClick = { onRemote(selected) }, modifier = Modifier.fillMaxWidth()) {
                             Text(zh.tr("发起远控", "Request remote control"))
                         }
@@ -209,7 +287,14 @@ internal fun CollaborationScreen(
                 }
                 item(key = "permissions-$selectedId") { DevicePermissions(zh, selected, notice) }
             } else {
-                item { SyncDetail(zh.tr("设备已断开或已解除配对", "Disconnected or pairing removed")) }
+                item {
+                    SyncCard {
+                        SyncDetail(zh.tr("设备已断开或已解除配对", "Disconnected or pairing removed"))
+                        revoked.find { it.deviceId == selectedId }?.let { peer ->
+                            OutlinedButton(onClick = { repair(peer) }) { Text(zh.tr("重新配对", "Pair again")) }
+                        }
+                    }
+                }
             }
         } else {
             item {
@@ -235,7 +320,23 @@ internal fun CollaborationScreen(
                 }
             }
             if (running && requestPair) {
-                item(key = "pair") { CollaborationPair(zh, sync, notice) { onPairVisible(false) } }
+                item(key = "pair") {
+                    key(pairTarget?.deviceId) {
+                        CollaborationPair(zh, sync, pairTarget, discoveredHosts, notice) { onPairVisible(false) }
+                    }
+                }
+            }
+            if (running && revoked.isNotEmpty()) {
+                item(key = "revoked") {
+                    SyncCard {
+                        SyncTitle(zh.tr("已解除配对", "Unpaired devices"))
+                        revoked.forEach { peer ->
+                            OutlinedButton(onClick = { repair(peer) }) {
+                                Text(zh.tr("重新配对 · ", "Pair again · ") + peer.displayName)
+                            }
+                        }
+                    }
+                }
             }
         }
         if (running) {
@@ -282,64 +383,196 @@ internal fun CollaborationScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CollaborationPair(
     zh: Boolean,
     sync: AndroidHostServiceSnapshot,
+    target: AndroidPairedPeer?,
+    discoveredHosts: List<AndroidDiscoveredHost>,
     notice: (String) -> Unit,
     paired: () -> Unit,
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var addr by remember { mutableStateOf("") }
+    var addr by remember { mutableStateOf(target?.collaborationEndpoints?.firstOrNull().orEmpty()) }
+    var failure by remember { mutableStateOf<String?>(null) }
     var pin by remember { mutableStateOf("") }
     var connecting by remember { mutableStateOf(false) }
     var localPin by remember { mutableStateOf("") }
-    val connected = sync.pairedPeers.filter { it.connected }.map { it.deviceId }.toSet()
-    var previousConnected by remember { mutableStateOf(connected) }
+    var localPinRemaining by remember { mutableIntStateOf(0) }
+    var localPinExpiresAt by remember { mutableLongStateOf(0L) }
+    var showScanner by remember { mutableStateOf(false) }
+
     LaunchedEffect(localPin) {
-        if (localPin.isNotBlank()) {
-            delay(60_000)
-            localPin = ""
+        if (localPin.isBlank()) {
+            localPinRemaining = 0
+            return@LaunchedEffect
         }
-    }
-    LaunchedEffect(connected) {
-        val newlyConnected = connected - previousConnected
-        previousConnected = connected
-        if (newlyConnected.isNotEmpty() && localPin.isNotEmpty()) {
-            localPin = ""
-            paired()
-        }
-    }
-    SyncCard {
-        SyncTitle(zh.tr("协同配对", "Pair for collaboration"))
-        SyncDetail(zh.tr("在一台设备生成协同码，另一台输入地址与 6 位码。请勿使用无线 ADB 码。", "Generate a code on one device and enter its address and code on the other."))
-        Text("${sync.lanIp.ifBlank { "—" }}:${sync.peerTcpPort}")
-        if (localPin.isNotEmpty()) Text(localPin.chunked(3).joinToString(" "), fontWeight = FontWeight.Bold, fontSize = 24.sp)
-        OutlinedButton(onClick = {
-            scope.launch {
-                val issued = withContext(Dispatchers.IO) {
-                    runCatching { checkNotNull(PrismLinkPeerService.activeDaemon).issuePairingPin() }
-                }
-                PrismLinkPeerService.refreshSnapshot()
-                issued.onSuccess { localPin = it }
-                    .onFailure { notice(collaborationError(zh, it.message.orEmpty())) }
+        while (true) {
+            val rem = ((localPinExpiresAt - System.currentTimeMillis()) / 1000L).toInt().coerceAtLeast(0)
+            localPinRemaining = rem
+            if (rem <= 0) {
+                localPin = ""
+                break
             }
-        }) { Text(zh.tr("生成本机协同码 · 60 秒", "Generate code · 60s")) }
+            delay(1000)
+            val active = withContext(Dispatchers.IO) {
+                runCatching { PrismLinkPeerService.activeDaemon?.isPairingCodeActive(localPin) }.getOrNull()
+            }
+            if (active != true) {
+                localPin = ""
+                localPinRemaining = 0
+                break
+            }
+        }
+    }
+
+    val collabQrPayload = remember(localPin, sync.lanIp, sync.peerTcpPort, sync.peerDeviceId, localPinExpiresAt) {
+        if (localPin.length == 6 && sync.lanIp.isNotBlank()) {
+            val hid = URLEncoder.encode(sync.peerDeviceId.ifBlank { "android-peer" }, "UTF-8")
+            val name = URLEncoder.encode(Build.MODEL ?: "PrismLink Android", "UTF-8")
+            val addrs = URLEncoder.encode(sync.lanIp, "UTF-8")
+            val exp = (localPinExpiresAt / 1000L).coerceAtLeast(0L)
+            "prismlink://pair?v=1&hid=$hid&name=$name&addrs=$addrs&tcp=${sync.peerTcpPort}&udp=${sync.peerTcpPort}&pin=$localPin&exp=$exp&scope=collab"
+        } else {
+            ""
+        }
+    }
+    val collabQrBitmap = remember(collabQrPayload) {
+        if (collabQrPayload.isNotEmpty()) QrBitmapUtil.encodeQr(collabQrPayload, 384) else null
+    }
+
+    if (showScanner) {
+        androidx.compose.ui.window.Dialog(
+            onDismissRequest = { showScanner = false },
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            QrScannerSheet(
+                zh = zh,
+                onScanned = { parsed ->
+                    showScanner = false
+                    if (parsed.isExpired()) {
+                        failure = zh.tr("扫描的配对二维码已过期", "Scanned pairing QR has expired")
+                    } else {
+                        val ip = parsed.addrs.firstOrNull().orEmpty()
+                        val port = if (parsed.scope == "collab") parsed.tcpPort else 48990
+                        if (ip.isNotBlank()) {
+                            addr = if (ip.contains(':')) "[$ip]:$port" else "$ip:$port"
+                        }
+                        if (!parsed.pin.isNullOrBlank()) {
+                            pin = parsed.pin
+                        }
+                        failure = null
+                        notice(zh.tr("已从二维码填入地址与协同码", "Filled address & code from QR"))
+                    }
+                },
+                onDismiss = { showScanner = false },
+            )
+        }
+    }
+
+    SyncCard {
+        SyncTitle(target?.let { zh.tr("重新配对 · ", "Pair again · ") + it.displayName } ?: zh.tr("协同配对", "Pair for collaboration"))
+        SyncDetail(zh.tr("两端都要开启后台协同。在一方生成 6 位协同码或二维码，另一方扫码或填入地址即可配对。", "Generate a code or QR on one device, then scan or enter it on the other."))
+        Text(zh.tr("本机协同地址 ", "This device ") + "${sync.lanIp.ifBlank { "—" }}:${sync.peerTcpPort}")
+        if (localPin.isNotEmpty()) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(localPin.chunked(3).joinToString(" "), fontWeight = FontWeight.Bold, fontSize = 24.sp)
+                SyncDetail("${localPinRemaining}s")
+                TextButton(onClick = {
+                    PrismLinkPeerService.suppressNextClipboardHash(localPin)
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    val clip = ClipData.newPlainText("PrismLink Sync PIN", localPin).apply {
+                        description.extras = PersistableBundle().apply {
+                            putBoolean(PrismLinkPeerService.ANDROID_EXTRA_IS_SENSITIVE, true)
+                        }
+                    }
+                    cm?.setPrimaryClip(clip)
+                    notice(zh.tr("已复制协同码（已标记敏感）", "Sync PIN copied (sensitive)"))
+                }) {
+                    Text(zh.tr("复制", "Copy"))
+                }
+            }
+            if (collabQrBitmap != null) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color.White)
+                        .padding(8.dp),
+                ) {
+                    Image(
+                        bitmap = collabQrBitmap,
+                        contentDescription = zh.tr("协同配对二维码", "Collaboration pairing QR code"),
+                        modifier = Modifier.size(168.dp),
+                    )
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = {
+                scope.launch {
+                    val issued = withContext(Dispatchers.IO) {
+                        runCatching { checkNotNull(PrismLinkPeerService.activeDaemon).issuePairingPin() }
+                    }
+                    PrismLinkPeerService.refreshSnapshot()
+                    issued.onSuccess {
+                        localPin = it
+                        localPinExpiresAt = System.currentTimeMillis() + 60_000L
+                        localPinRemaining = 60
+                        if (it.isBlank()) notice(zh.tr("未能生成协同码，请检查后台协同服务并重试", "Could not generate a code. Check background sync and retry."))
+                    }.onFailure { notice(collaborationError(zh, it.message.orEmpty())) }
+                }
+            }) { Text(zh.tr("生成本机协同码 · 60 秒", "Generate code · 60s")) }
+            if (target == null) {
+                OutlinedButton(onClick = { showScanner = true }) {
+                    Icon(PrismIcons.QrCode, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text(zh.tr("扫码填入", "Scan QR"))
+                }
+            }
+        }
+        val lanChoices = remember(discoveredHosts, sync.peerDeviceId) {
+            discoveredHosts.filter { it.hostId != sync.peerDeviceId && it.primaryTcpAddr.isNotBlank() }.take(6)
+        }
+        if (target == null && lanChoices.isNotEmpty()) {
+            SyncDetail(zh.tr("局域网发现设备（点击填入地址）：", "Discovered on LAN (tap to fill):"))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                lanChoices.forEach { host ->
+                    val raw = host.primaryTcpAddr.trim()
+                    val ip = if (raw.startsWith("[")) raw.substringAfter("[").substringBefore("]")
+                    else raw.substringBeforeLast(":")
+                    val endpoint = if (ip.contains(':')) "[$ip]:48990" else "$ip:48990"
+                    FilterChip(
+                        selected = addr == endpoint,
+                        onClick = { addr = endpoint; failure = null },
+                        label = { Text("${host.displayName} ($ip)", fontSize = 12.sp) },
+                    )
+                }
+            }
+        }
         HorizontalDivider()
-        OutlinedTextField(addr, { addr = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
+        OutlinedTextField(addr, { addr = it; failure = null }, enabled = !connecting, modifier = Modifier.fillMaxWidth(), singleLine = true,
             label = { Text(zh.tr("对方 IP 地址", "Peer IP address")) }, placeholder = { Text("192.168.1.5:48990") })
-        OutlinedTextField(pin, { pin = it.filter { c -> c in '0'..'9' }.take(6) }, modifier = Modifier.fillMaxWidth(), singleLine = true,
+        OutlinedTextField(pin, { pin = it.mapNotNull { c -> c.digitToIntOrNull() }.take(6).joinToString(""); failure = null }, enabled = !connecting, modifier = Modifier.fillMaxWidth(), singleLine = true,
             label = { Text(zh.tr("对方协同码", "Peer code")) })
+        failure?.let { Text(it, color = LocalPrismColors.current.statusDanger, fontSize = 13.sp) }
         Button(
             enabled = !connecting && pin.length == 6 && addr.isNotBlank(),
             modifier = Modifier.fillMaxWidth(),
             onClick = {
                 val dest = syncEndpoint(addr)
                 val code = pin
+                if (dest == "${sync.lanIp}:${sync.peerTcpPort}" || dest == "0.0.0.0:${sync.peerTcpPort}") {
+                    failure = zh.tr("这是本机地址，请输入对方协同页显示的局域网 IP", "Use the other device’s LAN address, not this phone’s address.")
+                    return@Button
+                }
+                failure = null
+                connecting = true
                 scope.launch {
-                    connecting = true
-                    val ok = peerAction(zh, notice) { it.connectPeer(dest, null, code, false) }
-                    connecting = false
+                    val ok = try {
+                        peerAction(zh, { failure = it }) { it.connectPeer(dest, target?.deviceId, code, false) }
+                    } finally { connecting = false }
                     if (ok) {
                         pin = ""
                         paired()
@@ -357,7 +590,9 @@ private fun NotificationAccessCard(zh: Boolean) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val settings = remember { context.getSharedPreferences("sync_notifications", Context.MODE_PRIVATE) }
     var privateMode by remember { mutableStateOf(settings.getBoolean("private", true)) }
-    var excluded by remember { mutableStateOf(settings.getStringSet("excluded", emptySet()).orEmpty().joinToString(", ")) }
+    var excludedSet by remember { mutableStateOf(settings.getStringSet("excluded", emptySet()).orEmpty().toSet()) }
+    var excluded by remember(excludedSet) { mutableStateOf(excludedSet.sorted().joinToString(", ")) }
+    var showAppPicker by remember { mutableStateOf(false) }
     fun checkListenerEnabled(): Boolean =
         PrismLinkNotificationListener.instance != null ||
             NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
@@ -390,10 +625,33 @@ private fun NotificationAccessCard(zh: Boolean) {
                 privateMode = it
             })
         }
+        OutlinedButton(onClick = { showAppPicker = true }) {
+            Text(
+                zh.tr(
+                    if (excludedSet.isEmpty()) "选择不转发的应用" else "管理不转发的应用 (${excludedSet.size})",
+                    if (excludedSet.isEmpty()) "Choose blocked apps" else "Blocked apps (${excludedSet.size})",
+                ),
+            )
+        }
         OutlinedTextField(excluded, { value ->
             excluded = value
-            settings.edit().putStringSet("excluded", value.split(',', '，').map(String::trim).filter(String::isNotEmpty).toSet()).apply()
+            val next = value.split(',', '，').map(String::trim).filter(String::isNotEmpty).toSet()
+            excludedSet = next
+            settings.edit().putStringSet("excluded", next).apply()
         }, label = { Text(zh.tr("不转发的应用包名 · 逗号分隔", "Blocked package names, comma separated")) },
             modifier = Modifier.fillMaxWidth())
+    }
+    if (showAppPicker) {
+        AppBlocklistPickerDialog(
+            zh = zh,
+            selectedPackages = excludedSet,
+            onSave = { picked ->
+                showAppPicker = false
+                excludedSet = picked
+                excluded = picked.sorted().joinToString(", ")
+                settings.edit().putStringSet("excluded", picked).apply()
+            },
+            onDismiss = { showAppPicker = false },
+        )
     }
 }

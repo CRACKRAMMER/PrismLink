@@ -106,6 +106,33 @@ describe("advanced settings", () => {
       allow_media_control: false,
       rules,
     });
+    expect({ ...acl, rules, ...presetPatch("my_device") }).toMatchObject({
+      allow_clipboard: true,
+      allow_file_share: true,
+      allow_notifications: true,
+      allow_media_control: true,
+      allow_telemetry: true,
+      incoming_remote_control: "ask",
+      rules,
+    });
+    expect({ ...acl, rules, ...presetPatch("partner") }).toMatchObject({
+      allow_clipboard: false,
+      allow_file_share: true,
+      allow_notifications: false,
+      allow_media_control: true,
+      allow_telemetry: true,
+      incoming_remote_control: "ask",
+      rules,
+    });
+    expect({ ...acl, rules, ...presetPatch("guest") }).toMatchObject({
+      allow_clipboard: false,
+      allow_file_share: true,
+      allow_notifications: false,
+      allow_media_control: false,
+      allow_telemetry: false,
+      incoming_remote_control: "deny",
+      rules,
+    });
   });
   it("permits a single folder name, never traversal or device paths", () => {
     for (const n of ["", "文档", "Laptop Files", "New-2"]) expect(validFolder(n)).toBe(true);

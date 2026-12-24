@@ -5,6 +5,7 @@ mod collaboration_inbox;
 mod daemon_ipc;
 mod desktop_integration;
 mod discovery;
+mod host_access;
 mod local_host;
 mod session_ipc;
 mod settings;
@@ -98,6 +99,19 @@ fn show_main_window(app: &tauri::AppHandle) {
 #[tauri::command]
 fn show_collaboration_window(app: tauri::AppHandle) {
     show_main_window(&app);
+}
+
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") {
+        return Err("Only HTTPS URLs are permitted".into());
+    }
+    if prismlink_peer_daemon::platform_adapters::open_validated_url_in_browser(trimmed).await {
+        Ok(())
+    } else {
+        Err("Failed to open external URL in system browser".into())
+    }
 }
 
 #[tauri::command]
@@ -472,6 +486,7 @@ fn main() {
         .setup(|app| {
             daemon_ipc::initialize_device_identity().map_err(std::io::Error::other)?;
             desktop_integration::ensure_linux_desktop_integration();
+            tauri::async_runtime::spawn(host_access::watch(app.handle().clone()));
             if let Some(win) = app.get_webview_window("main")
                 && let Ok(icon) =
                     tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png"))
@@ -545,6 +560,7 @@ fn main() {
             settings::request_macos_accessibility,
             settings::reset_macos_accessibility,
             show_collaboration_window,
+            open_external_url,
             daemon_ipc::daemon_get_status,
             daemon_ipc::daemon_set_collaboration,
             daemon_ipc::daemon_connect_peer,

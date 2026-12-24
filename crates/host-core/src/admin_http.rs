@@ -103,7 +103,17 @@ pub enum HostEventNotification {
 
 pub type HostEventNotifier = Arc<dyn Fn(&HostEventNotification, &str) + Send + Sync>;
 
+/// An unauthenticated request for a code. Never an approvable session.
+#[derive(Debug, Clone, Serialize)]
+pub struct PairingAttempt {
+    pub client_id: String,
+    pub client_name: String,
+    pub peer_addr: String,
+    pub requested_at_unix: u64,
+}
+
 pub(crate) struct PendingApprovalEntry {
+    pub repair_stamp: Option<prismlink_plugin_core::acl::FileChangeStamp>,
     pub info: PendingApprovalInfo,
     pub expires_at: Instant,
     pub reply: oneshot::Sender<ApprovalDecision>,
@@ -327,6 +337,7 @@ pub struct HostAdminState {
     pub health_checks: Vec<PlatformHealthItem>,
     pub audit_log: Arc<AuditLogStore>,
     pub(crate) active_sessions: RwLock<HashMap<u64, ActiveNativeSessionEntry>>,
+    pairing_attempts: Mutex<VecDeque<(Instant, PairingAttempt)>>,
     pub(crate) pending_approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
     pub(crate) approval_notifier: RwLock<Option<ApprovalNotifier>>,
     pub(crate) event_notifier: RwLock<Option<HostEventNotifier>>,
@@ -336,6 +347,7 @@ pub struct HostAdminState {
     pub dynamic_webrtc_hook: Arc<DynamicWebRtcProxy>,
     pub(crate) rebind_net_tx: RwLock<Option<mpsc::UnboundedSender<NetworkRebindRequest>>>,
     pub(crate) admin_server_slot: tokio::sync::Mutex<Option<RunningAdminServer>>,
+    pub(crate) settings_patch_lock: tokio::sync::Mutex<()>,
     pub tailscale_api: TailscaleLocalApi,
     pub shutdown_tx: watch::Sender<bool>,
     pub shutdown_kind: AtomicU8,
@@ -730,6 +742,39 @@ impl HostAdminHandle {
         Ok(self.overview().await)
     }
 
+    pub(crate) fn notify_pairing_attempt(&self, id: NodeId, name: &str, addr: SocketAddr) {
+        let mut attempts = self.state.pairing_attempts.lock().unwrap();
+        let now = Instant::now();
+        attempts.retain(|(t, _)| now.duration_since(*t) < Duration::from_secs(30));
+        let client_id = id.to_string();
+        if attempts.len() >= 6
+            || attempts.iter().any(|(t, a)| {
+                a.client_id == client_id || now.duration_since(*t) < Duration::from_secs(3)
+            })
+        {
+            return;
+        }
+        attempts.push_back((
+            now,
+            PairingAttempt {
+                client_id,
+                client_name: name.chars().filter(|c| !c.is_control()).take(48).collect(),
+                peer_addr: addr.to_string(),
+                requested_at_unix: unix_now_secs(),
+            },
+        ));
+    }
+    pub fn pairing_attempts(&self) -> Vec<PairingAttempt> {
+        self.state
+            .pairing_attempts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, _)| t.elapsed() < Duration::from_secs(30))
+            .map(|(_, a)| a.clone())
+            .collect()
+    }
+
     pub(crate) fn register_pending_approval(
         &self,
         client_id: &NodeId,
@@ -737,6 +782,7 @@ impl HostAdminHandle {
         peer_addr: SocketAddr,
         via: &str,
         ttl: Duration,
+        repair_stamp: Option<prismlink_plugin_core::acl::FileChangeStamp>,
     ) -> (String, oneshot::Receiver<ApprovalDecision>) {
         let req_id = random_hex_32();
         let now = Instant::now();
@@ -765,6 +811,7 @@ impl HostAdminHandle {
             guard.insert(
                 req_id.clone(),
                 PendingApprovalEntry {
+                    repair_stamp,
                     info: info.clone(),
                     expires_at: now + ttl,
                     reply: tx,
@@ -962,15 +1009,11 @@ impl HostAdminHandle {
     }
 
     pub fn list_devices(&self) -> Vec<AuthorizedClient> {
-        self.state
-            .pairing
-            .lock()
-            .unwrap()
-            .trust_store()
-            .list()
-            .into_iter()
-            .cloned()
-            .collect()
+        let mut mgr = self.state.pairing.lock().unwrap();
+        let Ok(_guard) = mgr.sync_clients() else {
+            return Vec::new();
+        };
+        mgr.trust_store().list().into_iter().cloned().collect()
     }
 
     pub fn update_device_policy(
@@ -983,6 +1026,7 @@ impl HostAdminHandle {
             .map_err(|e| HostError::Config(format!("invalid client_id: {e}")))?;
         let updated = {
             let mut mgr = self.state.pairing.lock().unwrap();
+            let _guard = mgr.sync_clients()?;
             let updated = mgr.update_client_policy(
                 &node_id,
                 patch.allow_auto_unlock,
@@ -1018,8 +1062,10 @@ impl HostAdminHandle {
         let revoked_peer = self.state.forget_peer(&node_id)?;
         let removed = {
             let mut mgr = self.state.pairing.lock().unwrap();
+            let _guard = mgr.sync_clients()?;
             let removed = mgr.revoke_client(&node_id).is_some();
-            if removed {
+            if removed || revoked_peer {
+                mgr.invalidate_pin();
                 mgr.trust_store()
                     .save_to_path(&self.state.authorized_clients_path)?;
             }
@@ -1161,7 +1207,11 @@ impl HostAdminHandle {
                 .copied()
                 .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
             let scheme = if web_is_https { "https" } else { "http" };
-            Some(format!("{scheme}://{primary}:{web_port}"))
+            let host_disp = match primary {
+                IpAddr::V6(v6) => format!("[{v6}]"),
+                IpAddr::V4(v4) => v4.to_string(),
+            };
+            Some(format!("{scheme}://{host_disp}:{web_port}"))
         } else {
             None
         };
@@ -1434,6 +1484,7 @@ impl HostAdminHandle {
         &self,
         patch: AdminSettingsPatch,
     ) -> Result<(AdminOverviewResponse, Option<PendingAdminRebind>), HostError> {
+        let _patch_guard = self.state.settings_patch_lock.lock().await;
         let old_settings = self.state.settings.read().unwrap().clone();
         let old_tcp = self.tcp_port();
         let old_udp = self.udp_port();
@@ -1831,9 +1882,27 @@ impl HostAdminHandle {
             }
         }
 
-        // Live toggle Virtual Display if requested
-        if let Some(want_vd) = patch.virtual_display_active {
-            self.set_virtual_display_active(want_vd, &settings)?;
+        // Live toggle Virtual Display if requested (roll back network/WebRTC rebinds on failure).
+        if let Some(want_vd) = patch.virtual_display_active
+            && let Err(e) = self.set_virtual_display_active(want_vd, &settings)
+        {
+            if tcp_or_udp_changed && !net_takes_old_admin {
+                let _ = self
+                    .rebind_network_listeners(
+                        old_bind_ip,
+                        old_tcp,
+                        old_udp,
+                        old_settings.enable_mdns,
+                        old_settings.host_name.clone(),
+                    )
+                    .await;
+            }
+            if (web_needs_rebind || net_takes_old_web) && !web_takes_old_admin {
+                let _ = self
+                    .set_webrtc_gateway_enabled(old_web_enabled, &old_settings)
+                    .await;
+            }
+            return Err(e);
         }
 
         // Propagate pairing, encoder tuning, and autostart immediately
@@ -2312,14 +2381,30 @@ impl HostAdminHandle {
             (target, sender.clone())
         };
         let path_for_hash = path.clone();
-        let (total_bytes, digest) = tokio::task::spawn_blocking(move || {
-            let meta = std::fs::metadata(&path_for_hash).map_err(|_| {
+        let (canon_path, total_bytes, digest) = tokio::task::spawn_blocking(move || {
+            let sym_meta = std::fs::symlink_metadata(&path_for_hash).map_err(|_| {
                 HostError::Config(format!("file not found: {}", path_for_hash.display()))
             })?;
-            if !meta.is_file() {
+            if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
                 return Err(HostError::Config(format!(
                     "not a regular file: {}",
                     path_for_hash.display()
+                )));
+            }
+            let canon = std::fs::canonicalize(&path_for_hash).map_err(|_| {
+                HostError::Config(format!("file not found: {}", path_for_hash.display()))
+            })?;
+            if crate::FileBrowserService::is_sensitive_denied_path(&canon) {
+                return Err(HostError::Config(
+                    "refusing to send sensitive credential or configuration file".into(),
+                ));
+            }
+            let meta = std::fs::metadata(&canon)
+                .map_err(|_| HostError::Config(format!("file not found: {}", canon.display())))?;
+            if !meta.is_file() {
+                return Err(HostError::Config(format!(
+                    "not a regular file: {}",
+                    canon.display()
                 )));
             }
             if meta.len() > max_bytes {
@@ -2329,11 +2414,12 @@ impl HostAdminHandle {
                     max_bytes
                 )));
             }
-            let digest = sha256_file(&path_for_hash)?;
-            Ok::<(u64, [u8; 32]), HostError>((meta.len(), digest))
+            let digest = sha256_file(&canon)?;
+            Ok::<(PathBuf, u64, [u8; 32]), HostError>((canon, meta.len(), digest))
         })
         .await
         .map_err(|e| HostError::Config(format!("file hash task failed: {e}")))??;
+        let path = canon_path;
 
         let hex_sha: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         let settings = self.state.settings.read().unwrap();
@@ -2769,6 +2855,15 @@ async fn handle_admin_connection(mut stream: TcpStream, bound_port: u16, handle:
 
     // 5. Route `/admin/api/*`
     match (method.as_str(), path) {
+        ("GET", "/admin/api/access") => {
+            let json = serde_json::to_vec(&serde_json::json!({
+                "pending_approvals": handle.list_pending_approvals(),
+                "active_sessions": handle.active_sessions(),
+                "pairing_attempts": handle.pairing_attempts(),
+            }))
+            .unwrap_or_default();
+            let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
+        }
         ("GET", "/admin/api/overview") => {
             let overview = handle.overview().await;
             let json = serde_json::to_vec(&overview).unwrap_or_default();
@@ -3768,6 +3863,7 @@ pub(crate) fn build_admin_state(
         health_checks,
         audit_log: Arc::new(AuditLogStore::open(audit_path)),
         active_sessions: RwLock::new(HashMap::new()),
+        pairing_attempts: Mutex::new(VecDeque::new()),
         pending_approvals: Mutex::new(HashMap::new()),
         approval_notifier: RwLock::new(None),
         event_notifier: RwLock::new(None),
@@ -3780,6 +3876,7 @@ pub(crate) fn build_admin_state(
         dynamic_webrtc_hook,
         rebind_net_tx: RwLock::new(None),
         admin_server_slot: tokio::sync::Mutex::new(None),
+        settings_patch_lock: tokio::sync::Mutex::new(()),
         tailscale_api: TailscaleLocalApi::default(),
         shutdown_tx,
         shutdown_kind: AtomicU8::new(HostShutdownKind::ServiceStopped as u8),
@@ -4372,6 +4469,7 @@ mod tests {
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_000 + i),
                 "PairingPin",
                 Duration::from_secs(30),
+                None,
             );
         }
         assert_eq!(

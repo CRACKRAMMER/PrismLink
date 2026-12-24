@@ -92,11 +92,13 @@ describe("CollaborationHub", () => {
       },
     ];
 
-    const renderHub = (enabled = true) =>
+    const renderHub = (enabled = true, allowRepair = false) =>
       renderToStaticMarkup(
         <PrismUiProvider initialLocale="zh-CN">
           <CollaborationHub
             enabled={enabled}
+            onPairAgain={allowRepair ? noop : undefined}
+            onReconnect={noop}
             peers={peers}
             clipboardItems={clipboardItems}
             notifications={notifications}
@@ -150,7 +152,23 @@ describe("CollaborationHub", () => {
     expect(renderHub()).not.toContain("notif-item-0|com.chat|1");
     expect(html).toContain("本机控制对方");
     expect(html).toContain("对方控制本机");
+    peers[0].acl.rules = {};
+    peers[0].connected = false;
+    const offline = renderHub(true, true);
+    expect(offline).toContain("重新连接");
+    expect(offline).toContain("重新配对");
+    peers[0].connected = true;
     peers[0].revoked = true;
     expect(renderHub()).not.toContain("Pixel 9 Pro");
+    const revoked = renderHub(true, true);
+    expect(revoked).toContain("已解除配对");
+    expect(revoked).toContain("Pixel 9 Pro");
+    expect(revoked).toContain("重新配对");
+    expect(revoked).not.toContain("peer-acl-card-pl-peer-1");
+    expect(revoked).not.toContain("响铃找设备");
+    expect(revoked).not.toContain("Hello from phone!");
+    expect(revoked).not.toContain("Image 1080x2400");
+    expect(revoked).not.toContain("Track One");
+    expect(renderHub(false, true)).toContain("启用协同后可重新配对");
   });
 });

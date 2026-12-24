@@ -10,6 +10,35 @@ import org.junit.Test
 
 class AndroidHostModulesTest {
     @Test
+    fun passiveSuLookupOnlySearchesSystemPathsAndKnownRootLocations() {
+        val path = ".:/data/local/tmp:/vendor/../data:/vendor/bin:/product/bin"
+        val probes = mutableListOf<String>()
+        assertEquals("/vendor/bin/su", PrivilegeManager.findSuBinary(path) {
+            probes.add(it.path)
+            it.path == "/vendor/bin/su"
+        })
+        assertFalse(probes.any { ".." in it || "tmp" in it || !it.startsWith("/") })
+        assertEquals("/data/adb/ksu/bin/su", PrivilegeManager.findSuBinary(null) { it.path.endsWith("/ksu/bin/su") })
+        assertNull(PrivilegeManager.findSuBinary(path) { false })
+    }
+
+    @Test
+    fun suDetectionNeverGrantsAccessOrReplacesAnActiveBackend() {
+        val inactive = PrivilegeStatus(false, PrivilegeTier.NONE, -1, "")
+        assertTrue(inactive.preferRoot(true))
+        assertFalse(inactive.preferRoot(false))
+        assertFalse(inactive.rootActive)
+        val wireless = PrivilegeStatus(true, PrivilegeTier.TIER1_WIRELESS_ADB, 2000, "")
+        assertFalse(wireless.preferRoot(true))
+        assertFalse(wireless.rootActive)
+        val root = PrivilegeStatus(true, PrivilegeTier.TIER2_ROOT, 0, "")
+        assertTrue(root.rootActive)
+        assertFalse(root.preferRoot(true))
+        assertFalse(root.copy(uid = 2000).rootActive)
+        assertFalse(root.copy(active = false).rootActive)
+    }
+
+    @Test
     fun privilegeTierPrefersRootThenShizukuThenWirelessAdbWithNoUnprivilegedFallback() {
         assertEquals(
             PrivilegeTier.TIER2_ROOT,
@@ -153,7 +182,9 @@ class AndroidHostModulesTest {
             token = tok,
         )
         assertNotNull(ok)
-        assertTrue(ok!!.contains("--package 'com.crackrammer.prismlink'"))
+        assertTrue(ok!!.startsWith("trap '' HUP; "))
+        assertTrue(ok.endsWith("</dev/null >/dev/null 2>&1 &"))
+        assertTrue(ok.contains("--package 'com.crackrammer.prismlink'"))
 
         assertNull(
             PrivilegeManager.buildSafeRootLaunchCmd(

@@ -147,4 +147,8 @@ internal object AndroidCollaborationBridge : AndroidCollaborationCallback {
 
     override fun replyNotification(key: String, actionId: String, body: String): Boolean =
         runCatching { PrismLinkNotificationListener.instance?.sendInlineReply(key, body, actionId) == true }.getOrDefault(false)
+
+    override fun openRemoteNotification(notifKey: String, packageName: String, preferVirtualDisplay: Boolean) {
+        PrismLinkPeerService.openRemoteNotificationDeepLink(notifKey, packageName, preferVirtualDisplay)
+    }
 }

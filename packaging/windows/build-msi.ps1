@@ -113,7 +113,7 @@ try {
     $SignPw = $env:WINDOWS_CERT_PASSWORD
   }
 
-  $TimestampUrl = if ($env:WINDOWS_TIMESTAMP_URL) { $env:WINDOWS_TIMESTAMP_URL } else { "http://timestamp.digicert.com" }
+  $TimestampUrl = if ($env:WINDOWS_TIMESTAMP_URL) { $env:WINDOWS_TIMESTAMP_URL } else { "https://timestamp.digicert.com" }
   $SignTool = Get-Command signtool.exe -ErrorAction SilentlyContinue
   if (-not $SignTool) {
     $KitSign = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1

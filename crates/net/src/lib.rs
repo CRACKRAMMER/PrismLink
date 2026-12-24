@@ -30,7 +30,7 @@ pub use prober::{
     resolve_link_profile, select_best_path,
 };
 pub use relay_client::{
-    RelayDiscoveryProvider, RelayHostLookup, RelayUdpTicket, compute_relay_hmac_hex,
+    LineReader, RelayDiscoveryProvider, RelayHostLookup, RelayUdpTicket, compute_relay_hmac_hex,
     constant_time_eq, coordinate_udp_hole_punch, decode_hex, decode_relay_challenge,
     decode_relay_response, encode_hex, encode_relay_challenge, encode_relay_response,
     lookup_host_via_relay, open_client_relay_tunnel, prime_relay_udp_binding, read_line_unbuffered,
@@ -56,8 +56,8 @@ pub use tls::{
     negotiated_alpn_route,
 };
 pub use transport::{
-    NativeTransport, Transport, TransportEvent, read_tcp_mux_frame, read_tcp_mux_frame_limited,
-    write_tcp_mux_frame,
+    NativeTransport, TcpMuxReader, Transport, TransportEvent, read_tcp_mux_frame,
+    read_tcp_mux_frame_limited, write_tcp_mux_frame,
 };
 pub use update_check::{
     AppUpdateAsset, AppUpdateCheckResult, DEFAULT_GITHUB_REPOSITORY, check_github_app_update,

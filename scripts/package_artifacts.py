@@ -27,8 +27,15 @@ PLATFORMS: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 
 
-def _release_version(root: Path, platform: str, candidates: list[Path]) -> str | None:
-    version = os.environ.get('PRISMLINK_VERSION', '').strip().removeprefix('v')
+def _release_version(
+    root: Path,
+    platform: str,
+    candidates: list[Path],
+    *,
+    explicit_version: str | None = None,
+) -> str | None:
+    raw = explicit_version if explicit_version is not None else os.environ.get('PRISMLINK_VERSION', '')
+    version = raw.strip().lstrip('vV')
     if not version and (root / 'Cargo.toml').is_file():
         version = read_repo_version(root)
     if version:
@@ -38,13 +45,14 @@ def _release_version(root: Path, platform: str, candidates: list[Path]) -> str |
 
     # A standalone staging directory may lack a workspace manifest. Do not guess
     # which build to publish by sorting versions, paths or modification times.
-    ending = f'-{platform}{PLATFORMS[platform][1][0]}'
-    versions = {
-        p.name.removeprefix('prismlink-v').removesuffix(ending)
-        for p in candidates
-        if p.name.startswith('prismlink-v') and p.name.endswith(ending)
-    }
-    versions = {v for v in versions if SEMVER_RE.fullmatch(v)}
+    versions: set[str] = set()
+    for ext in PLATFORMS[platform][1]:
+        ending = f'-{platform}{ext}'
+        for p in candidates:
+            if p.name.startswith('prismlink-v') and p.name.endswith(ending):
+                v = p.name.removeprefix('prismlink-v').removesuffix(ending)
+                if SEMVER_RE.fullmatch(v):
+                    versions.add(v)
     if len(versions) > 1:
         raise ValueError(f'Ambiguous {platform} versions: {sorted(versions)}')
     return next(iter(versions), None)
@@ -98,10 +106,14 @@ def _select_installer(
         }
         matching = [p for p in candidates if p.name in names[suffix]]
     else:
-        # Windows, macOS and Relay jobs already emit the exact canonical name.
-        matching = [p for p in candidates if p.name == canonical]
-        if not matching and version:
-            matching = [p for p in candidates if p.name == f'prismlink-v{version}-{platform}{suffix}']
+        # Prefer versioned inputs when a version is known; fall back to unversioned canonical names.
+        matching = (
+            [p for p in candidates if p.name == f'prismlink-v{version}-{platform}{suffix}']
+            if version
+            else []
+        )
+        if not matching:
+            matching = [p for p in candidates if p.name == canonical]
 
     if not matching:
         raise FileNotFoundError(f'No matching {suffix} installer for {platform} (version {version or "unknown"})')
@@ -115,6 +127,7 @@ def package(
     platform: str,
     target: str,
     *,
+    version: str | None = None,
     source_dir: Path | None = None,
     output_dir: Path | None = None,
 ) -> list[Path]:
@@ -143,18 +156,19 @@ def package(
         # A versioned relay archive also ends in "-linux-x64.tar.gz".
         and not (platform == 'linux-x64' and p.name.endswith('-relay-linux-x64.tar.gz'))
     )
-    version = _release_version(root, platform, candidates)
+    resolved_version = _release_version(root, platform, candidates, explicit_version=version)
     # Resolve every input before publishing any part of a multi-file bundle.
-    selected = {suffix: _select_installer(candidates, suffix, platform, version) for suffix in suffixes}
+    selected = {suffix: _select_installer(candidates, suffix, platform, resolved_version) for suffix in suffixes}
 
     out_root = output_dir if output_dir is not None else (root / 'artifacts')
     if not out_root.is_absolute():
         out_root = root / out_root
     out_root.mkdir(parents=True, exist_ok=True)
 
+    prefix = f'prismlink-v{resolved_version}' if resolved_version else 'prismlink'
     exported: list[Path] = []
     for suffix, installer in selected.items():
-        dest = out_root / f'prismlink-{platform}{suffix}'
+        dest = out_root / f'{prefix}-{platform}{suffix}'
         tmp = dest.with_name(f'.{dest.name}.tmp.{os.getpid()}')
         shutil.copy2(installer, tmp)
         if suffix == '.AppImage':
@@ -168,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--platform', required=True, choices=tuple(PLATFORMS))
     parser.add_argument('--target', required=True)
+    parser.add_argument('--version', default=None)
     parser.add_argument('--source-dir', type=Path, default=None)
     parser.add_argument('--output-dir', type=Path, default=None)
     args = parser.parse_args(argv)
@@ -177,6 +192,7 @@ def main(argv: list[str] | None = None) -> int:
         root,
         args.platform,
         args.target,
+        version=args.version,
         source_dir=args.source_dir,
         output_dir=args.output_dir,
     ):

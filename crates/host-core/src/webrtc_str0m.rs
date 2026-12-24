@@ -176,6 +176,7 @@ pub struct Str0mWebRtcGateway {
     fallback_arbiter: OnceLock<Arc<crate::ControlArbiter>>,
     fallback_vmic_mixer: Arc<crate::SharedVirtualMicMixer>,
     argon2_sem: Arc<tokio::sync::Semaphore>,
+    self_weak: Weak<Self>,
 }
 
 fn video_codec_to_u8(codec: VideoCodec) -> u8 {
@@ -260,7 +261,7 @@ impl Str0mWebRtcGateway {
         let (annotation_tx, _) = broadcast::channel(64);
         let (peer_shutdown_tx, _) = watch::channel(0u64);
 
-        Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
             host_name,
             platform_os: platform_os.to_owned(),
             video_factory,
@@ -295,7 +296,49 @@ impl Str0mWebRtcGateway {
             fallback_arbiter: OnceLock::new(),
             fallback_vmic_mixer: Arc::new(crate::SharedVirtualMicMixer::new()),
             argon2_sem: Arc::new(tokio::sync::Semaphore::new(4)),
+            self_weak: weak.clone(),
         })
+    }
+
+    fn spawn_standalone_transition<F>(&self, work: F)
+    where
+        F: FnOnce(Arc<Self>) + Send + 'static,
+    {
+        let Some(gw) = self.self_weak.upgrade() else {
+            self.standalone_transitioning
+                .store(false, Ordering::Release);
+            return;
+        };
+        let run = move || {
+            work(Arc::clone(&gw));
+            gw.standalone_transitioning.store(false, Ordering::Release);
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(run);
+        } else if std::thread::Builder::new()
+            .name("prismlink-webrtc-transition".into())
+            .spawn(run)
+            .is_err()
+        {
+            self.standalone_transitioning
+                .store(false, Ordering::Release);
+        }
+    }
+
+    fn owns_virtual_camera(&self, admin_session_id: Option<u64>) -> bool {
+        let Some(sid) = admin_session_id else {
+            return true;
+        };
+        let Some(admin) = self
+            .admin_state
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(Weak::upgrade)
+        else {
+            return true;
+        };
+        admin.vcam_owner_session_id.load(Ordering::Acquire) == sid
     }
 
     fn active_vmic_mixer(&self) -> Arc<crate::SharedVirtualMicMixer> {
@@ -521,15 +564,15 @@ impl Str0mWebRtcGateway {
         max_bitrate_kbps: u32,
     ) {
         let pref_u8 = video_codec_to_u8(preferred_codec);
+        let mut guard = self.standalone_media.lock().unwrap();
+        if guard.is_some() {
+            self.standalone_media_running.store(true, Ordering::Release);
+            return;
+        }
         self.preferred_web_codec.store(pref_u8, Ordering::Release);
         let native_active = self.native_stream_count.load(Ordering::Acquire) > 0;
         let native_codec = self.native_video_codec.load(Ordering::Acquire);
         if native_active && native_codec == pref_u8 {
-            return;
-        }
-        let mut guard = self.standalone_media.lock().unwrap();
-        if guard.is_some() {
-            self.standalone_media_running.store(true, Ordering::Release);
             return;
         }
 
@@ -991,6 +1034,7 @@ impl Str0mWebRtcGateway {
                 SocketAddr::new(peer_ip, 0),
                 auth_via,
                 Duration::from_secs(30),
+                None,
             );
             match tokio::time::timeout(Duration::from_secs(30), approval_rx).await {
                 Ok(Ok(ApprovalDecision::Accept(perms))) => {
@@ -1277,9 +1321,9 @@ impl WebRtcGatewayHook for Str0mWebRtcGateway {
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
             {
-                self.stop_standalone_media_for_native_reuse();
-                self.standalone_transitioning
-                    .store(false, Ordering::Release);
+                self.spawn_standalone_transition(|gw| {
+                    gw.stop_standalone_media_for_native_reuse();
+                });
             }
             let _ = self.video_tx.send(packet.clone());
         } else if !self.standalone_media_running.load(Ordering::Acquire)
@@ -1289,16 +1333,16 @@ impl WebRtcGatewayHook for Str0mWebRtcGateway {
                 .is_ok()
         {
             // Native client is streaming a codec WebRTC browsers cannot decode (e.g. HEVC):
-            // keep the browser live via an isolated standalone H.264/AV1 pipeline instead of black screen.
+            // keep the browser live via an isolated standalone H.264/AV1 pipeline off the fan-out thread.
             let target_codec = u8_to_web_codec(web_codec);
             info!(
                 native_codec = ?packet.codec,
                 web_codec = ?target_codec,
                 "Native stream codec incompatible with WebRTC peer; activating standalone WebRTC pipeline"
             );
-            self.ensure_standalone_media_if_needed(target_codec, 20_000);
-            self.standalone_transitioning
-                .store(false, Ordering::Release);
+            self.spawn_standalone_transition(move |gw| {
+                gw.ensure_standalone_media_if_needed(target_codec, 20_000);
+            });
         }
     }
 
@@ -1335,10 +1379,17 @@ impl WebRtcGatewayHook for Str0mWebRtcGateway {
             };
             if remaining == 0 {
                 self.native_video_codec.store(0, Ordering::Release);
-                if self.active_peers.load(Ordering::Acquire) > 0 {
-                    // Last native client disconnected while browser peers remain -> spin up standalone loop
+                if self.active_peers.load(Ordering::Acquire) > 0
+                    && self
+                        .standalone_transitioning
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    // Last native client disconnected while browser peers remain -> spin up standalone loop off-thread
                     let pref = u8_to_web_codec(self.preferred_web_codec.load(Ordering::Acquire));
-                    self.ensure_standalone_media_if_needed(pref, 20_000);
+                    self.spawn_standalone_transition(move |gw| {
+                        gw.ensure_standalone_media_if_needed(pref, 20_000);
+                    });
                 }
             }
         }
@@ -1400,6 +1451,7 @@ struct WebStatusResponse {
     require_session_approval: bool,
     privacy_supported: bool,
     gamepad_supported: bool,
+    allow_file_browser_delete: bool,
 }
 
 /// Per AOM AV1 RTP Payload Spec §5, `OBU_TEMPORAL_DELIMITER` (type 2, typically `[0x12, 0x00]`)
@@ -1545,10 +1597,13 @@ async fn run_str0m_peer_loop(
                 Ok(Output::Event(ev)) => match ev {
                     Event::Connected => {
                         info!("WebRTC browser peer DTLS/ICE connected");
-                        gw.ensure_standalone_media_if_needed(
-                            negotiated_web_codec,
-                            max_bitrate_kbps,
-                        );
+                        let gw_bg = Arc::clone(&gw);
+                        tokio::task::spawn_blocking(move || {
+                            gw_bg.ensure_standalone_media_if_needed(
+                                negotiated_web_codec,
+                                max_bitrate_kbps,
+                            );
+                        });
                         gw.request_keyframe_from_peer(true);
                     }
                     Event::MediaAdded(m) => match m.kind {
@@ -1645,6 +1700,7 @@ async fn run_str0m_peer_loop(
                         } else if md.params.spec().codec == Codec::H264
                             && !peer_state.effective_view_only()
                             && peer_state.camera_active
+                            && gw.owns_virtual_camera(peer_state.admin_session_id)
                             && gw.current_settings().virtual_camera_enabled
                         {
                             // Browser uplink H.264 video track -> Host PipeWire virtual camera
@@ -1790,16 +1846,13 @@ async fn run_str0m_peer_loop(
                     })
                     .await;
                 }
-                if let Some(cid) = control_cid
-                    && let Some(mut ch) = rtc.channel(cid)
-                {
-                    match arb_ev {
+                if control_cid.is_some() {
+                    let msg = match arb_ev {
                         crate::ControlArbiterEvent::StateChanged(snap) => {
-                            let msg = control_state_to_web_json(&snap);
-                            let _ = ch.write(false, msg.as_bytes());
+                            Some(control_state_to_web_json(&snap))
                         }
-                        crate::ControlArbiterEvent::HandoffRequested(req) => {
-                            let msg = serde_json::json!({
+                        crate::ControlArbiterEvent::HandoffRequested(req) => Some(
+                            serde_json::json!({
                                 "type": "handoff_request",
                                 "request_id": req.request_id,
                                 "requester_session_id": req.requester_session_id.to_string(),
@@ -1807,11 +1860,10 @@ async fn run_str0m_peer_loop(
                                 "reason": req.reason,
                                 "timeout_secs": req.timeout_secs,
                             })
-                            .to_string();
-                            let _ = ch.write(false, msg.as_bytes());
-                        }
-                        crate::ControlArbiterEvent::HandoffResolved(res) => {
-                            let msg = serde_json::json!({
+                            .to_string(),
+                        ),
+                        crate::ControlArbiterEvent::HandoffResolved(res) => Some(
+                            serde_json::json!({
                                 "type": "handoff_result",
                                 "request_id": res.request_id,
                                 "approved": res.approved,
@@ -1819,18 +1871,18 @@ async fn run_str0m_peer_loop(
                                 "new_controller_name": res.new_controller_name,
                                 "reason": res.reason,
                             })
-                            .to_string();
-                            let _ = ch.write(false, msg.as_bytes());
-                        }
+                            .to_string(),
+                        ),
                         crate::ControlArbiterEvent::BecameObserver
-                        | crate::ControlArbiterEvent::BecameController => {}
+                        | crate::ControlArbiterEvent::BecameController => None,
+                    };
+                    if let Some(msg) = msg && pending_replies.len() < 128 {
+                        pending_replies.push_back(msg);
                     }
                 }
             }
             Some(admin_chat) = admin_chat_rx.recv() => {
-                if let Some(cid) = control_cid
-                    && let Some(mut ch) = rtc.channel(cid)
-                {
+                if control_cid.is_some() && pending_replies.len() < 128 {
                     let msg = serde_json::json!({
                         "type": "chat",
                         "message_id": admin_chat.message_id,
@@ -1840,7 +1892,7 @@ async fn run_str0m_peer_loop(
                         "timestamp_unix": admin_chat.timestamp_unix,
                     })
                     .to_string();
-                    let _ = ch.write(false, msg.as_bytes());
+                    pending_replies.push_back(msg);
                 }
             }
             _ = tokio::time::sleep(sleep_dur) => {
@@ -1959,10 +2011,10 @@ async fn run_str0m_peer_loop(
             }
             chat_msg = chat_rx.recv() => {
                 if let Ok(json_str) = chat_msg
-                    && let Some(cid) = control_cid
-                    && let Some(mut ch) = rtc.channel(cid)
+                    && control_cid.is_some()
+                    && pending_replies.len() < 128
                 {
-                    let _ = ch.write(false, json_str.as_bytes());
+                    pending_replies.push_back(json_str);
                 }
             }
             ann_msg = annotation_rx.recv() => {
@@ -2865,19 +2917,33 @@ fn handle_web_control_json(
             }
         }
         "mouse_rel" if input_allowed => {
-            let dx = val.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            let dy = val.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            let _ = gw.input.move_mouse_relative(dx, dy);
+            if state
+                .input_session(gw)
+                .is_some_and(|(arbiter, id)| arbiter.is_controller(id))
+            {
+                let dx = val.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let dy = val.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                if dx.is_finite() && dy.is_finite() {
+                    let _ = gw.input.move_mouse_relative(dx, dy);
+                }
+            }
         }
         "mouse_abs" if input_allowed => {
-            let x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
-            let y = val.get("y").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
-            let disp = val
-                .get("display_id")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u32)
-                .unwrap_or(state.active_display_id);
-            let _ = gw.input.move_mouse_absolute(x, y, disp);
+            if state
+                .input_session(gw)
+                .is_some_and(|(arbiter, id)| arbiter.is_controller(id))
+            {
+                let x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+                let y = val.get("y").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+                let disp = val
+                    .get("display_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32)
+                    .unwrap_or(state.active_display_id);
+                if x.is_finite() && y.is_finite() {
+                    let _ = gw.input.move_mouse_absolute(x, y, disp);
+                }
+            }
         }
         "mouse_btn" if input_allowed => {
             let btn = match val.get("button").and_then(|v| v.as_u64()).unwrap_or(1) {
@@ -2896,9 +2962,16 @@ fn handle_web_control_json(
             }
         }
         "mouse_scroll" if input_allowed => {
-            let dx = val.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            let dy = val.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            let _ = gw.input.mouse_scroll(dx, dy);
+            if state
+                .input_session(gw)
+                .is_some_and(|(arbiter, id)| arbiter.is_controller(id))
+            {
+                let dx = val.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let dy = val.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                if dx.is_finite() && dy.is_finite() {
+                    let _ = gw.input.mouse_scroll(dx, dy);
+                }
+            }
         }
         "key" if input_allowed => {
             if let Some(code) = val.get("code").and_then(|v| v.as_str())
@@ -2929,6 +3002,9 @@ fn handle_web_control_json(
             if let Some(text) = val.get("text").and_then(|v| v.as_str())
                 && !text.is_empty()
                 && text.len() <= 4096
+                && state
+                    .input_session(gw)
+                    .is_some_and(|(arbiter, id)| arbiter.is_controller(id))
             {
                 let _ = gw.input.inject_utf8_text(text);
             }
@@ -3263,6 +3339,34 @@ fn handle_web_control_json(
                 .clamp(5, 60) as u32;
             let vcam = gw.virtual_camera.read().unwrap().clone();
             if enabled {
+                if let Some(sid) = state.admin_session_id
+                    && let Some(admin) = gw
+                        .admin_state
+                        .read()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                {
+                    let cur_owner = admin.vcam_owner_session_id.load(Ordering::Acquire);
+                    let owner_alive = cur_owner != 0
+                        && cur_owner != sid
+                        && admin
+                            .active_sessions
+                            .read()
+                            .unwrap()
+                            .contains_key(&cur_owner);
+                    if owner_alive {
+                        replies.push(
+                            serde_json::json!({
+                                "type": "camera_status",
+                                "active": false,
+                                "error": "virtual camera is currently in use by another session",
+                            })
+                            .to_string(),
+                        );
+                        return replies;
+                    }
+                }
                 state.camera_width = width;
                 state.camera_height = height;
                 match vcam.start(width, height, fps) {
@@ -3335,6 +3439,7 @@ fn handle_web_control_json(
         }
         "camera_frame"
             if state.camera_active
+                && gw.owns_virtual_camera(state.admin_session_id)
                 && hset.virtual_camera_enabled
                 && !state.effective_view_only() =>
         {
@@ -3772,6 +3877,7 @@ async fn handle_http_connection<S>(
                 require_session_approval: hset.require_session_approval,
                 privacy_supported,
                 gamepad_supported,
+                allow_file_browser_delete: hset.allow_file_browser_delete,
             })
             .unwrap_or_default();
             let _ = write_http_response(&mut stream, 200, "application/json", &payload, None).await;

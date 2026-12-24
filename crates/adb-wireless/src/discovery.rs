@@ -63,6 +63,16 @@ pub fn discover_adb_services(
     service_type: &str,
     timeout: Duration,
 ) -> Result<Vec<DiscoveredAdbService>, AdbError> {
+    discover_adb_services_filtered(service_type, timeout, true)
+}
+
+/// Snapshot-browse for Android Wireless Debugging mDNS services with explicit loopback filtering
+/// (`allow_loopback = false` on Desktop prevents LAN mDNS responders from spoofing `127.0.0.1`).
+pub fn discover_adb_services_filtered(
+    service_type: &str,
+    timeout: Duration,
+    allow_loopback: bool,
+) -> Result<Vec<DiscoveredAdbService>, AdbError> {
     let daemon = ServiceDaemon::new().map_err(|e| AdbError::Mdns(e.to_string()))?;
     let receiver = daemon
         .browse(service_type)
@@ -84,7 +94,7 @@ pub fn discover_adb_services(
                     .get_addresses()
                     .iter()
                     .copied()
-                    .filter(|ip| is_safe_adb_target_ip(*ip, true))
+                    .filter(|ip| is_safe_adb_target_ip(*ip, allow_loopback))
                     .map(|ip| SocketAddr::new(ip, port))
                     .collect();
                 if !addrs.is_empty() {

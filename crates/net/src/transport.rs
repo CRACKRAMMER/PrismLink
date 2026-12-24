@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use prismlink_protocol::{
     ChannelId, LinkProfile, OuterHeader, ProtocolError, TcpMuxFrame, UdpCipherSession,
     UdpPacketType, UdpRxCipher, UdpTxCipher, outer_flags,
@@ -91,6 +91,72 @@ pub async fn read_tcp_mux_frame_limited<R: AsyncRead + Unpin>(
         flags,
         payload: Bytes::from(buf),
     })
+}
+
+/// Cancellation-safe streaming reader for length-prefixed `TcpMuxFrame`s.
+///
+/// Unlike `read_tcp_mux_frame` (which uses sequential `read_exact` calls into local buffers and
+/// discards partially read bytes if cancelled inside `tokio::select!`), `TcpMuxReader` retains
+/// unread bytes in an internal `BytesMut` across polls and only awaits cancellation-safe
+/// `AsyncReadExt::read_buf`.
+pub struct TcpMuxReader<R> {
+    reader: R,
+    buf: BytesMut,
+    max_payload_len: usize,
+}
+
+impl<R: AsyncRead + Unpin> TcpMuxReader<R> {
+    pub fn new(reader: R) -> Self {
+        Self::with_limit(reader, TcpMuxFrame::MAX_PAYLOAD_LEN)
+    }
+
+    pub fn with_limit(reader: R, max_payload_len: usize) -> Self {
+        Self {
+            reader,
+            buf: BytesMut::with_capacity(4096),
+            max_payload_len,
+        }
+    }
+
+    pub async fn next_frame(&mut self) -> Result<TcpMuxFrame, NetError> {
+        loop {
+            if self.buf.len() >= TcpMuxFrame::HEADER_LEN {
+                let hdr: [u8; TcpMuxFrame::HEADER_LEN] =
+                    self.buf[..TcpMuxFrame::HEADER_LEN].try_into().unwrap();
+                let (channel, flags, len) = TcpMuxFrame::decode_header(&hdr)?;
+                if len > self.max_payload_len {
+                    return Err(NetError::Protocol(ProtocolError::InvalidPayload(format!(
+                        "TCP mux frame payload {len} exceeds max allowed {}",
+                        self.max_payload_len
+                    ))));
+                }
+                let total = TcpMuxFrame::HEADER_LEN + len;
+                if self.buf.len() >= total {
+                    self.buf.advance(TcpMuxFrame::HEADER_LEN);
+                    let payload = self.buf.split_to(len).freeze();
+                    return Ok(TcpMuxFrame {
+                        channel,
+                        flags,
+                        payload,
+                    });
+                }
+                let needed = (total - self.buf.len()).min(64 * 1024);
+                if self.buf.capacity() - self.buf.len() < needed {
+                    self.buf.reserve(needed);
+                }
+            } else if self.buf.capacity() - self.buf.len() < 256 {
+                self.buf.reserve(4096);
+            }
+
+            let n = self.reader.read_buf(&mut self.buf).await?;
+            if n == 0 {
+                return Err(NetError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "TCP mux stream closed",
+                )));
+            }
+        }
+    }
 }
 
 /// Native ultra-low-latency transport pairing:
@@ -272,5 +338,55 @@ impl<S: AsyncRead + AsyncWrite + Send + Sync + 'static> Transport for NativeTran
             tx.update_link_profile(&profile);
         }
         *self.profile.write().unwrap() = profile;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn tcp_mux_reader_is_cancellation_safe_under_select_interruption() {
+        let (mut writer, reader_io) = tokio::io::duplex(64);
+        let expected: Vec<Vec<u8>> = (0..32u8)
+            .map(|i| {
+                let len = ((i as usize) * 19 + 3) % 257;
+                (0..len).map(|j| i.wrapping_add(j as u8)).collect()
+            })
+            .collect();
+        let to_send = expected.clone();
+
+        let writer_task = tokio::spawn(async move {
+            for (idx, payload) in to_send.into_iter().enumerate() {
+                let frame = TcpMuxFrame::new(ChannelId::ControlSignaling, Bytes::from(payload));
+                let encoded = frame.encode().unwrap();
+                let step = (idx % 5) + 1;
+                for chunk in encoded.chunks(step) {
+                    writer.write_all(chunk).await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+            }
+            writer.shutdown().await.unwrap();
+        });
+
+        let mut mux_reader = TcpMuxReader::new(reader_io);
+        let mut received = Vec::with_capacity(expected.len());
+        let mut cancel_ticks = 0usize;
+        while received.len() < expected.len() {
+            tokio::select! {
+                res = mux_reader.next_frame() => {
+                    let frame = res.expect("cancellation-safe reader must never lose framing");
+                    assert_eq!(frame.channel, ChannelId::ControlSignaling);
+                    received.push(frame.payload.to_vec());
+                }
+                _ = tokio::task::yield_now() => {
+                    cancel_ticks += 1;
+                }
+            }
+        }
+        writer_task.await.unwrap();
+        assert!(cancel_ticks > 0, "expected select! cancellations to occur");
+        assert_eq!(received, expected);
     }
 }

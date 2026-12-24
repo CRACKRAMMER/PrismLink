@@ -17,6 +17,12 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
 
+    <!-- Android 11+ package visibility for zero-dep Shizuku / Sui Tier 1 activation -->
+    <queries>
+        <package android:name="moe.shizuku.privileged.api" />
+        <provider android:authorities="moe.shizuku.privileged.api.shizuku" />
+    </queries>
+
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
@@ -72,6 +78,14 @@
             android:name=".host.PrismLinkBinderProvider"
             android:authorities="${applicationId}.binder"
             android:exported="true" />
+
+        <!-- Zero-dep Shizuku / Sui Binder receiver provider -->
+        <provider
+            android:name=".host.PrismLinkShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
         <!-- Notification direct-reply handler for Wireless ADB 6-digit pairing code -->
         <receiver

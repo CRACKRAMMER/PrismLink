@@ -143,6 +143,21 @@ export async function setTrayLocale(locale: "zh-CN" | "en"): Promise<void> {
 const trayActions = ["toggle_host", "pin_qr", "collaboration", "toggle_sync", "media_previous", "media_play", "media_next"] as const;
 export type TrayAction = (typeof trayActions)[number];
 
+export interface HostAccessNotice {
+  kind: "pair" | "approve" | "connected";
+  name: string;
+  address: string;
+  remaining_secs: number;
+}
+
+export async function listenHostAccess(
+  handler: (notice: HostAccessNotice) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<HostAccessNotice>("prismlink://host-access", ({ payload }) => handler(payload));
+}
+
 export async function listenTrayActions(
   handler: (action: TrayAction) => void,
 ): Promise<() => void> {
@@ -907,6 +922,7 @@ export function createLocalHostAdminAdapter(): HostAdminAdapter {
 // ---- PrismLink 2.0 Persistent User-Session Peer Daemon IPC Bridge ----
 
 export interface CollaborationStatus {
+  pairing_generation?: string | null;
   device_id?: string;
   device_name?: string;
   listen_addr?: string;
@@ -923,6 +939,14 @@ export interface RemoteRequest {
 
 export async function showCollaborationWindow(): Promise<void> {
   if (isTauriRuntime()) await tauriInvoke("show_collaboration_window");
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+  await tauriInvoke("open_external_url", { url });
 }
 
 export async function daemonSetCollaboration(enabled: boolean): Promise<void> {
@@ -957,7 +981,7 @@ export async function daemonGetStatus(): Promise<CollaborationStatus> {
   return tauriInvoke("daemon_get_status");
 }
 
-export async function daemonIssuePin(): Promise<{ pin?: string; ttl_secs?: number; addresses?: string[] }> {
+export async function daemonIssuePin(): Promise<{ pin?: string; ttl_secs?: number; addresses?: string[]; pairing_generation?: string | null }> {
   if (!isTauriRuntime()) throw new Error("Desktop app required");
   return tauriInvoke("daemon_issue_pin");
 }
@@ -1034,15 +1058,15 @@ export async function adbPairWireless(
 export async function adbActivateAndroidHost(
   host: string,
   port: number,
-  apkPath: string,
   binderToken: string,
+  apkPath?: string | null,
   packageName = "com.crackrammer.prismlink",
 ): Promise<{ output: string }> {
   if (!isTauriRuntime()) return { output: "" };
   return tauriInvoke("adb_activate_android_host", {
     host,
     port,
-    apkPath,
+    apkPath: apkPath ?? null,
     packageName,
     binderToken,
   });

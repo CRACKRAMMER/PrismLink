@@ -153,8 +153,8 @@ pub fn hid_usage_to_win_scancode(hid: u16) -> Option<(u16, bool)> {
 /// Convert PrismLink `GamepadState.buttons` bitmask into ViGEmBus `XUSB_REPORT.wButtons` flags.
 pub fn gamepad_buttons_to_xusb(mask: u32) -> u16 {
     let mut out: u16 = 0;
-    // PrismLink button bit convention (matching client-desktop & Android):
-    // 0:A, 1:B, 2:X, 3:Y, 4:LB, 5:RB, 6:Back, 7:Start, 8:Guide, 9:LS, 10:RS,
+    // PrismLink button bit convention (matching client-desktop, Android & host-linux):
+    // 0:A, 1:B, 2:X, 3:Y, 4:Back, 5:Guide, 6:Start, 7:LS, 8:RS, 9:LB, 10:RB,
     // 11:DUp, 12:DDown, 13:DLeft, 14:DRight
     if mask & (1 << 0) != 0 {
         out |= 0x1000; // XUSB_GAMEPAD_A
@@ -169,25 +169,25 @@ pub fn gamepad_buttons_to_xusb(mask: u32) -> u16 {
         out |= 0x8000; // XUSB_GAMEPAD_Y
     }
     if mask & (1 << 4) != 0 {
-        out |= 0x0100; // XUSB_GAMEPAD_LEFT_SHOULDER
-    }
-    if mask & (1 << 5) != 0 {
-        out |= 0x0200; // XUSB_GAMEPAD_RIGHT_SHOULDER
-    }
-    if mask & (1 << 6) != 0 {
         out |= 0x0020; // XUSB_GAMEPAD_BACK
     }
-    if mask & (1 << 7) != 0 {
-        out |= 0x0010; // XUSB_GAMEPAD_START
-    }
-    if mask & (1 << 8) != 0 {
+    if mask & (1 << 5) != 0 {
         out |= 0x0400; // XUSB_GAMEPAD_GUIDE
     }
-    if mask & (1 << 9) != 0 {
+    if mask & (1 << 6) != 0 {
+        out |= 0x0010; // XUSB_GAMEPAD_START
+    }
+    if mask & (1 << 7) != 0 {
         out |= 0x0040; // XUSB_GAMEPAD_LEFT_THUMB
     }
-    if mask & (1 << 10) != 0 {
+    if mask & (1 << 8) != 0 {
         out |= 0x0080; // XUSB_GAMEPAD_RIGHT_THUMB
+    }
+    if mask & (1 << 9) != 0 {
+        out |= 0x0100; // XUSB_GAMEPAD_LEFT_SHOULDER
+    }
+    if mask & (1 << 10) != 0 {
+        out |= 0x0200; // XUSB_GAMEPAD_RIGHT_SHOULDER
     }
     if mask & (1 << 11) != 0 {
         out |= 0x0001; // XUSB_GAMEPAD_DPAD_UP
@@ -247,6 +247,12 @@ mod tests {
     #[test]
     fn vigem_xusb_button_mapping_maps_all_standard_buttons() {
         assert_eq!(gamepad_buttons_to_xusb(1 << 0), 0x1000); // A
-        assert_eq!(gamepad_buttons_to_xusb((1 << 7) | (1 << 11)), 0x0011); // Start + DPadUp
+        assert_eq!(gamepad_buttons_to_xusb(1 << 4), 0x0020); // Back
+        assert_eq!(gamepad_buttons_to_xusb(1 << 5), 0x0400); // Guide
+        assert_eq!(gamepad_buttons_to_xusb((1 << 6) | (1 << 11)), 0x0011); // Start + DPadUp
+        assert_eq!(gamepad_buttons_to_xusb(1 << 7), 0x0040); // LS
+        assert_eq!(gamepad_buttons_to_xusb(1 << 8), 0x0080); // RS
+        assert_eq!(gamepad_buttons_to_xusb(1 << 9), 0x0100); // LB
+        assert_eq!(gamepad_buttons_to_xusb(1 << 10), 0x0200); // RB
     }
 }

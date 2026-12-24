@@ -86,11 +86,18 @@ class LowLatencyVideoDecoder(
         }?.name
     }
 
+    private fun clampDimensions(width: Int, height: Int): Pair<Int, Int> {
+        // Symmetric portrait & landscape bounds (supports modern portrait Android hosts up to
+        // 1080x2400 / 1152x2560 as well as 4K 3840x2160 desktops without infinite IDR re-creates).
+        val safeW = (width.coerceIn(240, 3840) and 1.inv()).coerceAtLeast(240)
+        val safeH = (height.coerceIn(240, 3840) and 1.inv()).coerceAtLeast(240)
+        return safeW to safeH
+    }
+
     private fun startLocked(width: Int, height: Int) {
         stopLocked()
         val mime = resolveMime()
-        val safeW = width.coerceIn(640, 3840)
-        val safeH = height.coerceIn(360, 2160)
+        val (safeW, safeH) = clampDimensions(width, height)
 
         fun createAndStart(softwareOnly: Boolean): MediaCodec {
             val format = MediaFormat.createVideoFormat(mime, safeW, safeH).apply {
@@ -164,11 +171,12 @@ class LowLatencyVideoDecoder(
                     idrReasonToRequest = "android-awaiting-idr"
                 }
             } else {
-                if (isIdr && frameWidth >= 640 && frameHeight >= 360 &&
-                    (frameWidth != curWidth || frameHeight != curHeight)
+                val (targetW, targetH) = clampDimensions(frameWidth, frameHeight)
+                if (isIdr && frameWidth >= 240 && frameHeight >= 240 &&
+                    (targetW != curWidth || targetH != curHeight)
                 ) {
-                    Log.i(TAG, "Reconfiguring MediaCodec for dynamic resolution ${frameWidth}x${frameHeight}")
-                    tryStartLocked(frameWidth, frameHeight)
+                    Log.i(TAG, "Reconfiguring MediaCodec for dynamic resolution ${targetW}x${targetH} (raw ${frameWidth}x${frameHeight})")
+                    tryStartLocked(targetW, targetH)
                 }
                 val mc = codec ?: return
                 try {

@@ -153,6 +153,24 @@ pub async fn open_validated_url_in_browser(safe_url: &str) -> bool {
     res.is_ok()
 }
 
+/// Escape arbitrary user/notification text for safe WinRT Toast XML insertion.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn escape_toast_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() && c != '\n' && c != '\t' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Cross-platform desktop notification center bridge (non-blocking, zero shell string interpolation).
 pub struct DesktopNotificationBridge;
 
@@ -186,7 +204,43 @@ impl NotificationPlatformBridge for DesktopNotificationBridge {
             )
             .await;
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "windows")]
+        {
+            let xml = format!(
+                "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+                escape_toast_xml(&summary),
+                escape_toast_xml(&body),
+            );
+            let _ = tokio::task::spawn_blocking(move || {
+                use windows::Data::Xml::Dom::XmlDocument;
+                use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+                use windows::Win32::System::WinRT::{
+                    RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize,
+                };
+                use windows::core::HSTRING;
+
+                // SAFETY: Paired RoInitialize/RoUninitialize on a blocking worker thread.
+                let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+                let show_res = (|| -> windows::core::Result<()> {
+                    let doc = XmlDocument::new()?;
+                    doc.LoadXml(&HSTRING::from(xml))?;
+                    let toast = ToastNotification::CreateToastNotification(&doc)?;
+                    let notifier = ToastNotificationManager::CreateToastNotifierWithId(
+                        &HSTRING::from("com.crackrammer.prismlink"),
+                    )?;
+                    notifier.Show(&toast)
+                })();
+                if let Err(err) = show_res {
+                    debug!(%err, "Windows native toast notification unavailable; kept in UI feed");
+                }
+                if initialized {
+                    // SAFETY: Matches the successful RoInitialize above on the same thread.
+                    unsafe { RoUninitialize() };
+                }
+            })
+            .await;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
             debug!(summary, body, "notification synced to UI notification feed");
         }
@@ -254,4 +308,20 @@ fn thumbnail(raw: &[u8]) -> Option<Vec<u8>> {
         .encode_image(&image)
         .ok()?;
     (bytes.len() <= 12 * 1024).then_some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_toast_xml;
+
+    #[test]
+    fn escape_toast_xml_neutralizes_xml_injection_and_control_chars() {
+        let raw = "Hi <User> & \"Team\" 'Ops'\0\x07\n\tOK";
+        let escaped = escape_toast_xml(raw);
+        assert_eq!(
+            escaped,
+            "Hi &lt;User&gt; &amp; &quot;Team&quot; &apos;Ops&apos;\n\tOK"
+        );
+        assert!(!escaped.contains('<') && !escaped.contains('>') && !escaped.contains('\0'));
+    }
 }

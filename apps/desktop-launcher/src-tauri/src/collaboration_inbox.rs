@@ -1,6 +1,6 @@
 //! A small memory-only inbox. A peer can offer a URL, but only a specific
 //! user action on the local device can open it. Never echo content on a lock screen.
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -106,15 +106,21 @@ async fn notify(share: bool) {
     } else {
         locale.text("New device request", "有新的设备请求")
     };
+    notify_desktop(
+        title,
+        locale.text("Open Collaboration to review.", "请打开「跨端协同」查看。"),
+    )
+    .await;
+}
+
+pub(crate) async fn notify_desktop(title: &str, body: &str) {
     let message = SyncedNotification {
         from_device_id: String::new(),
         notif_key: String::new(),
         package_name: "PrismLink".into(),
         app_name: "PrismLink".into(),
         title: title.into(),
-        body: locale
-            .text("Open Collaboration to review.", "请打开「跨端协同」查看。")
-            .into(),
+        body: body.into(),
         post_time_ms: 0,
         icon_hash_hex: String::new(),
         actions: vec![],
@@ -134,6 +140,17 @@ pub fn start(daemon: &Arc<PeerDaemon>) -> tokio::task::JoinHandle<()> {
         items: Mutex::default(),
     });
     daemon.set_plugin_ipc_router(inbox.clone());
+    // A network reconnect must not be reported as a new pairing. Only a
+    // successful PIN exchange changes pairing time, not last_seen_unix.
+    let mut pairings: HashMap<_, _> = daemon
+        .trust_store()
+        .read()
+        .unwrap()
+        .list_active()
+        .into_iter()
+        .filter(|r| r.trust_source == "pairing_pin")
+        .map(|r| (r.device_id, r.paired_at_unix))
+        .collect();
     tokio::spawn(async move {
         // Do not let stale frontend actions resolve to a new share after daemon restart.
         let mut next = std::time::SystemTime::now()
@@ -161,6 +178,22 @@ pub fn start(daemon: &Arc<PeerDaemon>) -> tokio::task::JoinHandle<()> {
                 }
                 event = changes.recv() => match event {
                     Err(RecvError::Closed) => break,
+                    Ok(PluginUiEvent::PeerConnected { device_id, .. }) => {
+                        let Ok(id) = device_id.parse::<DeviceId>() else { continue };
+                        let Some(d) = inbox.daemon.upgrade() else { break };
+                        let stamp = d.trust_store().read().unwrap().get(&id)
+                            .filter(|record| !record.revoked && record.trust_source == "pairing_pin")
+                            .map(|record| record.paired_at_unix);
+                        if let Some(stamp) = stamp && pairings.insert(id, stamp) != Some(stamp) {
+                            let settings = crate::settings::get_client_settings();
+                            let locale = TrayLocale::resolve(settings.as_ref().map_or("system", |s| s.ui.locale.as_str()));
+                            let body = format!("{} · {}", id.short_fingerprint(), locale.text(
+                                "Review access in Collaboration → Devices & permissions.",
+                                "请在「跨端协同 → 设备与权限」核对授权。",
+                            ));
+                            notify_desktop(locale.text("Device paired for collaboration", "已配对协同设备"), &body).await;
+                        }
+                    }
                     Ok(PluginUiEvent::UrlOrTextShared { from_device_id, is_url, content, .. }) => {
                         let Ok(device_id) = from_device_id.parse() else { continue };
                         let Some(d) = inbox.daemon.upgrade() else { break };

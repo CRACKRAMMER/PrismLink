@@ -429,7 +429,7 @@ fn record_picked_file(path: &std::path::Path) {
     map.insert(canon, now + Duration::from_secs(600));
 }
 
-fn is_user_picked_file(raw: &str) -> bool {
+pub(crate) fn is_user_picked_file(raw: &str) -> bool {
     let Ok(canon) = std::fs::canonicalize(raw) else {
         return false;
     };
@@ -469,9 +469,17 @@ pub async fn daemon_issue_pin() -> Result<serde_json::Value, String> {
     .await
     .unwrap_or_default()
     .into_iter()
-    .filter(|ip| !ip.is_loopback() && ip.is_ipv4() && !ip.is_unspecified())
+    .filter(|ip| {
+        !ip.is_loopback()
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && match ip {
+                IpAddr::V4(_) => true,
+                IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
+            }
+    })
     .collect();
-    addresses.sort();
+    addresses.sort_by_key(|ip| (ip.is_ipv6(), *ip));
     let mut invitation = call_daemon(DaemonIpcRequest::IssuePairingPin).await?;
     invitation["addresses"] = serde_json::json!(addresses);
     Ok(invitation)
@@ -556,14 +564,17 @@ pub async fn daemon_plugin_action(
 pub async fn adb_discover_wireless(timeout_ms: Option<u64>) -> Result<serde_json::Value, String> {
     let dur = Duration::from_millis(timeout_ms.unwrap_or(1500).clamp(250, 8_000));
     tokio::task::spawn_blocking(move || {
-        let pairing = prismlink_adb_wireless::discover_adb_services(
+        // Disallow loopback mDNS responses on Desktop so LAN attackers cannot spoof 127.0.0.1.
+        let pairing = prismlink_adb_wireless::discover_adb_services_filtered(
             prismlink_adb_wireless::MDNS_ADB_TLS_PAIRING,
             dur,
+            false,
         )
         .map_err(|e| e.to_string())?;
-        let connect = prismlink_adb_wireless::discover_adb_services(
+        let connect = prismlink_adb_wireless::discover_adb_services_filtered(
             prismlink_adb_wireless::MDNS_ADB_TLS_CONNECT,
             dur,
+            false,
         )
         .map_err(|e| e.to_string())?;
         Ok::<_, String>(serde_json::json!({
@@ -606,10 +617,11 @@ pub async fn adb_pair_wireless(
 pub async fn adb_activate_android_host(
     host: String,
     port: u16,
-    apk_path: String,
+    apk_path: Option<String>,
     package_name: Option<String>,
     binder_token: String,
 ) -> Result<serde_json::Value, String> {
+    let _ = apk_path; // Never trust caller-supplied APK paths; always resolve via `pm path` on device.
     let addr =
         parse_host_port(&host, port).map_err(|e| format!("invalid ADB connect address: {e}"))?;
     let pkg = package_name
@@ -620,19 +632,25 @@ pub async fn adb_activate_android_host(
     if pkg != "com.crackrammer.prismlink" {
         return Err("unsupported package_name: only com.crackrammer.prismlink is permitted".into());
     }
-    let launch_cmd =
-        prismlink_adb_wireless::build_privileged_daemon_launch_cmd(&apk_path, pkg, &binder_token)
-            .map_err(|e| e.to_string())?;
     let key_path = legacy_daemon_data_dir().join("adb_identity_rsa.pem");
     let kp = tokio::task::spawn_blocking(move || {
         prismlink_adb_wireless::AdbRsaKeypair::load_or_create(&key_path).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())??;
+    let resolved_apk = prismlink_adb_wireless::resolve_prismlink_apk_path_over_adb(addr, &kp)
+        .await
+        .map_err(|e| e.to_string())?;
+    let launch_cmd = prismlink_adb_wireless::build_privileged_daemon_launch_cmd(
+        &resolved_apk,
+        pkg,
+        &binder_token,
+    )
+    .map_err(|e| e.to_string())?;
     let stdout = prismlink_adb_wireless::run_wireless_adb_shell(addr, &kp, &launch_cmd)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({ "output": stdout }))
+    Ok(serde_json::json!({ "output": stdout, "apk_path": resolved_apk }))
 }
 
 /// Optional Desktop USB wired fallback detection (uses host-installed `adb` binary if available).

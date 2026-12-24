@@ -80,7 +80,23 @@ export function translateErrorToGuide(
     };
   }
 
-  if (lower.includes("429") || lower.includes("too_many_attempts") || lower.includes("rate")) {
+  if (/device revoked|peer revoked|revoked during authentication|pairing revoked/.test(lower)) {
+    return {
+      code: "DEVICE_REVOKED",
+      severity: "warn",
+      title: zh ? "设备已解除配对" : "Device unpaired",
+      summary: zh
+        ? "请核实双方身份，再用新配对码建立信任。"
+        : "Verify both devices and pair again with a fresh PIN.",
+      fixSteps: zh
+        ? ["在协同中心选择设备并重新配对", "或在对方升级后重新请求远控，输入新的远控配对码并等待对方审批"]
+        : ["Pair again in Collaboration", "Or update the host, reconnect with a fresh remote PIN and wait for approval"],
+      primaryActionLabel: zh ? "打开协同中心" : "Open Collaboration",
+      primaryActionKind: "open_collaboration",
+    };
+  }
+
+  if (/\b429\b|too_many_attempts|rate[ _-]?limit/.test(lower)) {
     return {
       code: "PIN_RATE_LIMITED",
       severity: "warn",
@@ -105,8 +121,8 @@ export function translateErrorToGuide(
         ? "被控端开启了有人值守手动审批，对方拒绝了本次连接请求或 30 秒内未确认。"
         : "The host requires manual session approval and either declined this request or did not respond within 30 seconds.",
       fixSteps: zh
-        ? ["请确认被控端操作者点击「允许完全控制」或「仅观看」", "若为无人值守主机，可在被控端管理台关闭手动审批或对已配对设备放行"]
-        : ["Ask the host operator to click Accept or View-Only", "For unattended machines, disable approval or allow paired devices in Host Console"],
+        ? ["请确认被控端操作者点击「按已授权权限接入」或「仅观看」", "若对方未收到请求，请核实设备身份与远控权限后重试"]
+        : ["Ask the host operator to accept within policy or choose View-Only", "If no request appears, verify the device and its remote access permissions before retrying"],
       primaryActionLabel: zh ? "重新请求连接" : "Retry Connection",
       primaryActionKind: "retry",
     };
@@ -144,7 +160,7 @@ export function translateErrorToGuide(
     };
   }
 
-  if (lower.includes("derp") || lower.includes("relay")) {
+  if (/\bderp\b|tailscale.*relay|relay.*derp/.test(lower)) {
     return {
       code: "TAILSCALE_DERP",
       severity: "warn",
@@ -259,18 +275,23 @@ export function translateErrorToGuide(
     };
   }
 
-  if (lower.includes("client_bin") || lower.includes("not found") || lower.includes("spawn")) {
+  if (
+    lower.includes("stream_bin_spawn_failed") ||
+    lower.includes("client_bin") ||
+    lower.includes("prismlink-client") ||
+    lower.includes("prismlink stream")
+  ) {
     return {
       code: "CLIENT_BINARY_MISSING",
       severity: "error",
-      title: zh ? "未找到原生串流引擎 prismlink-client" : "Native streaming binary prismlink-client not found",
+      title: zh ? "无法启动原生串流进程 prismlink stream" : "Unable to launch native streaming engine (prismlink stream)",
       summary: zh
-        ? "桌面启动器按 PRISMLINK_CLIENT_BIN → 同目录兄弟程序 → PATH 顺序未找到原生串流客户端。"
-        : "Launcher could not locate prismlink-client via PRISMLINK_CLIENT_BIN, sibling directory, or PATH.",
+        ? "桌面启动器未能拉起原生串流引擎（检查 PRISMLINK_STREAM_BIN、当前 prismlink 程序路径与系统运行库）。"
+        : "Launcher could not spawn the native streaming engine via PRISMLINK_STREAM_BIN, the unified prismlink binary, or PATH.",
       fixSteps: zh
-        ? ["构建或安装 prismlink-client 并放置于启动器同级目录或系统 PATH 中"]
-        : ["Build or install prismlink-client alongside the launcher binary or in PATH"],
-      fixCommand: "cargo build --release --bin prismlink-client",
+        ? ["确认安装完整的统一二进制 prismlink 并具备可执行权限，且系统已安装 SDL3 / Vulkan 依赖"]
+        : ["Verify the unified prismlink binary is installed, executable, and its SDL3/Vulkan libraries are present"],
+      fixCommand: "cargo build --release --manifest-path apps/desktop-launcher/src-tauri/Cargo.toml --bin prismlink",
       primaryActionLabel: zh ? "重试" : "Retry",
       primaryActionKind: "retry",
     };

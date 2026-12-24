@@ -21,6 +21,7 @@ import java.io.FileDescriptor
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 interface AndroidHostFrameSink {
     fun pushEncodedAnnexBFrame(
@@ -165,7 +166,7 @@ class AndroidHostPipeline(
     private var encoder: MediaCodec? = null
     private var inputSurface: Surface? = null
     private var videoThread: Thread? = null
-    private var audioReadPfd: ParcelFileDescriptor? = null
+    private var audioReadPfd = AtomicReference<ParcelFileDescriptor?>(null)
     private var audioThread: Thread? = null
     private var dimmedPhysicalScreen = false
 
@@ -226,7 +227,7 @@ class AndroidHostPipeline(
         activeDisplayId.set(displayId)
         running.set(true)
 
-        if (config.independentVirtualDisplay && config.turnOffPhysicalScreen) {
+        if (config.turnOffPhysicalScreen) {
             dimmedPhysicalScreen = runCatching {
                 privileged.setPhysicalDisplayPowerMode(PowerCompat.POWER_MODE_OFF)
             }.getOrDefault(false)
@@ -290,7 +291,7 @@ class AndroidHostPipeline(
                         setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
                         setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                         setInteger(MediaFormat.KEY_PRIORITY, 0)
-                        if (useLowLatency) {
+                        if (useLowLatency && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
                             setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                         }
                     }
@@ -317,11 +318,13 @@ class AndroidHostPipeline(
             return false to null
         }
         return try {
-            // Strictly use SOCK_SEQPACKET so every PCM frame preserves atomic 4-byte f32 boundaries
-            // with zero partial-write alignment static.
+            // Strictly use SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC so every PCM frame preserves
+            // atomic 4-byte f32 boundaries AND both ends are non-blocking even on Android 10 (API 29)
+            // where Os.fcntlInt is unavailable.
             val fd0 = FileDescriptor()
             val fd1 = FileDescriptor()
-            Os.socketpair(OsConstants.AF_UNIX, OsConstants.SOCK_SEQPACKET, 0, fd0, fd1)
+            val sockType = OsConstants.SOCK_SEQPACKET or LINUX_SOCK_NONBLOCK or LINUX_SOCK_CLOEXEC
+            Os.socketpair(OsConstants.AF_UNIX, sockType, 0, fd0, fd1)
             var pfd0: ParcelFileDescriptor? = null
             var pfd1: ParcelFileDescriptor? = null
             try {
@@ -362,7 +365,7 @@ class AndroidHostPipeline(
                 bridge.markAudioDegraded(reason)
                 false to reason
             } else {
-                audioReadPfd = readEnd
+                audioReadPfd.getAndSet(readEnd)?.let { prev -> runCatching { prev.close() } }
                 val frameBytes = AudioCaptureCompat.frameBytesForDurationMs(config.audioFrameDurationMs)
                 val step48k = if (config.audioFrameDurationMs >= 20) 960u else 480u
                 audioThread = Thread({
@@ -436,7 +439,10 @@ class AndroidHostPipeline(
                 )
             }
         } finally {
-            runCatching { readEnd.close() }
+            // Single-owner atomic FD close so drainAudioSocketpair and stopLocked never double-close.
+            if (audioReadPfd.compareAndSet(readEnd, null)) {
+                runCatching { readEnd.close() }
+            }
         }
     }
 
@@ -519,6 +525,41 @@ class AndroidHostPipeline(
         }
     }
 
+    fun setPhysicalScreenOff(off: Boolean): Boolean = synchronized(lifecycleLock) {
+        if (!running.get()) return@synchronized false
+        val mode = if (off) PowerCompat.POWER_MODE_OFF else PowerCompat.POWER_MODE_NORMAL
+        val ok = runCatching { privileged.setPhysicalDisplayPowerMode(mode) }.getOrDefault(false)
+        if (ok) {
+            dimmedPhysicalScreen = off
+        }
+        ok
+    }
+
+    fun setAudioCaptureEnabled(enabled: Boolean, frameDurationMs: Int = 10): Pair<Boolean, String?> =
+        synchronized(lifecycleLock) {
+            if (!running.get()) return@synchronized (false to null)
+            if (!enabled) {
+                runCatching { privileged.stopAudioCapture() }
+                val aThread = audioThread
+                audioThread = null
+                aThread?.interrupt()
+                if (aThread != null && aThread !== Thread.currentThread()) {
+                    runCatching { aThread.join(400L) }
+                }
+                audioReadPfd.getAndSet(null)?.let { pfd -> runCatching { pfd.close() } }
+                return@synchronized (false to null)
+            }
+            if (audioThread != null && audioReadPfd.get() != null) {
+                return@synchronized (true to null)
+            }
+            startAudioSocketpairWithDegradation(
+                AndroidHostSessionConfig(
+                    enableAudioCapture = true,
+                    audioFrameDurationMs = frameDurationMs,
+                ),
+            )
+        }
+
     fun stop() = synchronized(lifecycleLock) {
         stopLocked()
     }
@@ -532,8 +573,7 @@ class AndroidHostPipeline(
         if (aThread != null && aThread !== Thread.currentThread()) {
             runCatching { aThread.join(500L) }
         }
-        runCatching { audioReadPfd?.close() }
-        audioReadPfd = null
+        audioReadPfd.getAndSet(null)?.let { pfd -> runCatching { pfd.close() } }
 
         val did = activeDisplayId.getAndSet(-1)
         if (did >= 0) {
@@ -562,6 +602,10 @@ class AndroidHostPipeline(
     }
 
     companion object {
+        // Universal Linux ABI flags on arm64/x86_64/arm/x86 (octal 04000 / 02000000).
+        private const val LINUX_SOCK_NONBLOCK = 0x800
+        private const val LINUX_SOCK_CLOEXEC = 0x80000
+
         private fun extractCsdFromFormat(fmt: MediaFormat): ByteArray? {
             val out = ByteArrayOutputStream()
             for (key in listOf("csd-0", "csd-1", "csd-2")) {

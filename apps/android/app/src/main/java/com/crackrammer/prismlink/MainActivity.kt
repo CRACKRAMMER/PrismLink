@@ -9,7 +9,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.wifi.WifiManager
@@ -38,11 +37,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.calculateCentroid
-import androidx.compose.foundation.gestures.calculatePan
-import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -134,6 +128,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -158,6 +153,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.crackrammer.prismlink.host.PrismLinkPeerService
+import com.crackrammer.prismlink.host.OPEN_HOST_REQUESTS
+import com.crackrammer.prismlink.host.AndroidHostServiceSnapshot
 import com.crackrammer.prismlink.ui.CollaborationScreen
 import com.crackrammer.prismlink.ui.PairedDeviceSection
 import com.crackrammer.prismlink.ui.AndroidHostScreen
@@ -178,6 +175,9 @@ import com.crackrammer.prismlink.ui.QuickPairSheet
 import com.crackrammer.prismlink.ui.HostSettingsBottomSheet
 import com.crackrammer.prismlink.ui.SavedHostCardAndroid
 import com.crackrammer.prismlink.ui.VirtualGamepadOverlay
+import com.crackrammer.prismlink.ui.VirtualControlKind
+import com.crackrammer.prismlink.ui.StreamOptionsDialog
+import com.crackrammer.prismlink.ui.label
 import com.crackrammer.prismlink.ui.linkBadgeTint
 import com.crackrammer.prismlink.ui.rememberHardwarePeripheralState
 import uniffi.prismlink_client_ffi.AndroidAnnotationEvent
@@ -203,7 +203,7 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
-enum class TouchControlMode { Trackpad, DirectTouch }
+enum class TouchControlMode { Trackpad, DirectTouch, Relative }
 
 private enum class HomeTab { Devices, Collaboration, Host, Settings }
 
@@ -246,6 +246,10 @@ private data class ConnectTargetSnapshot(
     val overrideHeight: Int? = null,
     val overrideFps: Int? = null,
     val overrideCodec: String? = null,
+    val overrideBitrateMbps: Int? = null,
+    val overrideOrientation: String? = null,
+    val overrideTouchMode: String? = null,
+    val overrideChroma444: Boolean? = null,
 )
 
 private data class PinChallengeState(
@@ -269,6 +273,9 @@ class MainActivity : ComponentActivity() {
     private val client by lazy {
         PrismLinkAndroidClient.newWithStorageDir(filesDir.absolutePath)
     }
+    internal val heldInput by lazy { HeldStreamInput(client::sendKey, client::sendMouseButton) }
+    private val openHost = mutableStateOf(false)
+    private val openCollab = mutableStateOf(false)
     private val pendingDeepLink = mutableStateOf<String?>(null)
     @Volatile
     private var streamingActive: Boolean = false
@@ -286,6 +293,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        openHost.value = intent?.action == OPEN_HOST_REQUESTS
+        openCollab.value = intent?.action == PrismLinkPeerService.OPEN_COLLABORATION
         pendingDeepLink.value = intent?.dataString
         setContent {
             val prefs = remember { getSharedPreferences("prismlink_ui_prefs", Context.MODE_PRIVATE) }
@@ -314,11 +323,6 @@ class MainActivity : ComponentActivity() {
             }
 
             LaunchedEffect(darkTheme, isStreaming, keepScreenOn) {
-                requestedOrientation = if (isStreaming) {
-                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                } else {
-                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                }
                 if (isStreaming && keepScreenOn) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 } else {
@@ -349,6 +353,10 @@ class MainActivity : ComponentActivity() {
                         themeMode = next
                         prefs.edit().putString("theme_mode", next.name).apply()
                     },
+                    openHostRequests = openHost.value,
+                    onHostOpened = { openHost.value = false },
+                    openCollaboration = openCollab.value,
+                    onCollaborationOpened = { openCollab.value = false },
                     incomingDeepLink = pendingDeepLink.value,
                     onDeepLinkConsumed = { pendingDeepLink.value = null },
                     onStreamingChanged = { active ->
@@ -377,9 +385,25 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
+        openHost.value = intent.action == OPEN_HOST_REQUESTS
+        openCollab.value = intent.action == PrismLinkPeerService.OPEN_COLLABORATION
         pendingDeepLink.value = intent.dataString
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            // Android 10+ restricts ClipboardManager.getPrimaryClip() to the focused window:
+            // re-read clipboard on focus gain so text copied in other apps syncs automatically.
+            PrismLinkPeerService.syncClipboardFromForeground(this)
+        } else if (streamingActive) {
+            heldInput.releaseAll()
+            if (hardwarePadActive) client.sendGamepadState(0u, 0u, 0, 0, 0, 0, 0u, 0u)
+        }
+    }
+
+    @android.annotation.SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         // Guard against hijacking keyboard input when chat/files/dictation/disconnect dialogs are open!
         if (streamingActive && !modalOverlayOpen) {
@@ -402,10 +426,10 @@ class MainActivity : ComponentActivity() {
                 val hid = AndroidHidMapper.keyCodeToHidUsage(event.keyCode)
                 if (hid != null) {
                     if (event.action == KeyEvent.ACTION_DOWN) {
-                        client.sendKey(hid, true)
+                        if (event.repeatCount == 0) heldInput.key("physical-${event.deviceId}-$hid", hid, true)
                         return true
                     } else if (event.action == KeyEvent.ACTION_UP) {
-                        client.sendKey(hid, false)
+                        heldInput.key("physical-${event.deviceId}-$hid", hid, false)
                         return true
                     }
                 }
@@ -440,6 +464,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        if (streamingActive) heldInput.releaseAll()
         super.onDestroy()
         streamingActive = false
         modalOverlayOpen = false
@@ -471,6 +496,10 @@ private fun PrismLinkApp(
     onSelectLang: (AndroidLang) -> Unit,
     themeMode: AndroidThemeMode,
     onSelectTheme: (AndroidThemeMode) -> Unit,
+    openHostRequests: Boolean,
+    onHostOpened: () -> Unit,
+    openCollaboration: Boolean = false,
+    onCollaborationOpened: () -> Unit = {},
     incomingDeepLink: String?,
     onDeepLinkConsumed: () -> Unit,
     onStreamingChanged: (Boolean) -> Unit,
@@ -501,6 +530,11 @@ private fun PrismLinkApp(
         syncPeerId = null
         showSyncPair = false
     }
+    fun openSyncPeer(id: String) {
+        activeTab = HomeTab.Collaboration
+        syncPeerId = id
+        showSyncPair = false
+    }
 
     var filterMode by remember { mutableStateOf(DeviceFilter.All) }
     var searchQuery by remember { mutableStateOf("") }
@@ -525,6 +559,39 @@ private fun PrismLinkApp(
         scope.launch {
             snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    LaunchedEffect(openHostRequests, connectedCodec) {
+        if (openHostRequests && connectedCodec == null) {
+            selectTab(HomeTab.Host)
+            showQuickPairSheet = false
+            onHostOpened()
+        }
+    }
+    LaunchedEffect(openCollaboration, connectedCodec) {
+        if (openCollaboration && connectedCodec == null) {
+            selectTab(HomeTab.Collaboration)
+            showQuickPairSheet = false
+            onCollaborationOpened()
+        }
+    }
+    var peerSnapshot by remember { mutableStateOf(PrismLinkPeerService.currentSnapshot()) }
+    val accessAlert = peerSnapshot.accessAlert
+    DisposableEffect(Unit) {
+        val listener: (AndroidHostServiceSnapshot) -> Unit = { peerSnapshot = it }
+        PrismLinkPeerService.addSnapshotListener(listener)
+        onDispose { PrismLinkPeerService.removeSnapshotListener(listener) }
+    }
+    LaunchedEffect(accessAlert?.key) {
+        val alert = accessAlert ?: return@LaunchedEffect
+        if (connectedCodec == null && activeTab != HomeTab.Host) {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            val result = snackbarHostState.showSnackbar(
+                alert.title, if (zh) "查看" else "Review",
+                duration = androidx.compose.material3.SnackbarDuration.Short,
+            )
+            if (result == androidx.compose.material3.SnackbarResult.ActionPerformed) selectTab(HomeTab.Host)
         }
     }
 
@@ -599,8 +666,8 @@ private fun PrismLinkApp(
             width = (target.overrideWidth ?: settings.width).toUInt(),
             height = (target.overrideHeight ?: settings.height).toUInt(),
             fps = (target.overrideFps ?: settings.fps).toUInt(),
-            bitrateKbps = (settings.bitrateMbps * 1000).toUInt(),
-            chroma444 = settings.chroma444,
+            bitrateKbps = ((target.overrideBitrateMbps ?: settings.bitrateMbps) * 1000).toUInt(),
+            chroma444 = target.overrideChroma444 ?: settings.chroma444,
             hdr10 = settings.hdr10,
             muteHostSpeakers = settings.muteHostSpeakers,
             requestAutoUnlock = target.autoUnlockOnConnect,
@@ -609,7 +676,7 @@ private fun PrismLinkApp(
     }
 
     fun reportConnectionFailure(target: ConnectTargetSnapshot, err: Throwable) {
-        if (err.message.orEmpty().contains("revoked", ignoreCase = true)) {
+        if (err.message.orEmpty().contains("Pair again in Collaboration", ignoreCase = true)) {
             selectTab(HomeTab.Collaboration)
             showSyncPair = true
             showNotice(if (zh) "授权已撤销或无法读取，请用新的协同码重新配对" else "Access revoked or unavailable. Pair again with a new sync code.")
@@ -688,7 +755,9 @@ private fun PrismLinkApp(
             }
             addAll(peer.remoteEndpoints)
         }.filter { it.isNotBlank() }.distinct()
-        if (addresses.isEmpty() && saved?.relayServer.isNullOrBlank()) {
+        val effectiveRelay = saved?.relayServer?.takeIf { it.isNotBlank() }
+            ?: settings.defaultRelayServer.takeIf { it.isNotBlank() }
+        if (addresses.isEmpty() && effectiveRelay.isNullOrBlank()) {
             showNotice(if (zh) "未获取远控地址，请通过配对页添加远控地址" else "No remote address. Add the host from Pair.")
             return
         }
@@ -697,24 +766,48 @@ private fun PrismLinkApp(
             candidates = addresses,
             udpPort = lan?.udpPort?.toInt() ?: saved?.udpPort ?: if (peer.platformOs.equals("android", true)) 48989 else 48990,
             pin = "", hostId = peer.deviceId, password = "",
-            relayServer = saved?.relayServer,
-            relayKey = if (saved?.relayServer != null) settings.defaultRelayKey.ifBlank { null } else null,
+            relayServer = effectiveRelay,
+            relayKey = if (effectiveRelay != null) settings.defaultRelayKey.ifBlank { null } else null,
             nameHint = peer.displayName, wolMac = saved?.wolMac ?: lan?.wolMac,
             autoUnlockOnConnect = saved?.autoUnlockOnConnect ?: false,
             overrideWidth = saved?.overrideWidth, overrideHeight = saved?.overrideHeight,
             overrideFps = saved?.overrideFps, overrideCodec = saved?.overrideCodec,
+            overrideBitrateMbps = saved?.overrideBitrateMbps,
+            overrideOrientation = saved?.overrideOrientation,
+            overrideTouchMode = saved?.overrideTouchMode,
+            overrideChroma444 = saved?.overrideChroma444,
         ))
     }
 
     LaunchedEffect(incomingDeepLink) {
-        val parsed = PairUriParser.parse(incomingDeepLink)
-        if (parsed != null) {
-            onDeepLinkConsumed()
-            if (parsed.isExpired()) {
-                showNotice(if (zh) "配对二维码已过期，请在被控端重新生成" else "Pairing QR expired; regenerate on Host")
-            } else {
-                pendingDeepLinkConfirm = parsed
+        val raw = incomingDeepLink ?: return@LaunchedEffect
+        onDeepLinkConsumed()
+        val parsed = PairUriParser.parse(raw)
+        if (parsed == null) {
+            showNotice(if (zh) "配对链接格式无效" else "Invalid pairing link")
+        } else if (parsed.isExpired()) {
+            showNotice(if (zh) "配对二维码已过期，请在被控端重新生成" else "Pairing QR expired; regenerate on Host")
+        } else if (parsed.scope == "collab") {
+            selectTab(HomeTab.Collaboration)
+            showSyncPair = true
+            val ep = parsed.primaryTcpEndpoint()
+            val pin = parsed.pin
+            if (!ep.isNullOrBlank() && !pin.isNullOrBlank() && PrismLinkPeerService.activeDaemon != null) {
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        runCatching { PrismLinkPeerService.activeDaemon?.connectPeer(ep, null, pin, false) }
+                    }
+                    PrismLinkPeerService.refreshSnapshot()
+                    if (res.isSuccess) {
+                        showSyncPair = false
+                        showNotice(if (zh) "已通过二维码配对协同设备" else "Paired collaboration device via QR")
+                    } else {
+                        showNotice(if (zh) "协同配对失败，请在协同页确认" else "Collaboration pairing failed; check Sync tab")
+                    }
+                }
             }
+        } else {
+            pendingDeepLinkConfirm = parsed
         }
     }
 
@@ -723,8 +816,24 @@ private fun PrismLinkApp(
         StreamScreen(
             zh = zh,
             client = client,
-            settings = settings,
+            settings = settings.copy(
+                width = lastTarget?.overrideWidth ?: settings.width,
+                height = lastTarget?.overrideHeight ?: settings.height,
+                fps = lastTarget?.overrideFps ?: settings.fps,
+                bitrateMbps = lastTarget?.overrideBitrateMbps ?: settings.bitrateMbps,
+                chroma444 = lastTarget?.overrideChroma444 ?: settings.chroma444,
+                streamOrientation = lastTarget?.overrideOrientation
+                    ?.let { n -> StreamOrientation.entries.firstOrNull { it.name == n } }
+                    ?: settings.streamOrientation,
+                defaultTouchMode = lastTarget?.overrideTouchMode
+                    ?.let { n -> TouchControlMode.entries.firstOrNull { it.name == n } }
+                    ?: settings.defaultTouchMode,
+            ),
             negotiatedCodec = connectedCodec!!,
+            onSaveGlobalSettings = { next ->
+                settings = next
+                AndroidSettingsStore.save(settingsPrefs, next)
+            },
             onModalOverlayChanged = onModalOverlayChanged,
             onHardwarePadChanged = onHardwarePadChanged,
             onReconnect = {
@@ -752,6 +861,7 @@ private fun PrismLinkApp(
                 }
             },
             onDisconnect = {
+                (context as? MainActivity)?.heldInput?.releaseAll()
                 client.disconnect()
                 lastTarget = null
                 connectedCodec = null
@@ -769,6 +879,25 @@ private fun PrismLinkApp(
                 showQrScanner = false
                 if (parsed.isExpired()) {
                     showNotice(if (zh) "配对二维码已过期" else "Pairing QR code expired")
+                } else if (parsed.scope == "collab") {
+                    selectTab(HomeTab.Collaboration)
+                    showSyncPair = true
+                    val ep = parsed.primaryTcpEndpoint()
+                    val pin = parsed.pin
+                    if (!ep.isNullOrBlank() && !pin.isNullOrBlank() && PrismLinkPeerService.activeDaemon != null) {
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                runCatching { PrismLinkPeerService.activeDaemon?.connectPeer(ep, null, pin, false) }
+                            }
+                            PrismLinkPeerService.refreshSnapshot()
+                            if (res.isSuccess) {
+                                showSyncPair = false
+                                showNotice(if (zh) "已通过二维码配对协同设备" else "Paired collaboration device via QR")
+                            } else {
+                                showNotice(if (zh) "协同配对失败，请在协同页确认" else "Collaboration pairing failed; check Sync tab")
+                            }
+                        }
+                    }
                 } else {
                     pendingDeepLinkConfirm = parsed
                 }
@@ -818,23 +947,37 @@ private fun PrismLinkApp(
             textContentColor = colors.textSecondary,
             title = { Text(if (zh) "信任并连接配对主机？" else "Trust & Connect Host?") },
             text = {
+                val safeHostName = (parsed.hostName ?: "PrismLink Host")
+                    .filter { c -> !c.isISOControl() && c !in '\u202A'..'\u202E' && c !in '\u2066'..'\u2069' }
+                    .trim()
+                    .take(64)
+                    .ifBlank { "PrismLink Host" }
+                val rawEp = parsed.addrs.take(4).joinToString(", ").ifBlank { parsed.relayServer ?: "LAN" }
+                val safeEp = rawEp
+                    .filter { c -> !c.isISOControl() && c !in '\u202A'..'\u202E' && c !in '\u2066'..'\u2069' }
+                    .take(160)
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        text = parsed.hostName ?: "PrismLink Host",
+                        text = safeHostName,
                         color = colors.textPrimary,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = "ID: ${parsed.hostId.takeLast(16).uppercase()}",
                         fontSize = 12.sp,
                         fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    val ep = parsed.addrs.joinToString(", ").ifBlank { parsed.relayServer ?: "LAN" }
                     Text(
-                        text = ep,
+                        text = safeEp,
                         fontSize = 12.sp,
                         fontFamily = FontFamily.Monospace,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             },
@@ -898,6 +1041,11 @@ private fun PrismLinkApp(
                         color = colors.textPrimary,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 12.5.sp,
+                    )
+                    if (!usePw) Text(
+                        if (zh) "首次配对或解除配对后，请在对方被控页生成新码。已配对设备重连通常只需对方批准。"
+                        else "For first pairing or after removal, generate a new code on the Host. Reconnects normally only need approval.",
+                        fontSize = 13.sp,
                     )
                     if (ch.unattendedPasswordAccepted) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -969,6 +1117,7 @@ private fun PrismLinkApp(
                 editingHost = null
                 showNotice(if (zh) "已保存 ${updated.displayName} 的单机配置" else "Saved settings for ${updated.displayName}")
             },
+            globalSettings = settings,
         )
     }
 
@@ -1017,9 +1166,17 @@ private fun PrismLinkApp(
         fun HomeContent(contentPadding: PaddingValues) {
             if (activeTab == HomeTab.Collaboration || syncPeerId != null) {
                 CollaborationScreen(
-                    zh = zh, selectedId = syncPeerId, onSelect = { syncPeerId = it },
-                    requestPair = showSyncPair, onPairVisible = { showSyncPair = it }, onRemote = ::connectPaired,
-                    notice = ::showNotice, modifier = Modifier.padding(contentPadding),
+                    zh = zh,
+                    selectedId = syncPeerId,
+                    onSelect = { id ->
+                        if (id == null) syncPeerId = null else openSyncPeer(id)
+                    },
+                    requestPair = showSyncPair,
+                    onPairVisible = { showSyncPair = it },
+                    discoveredHosts = discoveredHosts,
+                    onRemote = ::connectPaired,
+                    notice = ::showNotice,
+                    modifier = Modifier.padding(contentPadding),
                 )
             } else if (activeTab == HomeTab.Settings) {
                 AndroidSettingsScreen(
@@ -1040,7 +1197,7 @@ private fun PrismLinkApp(
             } else if (activeTab == HomeTab.Host) {
                 AndroidHostScreen(
                     zh = zh,
-                    onDevice = { syncPeerId = it },
+                    onDevice = ::openSyncPeer,
                     onShowNotice = { msg -> showNotice(msg) },
                     modifier = Modifier.padding(contentPadding),
                 )
@@ -1050,6 +1207,12 @@ private fun PrismLinkApp(
                 }
                 val filteredSaved = devices.saved
                 val unsavedDiscovered = devices.discovered
+                val pairedPeerIds = remember(peerSnapshot.pairedPeers) {
+                    peerSnapshot.pairedPeers.filterNot { it.revoked }.mapTo(HashSet()) { it.deviceId }
+                }
+                val savedHostIds = remember(filteredSaved) {
+                    filteredSaved.mapNotNullTo(HashSet()) { it.hostId }
+                }
 
                 LazyColumn(
                     modifier = Modifier
@@ -1059,7 +1222,13 @@ private fun PrismLinkApp(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     item(key = "paired_devices") {
-                        PairedDeviceSection(zh, onRemote = ::connectPaired, onSelect = { syncPeerId = it }, onOpen = { selectTab(HomeTab.Collaboration) })
+                        PairedDeviceSection(
+                            zh = zh,
+                            excludeIds = savedHostIds,
+                            onRemote = ::connectPaired,
+                            onSelect = ::openSyncPeer,
+                            onOpen = { selectTab(HomeTab.Collaboration) },
+                        )
                     }
                     if (connecting) {
                         item {
@@ -1334,6 +1503,10 @@ private fun PrismLinkApp(
                                             overrideHeight = host.overrideHeight,
                                             overrideFps = host.overrideFps,
                                             overrideCodec = host.overrideCodec,
+                                            overrideBitrateMbps = host.overrideBitrateMbps,
+                                            overrideOrientation = host.overrideOrientation,
+                                            overrideTouchMode = host.overrideTouchMode,
+                                            overrideChroma444 = host.overrideChroma444,
                                         ),
                                     )
                                 },
@@ -1358,9 +1531,13 @@ private fun PrismLinkApp(
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                     val addr = host.tcpAddr.ifBlank { host.relayServer.orEmpty() }
                                     if (addr.isNotBlank()) {
+                                        PrismLinkPeerService.suppressNextClipboardHash(addr)
                                         cm?.setPrimaryClip(ClipData.newPlainText("PrismLink Host", addr))
                                         showNotice(if (zh) "已复制地址：$addr" else "Copied: $addr")
                                     }
+                                },
+                                onOpenSync = host.hostId?.takeIf { it in pairedPeerIds }?.let { hid ->
+                                    { openSyncPeer(hid) }
                                 },
                                 onRemove = {
                                     savedHosts = SavedHostStore.remove(hostPrefs, host.id)
@@ -1630,6 +1807,7 @@ private fun StreamScreen(
     client: PrismLinkAndroidClient,
     settings: AndroidClientSettings,
     negotiatedCodec: String,
+    onSaveGlobalSettings: (AndroidClientSettings) -> Unit,
     onModalOverlayChanged: (Boolean) -> Unit,
     onHardwarePadChanged: (Boolean) -> Unit,
     onReconnect: suspend () -> Result<String>,
@@ -1637,12 +1815,16 @@ private fun StreamScreen(
     onDisconnect: () -> Unit,
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
     val colors = LocalPrismColors.current
     val scope = rememberCoroutineScope()
     val peripherals by rememberHardwarePeripheralState()
     val layoutPrefs = remember { context.getSharedPreferences("prismlink_gamepad_layout", Context.MODE_PRIVATE) }
 
-    var touchMode by remember { mutableStateOf(settings.defaultTouchMode) }
+    var sessionSettings by remember { mutableStateOf(settings) }
+    val touchMode = sessionSettings.defaultTouchMode
+    var showOptions by remember { mutableStateOf(false) }
+    var controlsExpanded by remember { mutableStateOf(false) }
     var showGamepadManual by remember { mutableStateOf(false) }
     var editGamepadLayout by remember { mutableStateOf(false) }
     var layoutProfiles by remember { mutableStateOf(GamepadLayoutStore.load(layoutPrefs).first) }
@@ -1651,8 +1833,6 @@ private fun StreamScreen(
 
     var hostAudioMuted by remember { mutableStateOf(settings.muteHostSpeakers) }
     var showPcKeyboard by remember { mutableStateOf(false) }
-    var showDictationBar by remember { mutableStateOf(false) }
-    var dictationText by remember { mutableStateOf("") }
     var telemetry by remember { mutableStateOf<AndroidTelemetrySnapshot?>(null) }
     var hostPerms by remember { mutableStateOf(client.sessionPermissions()) }
     var displays by remember { mutableStateOf<List<AndroidDisplayInfo>>(client.displays()) }
@@ -1707,6 +1887,13 @@ private fun StreamScreen(
     ) { }
 
     val activity = LocalActivity.current
+    StreamRotation(activity, sessionSettings.streamOrientation, videoWidth, videoHeight)
+    val input = remember(client, activity) {
+        (activity as? MainActivity)?.heldInput ?: HeldStreamInput(client::sendKey, client::sendMouseButton)
+    }
+    val focused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+    val lifecycle = (activity as? LifecycleOwner)?.lifecycle
+    var resumed by remember(lifecycle) { mutableStateOf(lifecycle?.currentState == Lifecycle.State.RESUMED) }
     LaunchedEffect(activity, settings) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || activity == null) return@LaunchedEffect
         val permission = Manifest.permission.POST_NOTIFICATIONS
@@ -1777,10 +1964,8 @@ private fun StreamScreen(
     var videoBoxSize by remember { mutableStateOf(IntSize(1, 1)) }
 
     val anyOverlayOpen = showChatSheet || showFilesSheet || showControlsSheet ||
-        showDictationBar || showDisconnectConfirm || pendingFileOffer != null
-    LaunchedEffect(anyOverlayOpen) {
-        onModalOverlayChanged(anyOverlayOpen)
-    }
+        showDisconnectConfirm || pendingFileOffer != null
+
 
     // M2 BackHandler: cleanly close overlays or prompt before disconnecting
     BackHandler {
@@ -1788,7 +1973,6 @@ private fun StreamScreen(
             showChatSheet -> showChatSheet = false
             showFilesSheet -> showFilesSheet = false
             showControlsSheet -> showControlsSheet = false
-            showDictationBar -> showDictationBar = false
             showPcKeyboard -> showPcKeyboard = false
             showWhiteboard -> showWhiteboard = false
             editGamepadLayout -> editGamepadLayout = false
@@ -1859,24 +2043,40 @@ private fun StreamScreen(
     var pendingHandoff by remember { mutableStateOf<AndroidControlHandoffEvent?>(null) }
     var handoffBannerMsg by remember { mutableStateOf<String?>(null) }
     val canTransferFiles = hostPerms.canTransferFiles(controlState?.isController == true)
-    val effectiveViewOnly =
-        hostPerms.viewOnly || !hostPerms.allowKeyboardMouse || (controlState?.isController == false)
-    val effectiveShowGamepad = (showGamepadManual || editGamepadLayout) && (!peripherals.hasHardwareGamepad || editGamepadLayout)
+    val effectiveViewOnly = hostPerms.viewOnly || !hostPerms.allowKeyboardMouse || controlState?.isController != true
+    val inputPaused = anyOverlayOpen || editGamepadLayout || showOptions || controlsExpanded ||
+        showWhiteboard || !focused || !resumed || reconnectingAttempt > 0 || userEnded || pendingHandoff != null
+    val canPoint = !effectiveViewOnly && !inputPaused
+    val effectiveShowGamepad = showGamepadManual || editGamepadLayout
+    val hasPadControls = activeLayout.controls.any {
+        it.visible && it.kind != VirtualControlKind.PC_KEY && it.kind != VirtualControlKind.MOUSE_BUTTON
+    }
     // The physical pad and the overlay share one local slot. Rebind on a
     // successful reconnect even when Compose coalesces the intermediate state.
     var streamSession by remember { mutableIntStateOf(0) }
+    val isAndroidHost = remember(negotiatedCodec, streamSession) {
+        runCatching { client.connectedHostPlatform() }.getOrDefault("") == "android"
+    }
     val padSource = gamepadSource(
         controller = controlState?.isController == true && !hostPerms.viewOnly &&
             !userEnded && reconnectingAttempt == 0,
         allowed = hostPerms.allowGamepad,
         hardware = peripherals.hasHardwareGamepad,
-        touch = effectiveShowGamepad && !editGamepadLayout,
+        touch = effectiveShowGamepad && !editGamepadLayout && hasPadControls,
     )
-    val padPaused = anyOverlayOpen || editGamepadLayout
+    val padPaused = inputPaused
+    val pointer = remember(streamSession, activeDisplayId) { StreamPointer() }
+    DisposableEffect(input, streamSession, canPoint, activeDisplayId, activeLayoutId) {
+        onModalOverlayChanged(!canPoint)
+        onDispose { input.releaseAll() }
+    }
     DisposableEffect(client, streamSession, padSource) {
         if (padSource != GamepadSource.NONE) client.attachGamepad(0u)
         onDispose {
-            if (padSource != GamepadSource.NONE) client.detachGamepad(0u)
+            if (padSource != GamepadSource.NONE) {
+                client.sendGamepadState(0u, 0u, 0, 0, 0, 0, 0u, 0u)
+                client.detachGamepad(0u)
+            }
         }
     }
     DisposableEffect(streamSession, padSource, padPaused) {
@@ -1886,13 +2086,21 @@ private fun StreamScreen(
         }
         onDispose { onHardwarePadChanged(false) }
     }
-    val latestViewOnly by rememberUpdatedState(effectiveViewOnly)
-    val latestHasExternalInput by rememberUpdatedState(peripherals.hasExternalMouseOrKeyboard)
+    val latestViewOnly by rememberUpdatedState(!canPoint)
+    val latestPointer by rememberUpdatedState(pointer)
+    var captureView by remember { mutableStateOf<SurfaceView?>(null) }
+    DisposableEffect(captureView, canPoint, peripherals.hasExternalMouseOrKeyboard) {
+        val view = captureView
+        if (canPoint && peripherals.hasExternalMouseOrKeyboard) {
+            view?.requestFocus()
+            view?.requestPointerCapture()
+        }
+        onDispose { view?.releasePointerCapture() }
+    }
     val latestNegotiatedCodec by rememberUpdatedState(negotiatedCodec)
 
     var decoder by remember { mutableStateOf<LowLatencyVideoDecoder?>(null) }
 
-    val lifecycle = (activity as? LifecycleOwner)?.lifecycle
     fun micAllowed() = lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED) == true &&
         !userEnded && reconnectingAttempt == 0 && !client.isDisconnected() &&
         !client.sessionPermissions().viewOnly && client.controlState().isController
@@ -1917,6 +2125,12 @@ private fun StreamScreen(
 
     DisposableEffect(lifecycle, mic) {
         val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                input.releaseAll()
+                resumed = false
+            } else if (event == Lifecycle.Event.ON_RESUME) {
+                resumed = true
+            }
             // Home can pause and resume without ever reaching STOP. The system
             // permission dialog also pauses us, so keep its pending request alive.
             if (event == Lifecycle.Event.ON_STOP || (event == Lifecycle.Event.ON_PAUSE && mic.enabled)) {
@@ -1998,10 +2212,28 @@ private fun StreamScreen(
     LaunchedEffect(Unit) {
         launch(Dispatchers.IO) {
             val micBytesScratch = ByteArray(960 * 4)
+            var configuredOutChannels = audioBridge.activeOutputChannels
             while (isActive) {
                 while (true) {
                     val pcm = client.pollAudioPcm() ?: break
-                    audioBridge.writePlaybackPcmBytes(pcm.pcmF32Le, pcm.pcmF32Le.size)
+                    val srcChannels = pcm.channels.toInt().coerceIn(1, 8)
+                    if (srcChannels != configuredOutChannels) {
+                        val wasMicOn = mic.enabled
+                        val actualOut = audioBridge.start(outputChannels = srcChannels)
+                        if (wasMicOn) {
+                            audioBridge.setMicEnabled(true)
+                        }
+                        configuredOutChannels = srcChannels
+                        if (actualOut != srcChannels) {
+                            // Hardware AAudio fell back (e.g. stereo speaker); downmix below.
+                        }
+                    }
+                    val outBytes = if (srcChannels > 2 && audioBridge.activeOutputChannels == 2) {
+                        LowLatencyAudioBridge.downmixInterleavedF32LeToStereo(pcm.pcmF32Le, srcChannels)
+                    } else {
+                        pcm.pcmF32Le
+                    }
+                    audioBridge.writePlaybackPcmBytes(outBytes, outBytes.size)
                 }
                 client.setAecDelayMs(audioBridge.playbackBufferedMs().roundToInt())
                 if (mic.enabled) {
@@ -2271,98 +2503,24 @@ private fun StreamScreen(
                 .fillMaxSize()
                 .onSizeChanged { videoBoxSize = it }
                 // Updating the viewport must not cancel the pointer coroutine mid-pinch.
-                .pointerInput(touchMode, videoBoxSize, effectiveViewOnly, showWhiteboard, editGamepadLayout, settings.trackpadSensitivity) {
-                    if (effectiveViewOnly || showWhiteboard || editGamepadLayout) return@pointerInput
-                    awaitEachGesture {
-                        val firstDown = awaitFirstDown(requireUnconsumed = false)
-                        val downTimeMs = System.currentTimeMillis()
-                        val downPos = firstDown.position
-                        var movedTotal = 0f
-                        var multiTouchSeen = false
-                        var lastSinglePos = downPos
-                        var scrollAccumY = 0f
-                        val viewport = ViewportGesture(zoomScale)
-
-                        fun mapToVideoNorm(pt: Offset): Pair<Float, Float> {
-                            val w = videoBoxSize.width.coerceAtLeast(1).toFloat()
-                            val h = videoBoxSize.height.coerceAtLeast(1).toFloat()
-                            val cx = w / 2f
-                            val cy = h / 2f
-                            val unzoomedX = (pt.x - cx - panOffset.x) / zoomScale + cx
-                            val unzoomedY = (pt.y - cy - panOffset.y) / zoomScale + cy
-                            return (unzoomedX / w).coerceIn(0f, 1f) to (unzoomedY / h).coerceIn(0f, 1f)
-                        }
-
-                        if (touchMode == TouchControlMode.DirectTouch) {
-                            val (nx, ny) = mapToVideoNorm(downPos)
-                            client.sendAbsoluteMouse(nx, ny, activeDisplayId.toUByte())
-                        }
-
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val pressed = event.changes.filter { it.pressed }
-                            if (pressed.isEmpty()) break
-
-                            if (pressed.size >= 2) {
-                                multiTouchSeen = true
-                                val nextZoom = viewport.nextZoom(event.calculateZoom())
-                                val panChange = event.calculatePan()
-                                if (nextZoom != null) {
-                                    panOffset = viewportPan(
-                                        videoBoxSize,
-                                        panOffset,
-                                        event.calculateCentroid(useCurrent = false),
-                                        panChange,
-                                        zoomScale,
-                                        nextZoom,
-                                    )
-                                    zoomScale = nextZoom
-                                } else {
-                                    scrollAccumY += panChange.y
-                                    val steps = (scrollAccumY / 36f).toInt()
-                                    if (steps != 0) {
-                                        scrollAccumY -= steps * 36f
-                                        client.sendScroll(0, steps.coerceIn(-12, 12).toShort())
-                                    }
-                                }
-                                event.changes.forEach { it.consume() }
-                            } else if (!multiTouchSeen) {
-                                val cur = pressed.first()
-                                val delta = cur.position - lastSinglePos
-                                lastSinglePos = cur.position
-                                movedTotal += delta.getDistance()
-                                if (movedTotal > 6f) {
-                                    cur.consume()
-                                    if (touchMode == TouchControlMode.DirectTouch) {
-                                        val (nx, ny) = mapToVideoNorm(cur.position)
-                                        client.sendAbsoluteMouse(nx, ny, activeDisplayId.toUByte())
-                                    } else {
-                                        val sens = settings.trackpadSensitivity.coerceIn(0.5f, 3.0f)
-                                        val dx = (delta.x * sens).roundToInt().coerceIn(-32767, 32767).toShort()
-                                        val dy = (delta.y * sens).roundToInt().coerceIn(-32767, 32767).toShort()
-                                        if (dx != 0.toShort() || dy != 0.toShort()) {
-                                            client.sendRelativeMouse(dx, dy)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if (!multiTouchSeen && movedTotal <= 12f) {
-                            val elapsed = System.currentTimeMillis() - downTimeMs
-                            if (touchMode == TouchControlMode.DirectTouch) {
-                                val (nx, ny) = mapToVideoNorm(downPos)
-                                client.sendAbsoluteMouse(nx, ny, activeDisplayId.toUByte())
-                            }
-                            if (elapsed >= 420L) {
-                                client.sendMouseButton(3u, true)
-                                client.sendMouseButton(3u, false)
-                            } else {
-                                client.sendMouseButton(1u, true)
-                                client.sendMouseButton(1u, false)
-                            }
-                        }
-                    }
+                .remoteTouch(
+                    client = client,
+                    input = input,
+                    pointer = pointer,
+                    allowViewport = !inputPaused,
+                    allowInput = canPoint,
+                    mode = touchMode,
+                    dragEnabled = sessionSettings.dragEnabled,
+                    sensitivity = sessionSettings.trackpadSensitivity,
+                    displayId = activeDisplayId,
+                    viewport = videoBoxSize,
+                    video = IntSize(videoWidth, videoHeight),
+                    pan = { panOffset },
+                    zoom = { zoomScale },
+                    onHaptic = { code -> runCatching { view.performHapticFeedback(code) } },
+                ) { pan, zoom ->
+                    panOffset = pan
+                    zoomScale = zoom
                 },
         ) {
             AndroidView(
@@ -2385,6 +2543,7 @@ private fun StreamScreen(
                                     val dx = event.x.roundToInt().coerceIn(-32767, 32767).toShort()
                                     val dy = event.y.roundToInt().coerceIn(-32767, 32767).toShort()
                                     if (dx != 0.toShort() || dy != 0.toShort()) {
+                                        latestPointer.move(Offset(dx.toFloat(), dy.toFloat()), videoWidth, videoHeight)
                                         client.sendRelativeMouse(dx, dy)
                                     }
                                     true
@@ -2395,7 +2554,7 @@ private fun StreamScreen(
                                         MotionEvent.BUTTON_TERTIARY -> 2u
                                         else -> 1u
                                     }
-                                    client.sendMouseButton(btn, true)
+                                    input.button("physical-mouse-$btn", btn.toInt(), true)
                                     true
                                 }
                                 MotionEvent.ACTION_BUTTON_RELEASE -> {
@@ -2404,7 +2563,7 @@ private fun StreamScreen(
                                         MotionEvent.BUTTON_TERTIARY -> 2u
                                         else -> 1u
                                     }
-                                    client.sendMouseButton(btn, false)
+                                    input.button("physical-mouse-$btn", btn.toInt(), false)
                                     true
                                 }
                                 MotionEvent.ACTION_SCROLL -> {
@@ -2430,14 +2589,13 @@ private fun StreamScreen(
                                 dec.start()
                                 decoder = dec
                                 client.requestIdr("android-surface-ready")
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && latestHasExternalInput) {
-                                    requestFocus()
-                                    requestPointerCapture()
-                                }
+                                captureView = this@apply
                             }
 
                             override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {}
                             override fun surfaceDestroyed(h: SurfaceHolder) {
+                                input.releaseAll()
+                                captureView = null
                                 decoder?.stop()
                                 decoder = null
                             }
@@ -2446,24 +2604,37 @@ private fun StreamScreen(
                 },
             )
 
-            // Transparent Whiteboard & Laser Pointer Canvas aligned to fitted video frame
+            if (sessionSettings.showPointer && !effectiveViewOnly && !showWhiteboard) {
+                LocalStreamPointer(pointer, zoomScale, panOffset)
+            }
+
+            // Transparent Whiteboard & Laser Pointer Canvas aligned to fitted + zoomed/panned video frame
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
+                    .graphicsLayer(
+                        scaleX = zoomScale,
+                        scaleY = zoomScale,
+                        translationX = panOffset.x,
+                        translationY = panOffset.y,
+                    )
                     .then(
                         if (showWhiteboard && !effectiveViewOnly) {
-                            Modifier.pointerInput(wbLaserMode, wbColorIdx, activeDisplayId, videoBoxSize) {
+                            Modifier.pointerInput(wbLaserMode, wbColorIdx, activeDisplayId, videoBoxSize, zoomScale, panOffset) {
+                                fun toVideoNorm(offset: Offset): Pair<Float, Float> {
+                                    val w = videoBoxSize.width.coerceAtLeast(1).toFloat()
+                                    val h = videoBoxSize.height.coerceAtLeast(1).toFloat()
+                                    val nx = (offset.x / w).coerceIn(0f, 1f)
+                                    val ny = (offset.y / h).coerceIn(0f, 1f)
+                                    return nx to ny
+                                }
                                 detectDragGestures(
                                     onDragStart = { offset ->
-                                        val w = videoBoxSize.width.coerceAtLeast(1).toFloat()
-                                        val h = videoBoxSize.height.coerceAtLeast(1).toFloat()
-                                        wbActivePts = listOf((offset.x / w).coerceIn(0f, 1f) to (offset.y / h).coerceIn(0f, 1f))
+                                        wbActivePts = listOf(toVideoNorm(offset))
                                     },
                                     onDrag = { change, _ ->
                                         change.consume()
-                                        val w = videoBoxSize.width.coerceAtLeast(1).toFloat()
-                                        val h = videoBoxSize.height.coerceAtLeast(1).toFloat()
-                                        val pt = (change.position.x / w).coerceIn(0f, 1f) to (change.position.y / h).coerceIn(0f, 1f)
+                                        val pt = toVideoNorm(change.position)
                                         if (wbActivePts.size < 300) {
                                             wbActivePts = wbActivePts + pt
                                         }
@@ -2523,8 +2694,11 @@ private fun StreamScreen(
             }
         }
 
-        if (effectiveShowGamepad) {
+        if (effectiveShowGamepad && (editGamepadLayout || !inputPaused)) {
+            val padEnabled = padSource == GamepadSource.TOUCH && !padPaused
             VirtualGamepadOverlay(
+                allowKeys = canPoint,
+                allowPad = padEnabled,
                 profile = activeLayout,
                 profiles = layoutProfiles,
                 editMode = editGamepadLayout,
@@ -2549,8 +2723,13 @@ private fun StreamScreen(
                         client.sendGamepadState(0u, btns, lx, ly, rx, ry, lt, rt)
                     }
                 },
-                onSendPcKey = { hid, pressed ->
-                    if (!effectiveViewOnly) client.sendKey(hid, pressed)
+                onKey = { control, pressed ->
+                    val owner = "overlay-${control.id}"
+                    if (!pressed) input.release(owner)
+                    else if (canPoint) {
+                        if (control.kind == VirtualControlKind.MOUSE_BUTTON) input.button(owner, control.code, true)
+                        else input.key(owner, control.code.toUShort(), true)
+                    }
                 },
             )
         }
@@ -2592,7 +2771,7 @@ private fun StreamScreen(
                     val lc = linkBadgeTint(t.linkLabel, colors)
                     Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(lc))
                     Text(
-                        text = t.linkLabel,
+                        text = "${t.linkLabel} · ${videoWidth}×${videoHeight}",
                         color = lc,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -2791,14 +2970,72 @@ private fun StreamScreen(
             }
         }
 
+        if (showOptions) {
+            StreamOptionsDialog(
+                zh, sessionSettings, "${videoWidth}×${videoHeight} · ${negotiatedCodec.uppercase()}",
+                !effectiveViewOnly,
+                apply = { next ->
+                    val previous = sessionSettings
+                    if (!effectiveViewOnly && (previous.width != next.width || previous.height != next.height ||
+                            previous.fps != next.fps || previous.bitrateMbps != next.bitrateMbps)) {
+                        client.reconfigureStream(next.width.toUInt(), next.height.toUInt(), next.fps.toUInt(), next.bitrateMbps.toUInt() * 1000u)
+                    }
+                    sessionSettings = next
+                    showOptions = false
+                },
+                dismiss = { showOptions = false },
+                onSaveAsGlobalDefault = { next ->
+                    onSaveGlobalSettings(next)
+                    streamToastTitle = if (zh) "已更新全局默认画质与操控设置" else "Saved as global default"
+                    streamToastBody = next.shortSpecBadge()
+                    streamToastOpenChat = false
+                    streamToastNonce++
+                },
+            )
+        }
+
         FloatingControlOrb(
             zh = zh,
+            onExpanded = { controlsExpanded = it },
+            showPointer = sessionSettings.showPointer,
+            onTogglePointer = { sessionSettings = sessionSettings.copy(showPointer = !sessionSettings.showPointer) },
+            onOptions = { showOptions = true },
             touchMode = touchMode,
             onToggleTouchMode = {
-                touchMode = if (touchMode == TouchControlMode.Trackpad) TouchControlMode.DirectTouch else TouchControlMode.Trackpad
+                val modes = TouchControlMode.entries
+                val nextMode = modes[(touchMode.ordinal + 1) % modes.size]
+                sessionSettings = sessionSettings.copy(defaultTouchMode = nextMode)
+                streamToastTitle = if (zh) "已切换触控模式" else "Touch mode"
+                streamToastBody = nextMode.label(zh)
+                streamToastOpenChat = false
+                streamToastNonce++
             },
             showGamepad = effectiveShowGamepad,
-            onToggleGamepad = { showGamepadManual = !showGamepadManual },
+            onToggleGamepad = {
+                showGamepadManual = !showGamepadManual
+                if (!showGamepadManual) editGamepadLayout = false
+                if (showGamepadManual && effectiveViewOnly && !hostPerms.allowGamepad) {
+                    showGamepadManual = false
+                    streamToastTitle = if (zh) "游戏输入不可用" else "Game controls unavailable"
+                    streamToastBody = if (zh) "请先取得控制权与主机输入授权。" else "Request control and input access from the host."
+                    streamToastOpenChat = false
+                    streamToastNonce++
+                } else if (showGamepadManual && !effectiveViewOnly && hasPadControls &&
+                    (peripherals.hasHardwareGamepad || !hostPerms.allowGamepad)
+                ) {
+                    if (activeLayout.id == "standard") {
+                        activeLayoutId = layoutProfiles.firstOrNull { it.id == "pc_shooter" }?.id ?: activeLayoutId
+                    }
+                    streamToastTitle = if (zh) "仅显示键鼠映射" else "Keyboard and mouse bindings only"
+                    streamToastBody = if (peripherals.hasHardwareGamepad) {
+                        if (zh) "已连接实体手柄，优先使用实体输入。" else "The physical gamepad is active."
+                    } else {
+                        if (zh) "虚拟手柄需要主机单独授权。" else "The host must grant gamepad access separately."
+                    }
+                    streamToastOpenChat = false
+                    streamToastNonce++
+                }
+            },
             editGamepadLayout = editGamepadLayout,
             onToggleEditGamepadLayout = {
                 if (!editGamepadLayout) showGamepadManual = true
@@ -2817,16 +3054,31 @@ private fun StreamScreen(
             },
             showPcKeyboard = showPcKeyboard,
             onTogglePcKeyboard = { showPcKeyboard = !showPcKeyboard },
-            onToggleKeyboardDictation = { showDictationBar = !showDictationBar },
             onPushClipboard = {
-                if (!hostPerms.allowClipboard || hostPerms.viewOnly) return@FloatingControlOrb
+                if (!hostPerms.allowClipboard || hostPerms.viewOnly) {
+                    streamToastTitle = if (zh) "剪贴板同步不可用" else "Clipboard unavailable"
+                    streamToastBody = if (zh) "当前会话未授予剪贴板权限或处于仅观看模式" else "Clipboard is disabled or view-only"
+                    streamToastOpenChat = false
+                    streamToastNonce++
+                    return@FloatingControlOrb
+                }
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                val clip = cm?.primaryClip ?: return@FloatingControlOrb
-                if (clip.itemCount == 0 || PrismLinkPeerService.isSensitiveClipDescription(clip.description)) {
+                val clip = cm?.primaryClip
+                if (clip == null || clip.itemCount == 0 || PrismLinkPeerService.isSensitiveClipDescription(clip.description)) {
+                    streamToastTitle = if (zh) "未推送剪贴板" else "Clipboard skipped"
+                    streamToastBody = if (zh) "剪贴板为空或已被标记为敏感内容" else "Clipboard is empty or marked sensitive"
+                    streamToastOpenChat = false
+                    streamToastNonce++
                     return@FloatingControlOrb
                 }
                 val txt = clip.getItemAt(0).text?.toString()
-                if (!txt.isNullOrEmpty()) client.sendClipboardText(txt)
+                if (!txt.isNullOrEmpty()) {
+                    client.sendClipboardText(txt)
+                    streamToastTitle = if (zh) "已推送剪贴板" else "Clipboard pushed"
+                    streamToastBody = txt.take(60)
+                    streamToastOpenChat = false
+                    streamToastNonce++
+                }
             },
             showWhiteboard = showWhiteboard,
             onToggleWhiteboard = { showWhiteboard = !showWhiteboard },
@@ -2850,6 +3102,10 @@ private fun StreamScreen(
                 mic.stop()
                 userEnded = true
                 onDisconnect()
+            },
+            isAndroidHost = isAndroidHost,
+            onAndroidNavAction = { action ->
+                if (!effectiveViewOnly) client.sendSpecialKey(action)
             },
         )
 
@@ -2920,53 +3176,20 @@ private fun StreamScreen(
             }
         }
 
-        if (showPcKeyboard) {
+        if (showPcKeyboard && canPoint) {
             PcVirtualKeyboardBar(
-                onSendKey = { usage, pressed -> if (!effectiveViewOnly) client.sendKey(usage, pressed) },
+                onSendKey = { usage, pressed ->
+                    if (!pressed || canPoint) input.key("keyboard-$usage", usage, pressed)
+                },
                 onSendText = { text -> if (!effectiveViewOnly) client.sendAsrText(text) },
                 onClose = { showPcKeyboard = false },
                 zh = zh,
+                isAndroidHost = isAndroidHost,
+                onAndroidNavAction = { action ->
+                    if (!effectiveViewOnly) client.sendSpecialKey(action)
+                },
                 modifier = Modifier.align(Alignment.BottomCenter),
             )
-        }
-
-        if (showDictationBar) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .displayCutoutPadding()
-                    .imePadding()
-                    .padding(14.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(colors.cardSurface)
-                    .border(1.dp, colors.accentPrimary, RoundedCornerShape(14.dp))
-                    .padding(10.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                OutlinedTextField(
-                    value = dictationText,
-                    onValueChange = { dictationText = it },
-                    placeholder = { Text(if (zh) "输入或语音听写 UTF-8 注入焦点…" else "Type or dictate UTF-8…") },
-                    singleLine = true,
-                    modifier = Modifier.widthIn(min = 200.dp, max = 340.dp),
-                )
-                Button(
-                    enabled = !effectiveViewOnly,
-                    onClick = {
-                        if (dictationText.isNotEmpty()) {
-                            client.sendAsrText(dictationText)
-                            dictationText = ""
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.accentPrimary, contentColor = Color.White),
-                ) {
-                    Text(if (zh) "注入" else "Inject")
-                }
-                IconButton(onClick = { showDictationBar = false }) {
-                    Icon(PrismIcons.Close, contentDescription = if (zh) "关闭" else "Close", tint = colors.textSecondary, modifier = Modifier.size(18.dp))
-                }
-            }
         }
 
         // Back-Gesture Disconnect Confirmation Dialog
@@ -3478,7 +3701,7 @@ private fun StreamScreen(
                                 if (existingVd != null) {
                                     client.destroyVirtualDisplay(existingVd)
                                 } else {
-                                    client.createVirtualDisplay(settings.width.toUInt(), settings.height.toUInt(), settings.fps.toUInt())
+                                    client.createVirtualDisplay(sessionSettings.width.toUInt(), sessionSettings.height.toUInt(), sessionSettings.fps.toUInt())
                                 }
                             },
                         ) {
@@ -3515,19 +3738,45 @@ private fun StreamScreen(
                         }
                     }
 
-                    Text(if (zh) "快捷系统组合键" else "System Shortcuts", fontSize = 12.sp, color = colors.textSecondary)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        OutlinedButton(enabled = !effectiveViewOnly, onClick = { client.sendSpecialKey("ctrl_alt_del") }) {
-                            Text("Ctrl+Alt+Del", fontSize = 12.sp)
+                    if (isAndroidHost) {
+                        Text(if (zh) "Android 导航与设备控制" else "Android Navigation & Device", fontSize = 12.sp, color = colors.textSecondary)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            listOf(
+                                "android_back" to (if (zh) "返回" else "Back"),
+                                "android_home" to (if (zh) "主页" else "Home"),
+                                "android_recents" to (if (zh) "多任务" else "Recents"),
+                                "android_notifications" to (if (zh) "通知栏" else "Shade"),
+                                "android_volume_down" to (if (zh) "音量 -" else "Vol -"),
+                                "android_volume_up" to (if (zh) "音量 +" else "Vol +"),
+                                "android_power" to (if (zh) "电源 / 锁屏" else "Power"),
+                                "android_toggle_screen_off" to (if (zh) "息屏投屏开关" else "Toggle Screen Off"),
+                            ).forEach { (action, label) ->
+                                OutlinedButton(
+                                    enabled = !effectiveViewOnly,
+                                    onClick = { client.sendSpecialKey(action) },
+                                ) {
+                                    Text(label, fontSize = 12.sp)
+                                }
+                            }
                         }
-                        OutlinedButton(enabled = !effectiveViewOnly, onClick = { client.sendSpecialKey("alt_f4") }) {
-                            Text("Alt+F4", fontSize = 12.sp)
-                        }
-                        OutlinedButton(enabled = !effectiveViewOnly, onClick = { client.sendSpecialKey("win_key") }) {
-                            Text("Win", fontSize = 12.sp)
+                    } else {
+                        Text(if (zh) "快捷系统组合键" else "System Shortcuts", fontSize = 12.sp, color = colors.textSecondary)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(enabled = !effectiveViewOnly, onClick = { client.sendSpecialKey("ctrl_alt_del") }) {
+                                Text("Ctrl+Alt+Del", fontSize = 12.sp)
+                            }
+                            OutlinedButton(enabled = !effectiveViewOnly, onClick = { client.sendSpecialKey("alt_f4") }) {
+                                Text("Alt+F4", fontSize = 12.sp)
+                            }
+                            OutlinedButton(enabled = !effectiveViewOnly, onClick = { client.sendSpecialKey("win_key") }) {
+                                Text("Win", fontSize = 12.sp)
+                            }
                         }
                     }
 
@@ -3606,7 +3855,7 @@ private fun postPrismLinkNotification(
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
     val notif = Notification.Builder(context, PRISMLINK_NOTIF_CHANNEL_ID)
-        .setSmallIcon(R.mipmap.ic_launcher)
+        .setSmallIcon(R.drawable.ic_stat_prismlink)
         .setContentTitle(title)
         .setContentText(body)
         .setAutoCancel(true)

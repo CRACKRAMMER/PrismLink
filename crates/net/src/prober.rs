@@ -278,9 +278,15 @@ async fn probe_single_endpoint(
             continue;
         }
 
-        if let Ok(Ok(n)) = tokio::time::timeout(timeout, sock.recv(&mut recv_buf)).await
-            && valid_pong(&recv_buf[..n], nonce)
-        {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut matched = false;
+        while let Ok(Ok(n)) = tokio::time::timeout_at(deadline, sock.recv(&mut recv_buf)).await {
+            if valid_pong(&recv_buf[..n], nonce) {
+                matched = true;
+                break;
+            }
+        }
+        if matched {
             rtts.push(start.elapsed());
             max_confirmed_mtu = max_confirmed_mtu.max(size);
             // Once highest target size succeeds on the first try, take two quick warm follow-up
@@ -290,12 +296,16 @@ async fn probe_single_endpoint(
                     let nonce_extra = nonce + extra * 1000;
                     let ping_extra = ping(nonce_extra, ProbePacket::MIN_LEN as u16);
                     let t_extra = Instant::now();
-                    if sock.send(&ping_extra).await.is_ok()
-                        && let Ok(Ok(n_extra)) =
-                            tokio::time::timeout(timeout, sock.recv(&mut recv_buf)).await
-                        && valid_pong(&recv_buf[..n_extra], nonce_extra)
-                    {
-                        rtts.push(t_extra.elapsed());
+                    if sock.send(&ping_extra).await.is_ok() {
+                        let extra_deadline = tokio::time::Instant::now() + timeout;
+                        while let Ok(Ok(n_extra)) =
+                            tokio::time::timeout_at(extra_deadline, sock.recv(&mut recv_buf)).await
+                        {
+                            if valid_pong(&recv_buf[..n_extra], nonce_extra) {
+                                rtts.push(t_extra.elapsed());
+                                break;
+                            }
+                        }
                     }
                 }
                 break;

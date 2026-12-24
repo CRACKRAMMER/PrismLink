@@ -6,7 +6,8 @@ pub mod spake25519;
 
 pub use discovery::{
     DiscoveredAdbService, MDNS_ADB_TLS_CONNECT, MDNS_ADB_TLS_PAIRING,
-    detect_external_adb_usb_devices, discover_adb_services, is_safe_adb_target_ip,
+    detect_external_adb_usb_devices, discover_adb_services, discover_adb_services_filtered,
+    is_safe_adb_target_ip,
 };
 pub use error::AdbError;
 pub use protocol::{
@@ -15,7 +16,8 @@ pub use protocol::{
     PAIRING_TYPE_PEER_INFO, PAIRING_TYPE_SPAKE2_MSG, PEER_INFO_SIZE,
     PEER_INFO_TYPE_ADB_DEVICE_GUID, PEER_INFO_TYPE_ADB_RSA_PUB_KEY, PairingPacketHeader,
     build_adb_tls13_client_config, build_privileged_daemon_launch_cmd, pair_wireless_adb,
-    read_pairing_packet, run_wireless_adb_shell, write_pairing_packet,
+    parse_pm_path_for_prismlink, read_pairing_packet, resolve_prismlink_apk_path_over_adb,
+    run_wireless_adb_shell, write_pairing_packet,
 };
 pub use rsa_key::{ADB_RSA_PUBKEY_STRUCT_LEN, AdbRsaKeypair, encode_android_rsa_pubkey_struct};
 pub use spake25519::{
@@ -38,26 +40,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn adb_pairing_names_match_aosp_c_array_lengths() {
+        assert_eq!(ADB_CLIENT_NAME, c"adb pair client".to_bytes_with_nul());
+        assert_eq!(ADB_SERVER_NAME, c"adb pair server".to_bytes_with_nul());
+    }
+
+    #[test]
     fn boringssl_spake25519_m_n_constants_and_deterministic_protocol_vectors() {
         // 1. Verify M and N match BoringSSL's iterative SHA-256 hash-to-curve seed derivation
-        //    AND both reside strictly in the prime-order subgroup (torsion-free).
         let derived_m = derive_boringssl_spake2_point(b"edwards25519 point generation seed (M)");
         let derived_n = derive_boringssl_spake2_point(b"edwards25519 point generation seed (N)");
         assert_eq!(derived_m, BORINGSSL_SPAKE2_M_BYTES);
         assert_eq!(derived_n, BORINGSSL_SPAKE2_N_BYTES);
-        assert!(
-            CompressedEdwardsY(BORINGSSL_SPAKE2_M_BYTES)
-                .decompress()
-                .unwrap()
-                .is_torsion_free()
-        );
-        assert!(
-            CompressedEdwardsY(BORINGSSL_SPAKE2_N_BYTES)
-                .decompress()
-                .unwrap()
-                .is_torsion_free()
-        );
-
         // 2. Deterministic BoringSSL SPAKE25519 key-exchange vector (fixed scalars + "adb pair client/server")
         let password = b"482910-adb-ekm-vector";
         let alice_seed = [0x11u8; 32];
@@ -72,6 +66,15 @@ mod tests {
             .generate_msg_with_raw_private(password, &bob_seed)
             .unwrap();
 
+        // The actual messages must stay in the prime-order subgroup.
+        for msg in [alice_msg, bob_msg] {
+            assert!(
+                CompressedEdwardsY(msg)
+                    .decompress()
+                    .unwrap()
+                    .is_torsion_free()
+            );
+        }
         let alice_key = alice.process_msg(&bob_msg).unwrap();
         let bob_key = bob.process_msg(&alice_msg).unwrap();
         assert_eq!(alice_key.as_slice(), bob_key.as_slice());
@@ -154,18 +157,36 @@ mod tests {
         assert!(encoded.ends_with(b" prismlink@test\0"));
 
         let cmd = build_privileged_daemon_launch_cmd(
-            "/data/app/base.apk",
+            "/data/app/~~abc123==/com.crackrammer.prismlink-xyz==/base.apk",
             "com.crackrammer.prismlink",
             "tok_1234-ABCD",
         )
         .unwrap();
+        assert!(cmd.starts_with("trap '' HUP; nohup "));
+        assert!(cmd.ends_with("</dev/null >/dev/null 2>&1 &"));
         assert!(cmd.contains("app_process /system/bin"));
         assert!(cmd.contains("--package com.crackrammer.prismlink --token tok_1234-ABCD"));
 
-        // Reject shell injection, arbitrary /data/local/tmp DEX paths, and foreign packages
+        // Reject shell injection, arbitrary /data/local/tmp DEX paths, and foreign/unscoped APKs
         assert!(
             build_privileged_daemon_launch_cmd(
-                "/data/app/base.apk;rm -rf /",
+                "/data/app/base.apk",
+                "com.crackrammer.prismlink",
+                "tok1"
+            )
+            .is_err()
+        );
+        assert!(
+            build_privileged_daemon_launch_cmd(
+                "/data/app/com.evil.other/base.apk",
+                "com.crackrammer.prismlink",
+                "tok1"
+            )
+            .is_err()
+        );
+        assert!(
+            build_privileged_daemon_launch_cmd(
+                "/data/app/com.crackrammer.prismlink/base.apk;rm -rf /",
                 "com.crackrammer.prismlink",
                 "tok1"
             )
@@ -285,11 +306,14 @@ mod tests {
         let conn_addr = conn_listener.local_addr().unwrap();
         let acc_conn = acceptor;
         let conn_srv = tokio::spawn(async move {
-            let (tcp, _) = conn_listener.accept().await.unwrap();
+            let (mut tcp, _) = conn_listener.accept().await.unwrap();
+            let cnxn = AdbWirePacket::read_from(&mut tcp).await.unwrap();
+            assert_eq!(cnxn.command.to_le_bytes(), *b"CNXN");
+            assert!(cnxn.data.starts_with(b"host::"));
+            let upgrade = AdbWirePacket::new(A_STLS, 0x0100_0000, 0, vec![]);
+            tcp.write_all(&upgrade.encode()).await.unwrap();
+            assert_eq!(AdbWirePacket::read_from(&mut tcp).await.unwrap(), upgrade);
             let mut tls = acc_conn.accept(tcp).await.unwrap();
-
-            let cnxn = AdbWirePacket::read_from(&mut tls).await.unwrap();
-            assert_eq!(cnxn.command, A_CNXN);
             tls.write_all(
                 &AdbWirePacket::new(
                     A_CNXN,

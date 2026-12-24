@@ -339,22 +339,24 @@ impl SharedMediaHub {
                         Err(RecvTimeoutError::Timeout) => continue,
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
-                    // Serialize both WebRTC and native delivery with a display swap.
-                    // The retired runner must never enqueue after its replacement's IDR.
-                    let queues = subscribers.lock().unwrap();
-                    if stop_bg.load(Ordering::Acquire) {
-                        break;
-                    }
-                    // Feed ownership may have changed while waiting for the packet.
-                    if stream_id == 0
-                        && webrtc_pub_bg.load(Ordering::Acquire)
-                        && webrtc.is_enabled()
-                    {
+                    // Serialize native delivery with display swaps under `subscribers`, then release
+                    // the lock BEFORE notifying WebRTC so standalone pipeline transitions never stall
+                    // native frame delivery or `SharedMediaHub` control operations.
+                    let publish_webrtc = {
+                        let queues = subscribers.lock().unwrap();
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        for q in queues.values() {
+                            // `EncodedPacket.payload` is `Bytes`, so `.clone()` is an O(1) refcount bump.
+                            let _ = q.push(pkt.clone());
+                        }
+                        stream_id == 0
+                            && webrtc_pub_bg.load(Ordering::Acquire)
+                            && webrtc.is_enabled()
+                    };
+                    if publish_webrtc {
                         webrtc.publish_encoded_video(&pkt);
-                    }
-                    for q in queues.values() {
-                        // `EncodedPacket.payload` is `Bytes`, so `.clone()` is an O(1) refcount bump.
-                        let _ = q.push(pkt.clone());
                     }
                 }
             })
@@ -1007,7 +1009,7 @@ impl SharedMediaHub {
                         accum.drain(..frame_floats);
                         ts_48k = ts_48k.wrapping_add(spc as u32);
 
-                        if webrtc.is_enabled() && !pkt.dtx_silence {
+                        if webrtc.is_enabled() && !pkt.dtx_silence && ch == 2 {
                             webrtc.publish_encoded_audio(&pkt.opus_payload, pkt.timestamp_48k);
                         }
                         let mut guard = subs_bg.lock().unwrap();

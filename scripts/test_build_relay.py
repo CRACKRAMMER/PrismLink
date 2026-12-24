@@ -46,7 +46,8 @@ class RelayPackageTests(unittest.TestCase):
             ('aarch64-unknown-linux-gnu', 'linux-arm64', 183),
         ]:
             self.write_binary(elf(machine), target)
-            path = relay.build_relay(self.root, target=target, skip_build=True)
+            path = relay.build_relay(self.root, target=target, version='0.3.0', skip_build=True)
+            self.assertEqual(path.name, f'prismlink-v0.3.0-relay-{platform}.tar.gz')
             with tarfile.open(path) as archive:
                 prefix = f'prismlink-relay-{platform}/'
                 dockerfile = archive.extractfile(prefix + 'Dockerfile').read().decode()

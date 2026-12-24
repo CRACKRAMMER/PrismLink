@@ -41,17 +41,17 @@ class PackageArtifactsTests(unittest.TestCase):
 
             desktop = package_artifacts.package(root, 'linux-x64', 'x86_64-unknown-linux-gnu', source_dir=src)
             names = {p.name: p.read_bytes() for p in desktop}
-            self.assertEqual(names['prismlink-linux-x64.tar.gz'], b'desktop-tar')
-            self.assertEqual(names['prismlink-linux-x64.deb'], b'deb')
-            self.assertEqual(names['prismlink-linux-x64.rpm'], b'rpm')
-            self.assertEqual(names['prismlink-linux-x64.AppImage'], b'appimage')
-            self.assertTrue((root / 'artifacts' / 'prismlink-linux-x64.AppImage').stat().st_mode & 0o111)
+            self.assertEqual(names['prismlink-v0.1.0-linux-x64.tar.gz'], b'desktop-tar')
+            self.assertEqual(names['prismlink-v0.1.0-linux-x64.deb'], b'deb')
+            self.assertEqual(names['prismlink-v0.1.0-linux-x64.rpm'], b'rpm')
+            self.assertEqual(names['prismlink-v0.1.0-linux-x64.AppImage'], b'appimage')
+            self.assertTrue((root / 'artifacts' / 'prismlink-v0.1.0-linux-x64.AppImage').stat().st_mode & 0o111)
 
             relay_arm64 = package_artifacts.package(
                 root, 'relay-linux-arm64', 'aarch64-unknown-linux-gnu', source_dir=src
             )
             self.assertEqual(len(relay_arm64), 1)
-            self.assertEqual(relay_arm64[0].name, 'prismlink-relay-linux-arm64.tar.gz')
+            self.assertEqual(relay_arm64[0].name, 'prismlink-v0.1.0-relay-linux-arm64.tar.gz')
             self.assertEqual(relay_arm64[0].read_bytes(), b'relay-arm64')
 
     def test_selects_arm64_release_output_over_debug_and_unsigned_names(self) -> None:
@@ -64,10 +64,15 @@ class PackageArtifactsTests(unittest.TestCase):
             (apk_dir / 'release/app-release-unsigned.apk').write_bytes(b'unsigned')
             release = apk_dir / 'release/app-arm64-v8a-release.apk'
             write_apk(release, 'arm64-v8a')
+            release.with_name('output-metadata.json').write_text(json.dumps({
+                'applicationId': 'com.crackrammer.prismlink',
+                'variantName': 'release',
+                'elements': [{'versionName': '0.3.0', 'outputFile': release.name}],
+            }))
 
-            exported = package_artifacts.package(root, 'android-arm64', 'aarch64-linux-android')
+            exported = package_artifacts.package(root, 'android-arm64', 'aarch64-linux-android', version='0.3.0')
             self.assertEqual(len(exported), 1)
-            self.assertEqual(exported[0].name, 'prismlink-android-arm64.apk')
+            self.assertEqual(exported[0].name, 'prismlink-v0.3.0-android-arm64.apk')
             self.assertEqual(exported[0].read_bytes(), release.read_bytes())
 
     def test_rejects_mismatched_target(self) -> None:
@@ -222,6 +227,7 @@ class ReleaseSelectionTests(unittest.TestCase):
                 }))
                 if (variant, version, abi) == ('release', '1.4.0', 'arm64-v8a'):
                     exported = self.package('android-arm64')
+                    self.assertEqual(exported[0].name, 'prismlink-v1.4.0-android-arm64.apk')
                     self.assertEqual(exported[0].read_bytes(), path.read_bytes())
                 else:
                     with self.assertRaises(FileNotFoundError):

@@ -218,14 +218,16 @@ impl DrmKmsCapture {
         if rc == 0 {
             return Ok(None);
         }
-        validate_kms_desc(&desc)?;
-        Ok(Some(GrabbedKmsFrame {
+        let frame = GrabbedKmsFrame {
             desc,
             owned_fds,
             num_owned_fds,
             mmap_ptr,
             mmap_len,
-        }))
+        };
+        // Validate AFTER wrapping in `GrabbedKmsFrame` so `Drop` releases DMA-BUF FDs / mmap on error.
+        validate_kms_desc(&frame.desc)?;
+        Ok(Some(frame))
     }
 }
 

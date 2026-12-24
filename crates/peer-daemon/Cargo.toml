@@ -37,7 +37,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
-    "Foundation_Collections", "Media_Control", "Storage_Streams",
+    "Data_Xml_Dom", "Foundation_Collections", "Media_Control", "Storage_Streams",
+    "UI_Notifications",
     "Win32_Foundation", "Win32_Media_Audio", "Win32_System_Com",
     "Win32_System_Com_StructuredStorage", "Win32_System_Variant",
     "Win32_System_Threading", "Win32_Storage_Packaging_Appx", "Win32_System_WinRT",

@@ -231,16 +231,25 @@ object PrivilegedMain {
         // Register kernel Binder death recipient on the app's liveness token so if the PrismLink
         // app ever crashes, OOMs, or is force-stopped while physical screen-off mode is active,
         // the physical display is IMMEDIATELY restored to POWER_MODE_NORMAL and resources freed!
-        delivery.clientLivenessToken?.let { clientToken ->
-            runCatching {
-                clientToken.linkToDeath(
-                    {
-                        service.cleanupAndRestore()
-                        exitProcess(0)
-                    },
-                    0,
-                )
-            }
+        // Fail closed if the token is missing or the app already died before linkToDeath().
+        val clientToken = delivery.clientLivenessToken
+        if (clientToken == null) {
+            System.err.println("PrismLink PrivilegedMain missing client liveness token; exiting")
+            service.cleanupAndRestore()
+            exitProcess(5)
+        }
+        try {
+            clientToken.linkToDeath(
+                {
+                    service.cleanupAndRestore()
+                    exitProcess(0)
+                },
+                0,
+            )
+        } catch (t: Throwable) {
+            System.err.println("PrismLink PrivilegedMain linkToDeath failed (${t.message}); exiting")
+            service.cleanupAndRestore()
+            exitProcess(5)
         }
         println("PRISMLINK_PRIVILEGED_READY uid=$myUid tier=$myTier appUid=$allowedAppUid")
         Looper.loop()
@@ -270,7 +279,15 @@ object PrivilegedMain {
         return out
     }
 
-    private fun resolvePackageUid(packageName: String): Int {
+    private fun resolveActiveUserId(): Int {
+        return runCatching {
+            val amClass = Class.forName("android.app.ActivityManager")
+            val getCurrentUser = amClass.getMethod("getCurrentUser")
+            (getCurrentUser.invoke(null) as? Int)?.takeIf { it >= 0 } ?: 0
+        }.getOrDefault(0)
+    }
+
+    private fun resolvePackageUid(packageName: String, userId: Int = resolveActiveUserId()): Int {
         return runCatching {
             val smClass = Class.forName("android.os.ServiceManager")
             val getService = smClass.getMethod("getService", String::class.java)
@@ -286,6 +303,8 @@ object PrivilegedMain {
                     it.parameterTypes[1] == Long::class.javaPrimitiveType
             }
             if (mLong != null) {
+                val uid = (mLong.invoke(pm, packageName, 0L, userId) as? Int) ?: -1
+                if (uid >= 0 || userId == 0) return@runCatching uid
                 return@runCatching (mLong.invoke(pm, packageName, 0L, 0) as? Int) ?: -1
             }
             val mInt = pm.javaClass.methods.firstOrNull {
@@ -294,6 +313,8 @@ object PrivilegedMain {
                     it.parameterTypes[1] == Int::class.javaPrimitiveType
             }
             if (mInt != null) {
+                val uid = (mInt.invoke(pm, packageName, 0, userId) as? Int) ?: -1
+                if (uid >= 0 || userId == 0) return@runCatching uid
                 return@runCatching (mInt.invoke(pm, packageName, 0, 0) as? Int) ?: -1
             }
             -1
@@ -385,18 +406,21 @@ object PrivilegedMain {
     }
 
     private fun invokeGetContentProviderExternal(am: Any, authority: String, token: IBinder): Any? {
+        val userId = resolveActiveUserId()
         // Android 11–16 (API 30–36): getContentProviderExternal(String, int, IBinder, String tag)
         val m4 = am.javaClass.methods.firstOrNull {
             it.name == "getContentProviderExternal" && it.parameterTypes.size == 4
         }
         if (m4 != null) {
-            return m4.invoke(am, authority, 0, token, "*prismlink*")
+            return m4.invoke(am, authority, userId, token, "*prismlink*")
+                ?: if (userId != 0) m4.invoke(am, authority, 0, token, "*prismlink*") else null
         }
         // Android 10 (API 29): getContentProviderExternal(String, int, IBinder)
         val m3 = am.javaClass.methods.firstOrNull {
             it.name == "getContentProviderExternal" && it.parameterTypes.size == 3
         } ?: return null
-        return m3.invoke(am, authority, 0, token)
+        return m3.invoke(am, authority, userId, token)
+            ?: if (userId != 0) m3.invoke(am, authority, 0, token) else null
     }
 
     private fun invokeRemoveContentProviderExternal(am: Any, authority: String, token: IBinder) {

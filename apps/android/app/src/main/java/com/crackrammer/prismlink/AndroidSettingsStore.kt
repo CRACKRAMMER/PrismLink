@@ -3,6 +3,8 @@ package com.crackrammer.prismlink
 import android.content.SharedPreferences
 import org.json.JSONObject
 
+enum class StreamOrientation { Auto, Landscape, System, Portrait }
+
 data class AndroidClientSettings(
     val codec: String = "auto",
     val width: Int = 1920,
@@ -14,6 +16,9 @@ data class AndroidClientSettings(
     val audioLayout: String = "2.0",
     val muteHostSpeakers: Boolean = false,
     val aec3Enabled: Boolean = true,
+    val streamOrientation: StreamOrientation = StreamOrientation.Auto,
+    val showPointer: Boolean = true,
+    val dragEnabled: Boolean = true,
     val defaultTouchMode: TouchControlMode = TouchControlMode.Trackpad,
     val trackpadSensitivity: Float = 1.35f,
     val defaultRelayServer: String = "",
@@ -27,9 +32,8 @@ data class AndroidClientSettings(
 ) {
     fun shortSpecBadge(): String {
         val resTag = when {
-            height >= 2160 -> "4K"
-            height >= 1440 -> "1440p"
-            height >= 1080 -> "1080p"
+            width == 3840 && height == 2160 -> "4K"
+            width * 9 != height * 16 -> "${width}×${height}"
             else -> "${height}p"
         }
         val extra = buildList {
@@ -59,8 +63,8 @@ object AndroidSettingsStore {
             }.getOrDefault(TouchControlMode.Trackpad)
             AndroidClientSettings(
                 codec = codec,
-                width = o.optInt("width", 1920).coerceIn(640, 3840),
-                height = o.optInt("height", 1080).coerceIn(480, 2160),
+                width = o.optInt("width", 1920).coerceIn(360, 3840),
+                height = o.optInt("height", 1080).coerceIn(360, 3840),
                 fps = o.optInt("fps", 60).coerceIn(30, 144),
                 bitrateMbps = o.optInt("bitrateMbps", 25).coerceIn(5, 150),
                 chroma444 = o.optBoolean("chroma444", false),
@@ -68,6 +72,10 @@ object AndroidSettingsStore {
                 audioLayout = layout,
                 muteHostSpeakers = o.optBoolean("muteHostSpeakers", false),
                 aec3Enabled = o.optBoolean("aec3Enabled", true),
+                streamOrientation = StreamOrientation.entries.firstOrNull { it.name == o.optString("streamOrientation") }
+                    ?: StreamOrientation.Auto,
+                showPointer = o.optBoolean("showPointer", true),
+                dragEnabled = o.optBoolean("dragEnabled", true),
                 defaultTouchMode = touchMode,
                 trackpadSensitivity = o.optDouble("trackpadSensitivity", 1.35).toFloat().coerceIn(0.5f, 3.0f),
                 defaultRelayServer = o.optString("defaultRelayServer", ""),
@@ -93,6 +101,9 @@ object AndroidSettingsStore {
         put("audioLayout", s.audioLayout)
         put("muteHostSpeakers", s.muteHostSpeakers)
         put("aec3Enabled", s.aec3Enabled)
+        put("streamOrientation", s.streamOrientation.name)
+        put("showPointer", s.showPointer)
+        put("dragEnabled", s.dragEnabled)
         put("defaultTouchMode", s.defaultTouchMode.name)
         put("trackpadSensitivity", s.trackpadSensitivity.toDouble())
         put("defaultRelayServer", s.defaultRelayServer)

@@ -223,16 +223,50 @@ function RoleBadge({ role, zh }: { role: "client" | "host" | "shared"; zh: boole
   );
 }
 
+function TimingBadge({ timing, zh }: { timing: "instant" | "next_connect" | "apply_button"; zh: boolean }) {
+  const label =
+    timing === "instant"
+      ? zh
+        ? "即时生效"
+        : "Applies Instantly"
+      : timing === "next_connect"
+        ? zh
+          ? "下次连接生效"
+          : "Next Connection"
+        : zh
+          ? "需点击保存"
+          : "Click Save to Apply";
+  const style: React.CSSProperties =
+    timing === "instant"
+      ? { background: "var(--status-lan-soft)", color: "var(--status-lan)" }
+      : timing === "next_connect"
+        ? { background: "var(--accent-soft)", color: "var(--accent-text)" }
+        : { background: "var(--bg-elevated)", color: "var(--text-secondary)", border: "1px solid var(--border-subtle)" };
+  return (
+    <span
+      className="pl-role-badge"
+      style={{
+        ...style,
+        fontWeight: 550,
+      }}
+    >
+      {label}
+    </span>
+  );
+}
+
 function SectionHeader({
   title,
   subtitle,
   role,
+  timing,
   zh,
   action,
 }: {
   title: string;
   subtitle?: string;
   role?: "client" | "host" | "shared";
+  timing?: "instant" | "next_connect" | "apply_button";
   zh: boolean;
   action?: React.ReactNode;
 }) {
@@ -242,6 +276,7 @@ function SectionHeader({
         <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
           <h2 className="pl-section-title">{title}</h2>
           {role && <RoleBadge role={role} zh={zh} />}
+          {timing && <TimingBadge timing={timing} zh={zh} />}
         </div>
         {subtitle && (
           <p style={{ margin: "3px 0 0", fontSize: "12px", color: "var(--text-muted)" }}>{subtitle}</p>
@@ -353,7 +388,7 @@ const CARD_INDEX: SearchCardMeta[] = [
     id: "audio-client",
     category: "audio",
     keywords:
-      "音频 扬声器 声道 5.1 7.1 音量 静音 失焦 麦克风 mic 输入模式 按住说话 ptt vad aec3 回声消除 降噪 agc hpf 增益",
+      "音频 扬声器 声道 5.1 7.1 音量 静音 失焦 麦克风 mic 输入模式 按住说话 ptt vad 阈值 threshold aec3 回声消除 降噪 agc hpf 增益 高通",
   },
   {
     id: "audio-host",
@@ -369,7 +404,7 @@ const CARD_INDEX: SearchCardMeta[] = [
     id: "input-client",
     category: "input",
     keywords:
-      "操控 键鼠 鼠标 相对 绝对 系统快捷键 触控板 滚轮 交换按键 cmd ctrl alt 手柄 gamepad 震动 陀螺仪 ab xy 后台手柄",
+      "操控 键鼠 鼠标 相对 绝对 系统快捷键 触控板 触屏 touchscreen 滚轮 交换按键 cmd ctrl alt opt option 手柄 gamepad 震动 rumble 陀螺仪 gyro 死区 deadzone slot1 start mouse ab xy 后台手柄",
   },
   {
     id: "input-hotkeys",
@@ -533,6 +568,10 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
   const [tlsKeyDraft, setTlsKeyDraft] = useState("");
   const [hostRelayDraft, setHostRelayDraft] = useState("");
   const [hostRelayKeyDraft, setHostRelayKeyDraft] = useState("");
+  const [shareRelayConfig, setShareRelayConfig] = useState(true);
+  const [unifiedRelayAddrDraft, setUnifiedRelayAddrDraft] = useState(settings.session.relay_server ?? "");
+  const [unifiedRelayKeyDraft, setUnifiedRelayKeyDraft] = useState(settings.session.relay_key ?? "");
+  const shareRelayTouchedRef = useRef(false);
   const [unattendedPwDraft, setUnattendedPwDraft] = useState("");
   const [hostFileDirDraft, setHostFileDirDraft] = useState("");
   const [hostFileRateDraft, setHostFileRateDraft] = useState("25");
@@ -595,6 +634,13 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
     }
   };
 
+  useEffect(() => {
+    if (shareRelayConfig) {
+      setUnifiedRelayAddrDraft(settings.session.relay_server ?? "");
+      setUnifiedRelayKeyDraft(settings.session.relay_key ?? "");
+    }
+  }, [settings.session.relay_server, settings.session.relay_key, shareRelayConfig]);
+
   const hydrateHostDrafts = useCallback((ov: AdminOverviewResponse) => {
     setHostNameDraft(ov.settings.host_name);
     setBindIpDraft(ov.settings.bind_ip);
@@ -606,6 +652,15 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
     setTlsKeyDraft(ov.settings.web_tls_key ?? "");
     setHostRelayDraft(ov.settings.relay_server ?? "");
     setHostRelayKeyDraft("");
+    if (!shareRelayTouchedRef.current) {
+      const clientRelay = (settings.session.relay_server ?? "").trim();
+      const hostRelay = (ov.settings.relay_server ?? "").trim();
+      const matchesOrEmpty = !hostRelay || !clientRelay || clientRelay === hostRelay;
+      setShareRelayConfig(matchesOrEmpty);
+      if (matchesOrEmpty && !clientRelay && hostRelay) {
+        setUnifiedRelayAddrDraft(hostRelay);
+      }
+    }
     setHostFileDirDraft(ov.settings.file_save_dir);
     setHostFileRateDraft(String(ov.settings.file_rate_limit_mbps));
     setHostBrowserRootDraft(ov.settings.file_browser_root ?? "");
@@ -617,7 +672,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
     setPrepCmdDraft(ov.settings.global_prep_cmd ?? "");
     setUndoCmdDraft(ov.settings.global_undo_cmd ?? "");
     setAppsDraft(ov.settings.apps ?? []);
-  }, []);
+  }, [settings.session.relay_server]);
 
   const loadHostOverview = useCallback(async () => {
     if (!localHostRunning) {
@@ -820,8 +875,8 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
           </h1>
           <p style={{ margin: "3px 0 0", fontSize: "12.5px", color: "var(--text-secondary)" }}>
             {zh
-              ? "统一管理主控观看体验与本机被控参数，修改即时生效并自动持久化。"
-              : "Unified configuration for both controller preferences and this machine's host settings."}
+              ? "统一管理主控观看体验与本机被控参数（各区块已标注即时生效 / 下次连接生效 / 需点击保存）。"
+              : "Unified configuration for controller preferences and local host settings (apply timing is shown per section)."}
           </p>
         </div>
         {!toast.hasProvider && statusMsg && (
@@ -986,6 +1041,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
               <SectionHeader
                 title={zh ? "外观、语言与桌面行为" : "Appearance, Language & Desktop"}
                 role="shared"
+                timing="instant"
                 zh={zh}
               />
 
@@ -1177,6 +1233,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                 title={zh ? "通知提醒" : "Notifications"}
                 subtitle={zh ? "统一管理作为主控观看时与作为被控端时的系统通知及串流悬浮提示" : "Manage alerts for both outgoing controller sessions and incoming host events"}
                 role="shared"
+                timing="instant"
                 zh={zh}
               />
 
@@ -1337,7 +1394,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
 
           {showCard("general-session", "general") && (
             <section className="pl-section">
-              <SectionHeader title={zh ? "会话行为与告警" : "Session Behavior & Warnings"} role="client" zh={zh} />
+              <SectionHeader title={zh ? "会话行为与告警" : "Session Behavior & Warnings"} role="client" timing="next_connect" zh={zh} />
               <div style={{ display: "grid" }}>
                 <SwitchRow
                   label={zh ? "串流期间阻止本机熄屏与休眠" : "Keep Display Awake While Streaming"}
@@ -1553,6 +1610,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                 title={zh ? "串流观看画质" : "Streaming Video Quality"}
                 subtitle={zh ? "全局默认画质参数，可在工作台对单台主机单独覆写" : "Default video targets; overridable per host from Workbench"}
                 role="client"
+                timing="next_connect"
                 zh={zh}
                 action={<ProfileDropdown settings={settings} onChange={onChange} />}
               />
@@ -1914,10 +1972,16 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   onChange={(val) => patchVideo({ hdr10: val })}
                 />
                 <SwitchRow
-                  label={zh ? "垂直同步（VSync）与帧节奏平滑" : "VSync & Frame Pacing"}
-                  hint={zh ? "高帧率游戏建议关闭以追求极限输入延迟" : "Keep off for lowest competitive FPS input latency"}
-                  checked={v.vsync || v.frame_pacing}
-                  onChange={(val) => patchVideo({ vsync: val, frame_pacing: val })}
+                  label={zh ? "垂直同步（VSync）" : "Vertical Sync (VSync)"}
+                  hint={zh ? "消除画面撕裂；竞技高刷游戏建议关闭以追求极限输入延迟" : "Eliminates screen tearing; keep off for lowest competitive FPS input latency"}
+                  checked={v.vsync}
+                  onChange={(val) => patchVideo({ vsync: val })}
+                />
+                <SwitchRow
+                  label={zh ? "帧节奏平滑（Frame Pacing）" : "Frame Pacing Smoothing"}
+                  hint={zh ? "吸收轻微网络抖动，避免微卡顿（略增约半帧队列缓冲）" : "Smooths micro-stutter from network jitter at a tiny buffering cost"}
+                  checked={v.frame_pacing}
+                  onChange={(val) => patchVideo({ frame_pacing: val })}
                 />
                 <SwitchRow
                   label={zh ? "串流时默认展开性能遥测" : "Show Performance Telemetry Overlay"}
@@ -1934,6 +1998,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                 <SectionHeader
                   title={zh ? "本机画面采集与虚拟显示器" : "Host Capture & Virtual Display"}
                   role="host"
+                  timing="next_connect"
                   zh={zh}
                 />
 
@@ -2100,8 +2165,14 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                 </div>
                 <SwitchRow
                   label={zh ? "解锁 150 Mbps 码率上限（最高 200 Mbps）" : "Unlock Bitrate Limit (Up to 200 Mbps)"}
+                  hint={zh ? "关闭时自动将超过 150 Mbps 的码率回落至 150 Mbps" : "Automatically clamps target bitrate back to 150 Mbps when turned off"}
                   checked={v.unlock_bitrate_limit}
-                  onChange={(val) => patchVideo({ unlock_bitrate_limit: val })}
+                  onChange={(val) =>
+                    patchVideo({
+                      unlock_bitrate_limit: val,
+                      ...(!val && v.bitrate_kbps > 150_000 ? { bitrate_kbps: 150_000 } : {}),
+                    })
+                  }
                 />
 
                 {localHostRunning && hs && (
@@ -2197,7 +2268,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
           {/* ================================================================ */}
           {showCard("audio-client", "audio") && (
             <section className="pl-section">
-              <SectionHeader title={zh ? "扬声器与麦克风语音" : "Speakers & Full-Duplex Mic"} role="client" zh={zh} />
+              <SectionHeader title={zh ? "扬声器与麦克风语音" : "Speakers & Full-Duplex Mic"} role="client" timing="next_connect" zh={zh} />
 
               <div className="pl-grid-2">
                 <label style={{ display: "grid", gap: "5px" }}>
@@ -2282,6 +2353,19 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   </label>
                 </div>
 
+                {a.input_mode === "vad" && (
+                  <RangeSlider
+                    label={zh ? "人声激活阈值 (VAD Threshold)" : "Voice Activation Threshold (VAD)"}
+                    valueLabel={`${Math.round(a.vad_threshold_db ?? -35)} dB`}
+                    value={Math.max(-60, Math.min(-10, Math.round(a.vad_threshold_db ?? -35)))}
+                    min={-60}
+                    max={-10}
+                    step={1}
+                    hint={zh ? "数值越低越容易触发收音（如 -45 dB），越高越抗键盘与风扇底噪（如 -25 dB）" : "Lower values trigger more easily (-45 dB); higher values suppress keyboard and fan noise (-25 dB)"}
+                    onChange={(val) => patchAudio({ vad_threshold_db: val })}
+                  />
+                )}
+
                 <div className="pl-grid-2">
                   <RangeSlider
                     label={zh ? "麦克风增益" : "Mic Input Gain"}
@@ -2314,9 +2398,16 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                     onChange={(val) => patchAudio({ aec3_enabled: val })}
                   />
                   <SwitchRow
-                    label={zh ? "自动增益控制 (AGC) 与高通滤波 (HPF)" : "Auto Gain (AGC) & High-Pass Filter"}
-                    checked={a.agc_enabled || a.hpf_enabled}
-                    onChange={(val) => patchAudio({ agc_enabled: val, hpf_enabled: val })}
+                    label={zh ? "自动增益控制 (AGC)" : "Automatic Gain Control (AGC)"}
+                    hint={zh ? "自动均衡人声强弱，避免离麦远时声音过小" : "Automatically levels speech loudness"}
+                    checked={a.agc_enabled}
+                    onChange={(val) => patchAudio({ agc_enabled: val })}
+                  />
+                  <SwitchRow
+                    label={zh ? "高通滤波 (HPF)" : "High-Pass Filter (HPF)"}
+                    hint={zh ? "滤除机箱风扇、空调与喷麦低频底噪" : "Filters low-frequency fan, AC, and plosive rumble"}
+                    checked={a.hpf_enabled}
+                    onChange={(val) => patchAudio({ hpf_enabled: val })}
                   />
                 </div>
               </div>
@@ -2429,7 +2520,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
           {/* ================================================================ */}
           {showCard("input-client", "input") && (
             <section className="pl-section">
-              <SectionHeader title={zh ? "键鼠与手柄操控" : "Keyboard, Mouse & Gamepad"} role="client" zh={zh} />
+              <SectionHeader title={zh ? "键鼠与手柄操控" : "Keyboard, Mouse & Gamepad"} role="client" timing="next_connect" zh={zh} />
               <div className="pl-grid-2">
                 <label style={{ display: "grid", gap: "5px" }}>
                   <span style={{ fontSize: "12.5px", fontWeight: 530 }}>{zh ? "鼠标输入模式" : "Mouse Mode"}</span>
@@ -2584,6 +2675,59 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   onChange={(val) => patchInput({ gamepad_background_input: val })}
                 />
               </div>
+
+              <details className="pl-disclosure" open={isSearching ? true : undefined}>
+                <summary>{zh ? "手柄调优与跨系统输入（震动、陀螺仪、死区、Option/Alt、触控屏）" : "Gamepad & Cross-OS Input (Rumble, Gyro, Deadzone, Option/Alt)"}</summary>
+                <div className="pl-disclosure-body">
+                  <SwitchRow
+                    label={zh ? "手柄震动反馈（Rumble）" : "Gamepad Rumble Feedback"}
+                    hint={zh ? "将远端游戏震动回传至本地手柄马达" : "Forwards remote rumble motors back to local controllers"}
+                    checked={inp.gamepad_rumble}
+                    onChange={(val) => patchInput({ gamepad_rumble: val })}
+                  />
+                  <SwitchRow
+                    label={zh ? "手柄陀螺仪体感透传（Gyro）" : "Gamepad Gyroscope Passthrough"}
+                    hint={zh ? "支持 DualSense / Switch Pro 体感瞄准（需被控端选择 DualSense 模拟）" : "Streams IMU gyroscope data for DualSense / Switch Pro motion aim"}
+                    checked={inp.gamepad_gyro}
+                    onChange={(val) => patchInput({ gamepad_gyro: val })}
+                  />
+                  <RangeSlider
+                    label={zh ? "摇杆中心死区（Deadzone）" : "Thumbstick Center Deadzone"}
+                    valueLabel={`${Math.round(inp.gamepad_deadzone_percent ?? 5)}%`}
+                    value={Math.max(0, Math.min(30, Math.round(inp.gamepad_deadzone_percent ?? 5)))}
+                    min={0}
+                    max={30}
+                    step={1}
+                    hint={zh ? "消除老旧摇杆轻微漂移；默认 5%" : "Prevents slight stick drift near center (default 5%)"}
+                    onChange={(val) => patchInput({ gamepad_deadzone_percent: val })}
+                  />
+                  <SwitchRow
+                    label={zh ? "强制占用远端手柄 1 号槽位" : "Force Gamepad Slot 1"}
+                    hint={zh ? "单人游戏避免被识别为 2P 控制器" : "Ensures single-player games bind your pad as Player 1"}
+                    checked={inp.gamepad_force_slot1}
+                    onChange={(val) => patchInput({ gamepad_force_slot1: val })}
+                  />
+                  <SwitchRow
+                    label={zh ? "长按 Start 切换手柄模拟鼠标" : "Hold Start for Gamepad Mouse Mode"}
+                    hint={zh ? "客厅沙发场景用右摇杆移动光标、A/B 当作左右键" : "Use thumbstick as cursor for launcher/desktop navigation"}
+                    checked={inp.gamepad_start_mouse_mode}
+                    onChange={(val) => patchInput({ gamepad_start_mouse_mode: val })}
+                  />
+                  <div className="pl-row-divider">
+                    <SwitchRow
+                      label={zh ? "互换 Option / Alt（跨 macOS / Windows 键位）" : "Swap Option / Alt (macOS ↔ Windows)"}
+                      checked={inp.swap_opt_alt}
+                      onChange={(val) => patchInput({ swap_opt_alt: val })}
+                    />
+                    <SwitchRow
+                      label={zh ? "触控屏模拟触控板模式" : "Touchscreen Trackpad Mode"}
+                      hint={zh ? "在二合一笔记本触控屏上用相对滑动控制光标而非绝对直点" : "Treats laptop touchscreens as relative trackpads instead of direct taps"}
+                      checked={inp.touchscreen_trackpad}
+                      onChange={(val) => patchInput({ touchscreen_trackpad: val })}
+                    />
+                  </div>
+                </div>
+              </details>
             </section>
           )}
 
@@ -2888,6 +3032,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
               <SectionHeader
                 title={zh ? "设备发现、中继与 Web 接入" : "Discovery, Relay & Web Lite"}
                 role="shared"
+                timing="apply_button"
                 zh={zh}
               />
 
@@ -2923,83 +3068,176 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
               </div>
 
               <div className="pl-row-divider" style={{ display: "grid", gap: "12px" }}>
-                <div style={{ fontSize: "12.5px", fontWeight: 600, color: "var(--text-secondary)" }}>
-                  {zh ? "自建中继 / 打洞服务器 (可选)" : "Self-Hosted Relay / Traversal Server (Optional)"}
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "8px" }}>
+                  <div style={{ fontSize: "12.5px", fontWeight: 600, color: "var(--text-secondary)" }}>
+                    {zh ? "自建中继 / 打洞服务器 (可选)" : "Self-Hosted Relay / Traversal Server (Optional)"}
+                  </div>
                 </div>
-                <div className="pl-grid-2">
-                  <label style={{ display: "grid", gap: "5px" }}>
-                    <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
-                      {zh ? "主控默认中继地址" : "Controller Default Relay"}
-                    </span>
-                    <Input
-                      type="text"
-                      className="pl-input font-mono"
-                      placeholder="relay.example.com:48995"
-                      value={sess.relay_server ?? ""}
-                      onChange={(ev) => patchSession({ relay_server: ev.target.value.trim() || null })}
-                    />
-                  </label>
-                  <label style={{ display: "grid", gap: "5px" }}>
-                    <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
-                      {zh ? "主控中继鉴权密钥" : "Controller Relay Key"}
-                    </span>
-                    <Input
-                      type="password"
-                      visibilityToggle={false}
-                      nativeAppearance
-                      className="pl-input font-mono"
-                      placeholder={zh ? "HMAC 共享密钥" : "HMAC shared key"}
-                      value={sess.relay_key ?? ""}
-                      onChange={(ev) => patchSession({ relay_key: ev.target.value.trim() || null })}
-                    />
-                  </label>
-                </div>
+                <SwitchRow
+                  label={zh ? "主控与本机被控共用同一中继配置" : "Use same Relay for Controller & Host"}
+                  hint={
+                    zh
+                      ? "推荐开启：一次填写并保存即可同时同步主控出站与本机被控注册中继；如需分别指向不同中继请关闭。"
+                      : "Recommended: enter once and apply to both outgoing controller connections and this local host."
+                  }
+                  checked={shareRelayConfig}
+                  onChange={(val) => {
+                    shareRelayTouchedRef.current = true;
+                    setShareRelayConfig(val);
+                    if (val) {
+                      setUnifiedRelayAddrDraft((sess.relay_server ?? hostRelayDraft ?? "").trim());
+                      setUnifiedRelayKeyDraft((sess.relay_key ?? hostRelayKeyDraft ?? "").trim());
+                    }
+                  }}
+                />
 
-                {localHostRunning && hs && (
+                {shareRelayConfig ? (
                   <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "flex-end" }}>
-                    <label style={{ display: "grid", gap: "5px", flex: "1 1 200px" }}>
+                    <label style={{ display: "grid", gap: "5px", flex: "1 1 220px" }}>
                       <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
-                        {zh ? "本机被控注册中继地址" : "Host Registered Relay"}
+                        {zh ? "统一中继服务器地址" : "Unified Relay Server"}
                       </span>
                       <Input
                         type="text"
                         className="pl-input font-mono"
                         placeholder="relay.example.com:48995"
-                        value={hostRelayDraft}
-                        onChange={(ev) => setHostRelayDraft(ev.target.value)}
+                        value={unifiedRelayAddrDraft}
+                        onChange={(ev) => setUnifiedRelayAddrDraft(ev.target.value)}
                       />
                     </label>
-                    <label style={{ display: "grid", gap: "5px", flex: "1 1 160px" }}>
+                    <label style={{ display: "grid", gap: "5px", flex: "1 1 180px" }}>
                       <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
-                        {zh ? "被控中继密钥（留空保持不变）" : "Host Relay Key"}
+                        {zh ? "中继鉴权密钥（HMAC）" : "Relay Auth Key (HMAC)"}
                       </span>
                       <Input
                         type="password"
                         visibilityToggle={false}
                         nativeAppearance
                         className="pl-input font-mono"
-                        placeholder={hostOverview?.relay_key_configured ? "••••••••" : ""}
-                        value={hostRelayKeyDraft}
-                        onChange={(ev) => setHostRelayKeyDraft(ev.target.value)}
+                        placeholder={
+                          hostOverview?.relay_key_configured && !unifiedRelayKeyDraft
+                            ? zh
+                              ? "已配置（留空保持不变）"
+                              : "Configured (leave blank to keep)"
+                            : zh
+                              ? "HMAC 共享密钥"
+                              : "HMAC shared key"
+                        }
+                        value={unifiedRelayKeyDraft}
+                        onChange={(ev) => setUnifiedRelayKeyDraft(ev.target.value)}
                       />
                     </label>
                     <Button
                       type="button"
-                      className="pl-btn"
+                      className="pl-btn pl-btn-primary"
                       disabled={hostBusy}
-                      onClick={() =>
-                        void patchHost(
-                          {
-                            relay_server: hostRelayDraft.trim() || null,
-                            ...(hostRelayKeyDraft.trim() ? { relay_key: hostRelayKeyDraft.trim() } : {}),
-                          },
-                          zh ? "已保存被控中继配置" : "Saved Host relay settings",
-                        )
-                      }
+                      onClick={() => {
+                        const addr = unifiedRelayAddrDraft.trim() || null;
+                        const key = unifiedRelayKeyDraft.trim() || null;
+                        patchSession({
+                          relay_server: addr,
+                          ...(key !== null || addr === null ? { relay_key: key } : {}),
+                        });
+                        if (localHostRunning && hs) {
+                          void patchHost(
+                            {
+                              relay_server: addr,
+                              ...(key ? { relay_key: key } : {}),
+                            },
+                            zh ? "已同步主控与本机被控中继配置" : "Synced relay config for Controller & Host",
+                          );
+                        } else {
+                          flash(zh ? "已保存主控中继配置" : "Saved controller relay settings");
+                        }
+                      }}
                     >
-                      {zh ? "保存被控中继" : "Save Host Relay"}
+                      {localHostRunning && hs
+                        ? zh
+                          ? "保存并同步主控与被控"
+                          : "Apply to Controller & Host"
+                        : zh
+                          ? "保存中继配置"
+                          : "Save Relay"}
                     </Button>
                   </div>
+                ) : (
+                  <>
+                    <div className="pl-grid-2">
+                      <label style={{ display: "grid", gap: "5px" }}>
+                        <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                          {zh ? "主控默认中继地址" : "Controller Default Relay"}
+                        </span>
+                        <Input
+                          type="text"
+                          className="pl-input font-mono"
+                          placeholder="relay.example.com:48995"
+                          value={sess.relay_server ?? ""}
+                          onChange={(ev) => patchSession({ relay_server: ev.target.value.trim() || null })}
+                        />
+                      </label>
+                      <label style={{ display: "grid", gap: "5px" }}>
+                        <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                          {zh ? "主控中继鉴权密钥" : "Controller Relay Key"}
+                        </span>
+                        <Input
+                          type="password"
+                          visibilityToggle={false}
+                          nativeAppearance
+                          className="pl-input font-mono"
+                          placeholder={zh ? "HMAC 共享密钥" : "HMAC shared key"}
+                          value={sess.relay_key ?? ""}
+                          onChange={(ev) => patchSession({ relay_key: ev.target.value.trim() || null })}
+                        />
+                      </label>
+                    </div>
+
+                    {localHostRunning && hs && (
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "flex-end" }}>
+                        <label style={{ display: "grid", gap: "5px", flex: "1 1 200px" }}>
+                          <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                            {zh ? "本机被控注册中继地址" : "Host Registered Relay"}
+                          </span>
+                          <Input
+                            type="text"
+                            className="pl-input font-mono"
+                            placeholder="relay.example.com:48995"
+                            value={hostRelayDraft}
+                            onChange={(ev) => setHostRelayDraft(ev.target.value)}
+                          />
+                        </label>
+                        <label style={{ display: "grid", gap: "5px", flex: "1 1 160px" }}>
+                          <span style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+                            {zh ? "被控中继密钥（留空保持不变）" : "Host Relay Key"}
+                          </span>
+                          <Input
+                            type="password"
+                            visibilityToggle={false}
+                            nativeAppearance
+                            className="pl-input font-mono"
+                            placeholder={hostOverview?.relay_key_configured ? "••••••••" : ""}
+                            value={hostRelayKeyDraft}
+                            onChange={(ev) => setHostRelayKeyDraft(ev.target.value)}
+                          />
+                        </label>
+                        <Button
+                          type="button"
+                          className="pl-btn"
+                          disabled={hostBusy}
+                          onClick={() =>
+                            void patchHost(
+                              {
+                                relay_server: hostRelayDraft.trim() || null,
+                                ...(hostRelayKeyDraft.trim() ? { relay_key: hostRelayKeyDraft.trim() } : {}),
+                              },
+                              zh ? "已保存被控中继配置" : "Saved Host relay settings",
+                            )
+                          }
+                        >
+                          {zh ? "保存被控中继" : "Save Host Relay"}
+                        </Button>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             </section>
@@ -3008,7 +3246,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
           {showCard("network-security", "network") && (
             localHostRunning && hostOverview && hs ? (
               <section className="pl-section">
-                <SectionHeader title={zh ? "本机安全、隐私与自动解锁策略" : "Host Security, Privacy & Auto-Unlock"} role="host" zh={zh} />
+                <SectionHeader title={zh ? "本机安全、隐私与自动解锁策略" : "Host Security, Privacy & Auto-Unlock"} role="host" timing="instant" zh={zh} />
 
                 {/* Per-Device Auto-Unlock Callout */}
                 <div
@@ -3181,6 +3419,7 @@ export const UnifiedSettingsCenter: React.FC<UnifiedSettingsCenterProps> = ({
                   />
                   <SwitchRow
                     label={zh ? "同 Tailscale 账号免 PIN 自动互信 (WhoIs)" : "Tailscale Same-Account WhoIs Auto-Trust"}
+                    hint={zh ? "仅影响首次互信。已配对设备可直接重连，远控审批策略仍然生效。" : "Applies to initial trust only. Paired devices reconnect without a PIN. Remote approval rules still apply."}
                     checked={!hostOverview.require_pin_always}
                     disabled={hostBusy}
                     onChange={(val) => void patchHost({ require_pin_always: !val })}

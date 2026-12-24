@@ -59,11 +59,17 @@ class AndroidSettingsStoreTest {
             """{"codec":"vp9","width":100,"height":99999,"fps":500,"bitrateMbps":999,"audioLayout":"9.9","trackpadSensitivity":9.0}""",
         )
         assertEquals("auto", clamped.codec)
-        assertEquals(640, clamped.width)
-        assertEquals(2160, clamped.height)
+        assertEquals(360, clamped.width)
+        assertEquals(3840, clamped.height)
         assertEquals(144, clamped.fps)
         assertEquals(150, clamped.bitrateMbps)
         assertEquals("2.0", clamped.audioLayout)
         assertEquals(3.0f, clamped.trackpadSensitivity, 0.001f)
+
+        // Portrait casting resolution survives serialization round-trip
+        val portrait = AndroidSettingsStore.parseFromJson("""{"width":1080,"height":2400,"streamOrientation":"Auto"}""")
+        assertEquals(1080, portrait.width)
+        assertEquals(2400, portrait.height)
+        assertEquals(StreamOrientation.Auto, portrait.streamOrientation)
     }
 }

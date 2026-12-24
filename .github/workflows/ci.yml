@@ -191,9 +191,34 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install Android NDK 29 & build native .so + UniFFI
         run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler cmake ninja-build pkg-config libopus-dev
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler cmake ninja-build pkg-config libopus-dev acl
           yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "platforms;android-36" "build-tools;36.1.0" || true
           ./scripts/build-android.sh
       - name: Run Android JUnit tests & assemble Debug APK
         working-directory: apps/android
         run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+      - name: Test Android UI against a live collaboration daemon
+        timeout-minutes: 20
+        env:
+          ANDROID_SERIAL: emulator-5584
+          ANDROID_AVD_HOME: ${{ runner.temp }}/prismlink-avd
+        run: |
+          set -euo pipefail
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          export PATH="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin:$ANDROID_SDK_ROOT/platform-tools:$ANDROID_SDK_ROOT/emulator:$PATH"
+          image="system-images;android-35;google_apis;x86_64"
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "emulator" "$image"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd -n PrismLinkCi -k "$image" -d pixel_6
+          adb start-server
+          emulator -avd PrismLinkCi -port 5584 -no-snapshot -no-window -no-audio -gpu swiftshader_indirect -no-boot-anim > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          timeout 240 bash -c 'until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" = 1 ]; do sleep 2; done' || {
+            tail -60 "$RUNNER_TEMP/emulator.log"
+            exit 1
+          }
+          adb shell input keyevent KEYCODE_WAKEUP
+          adb shell wm dismiss-keyguard
+          python3 scripts/e2e.py --suite android --serial "$ANDROID_SERIAL"

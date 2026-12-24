@@ -345,6 +345,7 @@ pub(crate) fn candidate_tailscale_cli_bins() -> Vec<String> {
 
 async fn run_tailscale_cli(args: &[&str]) -> Result<String, NetError> {
     use std::time::Duration;
+    use tokio::io::AsyncReadExt;
     const CLI_TIMEOUT: Duration = Duration::from_millis(1500);
     const MAX_CLI_BYTES: usize = 512 * 1024;
 
@@ -356,33 +357,51 @@ async fn run_tailscale_cli(args: &[&str]) -> Result<String, NetError> {
         cmd.args(&args_owned)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
         #[cfg(target_os = "windows")]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let Ok(child) = cmd.spawn() else {
+        let Ok(mut child) = cmd.spawn() else {
             continue;
         };
-        match tokio::time::timeout(CLI_TIMEOUT, child.wait_with_output()).await {
-            Ok(Ok(out)) if out.status.success() && !out.stdout.is_empty() => {
-                if out.stdout.len() > MAX_CLI_BYTES {
-                    return Err(NetError::TailscaleApi(
-                        "tailscale CLI JSON exceeded 512 KiB cap".into(),
-                    ));
-                }
-                return String::from_utf8(out.stdout).map_err(|e| {
+        let Some(stdout) = child.stdout.take() else {
+            continue;
+        };
+        let run_fut = async {
+            let mut buf = Vec::new();
+            stdout
+                .take(MAX_CLI_BYTES as u64 + 1)
+                .read_to_end(&mut buf)
+                .await?;
+            if buf.len() > MAX_CLI_BYTES {
+                let _ = child.kill().await;
+                return Ok((None, buf));
+            }
+            let status = child.wait().await?;
+            Ok::<_, std::io::Error>((Some(status), buf))
+        };
+        match tokio::time::timeout(CLI_TIMEOUT, run_fut).await {
+            Ok(Ok((None, _))) => {
+                return Err(NetError::TailscaleApi(
+                    "tailscale CLI JSON exceeded 512 KiB cap".into(),
+                ));
+            }
+            Ok(Ok((Some(status), buf))) if status.success() && !buf.is_empty() => {
+                return String::from_utf8(buf).map_err(|e| {
                     NetError::TailscaleApi(format!("non-utf8 tailscale CLI JSON: {e}"))
                 });
             }
-            Ok(Ok(out)) => {
-                last_err = format!("tailscale CLI ({bin}) exited with {}", out.status);
+            Ok(Ok((Some(status), _))) => {
+                last_err = format!("tailscale CLI ({bin}) exited with {status}");
             }
             Ok(Err(e)) => {
                 last_err = format!("tailscale CLI ({bin}) failed: {e}");
             }
             Err(_) => {
+                let _ = child.kill().await;
                 last_err = format!("tailscale CLI ({bin}) timed out");
             }
         }

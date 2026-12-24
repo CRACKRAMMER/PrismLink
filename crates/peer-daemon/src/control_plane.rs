@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::Bytes;
 use prismlink_net::{
-    AlpnRoute, BulkTokenRegistry, PeerCollisionDecision, PeerTrustPolicy,
+    AlpnRoute, BulkTokenRegistry, PeerCollisionDecision, PeerTrustPolicy, TcpMuxReader,
     build_v2_control_client_config, build_v2_server_config, extract_peer_ed25519_identity,
     negotiated_alpn_route, read_bulk_proto_msg, read_tcp_mux_frame_limited,
     resolve_inbound_collision, write_bulk_proto_msg, write_tcp_mux_frame,
@@ -60,6 +60,8 @@ enum ConnDirection {
 
 #[derive(Debug, Clone)]
 pub struct ActivePairPin {
+    invitation_id: String,
+    generation: u64,
     pub pin: String,
     pub expires_at: Instant,
     pub failed_attempts: usize,
@@ -380,6 +382,15 @@ pub struct ControlPlaneCore {
 }
 
 impl ControlPlaneCore {
+    // Retry any failed cleanup from revocation before removing a tombstone.
+    // Both pairing directions hold the policy lock here.
+    fn clear_legacy_grants(&self, id: &DeviceId) -> Result<(), DaemonError> {
+        if let Some(dir) = self.config.paired_devices_path.parent() {
+            prismlink_plugin_core::acl::purge_legacy_authorized_client(dir, id)?;
+        }
+        Ok(())
+    }
+
     pub fn new(
         identity: IdentityKeypair,
         config: ControlPlaneConfig,
@@ -430,6 +441,10 @@ impl ControlPlaneCore {
         disconnected
     }
 
+    fn current_generation(&self) -> Option<u64> {
+        DeviceTrustStore::read_generation(&self.config.paired_devices_path)
+    }
+
     pub fn matches_active_pairing_pin(&self, candidate: &str) -> bool {
         let trimmed = candidate.trim();
         if trimmed.is_empty() {
@@ -439,25 +454,49 @@ impl ControlPlaneCore {
         let Some(active) = guard.as_ref() else {
             return false;
         };
-        Instant::now() <= active.expires_at && constant_time_eq_str(trimmed, &active.pin)
+        Instant::now() <= active.expires_at
+            && self.current_generation() == Some(active.generation)
+            && constant_time_eq_str(trimmed, &active.pin)
+    }
+
+    pub(crate) fn pairing_generation(&self) -> Option<String> {
+        let guard = self.active_pin.lock().unwrap();
+        let active = guard.as_ref()?;
+        (Instant::now() <= active.expires_at
+            && self.current_generation() == Some(active.generation))
+        .then(|| active.invitation_id.clone())
     }
 
     pub fn issue_pairing_pin(&self) -> String {
+        self.issue_invitation()
+            .map(|(pin, _)| pin)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn issue_invitation(&self) -> Option<(String, String)> {
         let code: u32 = rand::rngs::OsRng.gen_range(0..1_000_000);
         let pin = format!("{code:06}");
-        *self.active_pin.lock().unwrap() = Some(ActivePairPin {
+        let mut active = self.active_pin.lock().unwrap();
+        let Some(generation) = self.current_generation() else {
+            *active = None;
+            return None;
+        };
+        let invitation_id = format!("{:032x}", rand::rngs::OsRng.r#gen::<u128>());
+        *active = Some(ActivePairPin {
+            invitation_id: invitation_id.clone(),
+            generation,
             pin: pin.clone(),
             expires_at: Instant::now() + PIN_TTL,
             failed_attempts: 0,
         });
-        pin
+        Some((pin, invitation_id))
     }
 
     fn verify_and_consume_pin(
         &self,
         peer_ip: IpAddr,
         submitted: &str,
-    ) -> Result<(), PeerWelcomeStatus> {
+    ) -> Result<u64, PeerWelcomeStatus> {
         let now = Instant::now();
         {
             let mut ip_map = self.pin_ip_failures.lock().unwrap();
@@ -476,14 +515,15 @@ impl ControlPlaneCore {
         let Some(active) = guard.as_mut() else {
             return Err(PeerWelcomeStatus::PinRequired);
         };
-        if now > active.expires_at {
+        if now > active.expires_at || self.current_generation() != Some(active.generation) {
             *guard = None;
             return Err(PeerWelcomeStatus::PinRequired);
         }
         if constant_time_eq_str(submitted.trim(), &active.pin) {
+            let generation = active.generation;
             *guard = None;
             self.pin_ip_failures.lock().unwrap().remove(&peer_ip);
-            Ok(())
+            Ok(generation)
         } else {
             let mut ip_map = self.pin_ip_failures.lock().unwrap();
             let entry = ip_map.entry(peer_ip).or_insert((0, now));
@@ -831,12 +871,20 @@ impl ControlPlaneCore {
             });
             match pin_claim {
                 Some(pin) => match self.verify_and_consume_pin(peer_addr.ip(), pin) {
-                    Ok(()) => {
+                    Ok(generation) => {
                         let now = now_unix_secs();
                         let mut store = self.trust_store.write().unwrap();
                         let _lock = self.lock_policy(&mut store)?;
                         if !self.enabled() {
                             return Err(DaemonError::Auth("collaboration is paused".into()));
+                        }
+                        if store.revocation_generation() != generation {
+                            return Err(DaemonError::Auth(
+                                "pairing PIN expired during revocation".into(),
+                            ));
+                        }
+                        if store.get(&peer_id).is_some_and(|r| r.revoked) {
+                            self.clear_legacy_grants(&peer_id)?;
                         }
                         let acl = store
                             .get(&peer_id)
@@ -888,7 +936,13 @@ impl ControlPlaneCore {
 
         // Deterministic simultaneous bidirectional dial tie-breaker
         let has_outbound = self.connections.has_pending_or_recent_outbound(&peer_id);
-        if resolve_inbound_collision(self.identity.node_id(), peer_id, has_outbound)
+        // Explicit pairing must deliver Accepted so the initiator can persist
+        // trust even when an automatic reverse dial is in flight. Socket
+        // arbitration still happens during try_insert_active on both ends.
+        if !matches!(
+            hello.auth.as_ref().and_then(|a| a.method.as_ref()),
+            Some(client_auth_claim::Method::PairingPin(_))
+        ) && resolve_inbound_collision(self.identity.node_id(), peer_id, has_outbound)
             == PeerCollisionDecision::RejectDuplicateKeepReverse
         {
             self.send_welcome_status(
@@ -1166,8 +1220,11 @@ impl ControlPlaneCore {
                             existing.ed25519_pubkey_hex = hex_encode_32(&peer_pubkey);
                             existing.last_seen_unix = now;
                             if existing.revoked {
+                                self.clear_legacy_grants(&peer_id)?;
+                                existing.paired_at_unix = now;
                                 existing.acl = PerPeerAcl::default();
                             }
+                            existing.platform_os = platform_os_name(welcome.platform).to_owned();
                             existing.revoked = false;
                             existing.trust_source = "pairing_pin".into();
                             existing.tcp_port = peer_listen_port;
@@ -1337,7 +1394,7 @@ impl ControlPlaneCore {
         let ActivatedControlLoop {
             conn_id,
             peer_info,
-            mut reader,
+            reader,
             tx,
             shutdown_tx,
             mut shutdown_rx,
@@ -1352,9 +1409,12 @@ impl ControlPlaneCore {
         }
 
         let plugin_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PLUGIN_DISPATCH_PER_PEER));
+        let open_media_sem = Arc::new(Semaphore::new(4));
         let mut ping_interval = tokio::time::interval(CONTROL_KEEPALIVE_INTERVAL);
         ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ping_interval.tick().await; // consume initial immediate tick
+        let mut mux_reader = TcpMuxReader::with_limit(reader, CONTROL_FRAME_MAX_POST_AUTH);
+        let mut idle_deadline = tokio::time::Instant::now() + CONTROL_IDLE_READ_TIMEOUT;
 
         let read_res: Result<(), DaemonError> = loop {
             if *shutdown_rx.borrow() {
@@ -1378,14 +1438,12 @@ impl ControlPlaneCore {
                         Bytes::from(ping.encode_to_vec()),
                     ));
                 }
-                frame_res = tokio::time::timeout(
-                    CONTROL_IDLE_READ_TIMEOUT,
-                    read_tcp_mux_frame_limited(&mut reader, CONTROL_FRAME_MAX_POST_AUTH),
-                ) => {
+                frame_res = tokio::time::timeout_at(idle_deadline, mux_reader.next_frame()) => {
                     let frame = match frame_res {
                         Ok(Ok(f)) => f,
                         Ok(Err(_)) | Err(_) => break Ok(()),
                     };
+                    idle_deadline = tokio::time::Instant::now() + CONTROL_IDLE_READ_TIMEOUT;
                     match frame.channel {
                         ChannelId::PluginBus => {
                             if let Ok(env) = PluginEnvelope::decode(frame.payload.as_ref()) {
@@ -1409,6 +1467,7 @@ impl ControlPlaneCore {
                                     &peer_info.display_name,
                                     &tx,
                                     &shutdown_rx,
+                                    &open_media_sem,
                                     ctrl,
                                 );
                             }
@@ -1442,6 +1501,7 @@ impl ControlPlaneCore {
         peer_name: &str,
         tx: &mpsc::Sender<TcpMuxFrame>,
         shutdown_rx: &watch::Receiver<bool>,
+        open_media_sem: &Arc<Semaphore>,
         ctrl: ControlEnvelope,
     ) {
         let Some(payload) = ctrl.payload else {
@@ -1463,11 +1523,33 @@ impl ControlPlaneCore {
                 ));
             }
             control_envelope::Payload::OpenMediaSession(req) => {
+                let Ok(permit) = open_media_sem.clone().try_acquire_owned() else {
+                    warn!(%peer_id, "rejecting OpenMediaSession: per-peer concurrency limit reached");
+                    let reply = ControlEnvelope {
+                        payload: Some(control_envelope::Payload::OpenMediaSessionResponse(
+                            OpenMediaSessionResponse {
+                                request_id: req.request_id,
+                                status: prismlink_protocol::proto::OpenMediaSessionStatus::HostUnavailable as i32,
+                                media_session_id: 0,
+                                host_udp_port: 0,
+                                assigned_display_id: 0,
+                                message: "too many concurrent OpenMediaSession requests".into(),
+                                audio_degraded: false,
+                            },
+                        )),
+                    };
+                    let _ = tx.try_send(TcpMuxFrame::new(
+                        ChannelId::ControlSignaling,
+                        Bytes::from(reply.encode_to_vec()),
+                    ));
+                    return;
+                };
                 let broker = Arc::clone(&self.media_broker);
                 let tx_reply = tx.clone();
                 let liveness = shutdown_rx.clone();
                 let name = peer_name.to_owned();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let resp = broker
                         .handle_open_request_with_liveness(peer_id, &name, req, Some(liveness))
                         .await;

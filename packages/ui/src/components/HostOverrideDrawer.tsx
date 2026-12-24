@@ -608,6 +608,14 @@ export const HostOverrideDrawer: React.FC<HostOverrideDrawerProps> = ({
                       }}
                     >
                       <option value="0x0">{zh ? "跟随全局设置" : "Follow Global"}</option>
+                      {host.platformOs === "android" && (
+                        <optgroup label={zh ? "移动端投屏预设" : "Mobile Casting Presets"}>
+                          <option value="1080x2400">{zh ? "手机竖屏 1080×2400 (20:9)" : "Phone Portrait 1080×2400 (20:9)"}</option>
+                          <option value="1080x1920">{zh ? "手机竖屏 1080×1920 (9:16)" : "Phone Portrait 1080×1920 (9:16)"}</option>
+                          <option value="720x1600">{zh ? "节能竖屏 720×1600 (20:9)" : "Saver Portrait 720×1600 (20:9)"}</option>
+                          <option value="2400x1080">{zh ? "手机横屏 2400×1080 (20:9)" : "Phone Landscape 2400×1080 (20:9)"}</option>
+                        </optgroup>
+                      )}
                       {value.width && value.height && !isStandardResolution(value.width, value.height) && (
                         <option value={`${value.width}x${value.height}`}>
                           {`${value.width}×${value.height}`}

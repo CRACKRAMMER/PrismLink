@@ -290,6 +290,7 @@ typedef struct PlPwVirtualMic {
     int sync_seq;
     int sync_done;
     int primed;
+    _Atomic int reset_requested;
     _Atomic int streaming;
     float last_sample[PL_VMIC_MAX_CHANNELS];
     float ring[PL_VMIC_RING_CAP];
@@ -485,18 +486,12 @@ static void on_vmic_state_changed(
         }
     }
     if (state == PW_STREAM_STATE_STREAMING) {
-        /* Flush any stale samples left from an earlier recording session before accepting new PCM. */
-        uint32_t w = atomic_load_explicit(&vm->write_pos, memory_order_acquire);
-        atomic_store_explicit(&vm->read_pos, w, memory_order_release);
-        vm->primed = 0;
-        vm->last_sample[0] = 0.0f;
-        vm->last_sample[1] = 0.0f;
+        /* Signal the RT consumer thread to flush stale samples without racing on RT-owned fields. */
+        atomic_store_explicit(&vm->reset_requested, 1, memory_order_release);
         atomic_store_explicit(&vm->streaming, 1, memory_order_release);
     } else {
         atomic_store_explicit(&vm->streaming, 0, memory_order_release);
-        vm->primed = 0;
-        vm->last_sample[0] = 0.0f;
-        vm->last_sample[1] = 0.0f;
+        atomic_store_explicit(&vm->reset_requested, 1, memory_order_release);
     }
 }
 
@@ -522,6 +517,13 @@ static void on_vmic_process(void *userdata) {
 
         uint32_t w = atomic_load_explicit(&vm->write_pos, memory_order_acquire);
         uint32_t r = atomic_load_explicit(&vm->read_pos, memory_order_relaxed);
+        if (atomic_exchange_explicit(&vm->reset_requested, 0, memory_order_acq_rel)) {
+            r = w;
+            vm->primed = 0;
+            vm->last_sample[0] = 0.0f;
+            vm->last_sample[1] = 0.0f;
+            atomic_store_explicit(&vm->read_pos, r, memory_order_release);
+        }
         uint32_t avail = w - r;
 
         /* Adaptive pre-buffer & high-water thresholds: ALWAYS larger than both PipeWire's
@@ -552,10 +554,12 @@ static void on_vmic_process(void *userdata) {
                 memset(dst, 0, (size_t)n_samples * sizeof(float));
                 atomic_store_explicit(&vm->read_pos, r, memory_order_release);
             } else {
-                vm->primed = 1;
+                uint32_t avail_frames = avail / ch;
+                uint32_t play_frames = (req_frames < avail_frames) ? req_frames : avail_frames;
+                vm->primed = (play_frames == req_frames) ? 1 : 0;
                 /* 2ms linear fade-in on talkspurt onset to prevent step pop */
-                uint32_t fade_frames = (req_frames < 96U) ? req_frames : 96U;
-                for (uint32_t f = 0; f < req_frames; f++) {
+                uint32_t fade_frames = (play_frames < 96U) ? play_frames : 96U;
+                for (uint32_t f = 0; f < play_frames; f++) {
                     float gain = (f < fade_frames)
                         ? ((float)(f + 1U) / (float)fade_frames)
                         : 1.0f;
@@ -566,13 +570,24 @@ static void on_vmic_process(void *userdata) {
                         if (c < 2U) vm->last_sample[c] = s;
                     }
                 }
+                if (play_frames < req_frames) {
+                    memset(
+                        dst + (size_t)play_frames * (size_t)ch,
+                        0,
+                        (size_t)(req_frames - play_frames) * (size_t)ch * sizeof(float)
+                    );
+                    vm->last_sample[0] = 0.0f;
+                    vm->last_sample[1] = 0.0f;
+                }
                 atomic_store_explicit(&vm->read_pos, r, memory_order_release);
             }
         } else if (avail > high_water) {
             /* Smooth 5ms crossfaded latency trim when producer drifts ahead of high_water */
             uint32_t new_r = w - target_water;
-            uint32_t xfade_frames = (req_frames < 240U) ? req_frames : 240U;
-            for (uint32_t f = 0; f < req_frames; f++) {
+            uint32_t new_avail_frames = target_water / ch;
+            uint32_t play_frames = (req_frames < new_avail_frames) ? req_frames : new_avail_frames;
+            uint32_t xfade_frames = (play_frames < 240U) ? play_frames : 240U;
+            for (uint32_t f = 0; f < play_frames; f++) {
                 float t = (f < xfade_frames)
                     ? ((float)(f + 1U) / (float)xfade_frames)
                     : 1.0f;
@@ -587,7 +602,17 @@ static void on_vmic_process(void *userdata) {
                     if (c < 2U) vm->last_sample[c] = s_out;
                 }
             }
-            r = new_r + n_samples;
+            if (play_frames < req_frames) {
+                memset(
+                    dst + (size_t)play_frames * (size_t)ch,
+                    0,
+                    (size_t)(req_frames - play_frames) * (size_t)ch * sizeof(float)
+                );
+                vm->last_sample[0] = 0.0f;
+                vm->last_sample[1] = 0.0f;
+                vm->primed = 0;
+            }
+            r = new_r + play_frames * ch;
             atomic_store_explicit(&vm->read_pos, r, memory_order_release);
         } else {
             uint32_t underrun_frames = 0;

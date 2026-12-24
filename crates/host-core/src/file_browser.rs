@@ -78,13 +78,16 @@ impl FileBrowserService {
             && matches!(
                 last.as_str(),
                 "host_identity.key"
+                    | "client_identity.key"
                     | "device_identity.key"
                     | "paired_devices.toml"
                     | "adb_identity_rsa.pem"
                     | "commands.toml"
                     | "admin_session.json"
+                    | "daemon-ipc.json"
                     | "host.toml"
                     | "authorized_clients.toml"
+                    | "known_hosts.toml"
                     | "audit_log.jsonl"
                     | "web_tls_cert.pem"
                     | "web_tls_key.pem"
@@ -111,6 +114,7 @@ impl FileBrowserService {
                 (w[0].as_str(), w[1].as_str()),
                 ("library", "launchagents")
                     | ("library", "launchdaemons")
+                    | ("application support", "prismlink")
                     | (".config", "prismlink")
                     | (".config", "autostart")
                     | (".config", "systemd")

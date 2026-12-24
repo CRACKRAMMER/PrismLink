@@ -301,20 +301,24 @@ impl VideoPipelineFactory for MacOsVideoPipelineFactory {
 struct MacOsSckVtPipeline {
     config: StreamVideoConfig,
     raw_session: *mut c_void,
-    _cb_ctx: Box<VideoCbCtx>,
+    cb_ctx_ptr: *mut VideoCbCtx,
     pkt_rx: Receiver<EncodedPacket>,
     _started_at: Instant,
 }
 
+// SAFETY: `raw_session` and `cb_ctx_ptr` are exclusively owned by `MacOsSckVtPipeline` and
+// `pl_sck_vt_destroy` drains all capture callbacks before `cb_ctx_ptr` is reclaimed in `Drop`.
+unsafe impl Send for MacOsSckVtPipeline {}
+
 impl MacOsSckVtPipeline {
     fn start(config: StreamVideoConfig) -> Result<Self, HostError> {
         let (tx, pkt_rx) = crossbeam_channel::bounded::<EncodedPacket>(8);
-        let mut cb_ctx = Box::new(VideoCbCtx {
+        let cb_ctx_ptr = Box::into_raw(Box::new(VideoCbCtx {
             tx,
             pending_idr: Mutex::new(None),
             codec: config.codec,
             frame_counter: AtomicU32::new(0),
-        });
+        }));
         let codec_id = match config.codec {
             VideoCodec::H264 => 1,
             VideoCodec::Hevc => 2,
@@ -334,12 +338,14 @@ impl MacOsSckVtPipeline {
                 hdr10,
                 constant_fps,
                 Some(on_mac_encoded_video),
-                (&mut *cb_ctx as *mut VideoCbCtx).cast::<c_void>(),
+                cb_ctx_ptr.cast::<c_void>(),
                 None,
                 ptr::null_mut(),
             )
         };
         if raw.is_null() {
+            // `pl_sck_vt_create` stopped/drained the capture queue before returning NULL.
+            unsafe { drop(Box::from_raw(cb_ctx_ptr)) };
             return Err(HostError::Capture(
                 "ScreenCaptureKit -> VideoToolbox session init failed (verify Screen Recording TCC permission)".into(),
             ));
@@ -356,7 +362,7 @@ impl MacOsSckVtPipeline {
         Ok(Self {
             config,
             raw_session: raw,
-            _cb_ctx: cb_ctx,
+            cb_ctx_ptr,
             pkt_rx,
             _started_at: Instant::now(),
         })
@@ -373,6 +379,10 @@ impl MacOsSckVtPipeline {
 impl Drop for MacOsSckVtPipeline {
     fn drop(&mut self) {
         self.stop_raw();
+        if !self.cb_ctx_ptr.is_null() {
+            unsafe { drop(Box::from_raw(self.cb_ctx_ptr)) };
+            self.cb_ctx_ptr = ptr::null_mut();
+        }
     }
 }
 
@@ -401,7 +411,8 @@ impl VideoPipeline for MacOsSckVtPipeline {
             );
             return Ok(PipelineStep::RecoverableReset);
         }
-        if let Ok(mut slot) = self._cb_ctx.pending_idr.lock()
+        if !self.cb_ctx_ptr.is_null()
+            && let Ok(mut slot) = unsafe { (*self.cb_ctx_ptr).pending_idr.lock() }
             && let Some(idr_pkt) = slot.take()
         {
             return Ok(PipelineStep::Encoded(idr_pkt));

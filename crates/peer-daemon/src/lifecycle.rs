@@ -97,6 +97,18 @@ impl PeerDaemon {
         Ok(())
     }
 
+    /// Non-persistent runtime shutdown helper for FFI/service teardown: disconnects all peers
+    /// and cancels active transfers without writing `collaboration.paused` to disk.
+    pub fn shutdown_connections(&self) {
+        let mut affected: HashSet<DeviceId> = self.core.pause().into_iter().collect();
+        for p in self.plugin_bus().context().list_connected_peers() {
+            affected.insert(p.device_id);
+        }
+        for id in affected {
+            self.cancel_access(id);
+        }
+    }
+
     pub(super) fn cancel_access(&self, id: DeviceId) {
         self.fileshare.cancel_peer(id);
         self.clipboard.enforce_policy(id, &PerPeerAcl::default());
@@ -142,7 +154,10 @@ impl PeerDaemon {
 
     fn refresh_external_changes(&self) -> Result<(), DaemonError> {
         let path = &self.core.config.paired_devices_path;
-        let _file_lock = path.parent().map(lock_store).transpose()?;
+        // Same order as lock_policy in pairing and revocation. Taking the file
+        // lock first here deadlocks when a PIN arrives during a disk refresh.
+        let mut store = self.core.trust_store.write().unwrap();
+        let file_lock = path.parent().map(lock_store).transpose()?;
         let mut raw = None;
         let mut last_err = None;
         for attempt in 0..3 {
@@ -161,7 +176,6 @@ impl PeerDaemon {
         }
         let raw = raw.ok_or_else(|| DaemonError::Io(last_err.unwrap()))?;
         let current = DeviceTrustStore::from_toml_str(&raw)?;
-        let mut store = self.core.trust_store.write().unwrap();
         let live = self.plugin_bus().context().list_connected_peers();
         let affected: Vec<_> = live
             .iter()
@@ -177,6 +191,7 @@ impl PeerDaemon {
             .filter(|id| current.get(id).is_none_or(|r| r.revoked))
             .collect();
         *store = current;
+        drop(file_lock);
         drop(store);
         for id in removed {
             self.cancel_access(id);
@@ -197,7 +212,14 @@ impl PeerDaemon {
                 let Some(d) = weak.upgrade() else { break };
                 let stamp = file_change_stamp(&d.core.config.paired_devices_path);
                 if last != stamp || last.is_none() {
-                    if let Err(e) = d.refresh_external_changes() {
+                    let d_refresh = Arc::clone(&d);
+                    let refresh_res =
+                        tokio::task::spawn_blocking(move || d_refresh.refresh_external_changes())
+                            .await
+                            .unwrap_or_else(|e| {
+                                Err(DaemonError::Io(std::io::Error::other(e.to_string())))
+                            });
+                    if let Err(e) = refresh_res {
                         tracing::warn!(%e, "cannot read current peer permissions, pausing collaboration");
                         let mut affected: HashSet<DeviceId> = d.core.pause().into_iter().collect();
                         for p in d.plugin_bus().context().list_connected_peers() {

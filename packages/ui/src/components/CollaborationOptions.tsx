@@ -178,29 +178,66 @@ export function NotificationOptions({ zh, busy, acl, send }: Options) {
 }
 
 export function CollaborationPresets({ zh, busy, send }: Options) {
-  const [preset, setPreset] = useState<Preset>("basic");
+  const [preset, setPreset] = useState<Preset>("my_device");
+  const scenarios: Array<{ id: Preset; label: string; desc: string }> = [
+    {
+      id: "my_device",
+      label: zh ? "我的设备" : "My device",
+      desc: zh
+        ? "开启剪贴板、通知、文件与媒体双向协同（远控策略保留当前设置）"
+        : "Enable clipboard, notifications, files, and media sync (keeps current remote policy)",
+    },
+    {
+      id: "partner",
+      label: zh ? "协作伙伴" : "Collaborator",
+      desc: zh
+        ? "仅开文件/链接、媒体与状态，关闭剪贴板和通知，远控每次询问"
+        : "Files, media, and presence only; clipboard & notifications off; remote Ask",
+    },
+    {
+      id: "guest",
+      label: zh ? "访客 · 仅传文件" : "Guest · Files only",
+      desc: zh
+        ? "仅允许按次确认传文件，禁止远控、剪贴板、通知与状态同步"
+        : "Ask-first file transfers only; remote control, clipboard, notifications, and presence off",
+    },
+  ];
   return (
-    <details className="pl-co-group">
-      <summary>{zh ? "套用协同模板" : "Collaboration presets"}</summary>
+    <details className="pl-co-group" open>
+      <summary>{zh ? "场景权限模板（一键套用）" : "Quick permission presets"}</summary>
       <div className="pl-co-group-body">
-        <Select
-          aria-label={zh ? "协同模板" : "Preset"}
-          className="pl-select"
-          disabled={busy}
-          value={preset}
-          onChange={(e) => setPreset(e.currentTarget.value as Preset)}
-        >
-          <option value="basic">{zh ? "状态、媒体和文件" : "Presence, media and files"}</option>
-          <option value="media">{zh ? "仅状态和媒体" : "Presence and media only"}</option>
-          <option value="private">{zh ? "关闭基础协同功能" : "Disable core collaboration features"}</option>
-        </Select>
-        <small>
-          {zh
-            ? "仅作用于此设备。模板关闭剪贴板和通知，保留逐项限制、统一禁止和远控设置。"
-            : "Applies only to this device. Turns off clipboard and notifications. Keeps individual restrictions, blocks and remote settings."}
-        </small>
-        <Button className="pl-btn" type="button" disabled={busy} onClick={() => send(presetPatch(preset))}>
-          {zh ? "应用到此设备" : "Apply to this device"}
+        <div style={{ display: "grid", gap: "6px" }}>
+          {scenarios.map((s) => (
+            <label
+              key={s.id}
+              style={{
+                display: "flex",
+                alignItems: "flex-start",
+                gap: "8px",
+                padding: "8px 10px",
+                borderRadius: "8px",
+                border: preset === s.id ? "1px solid var(--accent-primary)" : "1px solid var(--border-subtle)",
+                background: preset === s.id ? "var(--accent-soft)" : "var(--bg-input)",
+                cursor: busy ? "not-allowed" : "pointer",
+              }}
+            >
+              <input
+                type="radio"
+                name="pl-collab-preset"
+                checked={preset === s.id}
+                disabled={busy}
+                onChange={() => setPreset(s.id)}
+                style={{ marginTop: "3px" }}
+              />
+              <div style={{ display: "grid", gap: "2px", minInlineSize: 0 }}>
+                <span style={{ fontSize: "12.5px", fontWeight: 600 }}>{s.label}</span>
+                <small style={{ color: "var(--text-secondary)", lineHeight: 1.4 }}>{s.desc}</small>
+              </div>
+            </label>
+          ))}
+        </div>
+        <Button className="pl-btn pl-btn-primary" type="button" disabled={busy} onClick={() => send(presetPatch(preset))}>
+          {zh ? "套用所选模板到此设备" : "Apply preset to this device"}
         </Button>
       </div>
     </details>

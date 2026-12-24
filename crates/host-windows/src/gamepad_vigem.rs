@@ -182,18 +182,21 @@ impl Drop for VigemFfi {
     }
 }
 
+struct RumbleCtxPtr(*mut RumbleUserdata);
+unsafe impl Send for RumbleCtxPtr {}
+
 /// Windows ViGEmBus virtual gamepad injector using dynamic `ViGEmClient.dll` FFI
 /// (up to 4 X360 controllers + real rumble haptics notifications).
 pub struct WindowsVigemGamepadInjector {
     ffi: Mutex<Option<VigemFfi>>,
     driver_present: bool,
     haptics_queue: Arc<Mutex<VecDeque<GamepadHapticsEvent>>>,
-    rumble_ctxs: Mutex<[Option<Box<RumbleUserdata>>; 4]>,
+    rumble_ctxs: Mutex<[Option<RumbleCtxPtr>; 4]>,
 }
 
 impl Drop for WindowsVigemGamepadInjector {
     fn drop(&mut self) {
-        // Ensure ViGEm targets unregister callbacks BEFORE `rumble_ctxs` drops.
+        // Ensure ViGEm targets unregister callbacks BEFORE reclaiming raw `RumbleUserdata`.
         if let Ok(mut guard) = self.ffi.lock()
             && let Some(ffi) = guard.as_mut()
         {
@@ -212,7 +215,9 @@ impl Drop for WindowsVigemGamepadInjector {
         }
         if let Ok(mut ctxs) = self.rumble_ctxs.lock() {
             for ctx in &mut *ctxs {
-                *ctx = None;
+                if let Some(RumbleCtxPtr(ptr)) = ctx.take() {
+                    unsafe { drop(Box::from_raw(ptr)) };
+                }
             }
         }
     }
@@ -274,13 +279,16 @@ impl GamepadInjector for WindowsVigemGamepadInjector {
                 )));
             }
             if let Some(reg_fn) = ffi.fn_x360_reg_notif {
-                let mut ctx = Box::new(RumbleUserdata {
+                let raw = Box::into_raw(Box::new(RumbleUserdata {
                     slot,
                     queue: self.haptics_queue.clone(),
-                });
-                let ptr = (&mut *ctx as *mut RumbleUserdata).cast::<c_void>();
-                let _ = reg_fn(ffi.client, target, on_x360_rumble, ptr);
-                self.rumble_ctxs.lock().unwrap()[idx] = Some(ctx);
+                }));
+                let _ = reg_fn(ffi.client, target, on_x360_rumble, raw.cast::<c_void>());
+                if let Some(RumbleCtxPtr(old)) =
+                    self.rumble_ctxs.lock().unwrap()[idx].replace(RumbleCtxPtr(raw))
+                {
+                    drop(Box::from_raw(old));
+                }
             }
             ffi.targets[idx] = target;
         }
@@ -305,7 +313,9 @@ impl GamepadInjector for WindowsVigemGamepadInjector {
                 (ffi.fn_target_free)(ffi.targets[idx]);
             }
             ffi.targets[idx] = std::ptr::null_mut();
-            self.rumble_ctxs.lock().unwrap()[idx] = None;
+            if let Some(RumbleCtxPtr(ptr)) = self.rumble_ctxs.lock().unwrap()[idx].take() {
+                unsafe { drop(Box::from_raw(ptr)) };
+            }
         }
         Ok(())
     }

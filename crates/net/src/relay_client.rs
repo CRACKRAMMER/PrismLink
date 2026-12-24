@@ -417,6 +417,62 @@ pub async fn read_line_unbuffered<R: AsyncReadExt + Unpin>(
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
+/// Cancellation-safe `\n`-delimited line reader for persistent plain-text control streams
+/// (e.g., `prismlink-relay` keepalive / tunnel-invite channels after protocol upgrade).
+///
+/// Do NOT use before upgrading a stream to TLS (use `read_line_unbuffered` for pre-upgrade lines).
+pub struct LineReader<R> {
+    reader: R,
+    buf: bytes::BytesMut,
+    max_len: usize,
+}
+
+impl<R: AsyncReadExt + Unpin> LineReader<R> {
+    pub fn new(reader: R, max_len: usize) -> Self {
+        Self {
+            reader,
+            buf: bytes::BytesMut::with_capacity(max_len.clamp(256, 4096)),
+            max_len,
+        }
+    }
+
+    pub async fn next_line(&mut self) -> std::io::Result<String> {
+        loop {
+            if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                if pos + 1 > self.max_len {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "control line exceeds max length",
+                    ));
+                }
+                let line = self.buf.split_to(pos + 1);
+                return Ok(String::from_utf8_lossy(&line).into_owned());
+            }
+            if self.buf.len() >= self.max_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "control line exceeds max length",
+                ));
+            }
+            let remaining = self.max_len - self.buf.len();
+            if self.buf.capacity() - self.buf.len() == 0 {
+                self.buf.reserve(remaining.min(4096));
+            }
+            let mut chunk = [0u8; 1024];
+            let cap = remaining.min(chunk.len());
+            let n = self.reader.read(&mut chunk[..cap]).await?;
+            if n == 0 {
+                if self.buf.is_empty() {
+                    return Ok(String::new());
+                }
+                let rest = self.buf.split();
+                return Ok(String::from_utf8_lossy(&rest).into_owned());
+            }
+            self.buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+}
+
 fn random_nonce_u64() -> u64 {
     let mut b = [0u8; 8];
     rand::rngs::OsRng.fill_bytes(&mut b);

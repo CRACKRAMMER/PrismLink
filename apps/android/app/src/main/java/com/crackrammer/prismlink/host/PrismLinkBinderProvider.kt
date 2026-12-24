@@ -28,13 +28,21 @@ class PrismLinkBinderProvider : ContentProvider() {
         if (method != PrismLinkPrivilegedService.BINDER_METHOD_REGISTER) {
             return null
         }
+        // SECURITY (P0-2): Reject untrusted callers and invalid/unarmed tokens BEFORE touching
+        // `extras` so third-party apps can NEVER trigger `Bundle.unparcel()` in our process.
         val callingUid = Binder.getCallingUid()
+        val nowMs = SystemClock.elapsedRealtime()
+        if (PrismLinkPrivilegedService.classifyPrivilegeTier(callingUid) <= 0 ||
+            !peekMatchesToken(callingUid, arg, nowMs)
+        ) {
+            return null
+        }
         val rawBinder = extras?.getBinder(PrismLinkPrivilegedService.BINDER_EXTRA_SERVICE)
             ?: return Bundle().apply { putBoolean("accepted", false) }
         val service = IPrismLinkPrivileged.Stub.asInterface(rawBinder)
             ?: return Bundle().apply { putBoolean("accepted", false) }
 
-        if (!validateAndConsumeToken(callingUid, arg, SystemClock.elapsedRealtime())) {
+        if (!validateAndConsumeToken(callingUid, arg, nowMs)) {
             return Bundle().apply { putBoolean("accepted", false) }
         }
 
@@ -86,6 +94,28 @@ class PrismLinkBinderProvider : ContentProvider() {
 
         fun clearExpectedToken() {
             armedToken.set(null)
+        }
+
+        internal fun peekMatchesToken(
+            callingUid: Int,
+            providedToken: String?,
+            nowMs: Long,
+        ): Boolean {
+            if (PrismLinkPrivilegedService.classifyPrivilegeTier(callingUid) <= 0) {
+                return false
+            }
+            if (providedToken.isNullOrEmpty()) {
+                return false
+            }
+            val current = armedToken.get() ?: return false
+            if (nowMs > current.expiresAtMs) {
+                armedToken.compareAndSet(current, null)
+                return false
+            }
+            return MessageDigest.isEqual(
+                providedToken.toByteArray(Charsets.UTF_8),
+                current.token.toByteArray(Charsets.UTF_8),
+            )
         }
 
         internal fun validateAndConsumeToken(

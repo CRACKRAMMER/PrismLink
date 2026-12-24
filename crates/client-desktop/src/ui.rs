@@ -751,6 +751,9 @@ pub struct InStreamUiContext<'a> {
     pub chat_open: bool,
     pub chat_unread: u32,
     pub whiteboard_active: bool,
+    pub host_platform: prismlink_protocol::proto::PlatformOs,
+    pub video_rotation_quarter_turns: u32,
+    pub android_touch_swipe_mode: bool,
     pub hotkey_hint: &'a str,
 }
 
@@ -816,6 +819,9 @@ pub enum UiAction {
     ToggleViewOnly(bool),
     ToggleCameraUplink(bool),
     SendSpecialKey(SpecialKeyAction),
+    RotateVideoCw,
+    FitWindowToVideoAspect,
+    ToggleAndroidTouchSwipe(bool),
     SendRemotePower {
         action: RemotePowerAction,
         dry_run: bool,
@@ -1557,6 +1563,91 @@ pub fn draw_in_stream_osd(
         }
         _ => OsdDisplayMode::MicroPill,
     };
+
+    let is_android_host =
+        stream_ctx.host_platform == prismlink_protocol::proto::PlatformOs::Android;
+
+    // Floating compact Android Navigation & Casting Pill at bottom-center when controlling an Android Host
+    if is_android_host
+        && mode != OsdDisplayMode::ExpandedControlCenter
+        && !stream_ctx.view_only
+        && !stream_ctx.host_session_permissions.view_only
+    {
+        egui::Area::new(egui::Id::new("prism_android_nav_bar"))
+            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -14.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(c32(pal.surface_bg, compact_alpha.max(210)))
+                    .corner_radius(CornerRadius::same(99))
+                    .stroke(Stroke::new(1.0_f32, c32(pal.hairline, 220)))
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let can_act = stream_ctx.host_session_permissions.allow_keyboard_mouse
+                                && stream_ctx.control_state.your_role
+                                    != prismlink_client_core::ClientControlRole::Observer;
+                            for (lbl, tip_zh, tip_en, act) in [
+                                ("◀", "返回", "Back", SpecialKeyAction::AndroidBack),
+                                ("●", "主页", "Home", SpecialKeyAction::AndroidHome),
+                                ("▢", "多任务", "Recents", SpecialKeyAction::AndroidRecents),
+                                (
+                                    "↓",
+                                    "通知栏",
+                                    "Notifications",
+                                    SpecialKeyAction::AndroidNotifications,
+                                ),
+                                ("Vol-", "音量-", "Vol-", SpecialKeyAction::AndroidVolumeDown),
+                                ("Vol+", "音量+", "Vol+", SpecialKeyAction::AndroidVolumeUp),
+                                ("⏻", "电源键", "Power", SpecialKeyAction::AndroidPower),
+                                (
+                                    if zh { "熄屏" } else { "Screen" },
+                                    "切换手机实体屏开关",
+                                    "Toggle phone physical screen",
+                                    SpecialKeyAction::AndroidToggleScreenOff,
+                                ),
+                            ] {
+                                if ui
+                                    .add_enabled(can_act, egui::Button::new(lbl).small())
+                                    .on_hover_text(if zh { tip_zh } else { tip_en })
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::SendSpecialKey(act));
+                                }
+                            }
+                            ui.separator();
+                            let rot_lbl = match stream_ctx.video_rotation_quarter_turns & 3 {
+                                1 => "↻90°",
+                                2 => "↻180°",
+                                3 => "↻270°",
+                                _ => "↻",
+                            };
+                            if ui
+                                .small_button(rot_lbl)
+                                .on_hover_text(if zh {
+                                    "顺时针旋转画面 90°"
+                                } else {
+                                    "Rotate video 90° CW"
+                                })
+                                .clicked()
+                            {
+                                actions.push(UiAction::RotateVideoCw);
+                            }
+                            if ui
+                                .small_button(if zh { "适配" } else { "Fit" })
+                                .on_hover_text(if zh {
+                                    "按画面比例调整窗口大小"
+                                } else {
+                                    "Fit window to stream aspect"
+                                })
+                                .clicked()
+                            {
+                                actions.push(UiAction::FitWindowToVideoAspect);
+                            }
+                        });
+                    });
+            });
+    }
 
     // Always surface incoming Host file confirmation prompts even when HUD is minimized/hidden
     if !stream_ctx.pending_file_offers.is_empty() && mode != OsdDisplayMode::ExpandedControlCenter {
@@ -2374,6 +2465,40 @@ pub fn draw_in_stream_osd(
                                                 ui.horizontal_wrapped(|ui| {
                                                     ui.label(
                                                         egui::RichText::new(if zh {
+                                                            "画面布局"
+                                                        } else {
+                                                            "Viewport"
+                                                        })
+                                                        .size(12.5)
+                                                        .color(c32(pal.text_secondary, 255)),
+                                                    );
+                                                    let rot_deg = (stream_ctx.video_rotation_quarter_turns & 3) * 90;
+                                                    if ui
+                                                        .small_button(if zh {
+                                                            format!("旋转 90° ({rot_deg}°)")
+                                                        } else {
+                                                            format!("Rotate 90° ({rot_deg}°)")
+                                                        })
+                                                        .clicked()
+                                                    {
+                                                        actions.push(UiAction::RotateVideoCw);
+                                                    }
+                                                    if ui
+                                                        .small_button(if zh {
+                                                            "窗口适配画面比例"
+                                                        } else {
+                                                            "Fit Window to Aspect"
+                                                        })
+                                                        .clicked()
+                                                    {
+                                                        actions.push(UiAction::FitWindowToVideoAspect);
+                                                    }
+                                                });
+
+                                                if !is_android_host {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(if zh {
                                                             "虚拟显示器"
                                                         } else {
                                                             "Virtual Display"
@@ -2457,6 +2582,7 @@ pub fn draw_in_stream_osd(
                                                         actions.push(UiAction::TogglePrivacyMode(priv_on));
                                                     }
                                                 });
+                                                }
                                             });
 
                                             ui.add_space(5.0);
@@ -2749,7 +2875,9 @@ pub fn draw_in_stream_osd(
 
                                                 ui.horizontal_wrapped(|ui| {
                                                     ui.label(
-                                                        egui::RichText::new(if zh {
+                                                        egui::RichText::new(if is_android_host {
+                                                            if zh { "Android 导航" } else { "Android Keys" }
+                                                        } else if zh {
                                                             "特殊按键"
                                                         } else {
                                                             "Special Keys"
@@ -2757,14 +2885,43 @@ pub fn draw_in_stream_osd(
                                                         .size(12.0)
                                                         .color(c32(pal.text_secondary, 255)),
                                                     );
-                                                    for (lbl, act) in [
-                                                        ("Ctrl+Alt+Del", SpecialKeyAction::CtrlAltDel),
-                                                        ("Alt+F4", SpecialKeyAction::AltF4),
-                                                        ("Win", SpecialKeyAction::WinSuper),
-                                                        ("Esc", SpecialKeyAction::Esc),
-                                                    ] {
-                                                        if ui.small_button(lbl).clicked() {
-                                                            actions.push(UiAction::SendSpecialKey(act));
+                                                    if is_android_host {
+                                                        for (lbl_zh, lbl_en, act) in [
+                                                            ("返回", "Back", SpecialKeyAction::AndroidBack),
+                                                            ("主页", "Home", SpecialKeyAction::AndroidHome),
+                                                            ("多任务", "Recents", SpecialKeyAction::AndroidRecents),
+                                                            ("通知栏", "Shade", SpecialKeyAction::AndroidNotifications),
+                                                            ("音量-", "Vol-", SpecialKeyAction::AndroidVolumeDown),
+                                                            ("音量+", "Vol+", SpecialKeyAction::AndroidVolumeUp),
+                                                            ("电源", "Power", SpecialKeyAction::AndroidPower),
+                                                            ("熄屏切换", "Screen Off", SpecialKeyAction::AndroidToggleScreenOff),
+                                                        ] {
+                                                            if ui.small_button(if zh { lbl_zh } else { lbl_en }).clicked() {
+                                                                actions.push(UiAction::SendSpecialKey(act));
+                                                            }
+                                                        }
+                                                        let mut touch_swipe = stream_ctx.android_touch_swipe_mode;
+                                                        if prism_checkbox(
+                                                            ui,
+                                                            &mut touch_swipe,
+                                                            if zh { "触控拖拽模式" } else { "Touch-Swipe Mode" },
+                                                            true,
+                                                            pal,
+                                                        )
+                                                        .changed()
+                                                        {
+                                                            actions.push(UiAction::ToggleAndroidTouchSwipe(touch_swipe));
+                                                        }
+                                                    } else {
+                                                        for (lbl, act) in [
+                                                            ("Ctrl+Alt+Del", SpecialKeyAction::CtrlAltDel),
+                                                            ("Alt+F4", SpecialKeyAction::AltF4),
+                                                            ("Win", SpecialKeyAction::WinSuper),
+                                                            ("Esc", SpecialKeyAction::Esc),
+                                                        ] {
+                                                            if ui.small_button(lbl).clicked() {
+                                                                actions.push(UiAction::SendSpecialKey(act));
+                                                            }
                                                         }
                                                     }
                                                 });

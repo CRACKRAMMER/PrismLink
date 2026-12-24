@@ -358,7 +358,7 @@ def build_arch_packages(
                     f'  install -Dm644 "{root}/packaging/linux/com.crackrammer.prismlink.stream.desktop" "$pkgdir/usr/share/applications/com.crackrammer.prismlink.stream.desktop"\n'
                     f'  install -Dm644 "{root}/packaging/linux/prismlink.service" "$pkgdir/usr/lib/systemd/user/prismlink.service"\n'
                     f'  install -Dm644 "{root}/packaging/linux/prismlink-greeter.service" "$pkgdir/usr/lib/systemd/system/prismlink-greeter.service"\n'
-                    f'  install -Dm644 "{root}/packaging/linux/50-prismlink-unlock.rules" "$pkgdir/usr/share/polkit-1/rules.d/50-prismlink-unlock.rules"\n'
+                    f'  install -Dm644 "{root}/packaging/linux/50-prismlink-unlock.rules" "$pkgdir/usr/share/prismlink/50-prismlink-unlock.rules"\n'
                     f'  install -Dm755 "{root}/packaging/linux/setup-sddm-unattended.sh" "$pkgdir/usr/share/prismlink/setup-sddm-unattended.sh"\n'
                     f'  install -Dm644 "{root}/packaging/linux/99-prismlink-uinput.rules" "$pkgdir/usr/lib/udev/rules.d/99-prismlink-uinput.rules"\n'
                     f'  install -Dm644 "{root}/packaging/linux/99-prismlink.conf" "$pkgdir/usr/lib/sysctl.d/99-prismlink.conf"\n'
@@ -429,7 +429,6 @@ def build_linux_tarball(
         (stage / 'share' / 'icons' / 'hicolor' / '128x128' / 'apps').mkdir(parents=True, exist_ok=True)
         (stage / 'share' / 'icons' / 'hicolor' / '512x512' / 'apps').mkdir(parents=True, exist_ok=True)
         (stage / 'share' / 'icons' / 'hicolor' / 'scalable' / 'apps').mkdir(parents=True, exist_ok=True)
-        (stage / 'share' / 'polkit-1' / 'rules.d').mkdir(parents=True, exist_ok=True)
         (stage / 'share' / 'prismlink').mkdir(parents=True, exist_ok=True)
         (stage / 'lib' / 'systemd' / 'user').mkdir(parents=True, exist_ok=True)
         (stage / 'lib' / 'systemd' / 'system').mkdir(parents=True, exist_ok=True)
@@ -443,7 +442,7 @@ def build_linux_tarball(
         shutil.copy2(root / 'packaging' / 'linux' / 'com.crackrammer.prismlink.stream.desktop', stage / 'share' / 'applications' / 'com.crackrammer.prismlink.stream.desktop')
         shutil.copy2(root / 'packaging' / 'linux' / 'prismlink.service', stage / 'lib' / 'systemd' / 'user' / 'prismlink.service')
         shutil.copy2(root / 'packaging' / 'linux' / 'prismlink-greeter.service', stage / 'lib' / 'systemd' / 'system' / 'prismlink-greeter.service')
-        shutil.copy2(root / 'packaging' / 'linux' / '50-prismlink-unlock.rules', stage / 'share' / 'polkit-1' / 'rules.d' / '50-prismlink-unlock.rules')
+        shutil.copy2(root / 'packaging' / 'linux' / '50-prismlink-unlock.rules', stage / 'share' / 'prismlink' / '50-prismlink-unlock.rules')
         _copy_atomic(root / 'packaging' / 'linux' / 'setup-sddm-unattended.sh', stage / 'share' / 'prismlink' / 'setup-sddm-unattended.sh', mode=0o755)
         shutil.copy2(root / 'packaging' / 'relay' / 'prismlink-relay.service', stage / 'lib' / 'systemd' / 'system' / 'prismlink-relay.service')
         shutil.copy2(root / 'packaging' / 'linux' / '99-prismlink-uinput.rules', stage / 'lib' / 'udev' / 'rules.d' / '99-prismlink-uinput.rules')

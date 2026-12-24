@@ -8,6 +8,7 @@ use std::{
     sync::{Mutex, OnceLock},
     time::Duration,
 };
+use tokio::sync::Mutex as AsyncMutex;
 use zbus::{
     Connection, Proxy,
     fdo::DBusProxy,
@@ -20,6 +21,22 @@ type SavedVolumes = HashMap<String, f64>;
 fn volumes() -> &'static Mutex<SavedVolumes> {
     static V: OnceLock<Mutex<SavedVolumes>> = OnceLock::new();
     V.get_or_init(Default::default)
+}
+fn cached_bus() -> &'static AsyncMutex<Option<Connection>> {
+    static BUS: OnceLock<AsyncMutex<Option<Connection>>> = OnceLock::new();
+    BUS.get_or_init(|| AsyncMutex::new(None))
+}
+async fn session_bus() -> Result<Connection, String> {
+    let mut guard = cached_bus().lock().await;
+    if let Some(conn) = guard.as_ref() {
+        return Ok(conn.clone());
+    }
+    let conn = Connection::session().await.map_err(failed)?;
+    *guard = Some(conn.clone());
+    Ok(conn)
+}
+async fn invalidate_bus() {
+    *cached_bus().lock().await = None;
 }
 fn failed<T>(_: T) -> String {
     "execution_failed".into()
@@ -149,9 +166,17 @@ async fn read_player(bus: &Connection, id: &str, name: &str) -> Result<MediaStat
 }
 
 pub async fn players() -> Result<Vec<MediaStateMsg>, String> {
-    let bus = Connection::session().await.map_err(failed)?;
+    let bus = session_bus().await?;
+    let owner_list = match owners(&bus).await {
+        Ok(list) => list,
+        Err(_) => {
+            invalidate_bus().await;
+            let bus = session_bus().await?;
+            owners(&bus).await?
+        }
+    };
     let mut rows = vec![];
-    for (id, name) in owners(&bus).await? {
+    for (id, name) in owner_list {
         if let Ok(Ok(row)) =
             tokio::time::timeout(Duration::from_millis(400), read_player(&bus, &id, &name)).await
         {
@@ -163,8 +188,16 @@ pub async fn players() -> Result<Vec<MediaStateMsg>, String> {
 }
 
 pub async fn execute(id: &str, action: Action) -> Result<(), String> {
-    let bus = Connection::session().await.map_err(failed)?;
-    if !owners(&bus).await?.iter().any(|(owner, _)| id == owner) {
+    let bus = session_bus().await?;
+    let owner_list = match owners(&bus).await {
+        Ok(list) => list,
+        Err(_) => {
+            invalidate_bus().await;
+            let bus = session_bus().await?;
+            owners(&bus).await?
+        }
+    };
+    if !owner_list.iter().any(|(owner, _)| id == owner) {
         return Err("player_unavailable".into());
     }
     let p = Proxy::new(&bus, id, PATH, IFACE).await.map_err(gone)?;

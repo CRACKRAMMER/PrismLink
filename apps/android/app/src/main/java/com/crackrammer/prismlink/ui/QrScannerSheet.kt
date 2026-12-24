@@ -385,7 +385,12 @@ fun QrScannerSheet(
             OutlinedButton(
                 onClick = {
                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    val raw = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim()
+                    val clip = runCatching { cm?.primaryClip }.getOrNull()
+                    val raw = if (clip != null && clip.itemCount > 0) {
+                        clip.getItemAt(0)?.text?.toString()?.trim()
+                    } else {
+                        null
+                    }
                     val parsed = PairUriParser.parse(raw)
                     if (parsed != null) {
                         onScanned(parsed)

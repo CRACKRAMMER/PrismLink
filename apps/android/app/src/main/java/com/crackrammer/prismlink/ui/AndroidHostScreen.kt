@@ -11,12 +11,15 @@ import android.os.PersistableBundle
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -33,6 +36,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -46,11 +50,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -77,6 +84,21 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private fun activationHint(detail: String, zh: Boolean): String = when {
+    detail.startsWith("Root/KernelSU") ->
+        if (zh) "未获得 Root 权限。请在 Magisk 或 KernelSU 等管理器中允许 PrismLink，再重试。"
+        else "Root access unavailable. Allow PrismLink in your root manager and try again."
+    detail.startsWith("Wireless ADB activation failed") && "timeout" in detail ->
+        if (zh) "无线 ADB 激活超时。请确认无线调试已开启，并检查当前连接端口。"
+        else "Wireless ADB timed out. Check that wireless debugging is on and verify the current port."
+    detail.startsWith("Wireless ADB activation failed") ->
+        if (zh) "无线 ADB 连接失败。请使用无线调试主页「IP 地址和端口」中的端口。若配对已失效，请重新配对。"
+        else "Check the port under IP address & Port on the Wireless debugging screen. Pair again if needed."
+    zh && detail.startsWith("Privileged host inactive") -> "请先激活无线 ADB、Shizuku 或 Root。"
+    else -> detail
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AndroidHostScreen(
     zh: Boolean,
@@ -94,7 +116,7 @@ fun AndroidHostScreen(
     }
     var snapshot by remember { mutableStateOf(PrismLinkPeerService.currentSnapshot()) }
     var prefs by remember { mutableStateOf(PrismLinkPeerService.loadPrefs(context)) }
-    var rootAvailable by remember { mutableStateOf(false) }
+    var rootAvailable by remember { mutableStateOf<Boolean?>(null) }
     var shizukuRunning by remember { mutableStateOf(false) }
     var nowUnixSecs by remember { mutableLongStateOf(System.currentTimeMillis() / 1000L) }
 
@@ -103,10 +125,17 @@ fun AndroidHostScreen(
     var adbPairingCode by remember { mutableStateOf("") }
     var adbConnectPort by remember { mutableStateOf("") }
     var showManualAdb by remember { mutableStateOf(false) }
+    var showQualityPrefs by remember { mutableStateOf(false) }
+    var pairingWatchSecs by remember { mutableIntStateOf(0) }
+    var pairingWatchJob by remember { mutableStateOf<Job?>(null) }
 
-    fun refreshLocalEnvironment() {
-        rootAvailable = PrivilegeManager.isRootAvailable()
-        shizukuRunning = PrivilegeManager.isShizukuRunning(context)
+    DisposableEffect(Unit) {
+        onDispose { pairingWatchJob?.cancel() }
+    }
+
+    suspend fun refreshLocalEnvironment() {
+        rootAvailable = withContext(Dispatchers.IO) { PrivilegeManager.isRootAvailable() }
+        shizukuRunning = withContext(Dispatchers.IO) { PrivilegeManager.isShizukuRunning(context) }
     }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
@@ -127,7 +156,7 @@ fun AndroidHostScreen(
         }
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                scope.launch(Dispatchers.IO) {
+                scope.launch {
                     refreshLocalEnvironment()
                 }
             }
@@ -140,10 +169,6 @@ fun AndroidHostScreen(
             PrivilegeManager.removeStatusListener(privListener)
             lifecycleOwner.lifecycle.removeObserver(observer)
         }
-    }
-
-    LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) { refreshLocalEnvironment() }
     }
 
     val needsCountdownTick = (snapshot.pin.isNotBlank() && snapshot.pinExpiresUnixSecs > 0L) ||
@@ -196,11 +221,80 @@ fun AndroidHostScreen(
         }
     }
 
+    val preferRoot = snapshot.privilegeStatus.preferRoot(rootAvailable == true)
+
+    fun activateRoot() {
+        if (busyAction != null) return
+        busyAction = "root"
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { PrivilegeManager.activateViaRoot(context) }
+                if (result.rootActive) {
+                    if (!prefs.hostEnabled) triggerEnableHost()
+                    onShowNotice(if (zh) "已使用 Root 激活被控 (UID 0)" else "Host activated via Root (UID 0)")
+                } else {
+                    onShowNotice(activationHint("Root/KernelSU", zh))
+                }
+            } finally {
+                busyAction = null
+            }
+        }
+    }
+
+    fun activateShizuku() {
+        if (busyAction != null) return
+        busyAction = "shizuku"
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { PrivilegeManager.activateViaShizuku(context) }
+                if (result.active) {
+                    if (!prefs.hostEnabled) triggerEnableHost()
+                    onShowNotice(if (zh) "已通过 Shizuku 激活被控 (UID ${result.uid})" else "Host activated via Shizuku (UID ${result.uid})")
+                } else {
+                    onShowNotice(activationHint(result.detail, zh))
+                }
+            } finally {
+                busyAction = null
+            }
+        }
+    }
+
+    fun guidedEnableHost() {
+        if (busyAction != null) return
+        if (snapshot.privilegeStatus.active) {
+            triggerEnableHost()
+            return
+        }
+        busyAction = "guided_enable"
+        scope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) { PrivilegeManager.autoActivateBestAvailable(context) }
+                triggerEnableHost()
+                if (res.active) {
+                    onShowNotice(
+                        if (zh) "已自动激活并开启被控 (${res.tier.name}, UID ${res.uid})"
+                        else "Auto-activated & started Host (${res.tier.name}, UID ${res.uid})",
+                    )
+                }
+            } finally {
+                busyAction = null
+            }
+        }
+    }
+
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        snapshot.accessAlert?.takeIf { snapshot.pendingApprovals.isEmpty() && it.key.contains(':') }?.let { alert ->
+            item(key = "pair-request") {
+                HostSectionCard(colors = colors) {
+                    Text(alert.title, color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
+                    Text(alert.detail, color = colors.textSecondary)
+                }
+            }
+        }
         // 0. Pending Incoming Session Approvals (Highest priority when a desktop requests control)
         if (snapshot.pendingApprovals.isNotEmpty()) {
             item(key = "pending_approvals") {
@@ -238,17 +332,15 @@ fun AndroidHostScreen(
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 Text(
-                                    text = if (zh) "链路：${req.via} · 剩余 ${req.remainingSecs}s"
+                                    text = if (req.via == "RePair") {
+                                        if (zh) "批准后将重新配对并重置设备权限 · 剩余 ${req.remainingSecs}s"
+                                        else "Approval pairs again with default permissions · ${req.remainingSecs}s left"
+                                    } else if (zh) "链路：${req.via} · 剩余 ${req.remainingSecs}s"
                                     else "Via: ${req.via} · ${req.remainingSecs}s left",
                                     color = colors.textSecondary,
                                     fontSize = 12.sp,
                                 )
-                                OutlinedButton(onClick = {
-                                    PrismLinkPeerService.decidePendingApproval(req.requestId, true, viewOnly = true) { ok ->
-                                        if (!ok) onShowNotice(if (zh) "请求已失效" else "Request expired")
-                                    }
-                                }) { Text(if (zh) "仅允许查看" else "View only") }
-                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                                     Button(
                                         onClick = {
                                             PrismLinkPeerService.decidePendingApproval(req.requestId, true) { ok ->
@@ -256,12 +348,24 @@ fun AndroidHostScreen(
                                             }
                                         },
                                         modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = colors.statusLan,
                                             contentColor = Color.White,
                                         ),
                                     ) {
-                                        Text(if (zh) "允许控制" else "Approve")
+                                        Text(if (zh) "允许控制" else "Approve", fontSize = 12.5.sp)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            PrismLinkPeerService.decidePendingApproval(req.requestId, true, viewOnly = true) { ok ->
+                                                if (!ok) onShowNotice(if (zh) "请求已失效" else "Request expired")
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                    ) {
+                                        Text(if (zh) "仅查看" else "View", fontSize = 12.5.sp)
                                     }
                                     OutlinedButton(
                                         onClick = {
@@ -269,9 +373,9 @@ fun AndroidHostScreen(
                                                 if (!ok) onShowNotice(if (zh) "请求已失效" else "Request expired")
                                             }
                                         },
-                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                                     ) {
-                                        Text(if (zh) "拒绝" else "Reject", color = colors.statusDanger)
+                                        Text(if (zh) "拒绝" else "Deny", color = colors.statusDanger, fontSize = 12.5.sp)
                                     }
                                 }
                             }
@@ -372,7 +476,8 @@ fun AndroidHostScreen(
                         }
                     } else {
                         Button(
-                            onClick = { triggerEnableHost() },
+                            onClick = { guidedEnableHost() },
+                            enabled = rootAvailable != null && busyAction == null,
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(
@@ -382,7 +487,13 @@ fun AndroidHostScreen(
                         ) {
                             Icon(PrismIcons.Power, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (zh) "开启本机被控" else "Enable Android Host")
+                            Text(
+                                when {
+                                    preferRoot -> if (zh) "一键开启被控 (Root)" else "Enable Host (Root)"
+                                    shizukuRunning -> if (zh) "一键开启被控 (Shizuku)" else "Enable Host (Shizuku)"
+                                    else -> if (zh) "开启本机被控" else "Enable Android Host"
+                                },
+                            )
                         }
                     }
                     if (snapshot.activeSessionCount > 0) {
@@ -537,6 +648,30 @@ fun AndroidHostScreen(
                     }
 
                     if (pinActive && snapshot.pairingUri.isNotBlank()) {
+                        val hostQrBitmap = remember(snapshot.pairingUri) {
+                            QrBitmapUtil.encodeQr(snapshot.pairingUri, 384)
+                        }
+                        if (hostQrBitmap != null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color.White)
+                                        .padding(8.dp),
+                                ) {
+                                    Image(
+                                        bitmap = hostQrBitmap,
+                                        contentDescription = if (zh) "被控配对二维码" else "Host pairing QR code",
+                                        modifier = Modifier.size(172.dp),
+                                    )
+                                }
+                            }
+                        }
                         TextButton(
                             onClick = {
                                 copyToClipboard(
@@ -610,18 +745,18 @@ fun AndroidHostScreen(
                 )
                 if (priv.detail.isNotBlank() && !priv.active) {
                     Text(
-                        text = if (zh && priv.detail.startsWith("Privileged host inactive")) "请先激活无线 ADB、Shizuku 或 Root。" else priv.detail,
+                        text = activationHint(priv.detail, zh),
                         color = colors.textMuted,
                         fontSize = 11.5.sp,
                     )
                 }
 
                 // Detected environment hints
-                if (rootAvailable || shizukuRunning) {
+                if (preferRoot || shizukuRunning) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (rootAvailable) {
+                        if (preferRoot) {
                             MiniStatusPill(
-                                text = if (zh) "检测到 Root (su)" else "Root (su) Detected",
+                                text = if (zh) "检测到 su，待验证" else "su detected, unverified",
                                 tint = colors.statusLan,
                             )
                         }
@@ -634,42 +769,37 @@ fun AndroidHostScreen(
                     }
                 }
 
-                // Tier 2 Root 1-click button
-                if (rootAvailable) {
+                // Some root managers hide su until the user grants access.
+                if (!priv.rootActive) {
+                    OutlinedButton(
+                        onClick = { activateRoot() },
+                        enabled = busyAction == null,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Icon(PrismIcons.Terminal, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            if (rootAvailable == true) {
+                                if (zh) "使用 Root 激活 (Tier 2)" else "Activate via Root (Tier 2)"
+                            } else if (zh) "尝试 Root 授权" else "Try Root access",
+                        )
+                    }
+                }
+                if (shizukuRunning && priv.tier != PrivilegeTier.TIER1_SHIZUKU && !priv.rootActive) {
                     Button(
-                        onClick = {
-                            busyAction = "root"
-                            scope.launch {
-                                try {
-                                    val res = withContext(Dispatchers.IO) {
-                                        PrivilegeManager.activateViaRoot(context)
-                                    }
-                                    if (res.active) {
-                                        if (!prefs.hostEnabled) {
-                                            triggerEnableHost()
-                                        }
-                                        onShowNotice(if (zh) "Tier 2 Root 提权激活成功 (UID ${res.uid})" else "Tier 2 Root activated (UID ${res.uid})")
-                                    } else {
-                                        onShowNotice(res.detail)
-                                    }
-                                } catch (t: Throwable) {
-                                    onShowNotice(t.message ?: "Root activation failed")
-                                } finally {
-                                    busyAction = null
-                                }
-                            }
-                        },
+                        onClick = { activateShizuku() },
                         enabled = busyAction == null,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = colors.statusLan,
+                            containerColor = colors.accentPrimary,
                             contentColor = Color.White,
                         ),
                     ) {
-                        Icon(PrismIcons.Terminal, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(PrismIcons.ShieldCheck, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (zh) "Root / KernelSU 一键满血激活" else "Activate via Root / KernelSU")
+                        Text(if (zh) "使用 Shizuku 一键激活 (Tier 1)" else "Activate via Shizuku (Tier 1)")
                     }
                 }
 
@@ -714,11 +844,23 @@ fun AndroidHostScreen(
                     }
                     OutlinedButton(
                         onClick = {
-                            busyAction = "pair_discover"
-                            scope.launch {
+                            if (pairingWatchJob?.isActive == true) {
+                                pairingWatchJob?.cancel()
+                                pairingWatchJob = null
+                                pairingWatchSecs = 0
+                                return@OutlinedButton
+                            }
+                            pairingWatchSecs = 120
+                            pairingWatchJob = scope.launch {
                                 try {
-                                    val found = withContext(Dispatchers.IO) {
-                                        PrivilegeManager.discoverLocalAdbService(context, isPairing = true, timeoutMs = 3_000L)
+                                    val deadlineMs = System.currentTimeMillis() + 120_000L
+                                    var found: Pair<String, Int>? = null
+                                    while (isActive && System.currentTimeMillis() < deadlineMs) {
+                                        pairingWatchSecs = ((deadlineMs - System.currentTimeMillis()) / 1000L).toInt().coerceAtLeast(1)
+                                        found = withContext(Dispatchers.IO) {
+                                            PrivilegeManager.discoverLocalAdbService(context, isPairing = true, timeoutMs = 2_000L)
+                                        }
+                                        if (found != null) break
                                     }
                                     if (found != null) {
                                         adbPairingPort = found.second.toString()
@@ -733,25 +875,29 @@ fun AndroidHostScreen(
                                             },
                                         )
                                         showManualAdb = true
-                                    } else {
+                                    } else if (isActive) {
                                         showManualAdb = true
                                         onShowNotice(
-                                            if (zh) "未自动发现配对广播，请展开下方手动输入无线调试显示的端口和 6 位配对码"
-                                            else "Pairing mDNS not found; enter port & 6-digit code manually below.",
+                                            if (zh) "120 秒内未发现配对广播，请在下方手动输入端口和 6 位配对码"
+                                            else "No pairing mDNS seen in 120s; enter port & 6-digit code manually below.",
                                         )
                                     }
-                                } catch (t: Throwable) {
-                                    onShowNotice(t.message ?: "Discovery failed")
                                 } finally {
-                                    busyAction = null
+                                    pairingWatchSecs = 0
+                                    pairingWatchJob = null
                                 }
                             }
                         },
-                        enabled = busyAction == null,
+                        enabled = busyAction == null || pairingWatchSecs > 0,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(10.dp),
                     ) {
-                        Text(if (zh) "监听配对通知" else "Listen Pairing", fontSize = 12.sp)
+                        Text(
+                            if (pairingWatchSecs > 0) {
+                                if (zh) "取消监听 (${pairingWatchSecs}s)" else "Stop (${pairingWatchSecs}s)"
+                            } else if (zh) "监听配对通知" else "Watch Pairing",
+                            fontSize = 12.sp,
+                        )
                     }
                 }
 
@@ -898,7 +1044,7 @@ fun AndroidHostScreen(
                                                 if (!prefs.hostEnabled) triggerEnableHost()
                                                 onShowNotice(if (zh) "指定端口激活成功 (UID ${res.uid})" else "Activated (UID ${res.uid})")
                                             } else {
-                                                onShowNotice(res.detail)
+                                                onShowNotice(activationHint(res.detail, zh))
                                             }
                                         } catch (t: Throwable) {
                                             onShowNotice(t.message ?: "Activation error")
@@ -912,6 +1058,24 @@ fun AndroidHostScreen(
                             ) {
                                 Text(if (zh) "激活" else "Activate")
                             }
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                val token = PrivilegeManager.issueBinderToken()
+                                copyToClipboard(
+                                    "PrismLink Binder Token",
+                                    token,
+                                    if (zh) "已安全复制电脑激活令牌（60 秒有效，不会同步）" else "Activation token copied (60s TTL, sensitive)",
+                                    sensitive = true,
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Icon(PrismIcons.Key, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (zh) "生成并复制电脑激活令牌 (Binder Token)" else "Copy Desktop Activation Token", fontSize = 12.sp)
                         }
                     }
                 }
@@ -950,10 +1114,7 @@ fun AndroidHostScreen(
                     subtitle = if (zh) "创建独立副屏渲染，不影响手机当前主屏幕操作" else "Render onto an off-screen VirtualDisplay independently from the physical screen",
                     checked = prefs.independentVirtualDisplay,
                     onCheckedChange = { v ->
-                        val next = prefs.copy(
-                            independentVirtualDisplay = v,
-                            turnOffPhysicalScreen = if (v) prefs.turnOffPhysicalScreen else false,
-                        )
+                        val next = prefs.copy(independentVirtualDisplay = v)
                         prefs = next
                         PrismLinkPeerService.savePrefs(context, next)
                         if (snapshot.capturing) {
@@ -961,34 +1122,111 @@ fun AndroidHostScreen(
                         }
                     },
                 )
-                if (prefs.independentVirtualDisplay) {
-                    HostToggleRow(
-                        title = if (zh) "虚拟屏串流时熄灭物理屏" else "Turn Off Physical Screen",
-                        subtitle = if (zh) "仅保留后台虚拟屏供电脑操控，省电防窥（断开或异常退出自动亮屏）" else "Power off the physical panel while streaming virtual display (auto-restores on disconnect/exit)",
-                        checked = prefs.turnOffPhysicalScreen,
-                        onCheckedChange = { v ->
-                            val next = prefs.copy(turnOffPhysicalScreen = v)
-                            prefs = next
-                            PrismLinkPeerService.savePrefs(context, next)
-                            if (snapshot.capturing) {
-                                onShowNotice(if (zh) "设置已保存，重新连接后生效" else "Saved; takes effect on next reconnect")
+                HostToggleRow(
+                    title = if (zh) "串流时熄灭手机物理屏" else "Turn Off Physical Screen While Casting",
+                    subtitle = if (zh) "物理镜像与独立虚拟屏均支持，省电防窥；串流中切换立即生效，断开自动亮屏" else "Works for mirror and virtual display; toggles live during streaming and auto-restores on disconnect",
+                    checked = prefs.turnOffPhysicalScreen,
+                    onCheckedChange = { v ->
+                        prefs = prefs.copy(turnOffPhysicalScreen = v)
+                        scope.launch {
+                            val liveApplied = withContext(Dispatchers.IO) {
+                                PrismLinkPeerService.applyLiveScreenOff(context, v)
                             }
-                        },
-                    )
-                }
+                            if (snapshot.capturing) {
+                                onShowNotice(
+                                    if (liveApplied) {
+                                        if (zh) (if (v) "已立即熄灭手机物理屏" else "已恢复点亮物理屏")
+                                        else (if (v) "Physical screen turned off" else "Physical screen restored")
+                                    } else {
+                                        if (zh) "已保存偏好（部分机型可能限制物理屏电源控制）" else "Saved (device may restrict display power control)"
+                                    },
+                                )
+                            }
+                        }
+                    },
+                )
                 HostToggleRow(
                     title = if (zh) "同步采集系统音频" else "Stream System Audio",
-                    subtitle = if (zh) "通过提权进程 CAPTURE_AUDIO_OUTPUT 采集 48kHz 内录，失败自动降级纯画面" else "Capture 48kHz system audio via privileged socketpair; gracefully degrades on failure",
+                    subtitle = if (zh) "通过提权进程 CAPTURE_AUDIO_OUTPUT 采集 48kHz 内录，串流中可实时启停" else "Capture 48kHz system audio via privileged socketpair; toggles live without disconnecting",
                     checked = prefs.enableAudioCapture,
                     onCheckedChange = { v ->
-                        val next = prefs.copy(enableAudioCapture = v)
-                        prefs = next
-                        PrismLinkPeerService.savePrefs(context, next)
-                        if (snapshot.capturing) {
-                            onShowNotice(if (zh) "设置已保存，重新连接后生效" else "Saved; takes effect on next reconnect")
+                        prefs = prefs.copy(enableAudioCapture = v)
+                        scope.launch {
+                            val liveOk = withContext(Dispatchers.IO) {
+                                PrismLinkPeerService.applyLiveAudioCapture(context, v)
+                            }
+                            if (snapshot.capturing) {
+                                onShowNotice(
+                                    if (liveOk) {
+                                        if (zh) (if (v) "已实时开启系统音频采集" else "已实时关闭系统音频采集")
+                                        else (if (v) "System audio capture enabled live" else "System audio capture stopped")
+                                    } else {
+                                        if (zh) "已保存音频设置" else "Audio setting saved"
+                                    },
+                                )
+                            }
                         }
                     },
                 )
+                HorizontalDivider(color = colors.hairlineBorder)
+                TextButton(
+                    onClick = { showQualityPrefs = !showQualityPrefs },
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                ) {
+                    Text(
+                        text = if (showQualityPrefs) {
+                            if (zh) "收起投屏画质与编码偏好" else "Hide Casting Quality & Codec"
+                        } else {
+                            if (zh) "投屏画质与编码偏好（${if (prefs.maxResolutionEdge == 0) "原生" else "${prefs.maxResolutionEdge}p"} · ${prefs.maxFps}fps · ${prefs.preferredCodec.uppercase()}）"
+                            else "Casting Quality (${if (prefs.maxResolutionEdge == 0) "Native" else "${prefs.maxResolutionEdge}p"} · ${prefs.maxFps}fps · ${prefs.preferredCodec.uppercase()})"
+                        },
+                        fontSize = 12.5.sp,
+                    )
+                }
+                if (showQualityPrefs) {
+                    Text(if (zh) "最大分辨率长边上限" else "Max Resolution Long Edge", color = colors.textSecondary, fontSize = 12.sp)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(0 to (if (zh) "原生" else "Native"), 1920 to "1080p", 1280 to "720p").forEach { (edge, lbl) ->
+                            FilterChip(
+                                selected = prefs.maxResolutionEdge == edge,
+                                onClick = {
+                                    val next = prefs.copy(maxResolutionEdge = edge)
+                                    prefs = next
+                                    PrismLinkPeerService.savePrefs(context, next)
+                                },
+                                label = { Text(lbl, fontSize = 12.sp) },
+                            )
+                        }
+                    }
+                    Text(if (zh) "最高帧率上限" else "Max Frame Rate", color = colors.textSecondary, fontSize = 12.sp)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(30, 60, 90, 120).forEach { fpsCap ->
+                            FilterChip(
+                                selected = prefs.maxFps == fpsCap,
+                                onClick = {
+                                    val next = prefs.copy(maxFps = fpsCap)
+                                    prefs = next
+                                    PrismLinkPeerService.savePrefs(context, next)
+                                },
+                                label = { Text("${fpsCap}fps", fontSize = 12.sp) },
+                            )
+                        }
+                    }
+                    Text(if (zh) "硬件编码偏好" else "Hardware Codec Preference", color = colors.textSecondary, fontSize = 12.sp)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("auto" to (if (zh) "自动" else "Auto"), "hevc" to "HEVC", "h264" to "H.264").forEach { (c, lbl) ->
+                            FilterChip(
+                                selected = prefs.preferredCodec.equals(c, ignoreCase = true),
+                                onClick = {
+                                    val next = prefs.copy(preferredCodec = c)
+                                    prefs = next
+                                    PrismLinkPeerService.savePrefs(context, next)
+                                },
+                                label = { Text(lbl, fontSize = 12.sp) },
+                            )
+                        }
+                    }
+                }
             }
         }
 

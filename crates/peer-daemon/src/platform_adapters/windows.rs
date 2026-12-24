@@ -346,7 +346,22 @@ fn command(
                 return Err("unsupported".into());
             }
         }
-        Action::PlayPause => session.TryTogglePlayPauseAsync(),
+        Action::PlayPause => {
+            let info = session.GetPlaybackInfo().map_err(failed)?;
+            let controls = info.Controls().map_err(failed)?;
+            if controls.IsPlayPauseToggleEnabled().map_err(failed)? {
+                session.TryTogglePlayPauseAsync()
+            } else {
+                let playing = info.PlaybackStatus().map_err(failed)? == Status::Playing;
+                if playing && controls.IsPauseEnabled().map_err(failed)? {
+                    session.TryPauseAsync()
+                } else if !playing && controls.IsPlayEnabled().map_err(failed)? {
+                    session.TryPlayAsync()
+                } else {
+                    return Err("unsupported".into());
+                }
+            }
+        }
         Action::Next => session.TrySkipNextAsync(),
         Action::Previous => session.TrySkipPreviousAsync(),
         Action::Seek(ms) => session.TryChangePlaybackPositionAsync(

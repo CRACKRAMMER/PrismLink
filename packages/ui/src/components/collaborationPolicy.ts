@@ -90,16 +90,45 @@ export function validFolder(name: string) {
   );
 }
 
-export type Preset = "basic" | "media" | "private";
+export type Preset = "my_device" | "partner" | "guest" | "basic" | "media" | "private";
 
-// Explicit per-device application only. Keep directional restrictions, global blocks,
-// remote control settings and advanced options when switching feature groups.
+// Explicit per-device application only. Initial pairing ALWAYS stays fail-closed (`Ask` +
+// clipboard/notifications off) until the user explicitly selects a scenario preset.
 export function presetPatch(preset: Preset): Partial<PerPeerAclDto> {
-  return {
-    allow_telemetry: preset !== "private",
-    allow_media_control: preset !== "private",
-    allow_file_share: preset === "basic",
-    allow_notifications: false,
-    allow_clipboard: false,
-  };
+  switch (preset) {
+    case "my_device":
+      return {
+        allow_telemetry: true,
+        allow_media_control: true,
+        allow_file_share: true,
+        allow_clipboard: true,
+        allow_notifications: true,
+      };
+    case "partner":
+      return {
+        allow_telemetry: true,
+        allow_media_control: true,
+        allow_file_share: true,
+        allow_clipboard: false,
+        allow_notifications: false,
+        incoming_remote_control: "ask",
+      };
+    case "guest":
+      return {
+        allow_telemetry: false,
+        allow_media_control: false,
+        allow_file_share: true,
+        allow_clipboard: false,
+        allow_notifications: false,
+        incoming_remote_control: "deny",
+      };
+    default:
+      return {
+        allow_telemetry: preset !== "private",
+        allow_media_control: preset !== "private",
+        allow_file_share: preset === "basic",
+        allow_notifications: false,
+        allow_clipboard: false,
+      };
+  }
 }

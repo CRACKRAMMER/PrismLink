@@ -28,7 +28,9 @@ pub struct WindowsIddVirtualDisplayBackend {
 impl WindowsIddVirtualDisplayBackend {
     pub fn new() -> Self {
         Self {
-            next_id: AtomicU32::new(1),
+            // Allocate fallback IDs in a disjoint high namespace so virtual displays never collide
+            // with physical DXGI monitor indices (0, 1, 2, ...).
+            next_id: AtomicU32::new(10_000),
             active_devices: Mutex::new(HashMap::new()),
         }
     }
@@ -121,7 +123,23 @@ impl VirtualDisplayBackend for WindowsIddVirtualDisplayBackend {
             }
         }
 
-        let display_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let dev_name_utf8 = {
+            let end = dev_wide
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(dev_wide.len());
+            String::from_utf16_lossy(&dev_wide[..end])
+        };
+        // Resolve the real DXGI display_id matching `\\.\DISPLAYn` so DXGI capture targets the
+        // actual IDD output rather than colliding with physical monitor #2.
+        let display_id = crate::capture_dxgi::enumerate_all_dxgi_displays()
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|d| d.info.name.eq_ignore_ascii_case(&dev_name_utf8))
+                    .map(|d| d.info.display_id)
+            })
+            .unwrap_or_else(|| self.next_id.fetch_add(1, Ordering::Relaxed));
         self.active_devices
             .lock()
             .unwrap()

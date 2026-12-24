@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,7 @@ RELAY_TARGETS: dict[str, str] = {
     'x86_64-unknown-linux-gnu': 'linux-x64',
     'aarch64-unknown-linux-gnu': 'linux-arm64',
 }
+SEMVER_RE = re.compile(r'^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$')
 
 
 def detect_host_triple() -> str:
@@ -57,6 +59,7 @@ def build_relay(
     *,
     target: str = 'x86_64-unknown-linux-gnu',
     platform: str | None = None,
+    version: str | None = None,
     output_dir: Path | None = None,
     skip_build: bool = False,
     binary: Path | None = None,
@@ -68,6 +71,11 @@ def build_relay(
         raise ValueError(f'Platform {platform!r} does not match target {target!r}')
     if binary is not None and not skip_build:
         raise ValueError('--binary requires --skip-build')
+    clean_version: str | None = None
+    if version is not None and version.strip():
+        clean_version = version.strip().lstrip('vV')
+        if not SEMVER_RE.fullmatch(clean_version):
+            raise ValueError(f'Invalid release version: {version!r}')
 
     env = os.environ.copy()
     if target == 'aarch64-unknown-linux-gnu':
@@ -96,7 +104,12 @@ def build_relay(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     folder_name = f'prismlink-relay-{resolved_platform}'
-    archive_path = out_dir / f'{folder_name}.tar.gz'
+    archive_name = (
+        f'prismlink-v{clean_version}-relay-{resolved_platform}.tar.gz'
+        if clean_version
+        else f'{folder_name}.tar.gz'
+    )
+    archive_path = out_dir / archive_name
 
     with tempfile.TemporaryDirectory(prefix='prismlink-relay-stage-') as tmp_dir:
         stage = Path(tmp_dir) / folder_name
@@ -133,6 +146,7 @@ def main(argv: list[str] | None = None) -> int:
         help='Rust target triple to build (default: x86_64-unknown-linux-gnu)',
     )
     parser.add_argument('--platform', default=None, help='Archive platform suffix (e.g. linux-x64, linux-arm64)')
+    parser.add_argument('--version', default=None, help='Optional release version prefix (e.g. 0.3.0 -> prismlink-v0.3.0-relay-...)')
     parser.add_argument('--output-dir', type=Path, default=None, help='Destination directory for .tar.gz')
     parser.add_argument('--binary', type=Path, help='Explicit relay executable for --skip-build')
     parser.add_argument('--skip-build', action='store_true', help='Reuse existing release binary instead of rebuilding')
@@ -143,6 +157,7 @@ def main(argv: list[str] | None = None) -> int:
         root,
         target=args.target,
         platform=args.platform,
+        version=args.version,
         output_dir=args.output_dir,
         skip_build=args.skip_build,
         binary=args.binary,

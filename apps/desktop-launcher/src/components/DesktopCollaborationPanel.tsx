@@ -4,6 +4,7 @@ import {
   Button,
   CollaborationHub,
   Input,
+  QrPairingPanel,
   Switch,
   mediaAllowed,
   mediaFailure,
@@ -16,6 +17,7 @@ import {
   type PerPeerAclDto,
   type PlayerTarget,
   type SyncedNotificationDto,
+  type UnifiedHostCardDto,
 } from "@prismlink/ui";
 import {
   daemonConnectPeer,
@@ -38,6 +40,13 @@ import {
   type RemoteRequest,
 } from "../tauriBridge";
 import {
+  collaborationFailure,
+  joinTarget,
+  knownPeerAt,
+  pairingRequest,
+  pairingTarget,
+  inviteIsCurrent,
+  type JoinTarget,
   mapClipboardItems,
   mapMediaStates,
   mapNotifications,
@@ -52,72 +61,155 @@ interface PanelProps {
   zh: boolean;
   visible: boolean;
   navigate: (page: "collaboration") => void;
+  discoveredHosts?: UnifiedHostCardDto[];
+  focusDeviceId?: string | null;
+  onOpenRemotePeer?: (deviceId: string, preferredAddr?: string) => void;
 }
 
-type JoinTarget = { id: string; name: string; host: string; port: string };
+function extractHostIp(tcpAddr?: string | null): string {
+  const s = (tcpAddr || "").trim();
+  if (!s) return "";
+  if (s.startsWith("[")) {
+    const end = s.indexOf("]");
+    return end > 1 ? s.slice(1, end) : "";
+  }
+  const first = s.indexOf(":");
+  const last = s.lastIndexOf(":");
+  if (first > 0 && first === last) return s.slice(0, last);
+  return s;
+}
 
 function Pairing({
   zh,
   initial,
+  peers,
   close,
   refresh,
   localPort,
+  localDeviceId,
+  localDeviceName,
+  discoveredHosts = [],
 }: {
   zh: boolean;
   localPort: string;
+  localDeviceId?: string;
+  localDeviceName?: string;
+  discoveredHosts?: UnifiedHostCardDto[];
   initial: JoinTarget;
+  peers: PairedPeerDeviceDto[];
   close: () => void;
   refresh: () => Promise<void>;
 }) {
   const [host, setHost] = useState(initial.host);
   const [port, setPort] = useState(initial.port);
   const [pin, setPin] = useState("");
-  const [invite, setInvite] = useState<{ pin: string; expiry: number; addresses: string[] } | null>(null);
+  const [invite, setInvite] = useState<{
+    pin: string;
+    generation: string;
+    expiry: number;
+    ttlSecs: number;
+    addresses: string[];
+  } | null>(null);
   const [seconds, setSeconds] = useState(0);
   const [busy, setBusy] = useState(false);
   const { pushToast } = useToast();
-  const reconnect = !!initial.id;
+  const [failure, setFailure] = useState<ReturnType<typeof collaborationFailure> | null>(null);
+  const [pairAgain, setPairAgain] = useState(false);
+  const [verification, setVerification] = useState<"check" | "confirmed" | null>(null);
+  const [matched, setMatched] = useState<JoinTarget>();
   const addr = peerAddress(host, port);
+  const candidate = initial.id || matched ? undefined : knownPeerAt(addr, peers);
+  // Keep the original identity even when a background refresh removes or
+  // changes the record. Only editing the address starts a new lookup.
+  useEffect(() => {
+    if (candidate) setMatched(joinTarget(candidate));
+  }, [candidate]);
+  const original = matched ?? (candidate && joinTarget(candidate));
+  const selected = pairingTarget(initial, original, verification === "confirmed");
+  const known = peers.find((p) => p.device_id === selected.id);
+  const target = known ? joinTarget(known, pairAgain || selected.mode === "pair-again") : selected;
+  const reconnect = target.mode === "reconnect";
+  const request = verification === "check" ? null : pairingRequest(target, host, port, pin);
+
+  const editAddress = () => {
+    if (initial.id) return;
+    setMatched(undefined);
+    setVerification(null);
+    setPairAgain(false);
+    setPin("");
+  };
+
+  useEffect(() => {
+    setFailure(null);
+    setPin("");
+  }, [host, port, target.id, target.mode]);
 
   useEffect(() => {
     if (!invite) return;
-    const t = window.setInterval(() => {
+    let active = true;
+    let pending = false;
+    const hide = () => setInvite((current) => (current === invite ? null : current));
+    const check = async () => {
       const remaining = Math.ceil((invite.expiry - Date.now()) / 1000);
-      if (remaining <= 0) setInvite(null);
+      if (remaining <= 0) return hide();
       setSeconds(remaining);
-    }, 500);
-    return () => window.clearInterval(t);
+      if (document.hidden || pending) return;
+      pending = true;
+      // Never resend the PIN or a derived value. The daemon invalidates
+      // this unrelated generation on consumption, replacement or revocation.
+      try {
+        const status = await daemonGetStatus();
+        if (active && !inviteIsCurrent(invite.generation, status)) hide();
+      } catch {
+        // Ignore transient IPC hiccups; TTL or next successful poll will hide consumed invites.
+      } finally {
+        pending = false;
+      }
+    };
+    const t = window.setInterval(check, 500);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      active = false;
+      window.clearInterval(t);
+      document.removeEventListener("visibilitychange", check);
+    };
   }, [invite]);
 
   const issue = async () => {
     setBusy(true);
+    setInvite(null);
     try {
-      const { pin: code, ttl_secs = 60, addresses = [] } = await daemonIssuePin();
-      if (!code || !/^\d{6}$/.test(code)) throw new Error(zh ? "无效的配对码" : "Invalid PIN");
-      setSeconds(ttl_secs);
-      setInvite({ pin: code, expiry: Date.now() + ttl_secs * 1000, addresses });
+      const { pin: code, ttl_secs = 60, addresses = [], pairing_generation: generation } = await daemonIssuePin();
+      if (!generation) throw new Error("older daemon");
+      if (!code || !/^\d{6}$/.test(code)) throw new Error("Invalid PIN");
+      const expiry = Date.now() + ttl_secs * 1000;
+      const status = await daemonGetStatus();
+      if (!inviteIsCurrent(generation, status) || expiry <= Date.now()) return;
+      setSeconds(Math.ceil((expiry - Date.now()) / 1000));
+      setInvite({ pin: code, generation, expiry, ttlSecs: ttl_secs, addresses });
     } catch (e) {
-      pushToast({ tone: "error", title: zh ? "无法生成配对码" : "Could not generate PIN", message: String(e) });
+      pushToast({
+        tone: "error",
+        title: zh ? "无法生成配对码" : "Could not generate PIN",
+        message: collaborationFailure(e, zh).message,
+      });
     } finally {
       setBusy(false);
     }
   };
 
   const connect = async () => {
-    if (busy || !addr || (!reconnect && pin.length !== 6)) return;
+    if (busy || !request) return;
     setBusy(true);
+    setFailure(null);
     try {
-      const result = await daemonConnectPeer(addr, reconnect ? undefined : pin, initial.id || undefined);
+      const result = await daemonConnectPeer(request.tcpAddr, request.pairingPin, request.expectedDeviceId);
       if (!result.device_id) throw new Error(zh ? "未收到设备确认" : "Missing device confirmation");
       pushToast({ tone: "success", title: zh ? "已连接设备" : "Device connected" });
       close();
       await refresh();
     } catch (e) {
-      pushToast({
-        tone: "error",
-        title: zh ? "连接失败，请检查地址和配对状态" : "Connection failed. Check address and pairing.",
-        message: String(e),
-      });
+      setFailure(collaborationFailure(e, zh));
     } finally {
       setBusy(false);
       setPin("");
@@ -127,17 +219,91 @@ function Pairing({
     <section className="pl-section">
       <div className="pl-co-row">
         <h3 className="pl-section-title pl-co-grow">
-          {reconnect
-            ? (zh ? "重新连接 · " : "Reconnect · ") + initial.name
-            : zh
-              ? "添加协同设备"
-              : "Pair a device"}
+          {verification === "check"
+            ? zh
+              ? "核对新设备"
+              : "Verify new device"
+            : reconnect
+              ? (zh ? "重新连接 · " : "Reconnect · ") + target.name
+              : target.mode === "pair-again"
+                ? (zh ? "重新配对 · " : "Pair again · ") + target.name
+                : zh
+                  ? "添加协同设备"
+                  : "Pair a device"}
         </h3>
         <Button type="button" className="pl-btn pl-btn-ghost" aria-label={zh ? "关闭" : "Close"} onClick={close}>
           <X size={16} />
         </Button>
       </div>
-      {!reconnect && (
+      {verification === "check" && (
+        <small>
+          {zh ? "原设备" : "Original device"} · <bdi>{target.name}</bdi> · <bdi>{target.id}</bdi>
+        </small>
+      )}
+      {target.id && verification !== "check" && (
+        <small>
+          <bdi>{target.id}</bdi> ·{" "}
+          {failure?.pairAgain && reconnect
+            ? zh
+              ? "对方要求重新验证。"
+              : "The peer requires verification."
+            : reconnect
+              ? zh
+                ? "已配对，直接连接即可。"
+                : "Already paired. Connect without entering a PIN."
+              : zh
+                ? "在对方协同页生成新码，核对设备 ID 后再输入。"
+                : "Check the device ID and enter a fresh PIN from its Collaboration page."}
+        </small>
+      )}
+      {original && !initial.id && (
+        <div className="pl-co-row">
+          <small className="pl-co-grow">
+            {verification === "check"
+              ? zh
+                ? "请在新设备的协同页核对以下地址。确认后需输入新设备生成的配对码，原设备记录保留。"
+                : "Check this address on the new device’s Collaboration page. Use its fresh PIN after confirming. The original record will be kept."
+              : verification === "confirmed"
+                ? zh
+                  ? "正在添加新设备。请输入新设备生成的协同配对码。"
+                  : "Adding a new device. Enter its collaboration PIN."
+                : zh
+                  ? "若此地址已分配给其他设备，请先核对身份。"
+                  : "If this address was reassigned, verify the new device first."}
+            {verification === "check" && <bdi> {addr}</bdi>}
+          </small>
+          {verification !== "confirmed" && (
+            <Button
+              className="pl-btn"
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setPin("");
+                setVerification(verification === "check" ? "confirmed" : "check");
+              }}
+            >
+              {verification === "check"
+                ? zh
+                  ? "已核对，添加新设备"
+                  : "Verified, add new device"
+                : zh
+                  ? "作为新设备配对"
+                  : "Pair as a new device"}
+            </Button>
+          )}
+          {verification && (
+            <Button
+              className="pl-btn pl-btn-ghost"
+              type="button"
+              disabled={busy}
+              onClick={() => setVerification(null)}
+            >
+              {zh ? "返回原设备" : "Use original device"}
+            </Button>
+          )}
+        </div>
+      )}
+      {target.mode === "pair" && !original && (
         <div className="pl-co-row">
           <Button type="button" className="pl-btn" disabled={busy} onClick={() => void issue()}>
             <KeyRound size={15} />
@@ -156,12 +322,57 @@ function Pairing({
           )}
         </div>
       )}
-      {invite && (
-        <small>
-          {zh ? "本机 IP" : "Local IP"} ·{" "}
-          {invite.addresses.join(" / ") || (zh ? "请查看网络设置" : "See network settings")} ·{" "}
-          {zh ? "协同端口" : "Port"} {localPort}
-        </small>
+      {invite && target.mode === "pair" && !original && (
+        <>
+          <small>
+            {zh ? "本机 IP" : "Local IP"} ·{" "}
+            {invite.addresses.join(" / ") || (zh ? "请查看网络设置" : "See network settings")} ·{" "}
+            {zh ? "协同端口" : "Port"} {localPort}
+          </small>
+          {invite.addresses.length > 0 && (
+            <QrPairingPanel
+              status={{
+                active: true,
+                pin: invite.pin,
+                remaining_secs: seconds,
+                total_ttl_secs: invite.ttlSecs,
+                expires_unix_secs: Math.floor(invite.expiry / 1000),
+                consumed: false,
+                qr_payload: `prismlink://pair?v=1&hid=${encodeURIComponent(localDeviceId || "collab-device")}&name=${encodeURIComponent(localDeviceName || "PrismLink")}&addrs=${encodeURIComponent(invite.addresses.join(","))}&tcp=${encodeURIComponent(localPort)}&udp=${encodeURIComponent(localPort)}&pin=${invite.pin}&exp=${Math.floor(invite.expiry / 1000)}&scope=collab`,
+                web_qr_payload: null,
+              }}
+              busy={busy}
+              onGenerate={() => void issue()}
+              onBeforeCopy={daemonSuppressClipboardText}
+            />
+          )}
+        </>
+      )}
+      {target.mode === "pair" && !initial.id && discoveredHosts.length > 0 && (
+        <div className="pl-co-row" style={{ flexWrap: "wrap", gap: "6px" }}>
+          <small>{zh ? "局域网已发现：" : "Discovered on LAN:"}</small>
+          {discoveredHosts
+            .filter((h) => Boolean(extractHostIp(h.primaryTcpAddr)) && h.hostId !== localDeviceId)
+            .slice(0, 6)
+            .map((h) => {
+              const ip = extractHostIp(h.primaryTcpAddr);
+              return (
+                <Button
+                  key={h.hostId + ":" + ip}
+                  type="button"
+                  className="pl-btn"
+                  style={{ padding: "3px 9px", fontSize: "12px" }}
+                  onClick={() => {
+                    setHost(ip);
+                    setPort("48990");
+                    editAddress();
+                  }}
+                >
+                  {h.customAlias?.trim() || h.displayName} ({ip})
+                </Button>
+              );
+            })}
+        </div>
       )}
       <form
         className="pl-co-pair"
@@ -176,7 +387,11 @@ function Pairing({
             className="pl-input"
             placeholder="192.168.1.10"
             value={host}
-            onChange={(e) => setHost(e.currentTarget.value)}
+            disabled={busy}
+            onChange={(e) => {
+              setHost(e.currentTarget.value);
+              editAddress();
+            }}
           />
         </label>
         <label>
@@ -185,7 +400,11 @@ function Pairing({
             className="pl-input"
             inputMode="numeric"
             value={port}
-            onChange={(e) => setPort(e.currentTarget.value.replace(/\D/g, "").slice(0, 5))}
+            disabled={busy}
+            onChange={(e) => {
+              setPort(e.currentTarget.value.replace(/\D/g, "").slice(0, 5));
+              editAddress();
+            }}
           />
         </label>
         {!reconnect && (
@@ -197,29 +416,43 @@ function Pairing({
               inputMode="numeric"
               autoComplete="off"
               value={pin}
+              disabled={busy || verification === "check"}
               placeholder="••••••"
               onChange={(e) => setPin(e.currentTarget.value.replace(/\D/g, "").slice(0, 6))}
             />
           </label>
         )}
-        <Button
-          className="pl-btn pl-btn-primary"
-          type="submit"
-          disabled={busy || !addr || (!reconnect && pin.length !== 6)}
-        >
+        <Button className="pl-btn pl-btn-primary" type="submit" disabled={busy || !request}>
           {busy ? (zh ? "请稍候…" : "Working…") : zh ? "连接" : "Connect"}
         </Button>
       </form>
+      {failure && (
+        <div className="pl-co-row" role="alert">
+          <small className="pl-co-grow pl-co-review">{failure.message}</small>
+          {failure.pairAgain && reconnect && (
+            <Button className="pl-btn" type="button" onClick={() => setPairAgain(true)}>
+              {zh ? "重新配对" : "Pair again"}
+            </Button>
+          )}
+        </div>
+      )}
       <small>
         {zh
-          ? "设备配对不会开启本机被控。请勿使用无线调试配对码。"
-          : "Pairing does not enable remote access. Use the PrismLink device PIN, not the wireless debugging code."}
+          ? "请使用协同页的 TCP 端口与配对码。远控码、无线调试码均不适用。协同配对不会开启本机被控。"
+          : "Use the TCP port and PIN from Collaboration. Remote access and wireless debugging use separate codes. Pairing does not enable remote access."}
       </small>
     </section>
   );
 }
 
-export function DesktopCollaborationPanel({ zh, visible, navigate }: PanelProps) {
+export function DesktopCollaborationPanel({
+  zh,
+  visible,
+  navigate,
+  discoveredHosts = [],
+  focusDeviceId = null,
+  onOpenRemotePeer,
+}: PanelProps) {
   const { pushToast } = useToast();
   const [status, setStatus] = useState<CollaborationStatus | null>(null);
   const [error, setError] = useState("");
@@ -267,16 +500,16 @@ export function DesktopCollaborationPanel({ zh, visible, navigate }: PanelProps)
       const list = async (name: string, id: string, action = "list") => {
         try {
           return await daemonPluginAction(id, action);
-        } catch {
-          failures.push(name);
+        } catch (e) {
+          failures.push(name + " · " + collaborationFailure(e, zh).message);
           return [];
         }
       };
       const [rawPeers, fileList, approvalList] = await Promise.all([
         visible ? daemonListPairedDevices() : [],
         active ? list(zh ? "文件" : "Files", "core.fileshare", "pending") : [],
-        daemonListApprovals().catch(() => {
-          failures.push(zh ? "审批" : "Approvals");
+        daemonListApprovals().catch((e) => {
+          failures.push((zh ? "审批 · " : "Approvals · ") + collaborationFailure(e, zh).message);
           return [];
         }),
       ]);
@@ -328,7 +561,7 @@ export function DesktopCollaborationPanel({ zh, visible, navigate }: PanelProps)
       setFailed(failures);
     } catch (e) {
       if (!valid()) return;
-      setError(String(e));
+      setError(collaborationFailure(e, zh).message);
       setStatus(null);
       setFailed([]);
       setJoining(null);
@@ -363,7 +596,7 @@ export function DesktopCollaborationPanel({ zh, visible, navigate }: PanelProps)
         await task();
         if (success) pushToast({ tone: "success", title: success });
       } catch (e) {
-        pushToast({ tone: "error", title, message: mediaFailure(String(e), zh) });
+        pushToast({ tone: "error", title, message: collaborationFailure(e, zh).message });
       } finally {
         await refresh();
       }
@@ -410,7 +643,7 @@ export function DesktopCollaborationPanel({ zh, visible, navigate }: PanelProps)
       pushToast({
         tone: "error",
         title: zh ? "无法切换协同" : "Could not toggle collaboration",
-        message: String(e),
+        message: collaborationFailure(e, zh).message,
       });
     } finally {
       toggleLock.current = false;
@@ -511,7 +744,11 @@ export function DesktopCollaborationPanel({ zh, visible, navigate }: PanelProps)
           zh ? "文件已发送" : "File sent",
         );
     } catch (e) {
-      pushToast({ tone: "error", title: zh ? "无法选择文件" : "File picker unavailable", message: String(e) });
+      pushToast({
+        tone: "error",
+        title: zh ? "无法选择文件" : "File picker unavailable",
+        message: collaborationFailure(e, zh).message,
+      });
     } finally {
       setSendingTo(null);
     }
@@ -532,6 +769,10 @@ export function DesktopCollaborationPanel({ zh, visible, navigate }: PanelProps)
   };
 
   if (!visible) return null;
+  const showJoin = (p: PairedPeerDeviceDto, pairAgain: boolean) => {
+    setJoining(joinTarget(p, pairAgain));
+    document.querySelector(".pl-co")?.scrollIntoView({ block: "start" });
+  };
   const peerName = (id: string) => peers.find((p) => p.device_id === id)?.display_name || id;
   const approvalButtons = (resolve: (accepted: boolean) => Promise<unknown>) => (
     <div className="pl-co-row">
@@ -563,8 +804,8 @@ export function DesktopCollaborationPanel({ zh, visible, navigate }: PanelProps)
                       ? `已连接 ${status.connected_peer_count} 台设备 · 与本机被控分别启停`
                       : `${status.connected_peer_count} connected · Independent of remote access`
                     : zh
-                      ? "协同已暂停，远控设置保持不变"
-                      : "Collaboration paused. Remote access settings are unchanged.")}
+                      ? "协同已暂停。打开「启用协同」恢复连接，远控设置保持不变。"
+                      : "Enable collaboration to reconnect. Remote access settings are unchanged.")}
             </small>
             {failed.length > 0 && (
               <small role="status">{(zh ? "暂时不可用 · " : "Unavailable · ") + failed.join(" / ")}</small>
@@ -582,7 +823,7 @@ export function DesktopCollaborationPanel({ zh, visible, navigate }: PanelProps)
           <Button
             type="button"
             className="pl-btn"
-            aria-label={zh ? "刷新" : "Refresh"}
+            aria-label={error || failed.length ? (zh ? "重试连接" : "Retry") : zh ? "刷新" : "Refresh"}
             disabled={refreshing}
             onClick={() => {
               setRefreshing(true);
@@ -590,12 +831,13 @@ export function DesktopCollaborationPanel({ zh, visible, navigate }: PanelProps)
             }}
           >
             <RefreshCw size={14} />
+            {(error || failed.length > 0) && (zh ? "重试连接" : "Retry")}
           </Button>
           <Button
             type="button"
             className="pl-btn pl-btn-primary"
             disabled={!enabled || busy || !!error}
-            onClick={() => setJoining({ id: "", name: "", host: "", port: "48990" })}
+            onClick={() => setJoining({ mode: "pair", id: "", name: "", host: "", port: "48990" })}
           >
             <Plus size={15} />
             {zh ? "添加设备" : "Add device"}
@@ -605,10 +847,14 @@ export function DesktopCollaborationPanel({ zh, visible, navigate }: PanelProps)
       {joining && enabled && (
         <Pairing
           localPort={status?.listen_addr?.split(":").at(-1) || "48990"}
-          key={joining.id}
+          localDeviceId={status?.device_id}
+          localDeviceName={status?.device_name}
+          discoveredHosts={discoveredHosts}
+          key={joining.mode + joining.id}
+          peers={peers}
           initial={joining}
           zh={zh}
-          close={() => setJoining(null)}
+          close={() => setJoining((old) => (old === joining ? null : old))}
           refresh={refresh}
         />
       )}
@@ -707,6 +953,7 @@ export function DesktopCollaborationPanel({ zh, visible, navigate }: PanelProps)
           zh={zh}
           busy={busy}
           peers={peers}
+          focusDeviceId={focusDeviceId}
           enabled={enabled}
           mediaBusy={mediaBusy}
           mediaStates={players}
@@ -715,15 +962,8 @@ export function DesktopCollaborationPanel({ zh, visible, navigate }: PanelProps)
           sendingTo={sendingTo}
           clipboardItems={clips}
           notifications={notifications}
-          onReconnect={(p) => {
-            setJoining({
-              id: p.device_id,
-              name: p.display_name,
-              host: p.addresses?.[0] ?? "",
-              port: String(p.tcp_port || 48990),
-            });
-            document.querySelector(".pl-co")?.scrollIntoView({ block: "start" });
-          }}
+          onReconnect={(p) => showJoin(p, false)}
+          onPairAgain={(p) => showJoin(p, true)}
           onUpdatePeerAcl={(id: string, acl: PerPeerAclDto) => void save(() => daemonUpdatePeerAcl(id, acl))}
           onRevokePeer={(id) => void save(() => daemonRevokePeer(id), zh ? "已解除配对" : "Device unpaired")}
           onRingPeer={(id) =>
@@ -753,6 +993,37 @@ export function DesktopCollaborationPanel({ zh, visible, navigate }: PanelProps)
               zh ? "已发送回复请求" : "Reply requested",
             )
           }
+          onOpenNotificationRemote={(deviceId, notifKey, packageName) => {
+            void (async () => {
+              try {
+                await daemonPluginAction("core.notification", "open_remote", {
+                  device_id: deviceId,
+                  notif_key: notifKey,
+                  package_name: packageName,
+                  prefer_virtual_display: true,
+                });
+              } catch (e) {
+                const msg = String(e).toLowerCase();
+                if (msg.includes("permission") || msg.includes("acl") || msg.includes("unattended")) {
+                  pushToast({
+                    tone: "info",
+                    title: zh ? "正在拉起远控会话" : "Opening remote session",
+                    message: zh
+                      ? "对方远控策略为「每次询问」，已为您建立远控连接，请在手机确认后进入应用。"
+                      : "Peer requires remote approval; opening remote session so you can approve on the phone.",
+                  });
+                } else {
+                  pushToast({
+                    tone: "warn",
+                    title: zh ? "应用直达未完成，正在打开远控" : "App deep-link unavailable; opening remote",
+                    message: collaborationFailure(e, zh).message,
+                  });
+                }
+              }
+              const peer = peers.find((p) => p.device_id === deviceId);
+              onOpenRemotePeer?.(deviceId, peer?.addresses?.[0]);
+            })();
+          }}
           onMediaControl={(device_id, cmd, value, player_id) => {
             if (player_id) void control(() => runMedia({ device_id, player_id }, cmd, value));
           }}

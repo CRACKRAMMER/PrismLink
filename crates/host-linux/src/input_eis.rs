@@ -401,6 +401,9 @@ impl EisState {
         for cmd in coalesced {
             match cmd {
                 EisCmd::MouseRel(dx, dy) => {
+                    if !dx.is_finite() || !dy.is_finite() {
+                        continue;
+                    }
                     self.last_pointer_abs = false;
                     if let Some(dev) = self.pointer_rel_dev.clone()
                         && let Some(ptr) = dev.interface::<ei::Pointer>()
@@ -411,6 +414,9 @@ impl EisState {
                     }
                 }
                 EisCmd::MouseAbs(norm_x, norm_y, display_id) => {
+                    if !norm_x.is_finite() || !norm_y.is_finite() {
+                        continue;
+                    }
                     let nx = norm_x.clamp(0.0, 1.0);
                     let ny = norm_y.clamp(0.0, 1.0);
                     if let Some(dev) = self.pointer_abs_dev.clone()

@@ -201,6 +201,9 @@ impl MacOsInputInjector {
 
 impl InputInjector for MacOsInputInjector {
     fn move_mouse_relative(&self, dx: f32, dy: f32) -> Result<(), HostError> {
+        if !dx.is_finite() || !dy.is_finite() {
+            return Ok(());
+        }
         let src = Self::source()?;
         let (next, ev_type, cg_btn, other_num, flags) = {
             let mut st = self.state.lock().unwrap();
@@ -232,6 +235,9 @@ impl InputInjector for MacOsInputInjector {
         norm_y: f32,
         display_id: u32,
     ) -> Result<(), HostError> {
+        if !norm_x.is_finite() || !norm_y.is_finite() {
+            return Ok(());
+        }
         let src = Self::source()?;
         let disp = CGDisplay::new(crate::pipeline_sck_vt::resolve_macos_cg_display_id(
             display_id,

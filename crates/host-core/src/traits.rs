@@ -168,6 +168,15 @@ pub trait InputInjector: Send + Sync {
     }
     /// Inject UTF-8 text directly into the active focused window (driverless local ASR voice typing).
     fn inject_utf8_text(&self, text: &str) -> Result<(), HostError>;
+    /// Handle platform-specific special key actions (such as Android navigation, volume, power,
+    /// notification shade, or physical screen-off toggle). Returns `Ok(true)` if consumed by the
+    /// platform backend, or `Ok(false)` to fall back to standard HID chord synthesis.
+    fn inject_special_action(
+        &self,
+        _action: prismlink_protocol::proto::SpecialKeyAction,
+    ) -> Result<bool, HostError> {
+        Ok(false)
+    }
 }
 
 /// Cross-platform virtual gamepad injection (`inputtino` on Linux, `ViGEmBus` on Windows,

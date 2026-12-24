@@ -3,18 +3,26 @@ package com.crackrammer.prismlink.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import com.crackrammer.prismlink.host.AndroidHostServiceSnapshot
 import com.crackrammer.prismlink.host.PrismLinkPeerService
 import com.crackrammer.prismlink.host.canSend
@@ -112,11 +120,29 @@ internal fun receivedEntries(root: File): List<File> {
     }.sortedByDescending(File::lastModified).take(20)
 }
 
+private fun decodeClipThumbnail(data: ByteArray) = runCatching {
+    if (data.isEmpty()) return@runCatching null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+    if (bounds.outWidth in 1..512 && bounds.outHeight in 1..512) {
+        BitmapFactory.decodeByteArray(data, 0, data.size)?.asImageBitmap()
+    } else {
+        null
+    }
+}.getOrNull()
+
+private fun guessMimeType(file: File): String {
+    val ext = file.extension.lowercase()
+    return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SyncInbox(zh: Boolean, snapshot: AndroidHostServiceSnapshot, notice: (String) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var export by remember { mutableStateOf<File?>(null) }
+    var refreshNonce by remember { mutableIntStateOf(0) }
     val saveFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val source = export
         if (uri != null && source != null) scope.launch {
@@ -131,7 +157,7 @@ internal fun SyncInbox(zh: Boolean, snapshot: AndroidHostServiceSnapshot, notice
         }
         export = null
     }
-    val received by produceState<List<File>>(emptyList(), snapshot.pendingFiles, snapshot.sharedItems) {
+    val received by produceState<List<File>>(emptyList(), snapshot.pendingFiles, snapshot.sharedItems, refreshNonce) {
         while (true) {
             value = withContext(Dispatchers.IO) {
                 receivedEntries(File(context.filesDir, "received_files"))
@@ -144,12 +170,56 @@ internal fun SyncInbox(zh: Boolean, snapshot: AndroidHostServiceSnapshot, notice
         context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("PrismLink", value))
         notice(zh.tr("已复制", "Copied"))
     }
+    fun openReceivedFile(file: File) {
+        runCatching {
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.clipboard", file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, guessMimeType(file))
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(intent, zh.tr("打开文件", "Open file")))
+        }.onFailure {
+            notice(zh.tr("没有可打开此文件的应用", "No app available to open this file"))
+        }
+    }
+    fun shareReceivedFile(file: File) {
+        runCatching {
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.clipboard", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = guessMimeType(file)
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(intent, zh.tr("分享文件", "Share file")))
+        }.onFailure {
+            notice(zh.tr("无法分享此文件", "Could not share file"))
+        }
+    }
     if (received.isNotEmpty()) SyncCard {
         SyncTitle(zh.tr("已接收文件", "Received files"))
         received.forEach { file ->
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(file.relativeTo(File(context.filesDir, "received_files")).path, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                TextButton({ export = file; saveFile.launch(file.name) }) { Text(zh.tr("另存为", "Save as")) }
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    file.relativeTo(File(context.filesDir, "received_files")).path,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = { openReceivedFile(file) }) { Text(zh.tr("打开", "Open")) }
+                    TextButton(onClick = { shareReceivedFile(file) }) { Text(zh.tr("分享", "Share")) }
+                    TextButton(onClick = { export = file; saveFile.launch(file.name) }) { Text(zh.tr("另存为", "Save as")) }
+                    TextButton(onClick = {
+                        scope.launch {
+                            val deleted = withContext(Dispatchers.IO) { runCatching { file.delete() }.getOrDefault(false) }
+                            if (deleted) {
+                                refreshNonce++
+                                notice(zh.tr("已删除文件", "File deleted"))
+                            } else {
+                                notice(zh.tr("删除失败", "Delete failed"))
+                            }
+                        }
+                    }) { Text(zh.tr("删除", "Delete"), color = LocalPrismColors.current.statusDanger) }
+                }
             }
         }
     }
@@ -157,47 +227,95 @@ internal fun SyncInbox(zh: Boolean, snapshot: AndroidHostServiceSnapshot, notice
         SyncTitle(zh.tr("收到的文本与链接", "Shared text and links"))
         snapshot.sharedItems.forEach { item ->
             val text = item.text
+            val isSafeWebUrl = item.isUrl &&
+                (text.startsWith("https://", ignoreCase = true) || text.startsWith("http://", ignoreCase = true))
             SyncDetail(snapshot.pairedPeers.find { it.deviceId == item.deviceId }?.displayName ?: item.deviceId)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(text, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (isSafeWebUrl) {
+                    TextButton(onClick = {
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(text)))
+                        }.onFailure {
+                            notice(zh.tr("无法打开链接", "Could not open URL"))
+                        }
+                    }) { Text(zh.tr("打开", "Open")) }
+                }
                 TextButton({ copy(text) }) { Text(zh.tr("复制", "Copy")) }
             }
         }
     }
-    if (snapshot.canSend("clipboard.send.image")) SyncCard {
-        SyncTitle(zh.tr("剪贴板图片", "Clipboard image"))
-        SyncDetail(zh.tr("仅在点击时读取，发送给允许图片同步的在线设备。", "Read on demand and send to online devices allowed to receive images."))
-        OutlinedButton(onClick = {
-            val cm = context.getSystemService(ClipboardManager::class.java)
-            val clip = cm.primaryClip
-            val uri = if (clip != null && clip.itemCount > 0 &&
-                !PrismLinkPeerService.isSensitiveClipDescription(clip.description) && clip.description.hasMimeType("image/*")
-            ) clip.getItemAt(0).uri else null
-            if (uri == null || uri.scheme != "content" || uri.authority == "${context.packageName}.clipboard") {
-                notice(zh.tr("没有可发送的图片", "No shareable image"))
-            } else scope.launch {
-                val ok = peerAction(zh, notice) { daemon ->
-                    val bytes = checkNotNull(context.contentResolver.openInputStream(uri)).use { input ->
-                        val buffer = ByteArray(64 * 1024)
-                        val output = java.io.ByteArrayOutputStream()
-                        while (true) {
-                            val size = input.read(buffer)
-                            if (size < 0) break
-                            check(output.size() + size <= 16 * 1024 * 1024)
-                            output.write(buffer, 0, size)
+    if (snapshot.canSend("clipboard.send.text") || snapshot.canSend("clipboard.send.image")) SyncCard {
+        SyncTitle(zh.tr("发送本机剪贴板", "Push local clipboard"))
+        SyncDetail(zh.tr("受 Android 后台限制时，可一键发送当前剪贴板文本或图片（自动跳过敏感内容）。", "Send current clipboard text or image on demand (sensitive items are skipped)."))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (snapshot.canSend("clipboard.send.text")) {
+                OutlinedButton(onClick = {
+                    val cm = context.getSystemService(ClipboardManager::class.java)
+                    val clip = runCatching { cm?.primaryClip }.getOrNull()
+                    val text = if (clip != null && clip.itemCount > 0 &&
+                        !PrismLinkPeerService.isSensitiveClipDescription(clip.description)
+                    ) clip.getItemAt(0)?.text?.toString().orEmpty() else ""
+                    if (text.isEmpty()) {
+                        notice(zh.tr("剪贴板中没有可发送的文本", "No shareable text in clipboard"))
+                    } else {
+                        scope.launch {
+                            val ok = peerAction(zh, notice) { daemon ->
+                                val res = daemon.pushLocalClipboardText(text, false)
+                                check(!res.startsWith("error:")) { res }
+                            }
+                            if (ok) notice(zh.tr("已发送剪贴板文本", "Clipboard text sent"))
                         }
-                        output.toByteArray()
                     }
-                    check(daemon.pushLocalClipboardImage(bytes, false))
-                }
-                if (ok) notice(zh.tr("已发送图片", "Image sent"))
+                }) { Text(zh.tr("发送剪贴板文本", "Send clipboard text")) }
             }
-        }) { Text(zh.tr("发送剪贴板图片", "Send clipboard image")) }
+            if (snapshot.canSend("clipboard.send.image")) {
+                OutlinedButton(onClick = {
+                    val cm = context.getSystemService(ClipboardManager::class.java)
+                    val clip = cm.primaryClip
+                    val uri = if (clip != null && clip.itemCount > 0 &&
+                        !PrismLinkPeerService.isSensitiveClipDescription(clip.description) && clip.description.hasMimeType("image/*")
+                    ) clip.getItemAt(0).uri else null
+                    if (uri == null || uri.scheme != "content" || uri.authority == "${context.packageName}.clipboard") {
+                        notice(zh.tr("没有可发送的图片", "No shareable image"))
+                    } else scope.launch {
+                        val ok = peerAction(zh, notice) { daemon ->
+                            val bytes = checkNotNull(context.contentResolver.openInputStream(uri)).use { input ->
+                                val buffer = ByteArray(64 * 1024)
+                                val output = java.io.ByteArrayOutputStream()
+                                while (true) {
+                                    val size = input.read(buffer)
+                                    if (size < 0) break
+                                    check(output.size() + size <= 16 * 1024 * 1024)
+                                    output.write(buffer, 0, size)
+                                }
+                                output.toByteArray()
+                            }
+                            check(daemon.pushLocalClipboardImage(bytes, false))
+                        }
+                        if (ok) notice(zh.tr("已发送图片", "Image sent"))
+                    }
+                }) { Text(zh.tr("发送剪贴板图片", "Send clipboard image")) }
+            }
+        }
     }
     if (snapshot.clipboardHistory.isNotEmpty()) SyncCard {
         SyncTitle(zh.tr("剪贴板历史", "Clipboard history"))
         snapshot.clipboardHistory.take(10).forEach { item ->
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                val thumb = remember(item.itemId, item.thumbnailBytes.contentHashCode()) {
+                    decodeClipThumbnail(item.thumbnailBytes)
+                }
+                if (thumb != null) {
+                    Image(
+                        bitmap = thumb,
+                        contentDescription = null,
+                        modifier = Modifier.size(44.dp).clip(RoundedCornerShape(8.dp)),
+                    )
+                }
                 Column(Modifier.weight(1f)) {
                     SyncDetail(item.originDeviceName)
                     Text(item.previewText.ifBlank { item.mimeType }, maxLines = 2, overflow = TextOverflow.Ellipsis)

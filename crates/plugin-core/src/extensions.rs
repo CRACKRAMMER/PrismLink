@@ -202,6 +202,7 @@ impl RemoteFsPlugin {
             && matches!(
                 last.as_str(),
                 "host_identity.key"
+                    | "client_identity.key"
                     | "device_identity.key"
                     | "paired_devices.toml"
                     | "adb_identity_rsa.pem"
@@ -214,6 +215,7 @@ impl RemoteFsPlugin {
                     | "admin_session.json"
                     | "audit_log.jsonl"
                     | "daemon-ipc.json"
+                    | ".prismlink-host"
                     | ".bashrc"
                     | ".bash_profile"
                     | ".zshrc"
@@ -232,18 +234,30 @@ impl RemoteFsPlugin {
         {
             return true;
         }
-        // Reject OS startup/autostart/LaunchAgent/PrismLink config subdirectories
+        // Reject OS startup/autostart/LaunchAgent/PrismLink config & data subdirectories
         for pair in comps.windows(2) {
             if matches!(
                 (pair[0].as_str(), pair[1].as_str()),
                 (".config", "autostart")
                     | (".config", "systemd")
                     | (".config", "prismlink")
+                    | (".prismlink-host", _)
                     | ("library", "launchagents")
                     | ("library", "launchdaemons")
+                    | ("application support", "prismlink")
                     | ("programs", "startup")
                     | ("roaming", "prismlink")
                     | ("local", "prismlink")
+            ) {
+                return true;
+            }
+        }
+        for triple in comps.windows(3) {
+            if matches!(
+                (triple[0].as_str(), triple[1].as_str(), triple[2].as_str()),
+                (".local", "share", "prismlink")
+                    | (".local", "state", "prismlink")
+                    | ("start menu", "programs", "startup")
             ) {
                 return true;
             }
@@ -823,6 +837,49 @@ impl PeerPlugin for RemoteFsPlugin {
                     path, expected_len, ..
                 },
             ) => {
+                // Re-verify canonical ancestry & sensitive denylist immediately before opening
+                // to eliminate TOCTOU directory-swap attacks between OpenRead and Bulk transfer.
+                let root_for_check = self.root_dir.clone();
+                let path_for_check = path.clone();
+                tokio::task::spawn_blocking(move || -> Result<(), PluginError> {
+                    let canon_root = fs::canonicalize(&root_for_check).map_err(|e| {
+                        PluginError::SecurityRejected(format!("root check failed: {e}"))
+                    })?;
+                    let parent = path_for_check.parent().ok_or_else(|| {
+                        PluginError::SecurityRejected("missing parent dir".into())
+                    })?;
+                    let canon_parent = fs::canonicalize(parent).map_err(|e| {
+                        PluginError::SecurityRejected(format!("parent check failed: {e}"))
+                    })?;
+                    if !canon_parent.starts_with(&canon_root) {
+                        return Err(PluginError::SecurityRejected(
+                            "read target parent escaped remotefs root".into(),
+                        ));
+                    }
+                    let file_name = path_for_check
+                        .file_name()
+                        .ok_or_else(|| PluginError::SecurityRejected("missing file name".into()))?;
+                    let rechecked = canon_parent.join(file_name);
+                    if Self::is_sensitive_denied(&rechecked) {
+                        return Err(PluginError::SecurityRejected(
+                            "read target is a sensitive file".into(),
+                        ));
+                    }
+                    let meta = fs::symlink_metadata(&rechecked).map_err(|e| {
+                        PluginError::InvalidPayload(format!("stat target failed: {e}"))
+                    })?;
+                    if meta.file_type().is_symlink() || meta.is_dir() {
+                        return Err(PluginError::SecurityRejected(
+                            "refusing to read symlink or directory".into(),
+                        ));
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|e| {
+                    PluginError::InvalidPayload(format!("read recheck join failed: {e}"))
+                })??;
+
                 let mut opts = tokio::fs::OpenOptions::new();
                 opts.read(true);
                 #[cfg(unix)]
@@ -914,18 +971,43 @@ impl PeerPlugin for RemoteFsPlugin {
                     tmp_file.sync_all().await?;
                     drop(tmp_file);
 
-                    // Re-verify target is not a symlink and optimistic etag still matches before atomic rename
+                    // Re-verify canonical parent ancestry, sensitive denylist, non-symlink leaf,
+                    // and optimistic etag immediately before atomic rename (eliminates TOCTOU).
+                    let root_for_check = self.root_dir.clone();
                     let target_for_check = path.clone();
                     let expected_etag_clone = expected_etag.clone();
                     tokio::task::spawn_blocking(move || -> Result<(), PluginError> {
-                        if let Ok(meta) = fs::symlink_metadata(&target_for_check) {
+                        let canon_root = fs::canonicalize(&root_for_check).map_err(|e| {
+                            PluginError::SecurityRejected(format!("root check failed: {e}"))
+                        })?;
+                        let parent = target_for_check.parent().ok_or_else(|| {
+                            PluginError::SecurityRejected("missing parent dir".into())
+                        })?;
+                        let canon_parent = fs::canonicalize(parent).map_err(|e| {
+                            PluginError::SecurityRejected(format!("parent check failed: {e}"))
+                        })?;
+                        if !canon_parent.starts_with(&canon_root) {
+                            return Err(PluginError::SecurityRejected(
+                                "write target parent escaped remotefs root".into(),
+                            ));
+                        }
+                        let file_name = target_for_check.file_name().ok_or_else(|| {
+                            PluginError::SecurityRejected("missing file name".into())
+                        })?;
+                        let rechecked = canon_parent.join(file_name);
+                        if Self::is_sensitive_denied(&rechecked) {
+                            return Err(PluginError::SecurityRejected(
+                                "refusing to overwrite sensitive file".into(),
+                            ));
+                        }
+                        if let Ok(meta) = fs::symlink_metadata(&rechecked) {
                             if meta.file_type().is_symlink() || meta.is_dir() {
                                 return Err(PluginError::SecurityRejected(
                                     "refusing to overwrite symlink or directory".into(),
                                 ));
                             }
                             if !expected_etag_clone.is_empty() {
-                                let cur = Self::compute_file_etag(&target_for_check)
+                                let cur = Self::compute_file_etag(&rechecked)
                                     .map_err(PluginError::InvalidPayload)?;
                                 if cur != expected_etag_clone {
                                     return Err(PluginError::SecurityRejected(format!(

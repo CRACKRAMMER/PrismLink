@@ -80,6 +80,7 @@ fun SavedHostCardAndroid(
     onEdit: () -> Unit,
     onWake: (() -> Unit)?,
     onCopyAddress: () -> Unit,
+    onOpenSync: (() -> Unit)? = null,
     onRemove: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -240,6 +241,18 @@ fun SavedHostCardAndroid(
                                     onCopyAddress()
                                 },
                             )
+                            if (onOpenSync != null) {
+                                DropdownMenuItem(
+                                    text = { Text(if (zh) "协同权限与同步" else "Sync & Permissions", color = colors.textPrimary) },
+                                    leadingIcon = {
+                                        Icon(PrismIcons.Share, contentDescription = null, tint = colors.accentPrimary, modifier = Modifier.size(16.dp))
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onOpenSync()
+                                    },
+                                )
+                            }
                             if (onWake != null) {
                                 DropdownMenuItem(
                                     text = { Text(if (zh) "局域网唤醒 (WoL)" else "Wake-on-LAN", color = colors.textPrimary) },

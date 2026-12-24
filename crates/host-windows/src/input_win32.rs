@@ -105,6 +105,9 @@ impl WindowsInputInjector {
 
 impl InputInjector for WindowsInputInjector {
     fn move_mouse_relative(&self, dx: f32, dy: f32) -> Result<(), HostError> {
+        if !dx.is_finite() || !dy.is_finite() {
+            return Ok(());
+        }
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -127,6 +130,9 @@ impl InputInjector for WindowsInputInjector {
         norm_y: f32,
         display_id: u32,
     ) -> Result<(), HostError> {
+        if !norm_x.is_finite() || !norm_y.is_finite() {
+            return Ok(());
+        }
         let (vdesk, mon_opt) = self.lookup_display_geometry(display_id);
         let (dx, dy) = if let Some(mon_rect) = mon_opt {
             map_monitor_norm_to_virtual_desktop(norm_x, norm_y, mon_rect, vdesk)

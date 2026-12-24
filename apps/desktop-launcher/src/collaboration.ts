@@ -1,4 +1,9 @@
-import type { ClipboardHistoryItemDto, PeerMediaStateDto, SyncedNotificationDto } from "@prismlink/ui";
+import type {
+  PairedPeerDeviceDto,
+  ClipboardHistoryItemDto,
+  PeerMediaStateDto,
+  SyncedNotificationDto,
+} from "@prismlink/ui";
 interface RawClipboardHistoryItem {
   item_id?: string;
   origin_device_id?: string;
@@ -182,5 +187,159 @@ export function receivedShares(raw: unknown): ReceivedShare[] {
       typeof s.device_id === "string" &&
       typeof s.is_url === "boolean" &&
       typeof s.content === "string",
+  );
+}
+
+export type JoinTarget = {
+  mode: "pair" | "reconnect" | "pair-again";
+  id: string;
+  name: string;
+  host: string;
+  port: string;
+};
+
+type PeerEndpoint = Pick<
+  PairedPeerDeviceDto,
+  "device_id" | "display_name" | "addresses" | "tcp_port" | "trust_source" | "revoked"
+>;
+
+function peerPort(peer: PeerEndpoint) {
+  // A migrated v0.2.x record contains the streaming Host port, never the
+  // current collaboration listener. Keep discovered custom peer ports.
+  return String(peer.trust_source === "migrated_v02_known_host" ? 48990 : peer.tcp_port || 48990);
+}
+
+export function joinTarget(peer: PeerEndpoint, pairAgain = false): JoinTarget {
+  const port = peerPort(peer);
+  return {
+    mode:
+      pairAgain || peer.revoked || peer.trust_source === "migrated_v02_known_host" ? "pair-again" : "reconnect",
+    id: peer.device_id,
+    name: peer.display_name || peer.device_id,
+    host: peer.addresses?.find((a) => !!peerAddress(a, port)) ?? "",
+    port,
+  };
+}
+
+// An IP is only a prefill hint. When a saved address uniquely matches, bind
+// the connection (and any fresh PIN) to that exact TLS device identity.
+export function knownPeerAt(addr: string | null, peers: PeerEndpoint[]) {
+  if (!addr) return undefined;
+  const matching = peers.filter((p) => p.addresses?.some((a) => peerAddress(a, peerPort(p)) === addr));
+  return matching.length === 1 ? matching[0] : undefined;
+}
+
+// Only the Add device flow may discard an inferred address match after
+// explicit verification. A row opened from an existing peer stays pinned.
+export function pairingTarget(
+  initial: JoinTarget,
+  matched: JoinTarget | undefined,
+  confirmedNew: boolean,
+): JoinTarget {
+  if (initial.id || initial.mode !== "pair") return initial;
+  return confirmedNew ? initial : (matched ?? initial);
+}
+
+export function inviteIsCurrent(
+  generation: string,
+  status: { collaboration_enabled: boolean; pairing_generation?: string | null },
+) {
+  return !!generation && status.collaboration_enabled && status.pairing_generation === generation;
+}
+
+export function pairingRequest(target: JoinTarget, host: string, port: string, pin: string) {
+  const tcpAddr = peerAddress(host, port);
+  if (!tcpAddr || (target.mode !== "pair" && !target.id)) return null;
+  const needsPin = target.mode !== "reconnect";
+  if (needsPin && !/^\d{6}$/.test(pin)) return null;
+  return { tcpAddr, expectedDeviceId: target.id || undefined, pairingPin: needsPin ? pin : undefined };
+}
+
+export function collaborationFailure(error: unknown, zh: boolean) {
+  const raw = String(error).toLowerCase();
+  const message = (cn: string, en: string, pairAgain = false) => ({ message: zh ? cn : en, pairAgain });
+  if (/rate[ _-]?limit|too many attempts/.test(raw))
+    return message(
+      "尝试次数过多。稍后在对方协同页生成新码再试。",
+      "Too many attempts. Wait, then generate a fresh PIN in Collaboration on the other device.",
+    );
+  if (/certificate|identity|different device|pinned|device.?id mismatch|peer.?id mismatch/.test(raw))
+    return message(
+      "设备身份校验失败。请停止连接，核对对方的设备 ID 和地址。",
+      "Device verification failed. Stop and verify the peer’s device ID and address.",
+    );
+  if (
+    /pin[ _-]?(invalid|required|expired)|invalid pin|requires pin|pin verification|revoked|unpaired|not trusted|pin pairing/.test(
+      raw,
+    )
+  )
+    return message(
+      "请核对设备身份，在对方协同页生成新的 6 位配对码并重新配对。",
+      "Verify the device and pair again with a fresh 6-digit PIN from its Collaboration page.",
+      true,
+    );
+  if (/paused|collaboration (is )?disabled|协同已暂停/.test(raw))
+    return message(
+      "协同已暂停。请确认两端的「启用协同」均已打开。",
+      "Collaboration is paused. Enable it on both devices.",
+    );
+  if (/older.*daemon|旧版协同|unknown variant|unknown command/.test(raw))
+    return message(
+      "协同后台版本不兼容。请更新并重启 PrismLink 后台。",
+      "Incompatible collaboration service. Update and restart the PrismLink daemon.",
+    );
+  if (/protected credential|local regular file/.test(raw))
+    return message(
+      "请选择普通文件。凭据和配置文件受保护，不能分享。",
+      "Choose a regular file. Credential and configuration files cannot be shared.",
+    );
+  if (/daemon|ipc (connection|socket|timeout)|协同后台/.test(raw))
+    return message(
+      "无法连接本机协同后台。请重试连接，若仍失败请检查后台是否运行以及 TCP 48990 是否已被占用。",
+      "Cannot reach the local collaboration service. Retry and check that the daemon is running and TCP port 48990 is available.",
+    );
+  if (/alpn|tls dial failed|handshake failed|unexpected eof|early eof/.test(raw))
+    return message(
+      "协同握手失败。请确认对端版本兼容，并使用协同 TCP 端口（默认 48990）。",
+      "Handshake failed. Check version compatibility and the collaboration TCP port (default 48990).",
+    );
+  if (/not connected|offline|unreachable|refused|connection reset|no route|broken pipe|disconnected/.test(raw))
+    return message(
+      "设备离线或网络不通。请在对方启用协同，核对 IP 和 TCP 端口（默认 48990），再重新连接。",
+      "Peer unreachable. Enable collaboration there, check its IP and TCP port (default 48990), then reconnect.",
+    );
+  if (/timeout|timed out|expired|已过期/.test(raw))
+    return message(
+      "请求超时或已过期。请检查网络和对方确认状态，刷新后再试。",
+      "Request timed out or expired. Check the network and any pending confirmation before retrying.",
+    );
+  if (/file.*(large|limit)|size limit|duplicate/.test(raw))
+    return message(
+      "请检查接收方的文件大小上限和同名文件处理设置。",
+      "Check the recipient’s file size limit and duplicate filename policy.",
+    );
+  if (/declin|reject|cancel/.test(raw))
+    return message(
+      "对方拒绝或已取消请求。请确认对方愿意接收后再试。",
+      "Request declined or cancelled. Check with the recipient before retrying.",
+    );
+  if (/denied|disabled|not allowed|not permitted|blocked|permission|forbidden|acl/.test(raw))
+    return message(
+      "权限不足。请在两端「设备与权限」核对本机发送、对方接收和统一禁止设置。",
+      "Check both devices’ permissions for this action, including outgoing, incoming and global blocks.",
+    );
+  if (/clipboard|notallowederror/.test(raw))
+    return message(
+      "剪贴板不可用。请确认本机允许剪贴板访问，并检查双方的同步方向。",
+      "Check local clipboard access and the sync direction on both devices.",
+    );
+  if (/unsupported|not supported|not implemented|unavailable/.test(raw))
+    return message(
+      "此功能暂不可用。请检查两端版本及系统授权。",
+      "This feature is unavailable. Check both app versions and system permissions.",
+    );
+  return message(
+    "未收到有效确认。请刷新设备列表，确认双方协同在线和对应权限后再试。",
+    "No valid confirmation. Refresh the device list and check both devices’ collaboration status and permissions.",
   );
 }

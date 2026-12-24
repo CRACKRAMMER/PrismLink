@@ -19,7 +19,7 @@ export type LinkBadgeKind =
   | "udp_restricted"
   | "offline";
 
-export type HostOsKind = "linux" | "windows" | "macos" | "unknown";
+export type HostOsKind = "linux" | "windows" | "macos" | "android" | "unknown";
 
 export interface HostAppSummaryDto {
   id: string;
@@ -82,7 +82,7 @@ export interface HumanErrorGuide {
   fixSteps: string[];
   fixCommand?: string;
   primaryActionLabel?: string;
-  primaryActionKind?: "retry" | "wol" | "open_pin" | "switch_saver" | "open_health";
+  primaryActionKind?: "retry" | "wol" | "open_pin" | "open_collaboration" | "switch_saver" | "open_health";
 }
 
 // ============================================================================

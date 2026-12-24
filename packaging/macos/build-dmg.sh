@@ -78,8 +78,8 @@ cp -R "$RUNTIME/ThirdParty/Notices" "$APP_DIR/Contents/Resources/"
 cp "$UNIFIED_BIN" "$APP_DIR/Contents/MacOS/prismlink"
 cp "$RELAY_BIN" "$APP_DIR/Contents/MacOS/prismlink-relay"
 if command -v /usr/libexec/PlistBuddy >/dev/null 2>&1; then
-  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$APP_DIR/Contents/Info.plist" || true
-  /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable prismlink" "$APP_DIR/Contents/Info.plist" || true
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$APP_DIR/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable prismlink" "$APP_DIR/Contents/Info.plist"
 fi
 
 echo "[3/4] Building CoreAudio user-space AudioServerPlugIn virtual mic driver..."
@@ -165,8 +165,8 @@ else
   codesign --force --identifier com.crackrammer.prismlink.virtualmic --sign - "$HAL_DIR/Contents/MacOS/PrismLinkVirtualMic"
   codesign --force --identifier com.crackrammer.prismlink.virtualmic --sign - "$HAL_DIR"
   codesign --force --identifier com.crackrammer.prismlink.relay --sign - "$APP_DIR/Contents/MacOS/prismlink-relay"
-  codesign --force --identifier com.crackrammer.prismlink --sign - "$APP_DIR/Contents/MacOS/prismlink"
-  codesign --force --identifier com.crackrammer.prismlink --sign - "$APP_DIR"
+  codesign --force --entitlements "$ENTITLEMENTS" --identifier com.crackrammer.prismlink --sign - "$APP_DIR/Contents/MacOS/prismlink"
+  codesign --force --entitlements "$ENTITLEMENTS" --identifier com.crackrammer.prismlink --sign - "$APP_DIR"
 fi
 
 codesign --verify --deep --strict --verbose=2 "$HAL_DIR"

@@ -12,6 +12,7 @@ enum class VirtualControlKind {
     TRIGGER_LEFT,
     TRIGGER_RIGHT,
     PC_KEY,
+    MOUSE_BUTTON,
 }
 
 data class VirtualControlPlacement(
@@ -82,6 +83,8 @@ object GamepadLayoutStore {
             VirtualControlPlacement("pc_a", "A", VirtualControlKind.PC_KEY, 0.08f, 0.72f, 1.05f, true, code = 0x04),
             VirtualControlPlacement("pc_s", "S", VirtualControlKind.PC_KEY, 0.14f, 0.84f, 1.05f, true, code = 0x16),
             VirtualControlPlacement("pc_d", "D", VirtualControlKind.PC_KEY, 0.20f, 0.72f, 1.05f, true, code = 0x07),
+            VirtualControlPlacement("mouse_left", "LMB", VirtualControlKind.MOUSE_BUTTON, 0.90f, 0.42f, code = 1),
+            VirtualControlPlacement("mouse_right", "RMB", VirtualControlKind.MOUSE_BUTTON, 0.80f, 0.42f, code = 3),
             VirtualControlPlacement("pc_shift", "Shift", VirtualControlKind.PC_KEY, 0.07f, 0.44f, 0.95f, true, code = 0xE1),
             VirtualControlPlacement("pc_space", "Space", VirtualControlKind.PC_KEY, 0.88f, 0.80f, 1.1f, true, code = 0x2C),
             VirtualControlPlacement("pc_r", "R", VirtualControlKind.PC_KEY, 0.80f, 0.64f, 0.95f, true, code = 0x15),

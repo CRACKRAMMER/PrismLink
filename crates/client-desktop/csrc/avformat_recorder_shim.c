@@ -333,6 +333,9 @@ int prismlink_rec_write_audio(
     if (!ctx || !ctx->fmt_ctx || !ctx->audio_st || !ctx->header_written || !data || len == 0) {
         return 0;
     }
+    if (len > (size_t)(INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE)) {
+        return -22;
+    }
 
     AVPacket *pkt = av_packet_alloc();
     if (!pkt) {
