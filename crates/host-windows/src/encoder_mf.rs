@@ -803,7 +803,7 @@ impl D3d11MfEncoder {
                         drop(guard);
                         self.renegotiate_output_type();
                         if attempt == 1 {
-                            if self.is_async {
+                            if self.event_gen.is_some() {
                                 self.async_have_output = self.async_have_output.saturating_add(1);
                             }
                             return Ok(None);
