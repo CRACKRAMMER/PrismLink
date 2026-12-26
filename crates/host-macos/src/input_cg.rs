@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -8,7 +8,7 @@ use core_graphics::event::{
     ScrollEventUnit,
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
-use core_graphics::geometry::CGPoint;
+use core_graphics::geometry::{CGPoint, CGRect};
 use prismlink_host_core::{CursorCaptureSnapshot, HostError, InputInjector};
 use prismlink_media_common::MouseButton;
 
@@ -51,6 +51,7 @@ struct MacInputState {
     caps_lock: bool,
     cursor_pos: Option<CGPoint>,
     cached_bounds: Option<((f64, f64, f64, f64), Instant)>,
+    cached_display_rects: HashMap<u32, (CGRect, Instant)>,
     last_click_btn: Option<MouseButton>,
     last_click_at: Option<Instant>,
     last_click_pos: Option<CGPoint>,
@@ -118,8 +119,37 @@ pub struct MacOsInputInjector {
 
 impl MacOsInputInjector {
     fn source() -> Result<CGEventSource, HostError> {
-        CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-            .map_err(|_| HostError::Input("CGEventSource::new failed".into()))
+        // Reuse one thread-local `CGEventSource` instead of allocating a fresh HID source
+        // via WindowServer Mach IPC on every 1 kHz mouse event.
+        thread_local! {
+            static CACHED_SOURCE: std::cell::RefCell<Option<CGEventSource>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        CACHED_SOURCE.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            if let Some(ref src) = *borrow {
+                return Ok(src.clone());
+            }
+            let created = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+                .map_err(|_| HostError::Input("CGEventSource::new failed".into()))?;
+            *borrow = Some(created.clone());
+            Ok(created)
+        })
+    }
+
+    fn cached_display_bounds(st: &mut MacInputState, display_id: u32) -> CGRect {
+        let now = Instant::now();
+        if let Some(&(rect, at)) = st.cached_display_rects.get(&display_id)
+            && now.saturating_duration_since(at) < BOUNDS_CACHE_TTL
+        {
+            return rect;
+        }
+        let disp = CGDisplay::new(crate::pipeline_sck_vt::resolve_macos_cg_display_id(
+            display_id,
+        ));
+        let bounds = disp.bounds();
+        st.cached_display_rects.insert(display_id, (bounds, now));
+        bounds
     }
 
     fn current_cursor_pos() -> CGPoint {
@@ -239,22 +269,19 @@ impl InputInjector for MacOsInputInjector {
             return Ok(());
         }
         let src = Self::source()?;
-        let disp = CGDisplay::new(crate::pipeline_sck_vt::resolve_macos_cg_display_id(
-            display_id,
-        ));
-        let bounds = disp.bounds();
-        let max_dx = (bounds.size.width - 1.0).max(0.0);
-        let max_dy = (bounds.size.height - 1.0).max(0.0);
-        let pt = CGPoint::new(
-            bounds.origin.x + max_dx * f64::from(norm_x.clamp(0.0, 1.0)),
-            bounds.origin.y + max_dy * f64::from(norm_y.clamp(0.0, 1.0)),
-        );
-        let (ev_type, cg_btn, other_num, flags) = {
+        let (pt, ev_type, cg_btn, other_num, flags) = {
             let mut st = self.state.lock().unwrap();
+            let bounds = Self::cached_display_bounds(&mut st, display_id);
+            let max_dx = (bounds.size.width - 1.0).max(0.0);
+            let max_dy = (bounds.size.height - 1.0).max(0.0);
+            let pt = CGPoint::new(
+                bounds.origin.x + max_dx * f64::from(norm_x.clamp(0.0, 1.0)),
+                bounds.origin.y + max_dy * f64::from(norm_y.clamp(0.0, 1.0)),
+            );
             st.cursor_pos = Some(pt);
             let (ev_type, cg_btn, other_num) =
                 Self::move_event_type_for_buttons(st.pressed_buttons);
-            (ev_type, cg_btn, other_num, st.cg_modifier_flags())
+            (pt, ev_type, cg_btn, other_num, st.cg_modifier_flags())
         };
         let ev = CGEvent::new_mouse_event(src, ev_type, pt, cg_btn)
             .map_err(|_| HostError::Input("CGEvent::new_mouse_event failed".into()))?;

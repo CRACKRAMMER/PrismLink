@@ -47,6 +47,7 @@ install -Dm644 %{prebuilt_dir}/icons/stream-128x128.png %{buildroot}%{_datadir}/
 install -Dm644 %{prebuilt_dir}/icons/stream-512x512.png %{buildroot}%{_datadir}/icons/hicolor/512x512/apps/com.crackrammer.prismlink.stream.png
 install -Dm644 %{prebuilt_dir}/icons/com.crackrammer.prismlink.stream.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/com.crackrammer.prismlink.stream.svg
 install -Dm644 %{prebuilt_dir}/packaging/linux/prismlink.service %{buildroot}%{_userunitdir}/prismlink.service
+install -Dm644 %{prebuilt_dir}/packaging/linux/prismlink-daemon.service %{buildroot}%{_userunitdir}/prismlink-daemon.service
 install -Dm644 %{prebuilt_dir}/packaging/linux/prismlink-greeter.service %{buildroot}%{_unitdir}/prismlink-greeter.service
 install -Dm644 %{prebuilt_dir}/packaging/linux/50-prismlink-unlock.rules %{buildroot}%{_datadir}/prismlink/50-prismlink-unlock.rules
 install -Dm755 %{prebuilt_dir}/packaging/linux/setup-sddm-unattended.sh %{buildroot}%{_datadir}/prismlink/setup-sddm-unattended.sh
@@ -65,6 +66,7 @@ install -Dm644 crates/client-desktop/assets/stream-window-icon-128.png %{buildro
 install -Dm644 crates/client-desktop/assets/stream-window-icon-512.png %{buildroot}%{_datadir}/icons/hicolor/512x512/apps/com.crackrammer.prismlink.stream.png
 install -Dm644 crates/client-desktop/assets/stream-window-icon.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/com.crackrammer.prismlink.stream.svg
 install -Dm644 packaging/linux/prismlink.service %{buildroot}%{_userunitdir}/prismlink.service
+install -Dm644 packaging/linux/prismlink-daemon.service %{buildroot}%{_userunitdir}/prismlink-daemon.service
 install -Dm644 packaging/linux/prismlink-greeter.service %{buildroot}%{_unitdir}/prismlink-greeter.service
 install -Dm644 packaging/linux/50-prismlink-unlock.rules %{buildroot}%{_datadir}/prismlink/50-prismlink-unlock.rules
 install -Dm755 packaging/linux/setup-sddm-unattended.sh %{buildroot}%{_datadir}/prismlink/setup-sddm-unattended.sh
@@ -85,6 +87,7 @@ install -Dm644 packaging/linux/99-prismlink.conf %{buildroot}%{_sysctldir}/99-pr
 %{_datadir}/icons/hicolor/512x512/apps/com.crackrammer.prismlink.stream.png
 %{_datadir}/icons/hicolor/scalable/apps/com.crackrammer.prismlink.stream.svg
 %{_userunitdir}/prismlink.service
+%{_userunitdir}/prismlink-daemon.service
 %{_unitdir}/prismlink-greeter.service
 %{_unitdir}/prismlink-relay.service
 %{_datadir}/prismlink/50-prismlink-unlock.rules

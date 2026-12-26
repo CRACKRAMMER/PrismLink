@@ -29,6 +29,7 @@ export interface PeerDeviceTelemetryDto {
 export interface PairedPeerDeviceDto {
   device_id: string;
   display_name: string;
+  custom_alias?: string | null;
   platform_os: string;
   trust_source?: string;
   connected: boolean;
@@ -37,7 +38,19 @@ export interface PairedPeerDeviceDto {
   acl: PerPeerAclDto;
   addresses?: string[];
   tcp_port?: number;
+  last_seen_unix?: number;
+  last_dial_error?: string | null;
   telemetry?: PeerDeviceTelemetryDto | null;
+}
+
+export function effectivePeerName(
+  peer: Pick<PairedPeerDeviceDto, "device_id" | "display_name" | "custom_alias">,
+): string {
+  const alias = peer.custom_alias?.trim();
+  if (alias) return alias;
+  const name = peer.display_name?.trim();
+  if (name) return name;
+  return peer.device_id;
 }
 
 export interface ClipboardHistoryItemDto {
@@ -52,6 +65,7 @@ export interface ClipboardHistoryItemDto {
   inline_text?: string | null;
   thumbnail_data_url?: string | null;
   local_blob_ready: boolean;
+  pinned?: boolean;
 }
 
 export interface SyncedNotificationDto {
@@ -98,15 +112,20 @@ export interface PlayerTarget {
 
 export interface CollaborationHubProps {
   zh?: boolean;
+  localDeviceId?: string;
   focusDeviceId?: string | null;
   busy?: boolean;
   mediaBusy?: boolean;
   enabled?: boolean;
   target?: PlayerTarget | null;
   onTargetChange?: (target: PlayerTarget) => void;
-  onRevokePeer?: (id: string) => void;
+  onRevokePeer?: (id: string) => Promise<void> | void;
+  onRenamePeer?: (deviceId: string, alias: string | null) => Promise<void> | void;
   onPairAgain?: (peer: PairedPeerDeviceDto) => void;
   onReconnect?: (peer: PairedPeerDeviceDto) => void;
+  onOpenRemotePeer?: (peer: PairedPeerDeviceDto) => void;
+  onOpenClipboardPopup?: () => void;
+  onClearFocusDevice?: () => void;
   onShareFile?: (id: string) => void;
   sendingTo?: string | null;
   peers: PairedPeerDeviceDto[];

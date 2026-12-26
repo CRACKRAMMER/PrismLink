@@ -547,7 +547,8 @@ impl PeerPlugin for NotificationPlugin {
                     .ok_or_else(|| PluginError::AclDenied {
                         plugin_id: "remote_control".into(),
                     })?;
-                if acl.incoming_remote_control != crate::IncomingRemotePolicy::Unattended {
+                if acl.effective_incoming_remote_policy() != crate::IncomingRemotePolicy::Unattended
+                {
                     return Err(PluginError::AclDenied {
                         plugin_id: "remote_control".into(),
                     });

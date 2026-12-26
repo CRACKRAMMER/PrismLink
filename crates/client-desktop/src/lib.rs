@@ -15,8 +15,8 @@ mod vulkan_dmabuf;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -70,6 +70,12 @@ use crate::ui::{
 };
 
 use crate::recorder::{CaptureEvent, LocalStreamRecorder, RecordingSlot};
+
+/// Zero-payload SDL3 custom wakeup event posted by `DecodeWorker` so the main render loop can
+/// park in `SDL_WaitEventTimeout` instead of spinning with `thread::sleep(500us)`.
+struct VideoFrameReadyWake;
+
+static SDL_VIDEO_WAKE: OnceLock<sdl3::event::EventSender> = OnceLock::new();
 
 /// Dedicated OS video decode worker (`prismlink-video-decode`) decoupling libavcodec decoding from
 /// the SDL3 input/event and wgpu presentation loop with a 1-slot latest-frame-wins mailbox,
@@ -225,7 +231,11 @@ impl DecodeWorker {
                                 *backend_bg.write().unwrap() = cur_name;
                             }
                             *latest_bg.lock().unwrap() = Some((decoded, decoder.codec()));
-                            dirty_bg.store(true, Ordering::Release);
+                            if !dirty_bg.swap(true, Ordering::AcqRel)
+                                && let Some(sender) = SDL_VIDEO_WAKE.get()
+                            {
+                                let _ = sender.push_custom_event(VideoFrameReadyWake);
+                            }
                         }
                         Ok(None) => {
                             if vf.is_idr {
@@ -439,6 +449,10 @@ struct ClientCli {
     /// Direct connect to `host:tcp_port` bypassing the Dashboard for rapid dev/benchmark loops.
     #[arg(long)]
     connect: Option<String>,
+
+    /// Optional path to `client.toml` configuration file (overrides default platform location).
+    #[arg(long)]
+    config: Option<PathBuf>,
 
     /// Host UDP port when using `--connect` (default: 48990).
     #[arg(long, default_value_t = DEFAULT_UDP_PORT)]
@@ -1666,6 +1680,417 @@ impl SdlAudioPlayer {
     }
 }
 
+/// Dedicated real-time audio/mic worker (`prismlink-audio-rt`) decoupling SDL3 playback,
+/// bulk microphone capture, WebRTC AEC3/NS/AGC, VAD, and Opus VOIP encoding from the
+/// main SDL3/wgpu UI & presentation thread.
+///
+/// Safety: SDL3 explicitly documents `SDL_AudioStream` & `SDL_OpenAudioDeviceStream` APIs as
+/// thread-safe, and the main thread retains an `sdl3::AudioSubsystem` keepalive dropped strictly
+/// AFTER `AudioRtWorker::drop` joins this thread so `SDL_QuitSubSystem(SDL_INIT_AUDIO)` always
+/// executes on the main thread.
+struct SendSdlAudioPair {
+    player: Option<SdlAudioPlayer>,
+    mic: Option<SdlMicRecorder>,
+}
+
+// SAFETY: See `SendSdlAudioPair` doc comment above.
+unsafe impl Send for SendSdlAudioPair {}
+
+#[derive(Clone, PartialEq)]
+struct AudioRtRuntimeParams {
+    muted: bool,
+    mute_when_unfocused: bool,
+    window_focused: bool,
+    volume: f32,
+    voice_mode: VoiceInputMode,
+    ptt_held: bool,
+    voice_typing_recording: bool,
+    input_gain_percent: u32,
+    vad_threshold_db: i32,
+}
+
+struct AudioRtShared {
+    stop: bool,
+    session: Option<Arc<ActiveClientSession>>,
+    session_epoch: u64,
+    acked_epoch: u64,
+    params: AudioRtRuntimeParams,
+    desired_channels: Option<u16>,
+    clear_player_req: bool,
+    force_stop_mic_req: bool,
+}
+
+struct AudioRtWorker {
+    shared: Arc<Mutex<AudioRtShared>>,
+    wake_cv: Arc<Condvar>,
+    ack_cv: Arc<Condvar>,
+    mic_rms_dbfs_bits: Arc<AtomicU32>,
+    asr_transcribing: Arc<AtomicBool>,
+    last_session_id: Option<u64>,
+    last_params: AudioRtRuntimeParams,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AudioRtWorker {
+    fn spawn(
+        player: Option<SdlAudioPlayer>,
+        mic: Option<SdlMicRecorder>,
+        initial_params: AudioRtRuntimeParams,
+        voice_segmenter: Arc<Mutex<VoiceSegmenter>>,
+        asr_engine: Option<Arc<SubprocessLocalAsrEngine>>,
+        asr_result_tx: mpsc::Sender<Result<String, String>>,
+    ) -> Self {
+        let shared = Arc::new(Mutex::new(AudioRtShared {
+            stop: false,
+            session: None,
+            session_epoch: 0,
+            acked_epoch: 0,
+            params: initial_params.clone(),
+            desired_channels: None,
+            clear_player_req: false,
+            force_stop_mic_req: false,
+        }));
+        let wake_cv = Arc::new(Condvar::new());
+        let ack_cv = Arc::new(Condvar::new());
+        let mic_rms_dbfs_bits = Arc::new(AtomicU32::new((-80.0f32).to_bits()));
+        let asr_transcribing = Arc::new(AtomicBool::new(false));
+
+        let shared_bg = shared.clone();
+        let wake_bg = wake_cv.clone();
+        let ack_bg = ack_cv.clone();
+        let rms_bg = mic_rms_dbfs_bits.clone();
+        let asr_flag_bg = asr_transcribing.clone();
+        let audio_pair = SendSdlAudioPair { player, mic };
+
+        let join = std::thread::Builder::new()
+            .name("prismlink-audio-rt".into())
+            .spawn(move || {
+                // Force whole-struct capture of `SendSdlAudioPair` (disjoint field capture would
+                // otherwise capture the inner `!Send` SDL3 handles directly).
+                let mut audio_pair = audio_pair;
+                let mut mic_pcm_scratch: Vec<f32> = Vec::with_capacity(4096);
+                let mut vad_detector =
+                    VoiceActivityDetector::new(initial_params.vad_threshold_db as f32);
+                let mut last_vad_db = initial_params.vad_threshold_db;
+                let mut voice_was_transmitting = false;
+                let mut ptt_released_at: Option<Instant> = None;
+
+                loop {
+                    let (
+                        sess,
+                        params,
+                        desired_ch,
+                        clear_player,
+                        force_stop_mic,
+                        epoch,
+                        should_stop,
+                    ) = {
+                        let mut st = shared_bg.lock().unwrap();
+                        if st.session.is_none()
+                            && !st.stop
+                            && !st.clear_player_req
+                            && !st.force_stop_mic_req
+                            && st.desired_channels.is_none()
+                            && st.acked_epoch == st.session_epoch
+                        {
+                            drop(st);
+                            if let Some(mic) = &mut audio_pair.mic {
+                                mic.pause_and_clear();
+                            }
+                            rms_bg.store((-80.0f32).to_bits(), Ordering::Relaxed);
+                            let mut st = shared_bg.lock().unwrap();
+                            if st.session.is_none()
+                                && !st.stop
+                                && st.acked_epoch == st.session_epoch
+                            {
+                                let _ = wake_bg.wait_timeout(st, Duration::from_millis(50));
+                                continue;
+                            }
+                            let clear = std::mem::take(&mut st.clear_player_req);
+                            let fmic = std::mem::take(&mut st.force_stop_mic_req);
+                            let dch = st.desired_channels.take();
+                            (
+                                st.session.clone(),
+                                st.params.clone(),
+                                dch,
+                                clear,
+                                fmic,
+                                st.session_epoch,
+                                st.stop,
+                            )
+                        } else {
+                            let clear = std::mem::take(&mut st.clear_player_req);
+                            let fmic = std::mem::take(&mut st.force_stop_mic_req);
+                            let dch = st.desired_channels.take();
+                            (
+                                st.session.clone(),
+                                st.params.clone(),
+                                dch,
+                                clear,
+                                fmic,
+                                st.session_epoch,
+                                st.stop,
+                            )
+                        }
+                    };
+
+                    if clear_player && let Some(player) = &mut audio_pair.player {
+                        player.clear();
+                    }
+                    if let Some(ch) = desired_ch
+                        && let Some(player) = &mut audio_pair.player
+                    {
+                        player.ensure_channels(ch);
+                    }
+                    if force_stop_mic && let Some(mic) = &mut audio_pair.mic {
+                        mic.pause_and_clear();
+                        voice_was_transmitting = false;
+                        vad_detector.reset();
+                        rms_bg.store((-80.0f32).to_bits(), Ordering::Relaxed);
+                    }
+                    if sess.is_none() {
+                        if let Some(mic) = &mut audio_pair.mic {
+                            mic.pause_and_clear();
+                        }
+                        voice_was_transmitting = false;
+                        ptt_released_at = None;
+                        vad_detector.reset();
+                        rms_bg.store((-80.0f32).to_bits(), Ordering::Relaxed);
+                    }
+                    {
+                        let mut st = shared_bg.lock().unwrap();
+                        if st.acked_epoch < epoch {
+                            st.acked_epoch = epoch;
+                            ack_bg.notify_all();
+                        }
+                    }
+                    if should_stop {
+                        break;
+                    }
+                    let Some(sess) = sess else {
+                        continue;
+                    };
+
+                    if params.vad_threshold_db != last_vad_db {
+                        vad_detector = VoiceActivityDetector::new(params.vad_threshold_db as f32);
+                        last_vad_db = params.vad_threshold_db;
+                    }
+
+                    let ptt_grace_active = if params.voice_mode == VoiceInputMode::PushToTalk {
+                        if params.ptt_held {
+                            ptt_released_at = None;
+                            true
+                        } else if voice_was_transmitting {
+                            ptt_released_at = Some(Instant::now());
+                            true
+                        } else {
+                            ptt_released_at
+                                .is_some_and(|t| t.elapsed() < Duration::from_millis(800))
+                        }
+                    } else {
+                        ptt_released_at = None;
+                        false
+                    };
+                    let need_mic_hw = params.voice_typing_recording
+                        || match params.voice_mode {
+                            VoiceInputMode::Muted => false,
+                            VoiceInputMode::PushToTalk => ptt_grace_active,
+                            VoiceInputMode::Vad | VoiceInputMode::OpenMic => true,
+                        };
+
+                    // 1. Event-driven downlink audio receive (blocks in crossbeam until PCM arrives
+                    //    or short 5-10ms mic cadence tick — zero spin, immune to UI/GPU stalls!).
+                    let wait_ms = if need_mic_hw { 5 } else { 10 };
+                    let first_pcm = sess
+                        .audio_rx
+                        .recv_timeout(Duration::from_millis(wait_ms))
+                        .ok();
+                    if let Some(player) = &mut audio_pair.player {
+                        sess.set_external_aec_reference(true);
+                        player.muted =
+                            params.muted || (params.mute_when_unfocused && !params.window_focused);
+                        player.volume = params.volume;
+                        let mut last_buf_ms = None;
+                        if let Some(pcm) = first_pcm {
+                            last_buf_ms =
+                                Some(player.push_pcm(pcm.channels, &pcm.samples, Some(&sess)));
+                            while let Ok(pcm) = sess.audio_rx.try_recv() {
+                                last_buf_ms =
+                                    Some(player.push_pcm(pcm.channels, &pcm.samples, Some(&sess)));
+                            }
+                        }
+                        if let Some(buf_ms) = last_buf_ms {
+                            sess.telemetry.write().unwrap().waterfall.audio_buffer_ms = buf_ms;
+                            sess.set_aec_delay_ms((buf_ms.round() as i32) + 30);
+                        }
+                    }
+
+                    // 2. Full-duplex virtual mic capture (bulk Read + as_chunks::<4>() + immediate drop)
+                    let mic_gain = (params.input_gain_percent as f32 / 100.0).clamp(0.0, 2.0);
+                    if let Some(mic) = &mut audio_pair.mic {
+                        if need_mic_hw {
+                            if mic.ensure_started() {
+                                sess.set_voice_tx_active(true);
+                                mic.drain_mono_48k(&mut mic_pcm_scratch);
+                                if !mic_pcm_scratch.is_empty() {
+                                    let clean_frames =
+                                        sess.process_mic_dsp_48k_mono(&mic_pcm_scratch);
+                                    for mut frame in clean_frames {
+                                        if params.voice_typing_recording {
+                                            if (mic_gain - 1.0).abs() > 0.01 {
+                                                apply_soft_clip_gain(&mut frame, mic_gain);
+                                            }
+                                            rms_bg.store(
+                                                compute_rms_dbfs(&frame).to_bits(),
+                                                Ordering::Relaxed,
+                                            );
+                                            let utt_opt =
+                                                voice_segmenter.lock().unwrap().push_48k(&frame);
+                                            if let Some(utt_16k) = utt_opt
+                                                && let Some(engine) = &asr_engine
+                                            {
+                                                let eng = Arc::clone(engine);
+                                                let tx = asr_result_tx.clone();
+                                                asr_flag_bg.store(true, Ordering::Release);
+                                                std::thread::spawn(move || {
+                                                    let _ =
+                                                        tx.send(eng.transcribe_16k_mono(&utt_16k));
+                                                });
+                                            }
+                                        } else {
+                                            let want_tx = match params.voice_mode {
+                                                VoiceInputMode::Muted => false,
+                                                VoiceInputMode::PushToTalk => params.ptt_held,
+                                                VoiceInputMode::Vad => {
+                                                    vad_detector.evaluate(&frame)
+                                                }
+                                                VoiceInputMode::OpenMic => true,
+                                            };
+                                            if (mic_gain - 1.0).abs() > 0.01 {
+                                                apply_soft_clip_gain(&mut frame, mic_gain);
+                                            }
+                                            rms_bg.store(
+                                                compute_rms_dbfs(&frame).to_bits(),
+                                                Ordering::Relaxed,
+                                            );
+                                            if want_tx {
+                                                sess.send_clean_voice_frame_48k_mono(&frame, true);
+                                                voice_was_transmitting = true;
+                                            } else if voice_was_transmitting {
+                                                let fade_len = 240usize.min(frame.len());
+                                                for (i, s) in frame.iter_mut().enumerate() {
+                                                    if i < fade_len {
+                                                        *s *= 1.0
+                                                            - ((i + 1) as f32 / fade_len as f32);
+                                                    } else {
+                                                        *s = 0.0;
+                                                    }
+                                                }
+                                                sess.send_clean_voice_frame_48k_mono(&frame, true);
+                                                voice_was_transmitting = false;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            sess.set_voice_tx_active(false);
+                            vad_detector.reset();
+                            voice_was_transmitting = false;
+                            mic.pause_and_clear();
+                            rms_bg.store((-80.0f32).to_bits(), Ordering::Relaxed);
+                        }
+                    }
+                }
+                if let Some(mic) = &mut audio_pair.mic {
+                    mic.pause_and_clear();
+                }
+                if let Some(player) = &mut audio_pair.player {
+                    player.clear();
+                }
+            })
+            .ok();
+
+        Self {
+            shared,
+            wake_cv,
+            ack_cv,
+            mic_rms_dbfs_bits,
+            asr_transcribing,
+            last_session_id: None,
+            last_params: initial_params,
+            join,
+        }
+    }
+
+    fn sync_state(
+        &mut self,
+        session: Option<&Arc<ActiveClientSession>>,
+        params: AudioRtRuntimeParams,
+    ) {
+        let sess_id = session.map(|s| s.session_id);
+        if sess_id == self.last_session_id && params == self.last_params {
+            return;
+        }
+        self.last_session_id = sess_id;
+        self.last_params = params.clone();
+        let mut st = self.shared.lock().unwrap();
+        st.session = session.cloned();
+        st.params = params;
+        self.wake_cv.notify_one();
+    }
+
+    fn ensure_channels(&mut self, channels: u16) {
+        let mut st = self.shared.lock().unwrap();
+        st.desired_channels = Some(channels);
+        self.wake_cv.notify_one();
+    }
+
+    fn force_stop_mic(&mut self) {
+        let mut st = self.shared.lock().unwrap();
+        st.force_stop_mic_req = true;
+        self.wake_cv.notify_one();
+    }
+
+    /// Synchronously detach the session, clear playback buffers, and drop the SDL3 mic stream
+    /// so macOS immediately releases microphone hardware before disconnect returns.
+    fn clear_and_stop_mic_sync(&mut self) {
+        self.last_session_id = None;
+        let mut st = self.shared.lock().unwrap();
+        st.session = None;
+        st.clear_player_req = true;
+        st.force_stop_mic_req = true;
+        st.session_epoch = st.session_epoch.wrapping_add(1);
+        let target = st.session_epoch;
+        self.wake_cv.notify_all();
+        let _ = self
+            .ack_cv
+            .wait_timeout_while(st, Duration::from_millis(120), |s| s.acked_epoch < target);
+    }
+
+    fn mic_rms_dbfs(&self) -> f32 {
+        f32::from_bits(self.mic_rms_dbfs_bits.load(Ordering::Relaxed))
+    }
+
+    fn take_asr_transcribing(&self) -> bool {
+        self.asr_transcribing.swap(false, Ordering::AcqRel)
+    }
+}
+
+impl Drop for AudioRtWorker {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.lock().unwrap();
+            st.stop = true;
+            st.session = None;
+            self.wake_cv.notify_all();
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
 /// Lazy-initialized SDL3 48 kHz mono F32 microphone capture for full-duplex Virtual Mic & Local ASR.
 /// Fully releases the OS recording stream on pause/mute so macOS extinguishes its orange mic badge!
 struct SdlMicRecorder {
@@ -1839,15 +2264,12 @@ fn platform_clipboard_is_sensitive() -> bool {
     let Some(types) = linux_clipboard_types() else {
         return false;
     };
-    types.iter().any(|t| {
-        matches!(
-            t.as_str(),
-            "x-kde-passwordmanagerhint"
-                | "application/x-kde-passwordmanagerhint"
-                | "org.freedesktop.portal.clipboard.sensitive"
-                | "x-password-manager-hint"
-        )
-    })
+    prismlink_media_common::is_sensitive_clipboard_metadata(
+        &prismlink_media_common::ClipboardOsMetadata {
+            format_names: types,
+            ..Default::default()
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -1855,15 +2277,12 @@ fn linux_wl_paste_has_png() -> bool {
     let Some(types) = linux_clipboard_types() else {
         return false;
     };
-    if types.iter().any(|t| {
-        matches!(
-            t.as_str(),
-            "x-kde-passwordmanagerhint"
-                | "application/x-kde-passwordmanagerhint"
-                | "org.freedesktop.portal.clipboard.sensitive"
-                | "x-password-manager-hint"
-        )
-    }) {
+    if prismlink_media_common::is_sensitive_clipboard_metadata(
+        &prismlink_media_common::ClipboardOsMetadata {
+            format_names: types.clone(),
+            ..Default::default()
+        },
+    ) {
         return false;
     }
     types.iter().any(|t| t == "image/png")
@@ -1961,20 +2380,31 @@ fn platform_clipboard_is_sensitive() -> bool {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let script = "Add-Type -AssemblyName System.Windows.Forms; \
         $d = [System.Windows.Forms.Clipboard]::GetDataObject(); \
-        if ($d -ne $null) { \
-            $f = $d.GetFormats(); \
-            if (($f -contains 'ExcludeClipboardContentFromMonitorProcessing') -or \
-                ($f -contains 'CanIncludeInClipboardHistory') -or \
-                ($f -contains 'Clipboard Viewer Ignore') -or \
-                ($f -contains 'CanUploadToCloudClipboard')) { '1' } \
-        }";
-    std::process::Command::new("powershell")
+        if ($d -ne $null) { $d.GetFormats() -join \"`n\" }";
+    let Ok(o) = std::process::Command::new("powershell")
         .creation_flags(CREATE_NO_WINDOW)
         .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
-        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "1")
+    else {
+        return false;
+    };
+    if !o.status.success() {
+        return false;
+    }
+    let format_names: Vec<String> = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    prismlink_media_common::is_sensitive_clipboard_metadata(
+        &prismlink_media_common::ClipboardOsMetadata {
+            format_names,
+            ..Default::default()
+        },
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -2062,22 +2492,35 @@ fn platform_clipboard_is_sensitive() -> bool {
     let script = "ObjC.import('AppKit'); \
         const pb = $.NSPasteboard.generalPasteboard; \
         const types = pb.types; \
-        const sensitive = ['org.nspasteboard.ConcealedType','org.nspasteboard.TransientType','org.nspasteboard.AutoGeneratedType','de.petermaurer.transientpasteboardtype','com.agilebits.onepassword']; \
-        let hit = false; \
+        const out = []; \
         if (types) { \
             const n = types.count; \
-            for (let i = 0; i < n; i++) { \
-                const s = ObjC.unwrap(types.objectAtIndex(i)); \
-                if (sensitive.includes(s)) { hit = true; break; } \
-            } \
+            for (let i = 0; i < n; i++) { out.push(ObjC.unwrap(types.objectAtIndex(i))); } \
         } \
-        hit ? '1' : '0';";
-    std::process::Command::new("/usr/bin/osascript")
+        out.join('\\n');";
+    let Ok(o) = std::process::Command::new("/usr/bin/osascript")
         .args(["-l", "JavaScript", "-e", script])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
-        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "1")
+    else {
+        return false;
+    };
+    if !o.status.success() {
+        return false;
+    }
+    let format_names: Vec<String> = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    prismlink_media_common::is_sensitive_clipboard_metadata(
+        &prismlink_media_common::ClipboardOsMetadata {
+            format_names,
+            ..Default::default()
+        },
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -2245,6 +2688,112 @@ enum PngClipResult {
 
 /// Bidirectional SHA-256 anti-loop lazy-fetch clipboard bridge between SDL3/OS and `ActiveClientSession`.
 /// Supports UTF-8 text (`text/plain;charset=utf-8`) and PNG images (`image/png`).
+fn query_local_daemon_clipboard_v2_peers() -> std::collections::HashSet<String> {
+    use std::io::{BufRead, BufReader, Write};
+    let mut out = std::collections::HashSet::new();
+    let timeout = Duration::from_secs(1);
+    let resp_line: Option<String> = {
+        #[cfg(unix)]
+        {
+            let path = if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+                && !dir.is_empty()
+            {
+                PathBuf::from(dir).join("prismlink-daemon.sock")
+            } else if let Some(home) = std::env::var_os("HOME")
+                && !home.is_empty()
+            {
+                PathBuf::from(home)
+                    .join(".cache")
+                    .join("prismlink")
+                    .join("daemon.sock")
+            } else {
+                let uid = unsafe { libc::geteuid() };
+                std::env::temp_dir()
+                    .join(format!("prismlink-{uid}"))
+                    .join("daemon.sock")
+            };
+            std::os::unix::net::UnixStream::connect(&path)
+                .ok()
+                .and_then(|mut stream| {
+                    let _ = stream.set_read_timeout(Some(timeout));
+                    let _ = stream.set_write_timeout(Some(timeout));
+                    stream
+                        .write_all(b"{\"cmd\":\"list_paired_devices\"}\n")
+                        .ok()?;
+                    let _ = stream.flush();
+                    let mut line = String::new();
+                    BufReader::new(stream).read_line(&mut line).ok()?;
+                    Some(line)
+                })
+        }
+        #[cfg(not(unix))]
+        {
+            let base = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let path = base.join("PrismLink").join("daemon-ipc.json");
+            std::fs::read_to_string(&path).ok().and_then(|raw| {
+                let meta: serde_json::Value = serde_json::from_str(&raw).ok()?;
+                let addr = meta["addr"].as_str()?;
+                let token = meta["token"].as_str()?;
+                let mut stream = std::net::TcpStream::connect(addr).ok()?;
+                let _ = stream.set_read_timeout(Some(timeout));
+                let _ = stream.set_write_timeout(Some(timeout));
+                let payload = format!("{token}\n{{\"cmd\":\"list_paired_devices\"}}\n");
+                stream.write_all(payload.as_bytes()).ok()?;
+                let _ = stream.flush();
+                let mut line = String::new();
+                BufReader::new(stream).read_line(&mut line).ok()?;
+                Some(line)
+            })
+        }
+    };
+    let Some(line) = resp_line else {
+        return out;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+        return out;
+    };
+    if val.get("status").and_then(|s| s.as_str()) != Some("ok") {
+        return out;
+    }
+    if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
+        for row in arr {
+            let connected = row
+                .get("connected")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let rec = row.get("record");
+            let revoked = rec
+                .and_then(|r| r.get("revoked"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let allow_clip = rec
+                .and_then(|r| r.get("acl"))
+                .and_then(|a| a.get("allow_clipboard"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let blocked = rec
+                .and_then(|r| r.get("acl"))
+                .and_then(|a| a.get("rules"))
+                .and_then(|r| r.get("block.clipboard"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if connected
+                && !revoked
+                && allow_clip
+                && !blocked
+                && let Some(id) = rec
+                    .and_then(|r| r.get("device_id"))
+                    .and_then(|v| v.as_str())
+            {
+                out.insert(id.to_owned());
+            }
+        }
+    }
+    out
+}
+
 struct ClientClipboardBridge {
     enabled: bool,
     direction: ClipboardDirection,
@@ -2262,12 +2811,27 @@ struct ClientClipboardBridge {
     png_poll_inflight: bool,
     text_poll_inflight: bool,
     status: String,
+    v2_active_peers: Arc<RwLock<std::collections::HashSet<String>>>,
 }
 
 impl ClientClipboardBridge {
     fn new() -> Self {
         let (png_cmd_tx, cmd_rx) = crossbeam_channel::bounded::<PngClipCmd>(8);
         let (res_tx, png_res_rx) = crossbeam_channel::bounded::<PngClipResult>(8);
+        let v2_active_peers = Arc::new(RwLock::new(std::collections::HashSet::<String>::new()));
+        let v2_bg = Arc::downgrade(&v2_active_peers);
+        let _ = std::thread::Builder::new()
+            .name("prismlink-clip-v2-probe".into())
+            .spawn(move || {
+                while let Some(slot) = v2_bg.upgrade() {
+                    let active = query_local_daemon_clipboard_v2_peers();
+                    if let Ok(mut guard) = slot.write() {
+                        *guard = active;
+                    }
+                    drop(slot);
+                    std::thread::sleep(Duration::from_secs(4));
+                }
+            });
         let _ = std::thread::Builder::new()
             .name("prismlink-clip-worker".into())
             .spawn(move || {
@@ -2313,7 +2877,15 @@ impl ClientClipboardBridge {
             png_poll_inflight: false,
             text_poll_inflight: false,
             status: "Idle (Lazy)".to_owned(),
+            v2_active_peers,
         }
+    }
+
+    fn is_peer_handled_by_v2(&self, host_id: &prismlink_protocol::NodeId) -> bool {
+        self.v2_active_peers
+            .read()
+            .map(|s| s.contains(&host_id.to_string()))
+            .unwrap_or(false)
     }
 
     fn apply_settings(&mut self, cfg: &prismlink_client_core::ClientClipboardSettings) {
@@ -2431,6 +3003,11 @@ impl ClientClipboardBridge {
         }
 
         if !self.enabled {
+            return;
+        }
+        if self.is_peer_handled_by_v2(&sess.host_id) {
+            while sess.clipboard_rx.try_recv().is_ok() {}
+            self.status = "Unified Sync (V2)".to_owned();
             return;
         }
         let auto_pull_limit = (self.max_item_bytes as u64).min(2 * 1024 * 1024);
@@ -3006,7 +3583,10 @@ where
         return hud_snapshot::render_hud_visual_snapshots(out_dir);
     }
 
-    let settings_path = default_client_settings_path();
+    let settings_path = cli
+        .config
+        .clone()
+        .unwrap_or_else(default_client_settings_path);
     let mut client_settings = ClientSettings::load_from_path(&settings_path).unwrap_or_default();
     if let Some(dec_cli) = &cli.decoder {
         client_settings.video.decoder_mode = parse_decoder_pref(dec_cli);
@@ -3098,7 +3678,7 @@ where
     // BEFORE creating the SDL3 window so Wayland never deadlocks waiting for a hidden swapchain,
     // and emit `handshake_accepted` immediately when ready to map the native zero-copy stream window!
     let mut ipc_bridge: Option<IpcBridge> = None;
-    let mut ipc_connected_session: Option<Box<ActiveClientSession>> = None;
+    let mut ipc_connected_session: Option<Arc<ActiveClientSession>> = None;
     let mut ipc_connected_decoder: Option<DecodeWorker> = None;
     let mut last_connected_opts: Option<ConnectOptions> = None;
     if cli.session_ipc {
@@ -3331,7 +3911,7 @@ where
                             opts.expected_host_id = Some(sess.host_id);
                             opts.pairing_pin = None;
                             last_connected_opts = Some(opts);
-                            ipc_connected_session = Some(sess);
+                            ipc_connected_session = Some(Arc::from(sess));
                             ipc_connected_decoder = Some(dec);
                             break;
                         }
@@ -3451,7 +4031,7 @@ where
                                 opts.expected_host_id = Some(sess.host_id);
                                 opts.pairing_pin = None;
                                 last_connected_opts = Some(opts);
-                                ipc_connected_session = Some(sess);
+                                ipc_connected_session = Some(Arc::from(sess));
                                 ipc_connected_decoder = Some(dec);
                                 break;
                             }
@@ -3574,7 +4154,7 @@ where
                                 opts.expected_host_id = Some(sess.host_id);
                                 opts.pairing_pin = None;
                                 last_connected_opts = Some(opts);
-                                ipc_connected_session = Some(sess);
+                                ipc_connected_session = Some(Arc::from(sess));
                                 ipc_connected_decoder = Some(dec);
                                 break;
                             }
@@ -3676,12 +4256,19 @@ where
     // Initialize SDL3 (Video + Multi-Channel Audio + Mic + Multi-Gamepad) + zero-queue wgpu/Vulkan + egui
     let sdl = sdl3::init()?;
     let video = sdl.video()?;
+    if let Ok(ev_sub) = sdl.event() {
+        let _ = ev_sub.register_custom_event::<VideoFrameReadyWake>();
+        let _ = SDL_VIDEO_WAKE.set(ev_sub.event_sender());
+    }
     #[cfg(target_os = "macos")]
     set_macos_stream_dock_icon();
     if client_settings.session.keep_awake {
         let _ = video.disable_screen_saver();
     }
-    let mut audio_player = sdl.audio().ok().map(|a| {
+    // Keep one `AudioSubsystem` handle on the main thread so `SDL_QuitSubSystem(SDL_INIT_AUDIO)`
+    // runs strictly on the main thread AFTER `audio_rt` joins on drop.
+    let _sdl_audio_keepalive = sdl.audio().ok();
+    let init_audio_player = sdl.audio().ok().map(|a| {
         let mut p = SdlAudioPlayer::new(
             a,
             client_settings
@@ -3693,7 +4280,7 @@ where
         p.volume = (client_settings.audio.output_volume_percent as f32 / 100.0).clamp(0.0, 2.0);
         p
     });
-    let mut mic_recorder = sdl.audio().ok().map(|a| {
+    let init_mic_recorder = sdl.audio().ok().map(|a| {
         SdlMicRecorder::new(
             a,
             client_settings
@@ -3703,6 +4290,9 @@ where
                 .unwrap_or_default(),
         )
     });
+    let mut audio_muted = false;
+    let mut audio_volume =
+        (client_settings.audio.output_volume_percent as f32 / 100.0).clamp(0.0, 2.0);
     let mut gamepad_mgr = sdl.gamepad().ok().map(SdlGamepadManager::new);
     let mut clipboard_bridge = ClientClipboardBridge::new();
     clipboard_bridge.apply_settings(&client_settings.clipboard);
@@ -3720,9 +4310,6 @@ where
     let mut hud_hide_hint_shown = false;
     let mut pending_hotkeys: Vec<HotkeyAction> = Vec::with_capacity(4);
     let mut camera_pumper = CameraUplinkPumper::new();
-    let mut vad_detector =
-        VoiceActivityDetector::new(client_settings.audio.vad_threshold_db as f32);
-    let mut mic_rms_dbfs: f32 = -80.0;
     let mut view_only = client_settings.session.view_only;
     let mut host_speakers_muted = client_settings.audio.mute_host_speakers;
     let mut pointer_in_window = true;
@@ -3772,8 +4359,7 @@ where
             None => None,
         };
     let (asr_result_tx, asr_result_rx) = mpsc::channel::<Result<String, String>>();
-    let mut voice_segmenter = VoiceSegmenter::new();
-    let mut mic_pcm_scratch: Vec<f32> = Vec::with_capacity(4096);
+    let voice_segmenter = Arc::new(Mutex::new(VoiceSegmenter::new()));
     let mut voice_mode = match client_settings.audio.input_mode {
         MicInputMode::Muted => VoiceInputMode::Muted,
         MicInputMode::PushToTalk => VoiceInputMode::PushToTalk,
@@ -3785,6 +4371,24 @@ where
         asr_available: asr_engine.is_some(),
         ..VoiceTypingState::default()
     };
+    let mut audio_rt = AudioRtWorker::spawn(
+        init_audio_player,
+        init_mic_recorder,
+        AudioRtRuntimeParams {
+            muted: audio_muted,
+            mute_when_unfocused: client_settings.audio.mute_when_unfocused,
+            window_focused: true,
+            volume: audio_volume,
+            voice_mode,
+            ptt_held,
+            voice_typing_recording: voice_typing.recording,
+            input_gain_percent: client_settings.audio.input_gain_percent,
+            vad_threshold_db: client_settings.audio.vad_threshold_db,
+        },
+        voice_segmenter.clone(),
+        asr_engine.clone(),
+        asr_result_tx.clone(),
+    );
     let mut active_virtual_display_id: Option<u32> = None;
 
     let mut local_sdl_displays = enumerate_local_sdl_displays(&video);
@@ -3897,8 +4501,6 @@ where
     let mut privacy_black_screen = false;
     let mut match_client_resize_pending: Option<(Instant, u32, u32)> = None;
     let mut auto_relay_attempted_for_session = false;
-    let mut voice_was_transmitting = false;
-    let mut ptt_released_at: Option<Instant> = None;
 
     let mut dashboard = DashboardState {
         selected_preset: initial_preset,
@@ -3924,7 +4526,7 @@ where
         ));
     }
 
-    let mut active_session: Option<Box<ActiveClientSession>> = ipc_connected_session;
+    let mut active_session: Option<Arc<ActiveClientSession>> = ipc_connected_session;
     let mut active_decoder: Option<DecodeWorker> = ipc_connected_decoder;
     let mut current_decoder_codec: Option<VideoCodec> =
         active_session.as_ref().map(|s| s.negotiated_codec);
@@ -4071,6 +4673,10 @@ where
     }
 
     let mut event_pump = sdl.event_pump()?;
+    let mut pending_first_event: Option<Event> = None;
+    let mut last_gamepad_poll = Instant::now() - Duration::from_secs(1);
+    let mut cached_passive_egui: Option<(Vec<egui::ClippedPrimitive>, [u32; 2], f32, Instant)> =
+        None;
     let mut egui_events: Vec<egui::Event> = Vec::with_capacity(64);
     let mut egui_modifiers = egui::Modifiers::default();
     let mut cursor_pos = egui::pos2(0.0, 0.0);
@@ -4265,7 +4871,11 @@ where
         pending_hotkeys.clear();
 
         let primary_win_id = window.id();
-        for event in event_pump.poll_iter() {
+        for event in pending_first_event
+            .take()
+            .into_iter()
+            .chain(event_pump.poll_iter())
+        {
             match event {
                 Event::Quit { .. } => break 'main_loop,
                 Event::Window {
@@ -4445,15 +5055,21 @@ where
                         ptt_held = true;
                     }
 
-                    // Non-blocking control handoff approval/denial (`Ctrl+Alt+Y` / `Ctrl+Alt+N`)
-                    // works smoothly even while mouse-locked inside a full-screen FPS game.
+                    // Non-blocking control handoff approval/denial (`Ctrl+Alt+Y/N`, plus
+                    // `Ctrl+Shift+Y/N` when KDE-safe hotkeys are active) works smoothly even
+                    // while mouse-locked inside a full-screen FPS game.
+                    let kde_safe_handoff = client_settings.hotkeys.profile
+                        == prismlink_client_core::HotkeyProfile::KdeSafe;
+                    let handoff_mod_match = keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD)
+                        && !keymod.intersects(Mod::LGUIMOD | Mod::RGUIMOD)
+                        && ((keymod.intersects(Mod::LALTMOD | Mod::RALTMOD)
+                            && !keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD))
+                            || (kde_safe_handoff
+                                && keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD)
+                                && !keymod.intersects(Mod::LALTMOD | Mod::RALTMOD)));
                     if !repeat
                         && let (Some(sess), Some(ph)) = (&active_session, &pending_handoff)
-                        && keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD)
-                        && keymod.intersects(Mod::LALTMOD | Mod::RALTMOD)
-                        && !keymod.intersects(
-                            Mod::LSHIFTMOD | Mod::RSHIFTMOD | Mod::LGUIMOD | Mod::RGUIMOD,
-                        )
+                        && handoff_mod_match
                     {
                         let decision = match keycode {
                             Some(Keycode::Y) => Some(true),
@@ -5030,6 +5646,28 @@ where
                         osd_mode = OsdDisplayMode::ExpandedControlCenter;
                     }
                 }
+                HotkeyAction::ToggleClipboard => {
+                    release_all_held_remote_inputs(
+                        active_session.as_deref(),
+                        &client_settings,
+                        &mut sdl_pressed_hids,
+                        &mut macos_pressed_hids,
+                        &mut pressed_mouse_buttons,
+                    );
+                    sdl_mouse.force_release(
+                        &sdl,
+                        &mut window,
+                        Some(&mut egui_events),
+                        Some(&mut cursor_pos),
+                    );
+                    if client_settings.input.mouse_mode == MouseMode::SmartHybrid {
+                        smart_hybrid.on_manual_toggle(false);
+                    }
+                    macos_key_grab.set_active(false);
+                    if ipc_bridge.is_some() {
+                        IpcBridge::emit(&IpcEvent::ShowClipboard);
+                    }
+                }
                 HotkeyAction::ToggleFullscreen => {
                     is_fullscreen = !is_fullscreen;
                     local_sdl_displays = enumerate_local_sdl_displays(&video);
@@ -5136,8 +5774,7 @@ where
                         &mut active_session,
                         &mut active_decoder,
                         &mut renderer,
-                        audio_player.as_mut(),
-                        mic_recorder.as_mut(),
+                        &mut audio_rt,
                         &mut clipboard_bridge,
                         &mut voice_typing,
                         &mut active_virtual_display_id,
@@ -5183,15 +5820,18 @@ where
                     gamepad_mouse_mode = false;
                 }
                 if allow_gp {
-                    mgr.poll_and_send(
-                        sess,
-                        client_settings.input.gamepad_swap_ab_xy,
-                        client_settings.input.gamepad_deadzone_percent.min(40) as u8,
-                        client_settings.input.gamepad_gyro,
-                        access.keyboard_mouse && client_settings.input.gamepad_start_mouse_mode,
-                        &mut gamepad_mouse_mode,
-                        &mut gamepad_start_hold,
-                    );
+                    if last_gamepad_poll.elapsed() >= Duration::from_millis(3) {
+                        last_gamepad_poll = Instant::now();
+                        mgr.poll_and_send(
+                            sess,
+                            client_settings.input.gamepad_swap_ab_xy,
+                            client_settings.input.gamepad_deadzone_percent.min(40) as u8,
+                            client_settings.input.gamepad_gyro,
+                            access.keyboard_mouse && client_settings.input.gamepad_start_mouse_mode,
+                            &mut gamepad_mouse_mode,
+                            &mut gamepad_start_hold,
+                        );
+                    }
                 } else if gamepad_forwarding {
                     for (idx, slot) in mgr.slots.iter_mut().enumerate() {
                         if let Some(gp) = slot {
@@ -5218,115 +5858,25 @@ where
                 }
             }
 
-            // Drain decoded Opus multi-channel PCM into SDL3 AudioStream (honoring mute_when_unfocused
-            // and supplying exact post-mute, post-volume far-end reference into AEC3!)
-            if let Some(player) = &mut audio_player {
-                sess.set_external_aec_reference(true);
-                let prev_muted = player.muted;
-                if client_settings.audio.mute_when_unfocused && !window_focused {
-                    player.muted = true;
-                }
-                let mut last_buf_ms = None;
-                while let Ok(pcm) = sess.audio_rx.try_recv() {
-                    last_buf_ms = Some(player.push_pcm(pcm.channels, &pcm.samples, Some(sess)));
-                }
-                player.muted = prev_muted;
-                if let Some(buf_ms) = last_buf_ms {
-                    sess.telemetry.write().unwrap().waterfall.audio_buffer_ms = buf_ms;
-                    // Include ~30ms OS audio pipeline + acoustic hardware baseline latency
-                    sess.set_aec_delay_ms((buf_ms.round() as i32) + 30);
-                }
-            }
-
-            // Full-duplex virtual mic capture in proper DSP order:
-            // Raw 48kHz mono -> WebRTC/Pure-Rust HPF+AEC3+NS+AGC (10ms) -> Post-DSP VAD ->
-            // Smooth 5ms gate fade-out -> C1 soft-knee Gain -> Opus VOIP (+ In-Band FEC).
-            let mic_gain =
-                (client_settings.audio.input_gain_percent as f32 / 100.0).clamp(0.0, 2.0);
-            let ptt_grace_active = if voice_mode == VoiceInputMode::PushToTalk {
-                if ptt_held {
-                    ptt_released_at = None;
-                    true
-                } else if voice_was_transmitting {
-                    ptt_released_at = Some(Instant::now());
-                    true
-                } else {
-                    ptt_released_at.is_some_and(|t| t.elapsed() < Duration::from_millis(800))
-                }
-            } else {
-                ptt_released_at = None;
-                false
-            };
-            let need_mic_hw = voice_typing.recording
-                || match voice_mode {
-                    VoiceInputMode::Muted => false,
-                    VoiceInputMode::PushToTalk => ptt_grace_active,
-                    VoiceInputMode::Vad | VoiceInputMode::OpenMic => true,
-                };
-            if let Some(mic) = &mut mic_recorder {
-                if need_mic_hw {
-                    if mic.ensure_started() {
-                        sess.set_voice_tx_active(true);
-                        mic.drain_mono_48k(&mut mic_pcm_scratch);
-                        if !mic_pcm_scratch.is_empty() {
-                            let clean_frames = sess.process_mic_dsp_48k_mono(&mic_pcm_scratch);
-                            for mut frame in clean_frames {
-                                if voice_typing.recording {
-                                    if (mic_gain - 1.0).abs() > 0.01 {
-                                        apply_soft_clip_gain(&mut frame, mic_gain);
-                                    }
-                                    mic_rms_dbfs = compute_rms_dbfs(&frame);
-                                    if let Some(utt_16k) = voice_segmenter.push_48k(&frame)
-                                        && let Some(engine) = &asr_engine
-                                    {
-                                        let eng = Arc::clone(engine);
-                                        let tx = asr_result_tx.clone();
-                                        voice_typing.status =
-                                            Some("Transcribing utterance locally...".to_owned());
-                                        std::thread::spawn(move || {
-                                            let _ = tx.send(eng.transcribe_16k_mono(&utt_16k));
-                                        });
-                                    }
-                                } else {
-                                    // Evaluate VAD strictly AFTER AEC3 + HPF + NS so room hum /
-                                    // speaker echo never false-triggers voice transmission.
-                                    let want_tx = match voice_mode {
-                                        VoiceInputMode::Muted => false,
-                                        VoiceInputMode::PushToTalk => ptt_held,
-                                        VoiceInputMode::Vad => vad_detector.evaluate(&frame),
-                                        VoiceInputMode::OpenMic => true,
-                                    };
-                                    if (mic_gain - 1.0).abs() > 0.01 {
-                                        apply_soft_clip_gain(&mut frame, mic_gain);
-                                    }
-                                    mic_rms_dbfs = compute_rms_dbfs(&frame);
-                                    if want_tx {
-                                        sess.send_clean_voice_frame_48k_mono(&frame, true);
-                                        voice_was_transmitting = true;
-                                    } else if voice_was_transmitting {
-                                        // Smooth 5ms linear fade-out on closing gate frame (zero click)
-                                        let fade_len = 240usize.min(frame.len());
-                                        for (i, s) in frame.iter_mut().enumerate() {
-                                            if i < fade_len {
-                                                *s *= 1.0 - ((i + 1) as f32 / fade_len as f32);
-                                            } else {
-                                                *s = 0.0;
-                                            }
-                                        }
-                                        sess.send_clean_voice_frame_48k_mono(&frame, true);
-                                        voice_was_transmitting = false;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    sess.set_voice_tx_active(false);
-                    vad_detector.reset();
-                    voice_was_transmitting = false;
-                    mic.pause_and_clear();
-                    mic_rms_dbfs = -80.0;
-                }
+            // Sync live session + audio/mic parameters to the dedicated real-time audio thread
+            // (zero lock acquisition on steady-state frames when parameters are unchanged).
+            audio_rt.sync_state(
+                Some(sess),
+                AudioRtRuntimeParams {
+                    muted: audio_muted,
+                    mute_when_unfocused: client_settings.audio.mute_when_unfocused,
+                    window_focused,
+                    volume: audio_volume,
+                    voice_mode,
+                    ptt_held,
+                    voice_typing_recording: voice_typing.recording,
+                    input_gain_percent: client_settings.audio.input_gain_percent,
+                    vad_threshold_db: client_settings.audio.vad_threshold_db,
+                },
+            );
+            if audio_rt.take_asr_transcribing() {
+                voice_typing.status = Some("Transcribing utterance locally...".to_owned());
+                ui_dirty = true;
             }
 
             // Camera uplink synthetic / local pumper
@@ -5573,10 +6123,17 @@ where
                 }
             }
 
-            // Drain incoming Session Chat messages
+            // Drain incoming Session / Meeting-Room Chat messages
             while let Ok(cmsg) = sess.chat_rx.try_recv() {
-                let notify_msg = cmsg.from_host
-                    && !chat_ui.open
+                if chat_ui.self_message_ids.contains(&cmsg.message_id)
+                    || chat_ui
+                        .messages
+                        .iter()
+                        .any(|m| m.message_id == cmsg.message_id)
+                {
+                    continue;
+                }
+                let notify_msg = !chat_ui.open
                     && client_settings.notifications.enabled
                     && client_settings.notifications.notify_chat;
                 if notify_msg {
@@ -5937,8 +6494,21 @@ where
 
             // Bidirectional SHA-256 anti-loop lazy-fetch clipboard sync
             clipboard_bridge.poll_and_sync(&video, sess);
-        } else if let Some(mic) = &mut mic_recorder {
-            mic.pause_and_clear();
+        } else {
+            audio_rt.sync_state(
+                None,
+                AudioRtRuntimeParams {
+                    muted: audio_muted,
+                    mute_when_unfocused: client_settings.audio.mute_when_unfocused,
+                    window_focused,
+                    volume: audio_volume,
+                    voice_mode: VoiceInputMode::Muted,
+                    ptt_held: false,
+                    voice_typing_recording: false,
+                    input_gain_percent: client_settings.audio.input_gain_percent,
+                    vad_threshold_db: client_settings.audio.vad_threshold_db,
+                },
+            );
         }
 
         // Debounced `MatchClient` dynamic resolution synchronization (400ms after window resize/fullscreen)
@@ -6061,8 +6631,7 @@ where
                             &mut active_session,
                             &mut active_decoder,
                             &mut renderer,
-                            audio_player.as_mut(),
-                            mic_recorder.as_mut(),
+                            &mut audio_rt,
                             &mut clipboard_bridge,
                             &mut voice_typing,
                             &mut active_virtual_display_id,
@@ -6227,8 +6796,7 @@ where
                 &mut active_session,
                 &mut active_decoder,
                 &mut renderer,
-                audio_player.as_mut(),
-                mic_recorder.as_mut(),
+                &mut audio_rt,
                 &mut clipboard_bridge,
                 &mut voice_typing,
                 &mut active_virtual_display_id,
@@ -6461,7 +7029,7 @@ where
                                 active_decoder = Some(dec);
                                 prev_control_role =
                                     Some(sess.control_state.read().unwrap().your_role);
-                                active_session = Some(sess);
+                                active_session = Some(Arc::from(sess));
                                 reconnect_state = None;
                                 smart_hybrid.reset();
                                 sdl_mouse.set_desired(
@@ -6617,8 +7185,7 @@ where
                 &mut active_session,
                 &mut active_decoder,
                 &mut renderer,
-                audio_player.as_mut(),
-                mic_recorder.as_mut(),
+                &mut audio_rt,
                 &mut clipboard_bridge,
                 &mut voice_typing,
                 &mut active_virtual_display_id,
@@ -6735,49 +7302,89 @@ where
             last_render_at.map_or(Duration::from_secs(1), |t| t.elapsed()),
         );
         let mut pending_actions = Vec::new();
+        let egui_passive_only = active_session.is_some()
+            && !show_no_video_overlay
+            && matches!(
+                osd_mode,
+                OsdDisplayMode::MicroPill | OsdDisplayMode::DetailedBar
+            )
+            && !voice_typing.open
+            && !file_browser.open
+            && !chat_ui.open
+            && active_toast.is_none()
+            && pending_handoff.is_none()
+            && !whiteboard_ui.active
+            && whiteboard_ui.strokes.is_empty()
+            && whiteboard_ui.laser_pos.is_none()
+            && reconnect_state.is_none()
+            && pending_file_offers.is_empty();
+        if !needs_egui {
+            cached_passive_egui = None;
+        }
         if should_render {
             let egui_overlay = if needs_egui {
-                let mut raw_input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(frame_rect_w, frame_rect_h),
-                    )),
-                    time: Some(start_epoch.elapsed().as_secs_f64()),
-                    modifiers: egui_modifiers,
-                    events: std::mem::take(&mut egui_events),
-                    ..Default::default()
-                };
-                raw_input
-                    .viewports
-                    .entry(egui::ViewportId::ROOT)
-                    .or_default()
-                    .native_pixels_per_point = Some(frame_ppp);
+                let target_size = [frame_pix_w.max(1), frame_pix_h.max(1)];
+                let can_reuse_passive = egui_passive_only
+                    && egui_events.is_empty()
+                    && !ui_dirty
+                    && cached_passive_egui
+                        .as_ref()
+                        .is_some_and(|(_, sz, ppp, ts)| {
+                            *sz == target_size
+                                && (*ppp - frame_ppp).abs() < 0.001
+                                && ts.elapsed() < Duration::from_millis(125)
+                        });
+                if can_reuse_passive {
+                    let (primitives, sz, ppp, _) = cached_passive_egui.as_ref().unwrap();
+                    Some(EguiOverlayFrame {
+                        clipped_primitives: primitives.clone(),
+                        textures_delta: egui::TexturesDelta::default(),
+                        screen_descriptor: ScreenDescriptor {
+                            size_in_pixels: *sz,
+                            pixels_per_point: *ppp,
+                        },
+                    })
+                } else {
+                    let mut raw_input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(frame_rect_w, frame_rect_h),
+                        )),
+                        time: Some(start_epoch.elapsed().as_secs_f64()),
+                        modifiers: egui_modifiers,
+                        events: std::mem::take(&mut egui_events),
+                        ..Default::default()
+                    };
+                    raw_input
+                        .viewports
+                        .entry(egui::ViewportId::ROOT)
+                        .or_default()
+                        .native_pixels_per_point = Some(frame_ppp);
 
-                let now = Instant::now();
-                let gamepads_snapshot = gamepad_mgr
-                    .as_ref()
-                    .map(SdlGamepadManager::connected_infos)
-                    .unwrap_or_default();
-                let render_path_label = renderer.render_path_label();
-                let audio_muted = audio_player.as_ref().is_some_and(|a| a.muted);
-                let audio_volume = audio_player.as_ref().map(|a| a.volume).unwrap_or(1.0);
-                let mic_transmitting = match voice_mode {
-                    VoiceInputMode::Muted => false,
-                    VoiceInputMode::PushToTalk => ptt_held,
-                    VoiceInputMode::Vad => {
-                        mic_rms_dbfs > client_settings.audio.vad_threshold_db as f32
-                    }
-                    VoiceInputMode::OpenMic => true,
-                };
+                    let now = Instant::now();
+                    let gamepads_snapshot = gamepad_mgr
+                        .as_ref()
+                        .map(SdlGamepadManager::connected_infos)
+                        .unwrap_or_default();
+                    let render_path_label = renderer.render_path_label();
+                    let mic_rms_dbfs = audio_rt.mic_rms_dbfs();
+                    let mic_transmitting = match voice_mode {
+                        VoiceInputMode::Muted => false,
+                        VoiceInputMode::PushToTalk => ptt_held,
+                        VoiceInputMode::Vad => {
+                            mic_rms_dbfs > client_settings.audio.vad_threshold_db as f32
+                        }
+                        VoiceInputMode::OpenMic => true,
+                    };
 
-                // Snapshot telemetry under a sub-5µs lock BEFORE entering `egui_ctx.run` so the
-                // UI layout/tessellation pass NEVER blocks UDP RX, audio, TCP control, or DecodeWorker!
-                let mut tel_snapshot = active_session.as_ref().map(|sess| {
-                    let mut guard = sess.telemetry.write().unwrap();
-                    let _ = guard.throttled_readout(now);
-                    guard.clone()
-                });
-                let full_output = egui_ctx.run(raw_input, |ctx| {
+                    // Snapshot telemetry under a sub-5µs lock BEFORE entering `egui_ctx.run` so the
+                    // UI layout/tessellation pass NEVER blocks UDP RX, audio, TCP control, or DecodeWorker!
+                    let mut tel_snapshot = active_session.as_ref().map(|sess| {
+                        let mut guard = sess.telemetry.write().unwrap();
+                        let _ = guard.throttled_readout(now);
+                        guard.clone()
+                    });
+                    let full_output = egui_ctx.run(raw_input, |ctx| {
                     if let (Some(sess), Some(tel)) = (&active_session, tel_snapshot.as_mut()) {
                         let dec_name = active_decoder
                             .as_ref()
@@ -6951,7 +7558,13 @@ where
                         }
                         if let Some(ph) = &pending_handoff {
                             pending_actions.extend(ui::draw_handoff_approval_card(
-                                ctx, ph, now, hud_theme, hud_locale,
+                                ctx,
+                                ph,
+                                now,
+                                hud_theme,
+                                hud_locale,
+                                client_settings.hotkeys.profile
+                                    == prismlink_client_core::HotkeyProfile::KdeSafe,
                             ));
                         }
                         if let Some(toast) = &mut active_toast {
@@ -7019,16 +7632,28 @@ where
                     }
                 });
 
-                let effective_ppp = full_output.pixels_per_point;
-                let clipped_primitives = egui_ctx.tessellate(full_output.shapes, effective_ppp);
-                Some(EguiOverlayFrame {
-                    clipped_primitives,
-                    textures_delta: full_output.textures_delta,
-                    screen_descriptor: ScreenDescriptor {
+                    let effective_ppp = full_output.pixels_per_point;
+                    let clipped_primitives = egui_ctx.tessellate(full_output.shapes, effective_ppp);
+                    let screen_descriptor = ScreenDescriptor {
                         size_in_pixels: [frame_pix_w.max(1), frame_pix_h.max(1)],
                         pixels_per_point: effective_ppp,
-                    },
-                })
+                    };
+                    if egui_passive_only && full_output.textures_delta.is_empty() {
+                        cached_passive_egui = Some((
+                            clipped_primitives.clone(),
+                            screen_descriptor.size_in_pixels,
+                            screen_descriptor.pixels_per_point,
+                            Instant::now(),
+                        ));
+                    } else {
+                        cached_passive_egui = None;
+                    }
+                    Some(EguiOverlayFrame {
+                        clipped_primitives,
+                        textures_delta: full_output.textures_delta,
+                        screen_descriptor,
+                    })
+                }
             } else {
                 None
             };
@@ -7371,19 +7996,13 @@ where
                     if let Some(sess) = &active_session {
                         sess.reconfigure_audio_layout(layout);
                     }
-                    if let Some(player) = &mut audio_player {
-                        player.ensure_channels(layout.channels());
-                    }
+                    audio_rt.ensure_channels(layout.channels());
                 }
                 UiAction::SetAudioMuted(muted) => {
-                    if let Some(player) = &mut audio_player {
-                        player.muted = muted;
-                    }
+                    audio_muted = muted;
                 }
                 UiAction::SetAudioVolume(vol) => {
-                    if let Some(player) = &mut audio_player {
-                        player.volume = vol.clamp(0.0, 2.0);
-                    }
+                    audio_volume = vol.clamp(0.0, 2.0);
                 }
                 UiAction::SetHostSpeakersMuted(muted) => {
                     host_speakers_muted = muted;
@@ -7596,11 +8215,8 @@ where
                 }
                 UiAction::SetVoiceMode(mode) => {
                     voice_mode = mode;
-                    if mode == VoiceInputMode::Muted
-                        && !voice_typing.recording
-                        && let Some(mic) = &mut mic_recorder
-                    {
-                        mic.pause_and_clear();
+                    if mode == VoiceInputMode::Muted && !voice_typing.recording {
+                        audio_rt.force_stop_mic();
                     }
                 }
                 UiAction::SetAecEnabled(enabled) => {
@@ -7632,7 +8248,7 @@ where
                 UiAction::ToggleAsrMicRecord => {
                     if voice_typing.recording {
                         voice_typing.recording = false;
-                        if let Some(utt_16k) = voice_segmenter.flush()
+                        if let Some(utt_16k) = voice_segmenter.lock().unwrap().flush()
                             && let Some(engine) = &asr_engine
                         {
                             let eng = Arc::clone(engine);
@@ -7645,7 +8261,7 @@ where
                             voice_typing.status = Some("Recording stopped (no speech)".to_owned());
                         }
                     } else {
-                        let _ = voice_segmenter.flush();
+                        let _ = voice_segmenter.lock().unwrap().flush();
                         voice_typing.recording = true;
                         voice_typing.status = Some("Listening (local 16kHz ASR)...".to_owned());
                     }
@@ -8083,6 +8699,7 @@ where
                     if let Some(sess) = &active_session {
                         let sent = sess.send_chat_message(text);
                         if !sent.text.is_empty() {
+                            chat_ui.self_message_ids.insert(sent.message_id);
                             chat_ui.messages.push(sent);
                             ui_dirty = true;
                         }
@@ -8122,8 +8739,7 @@ where
                             &mut active_session,
                             &mut active_decoder,
                             &mut renderer,
-                            audio_player.as_mut(),
-                            mic_recorder.as_mut(),
+                            &mut audio_rt,
                             &mut clipboard_bridge,
                             &mut voice_typing,
                             &mut active_virtual_display_id,
@@ -8179,8 +8795,7 @@ where
                         &mut active_session,
                         &mut active_decoder,
                         &mut renderer,
-                        audio_player.as_mut(),
-                        mic_recorder.as_mut(),
+                        &mut audio_rt,
                         &mut clipboard_bridge,
                         &mut voice_typing,
                         &mut active_virtual_display_id,
@@ -8213,11 +8828,19 @@ where
             }
         }
 
-        // Prevent spinning at 100% CPU when idle on Dashboard; when streaming keep loop crisp.
+        // Event-driven main-loop sleep via SDL3 WaitEventTimeout:
+        // - Wakes instantaneously (<50us) on mouse/keyboard/window events or `VideoFrameReadyWake`
+        //   posted by `DecodeWorker`, eliminating the old 2,000 Hz `sleep(500us)` spin loop!
         if active_session.is_none() {
-            std::thread::sleep(Duration::from_millis(8));
-        } else {
-            std::thread::sleep(Duration::from_micros(500));
+            if !ui_dirty {
+                pending_first_event = event_pump.wait_event_timeout_ms(16);
+            }
+        } else if !has_new_video_frame && !ui_dirty {
+            let has_active_pad = gamepad_mgr
+                .as_ref()
+                .is_some_and(|m| !m.connected_infos().is_empty());
+            let wait_ms = if has_active_pad { 3 } else { 8 };
+            pending_first_event = event_pump.wait_event_timeout_ms(wait_ms);
         }
     }
 
@@ -8340,7 +8963,7 @@ fn apply_connect_outcome(
     dashboard: &mut DashboardState,
     known_hosts: &mut KnownHostStore,
     known_hosts_path: &std::path::Path,
-    active_session: &mut Option<Box<ActiveClientSession>>,
+    active_session: &mut Option<Arc<ActiveClientSession>>,
     active_decoder: &mut Option<DecodeWorker>,
     pending_opts: &mut Option<ConnectOptions>,
     active_preset: &mut ScenePreset,
@@ -8433,7 +9056,7 @@ fn apply_connect_outcome(
                     let _ = window.set_title(&format!("PrismLink — {}", sess.host_name));
                     *current_decoder_codec = Some(sess.negotiated_codec);
                     *active_decoder = Some(dec);
-                    *active_session = Some(sess);
+                    *active_session = Some(Arc::from(sess));
                     *active_preset = preset;
                     dashboard.status_banner = None;
                     dashboard.pin_prompt = None;
@@ -8494,7 +9117,7 @@ fn try_start_session(
     dashboard: &mut DashboardState,
     known_hosts: &mut KnownHostStore,
     known_hosts_path: &std::path::Path,
-    active_session: &mut Option<Box<ActiveClientSession>>,
+    active_session: &mut Option<Arc<ActiveClientSession>>,
     active_decoder: &mut Option<DecodeWorker>,
     pending_opts: &mut Option<ConnectOptions>,
     active_preset: &mut ScenePreset,
@@ -8618,11 +9241,10 @@ fn run_ipc_connect_with_cancel(
 
 #[allow(clippy::too_many_arguments)]
 fn disconnect_session(
-    active_session: &mut Option<Box<ActiveClientSession>>,
+    active_session: &mut Option<Arc<ActiveClientSession>>,
     active_decoder: &mut Option<DecodeWorker>,
     renderer: &mut WgpuVideoRenderer,
-    audio_player: Option<&mut SdlAudioPlayer>,
-    mic_recorder: Option<&mut SdlMicRecorder>,
+    audio_rt: &mut AudioRtWorker,
     clipboard_bridge: &mut ClientClipboardBridge,
     voice_typing: &mut VoiceTypingState,
     active_virtual_display_id: &mut Option<u32>,
@@ -8635,12 +9257,7 @@ fn disconnect_session(
     }
     *active_decoder = None;
     renderer.clear_video_frame();
-    if let Some(player) = audio_player {
-        player.clear();
-    }
-    if let Some(mic) = mic_recorder {
-        mic.pause_and_clear();
-    }
+    audio_rt.clear_and_stop_mic_sync();
     clipboard_bridge.reset();
     voice_typing.open = false;
     voice_typing.recording = false;
@@ -8926,7 +9543,19 @@ fn run_headless_benchmark(
                         let layout = df.pixel_layout();
                         let df_arc = std::sync::Arc::new(df);
                         if let Some(imported) =
-                            importer.try_import(vk_dev, &df_arc, *supports_16bit)
+                            importer.try_import(vk_dev, &df_arc, *supports_16bit, |_, _| {
+                                let layout = vk_dev.create_bind_group_layout(
+                                    &wgpu::BindGroupLayoutDescriptor {
+                                        label: Some("headless-dmabuf-probe-bgl"),
+                                        entries: &[],
+                                    },
+                                );
+                                vk_dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                                    label: Some("headless-dmabuf-probe-bg"),
+                                    layout: &layout,
+                                    entries: &[],
+                                })
+                            })
                         {
                             dmabuf_zero_copy_hits += 1;
                             if !*verified_sample {

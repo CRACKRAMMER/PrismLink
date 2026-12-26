@@ -7,6 +7,7 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.LruCache
 import android.webkit.MimeTypeMap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,6 +19,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
@@ -28,6 +30,7 @@ import com.crackrammer.prismlink.host.PrismLinkPeerService
 import com.crackrammer.prismlink.host.canSend
 import com.crackrammer.prismlink.host.permits
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.prismlink_client_ffi.AndroidPairedPeer
@@ -120,7 +123,17 @@ internal fun receivedEntries(root: File): List<File> {
     }.sortedByDescending(File::lastModified).take(20)
 }
 
-private fun decodeClipThumbnail(data: ByteArray) = runCatching {
+internal object SyncThumbnailCache {
+    private val cache = LruCache<String, ImageBitmap>(48)
+
+    fun get(key: String): ImageBitmap? = synchronized(cache) { cache.get(key) }
+
+    fun put(key: String, bmp: ImageBitmap) {
+        synchronized(cache) { cache.put(key, bmp) }
+    }
+}
+
+private fun decodeBoundedImageBitmap(data: ByteArray): ImageBitmap? = runCatching {
     if (data.isEmpty()) return@runCatching null
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
@@ -130,6 +143,21 @@ private fun decodeClipThumbnail(data: ByteArray) = runCatching {
         null
     }
 }.getOrNull()
+
+@Composable
+internal fun rememberAsyncDecodedImage(cacheKey: String, data: ByteArray): ImageBitmap? {
+    val cached = remember(cacheKey) { SyncThumbnailCache.get(cacheKey) }
+    if (cached != null || data.isEmpty()) return cached
+    val decoded by produceState<ImageBitmap?>(initialValue = null, key1 = cacheKey) {
+        val bmp = withContext(Dispatchers.Default) {
+            SyncThumbnailCache.get(cacheKey) ?: decodeBoundedImageBitmap(data)?.also {
+                SyncThumbnailCache.put(cacheKey, it)
+            }
+        }
+        value = bmp
+    }
+    return decoded
+}
 
 private fun guessMimeType(file: File): String {
     val ext = file.extension.lowercase()
@@ -143,6 +171,13 @@ internal fun SyncInbox(zh: Boolean, snapshot: AndroidHostServiceSnapshot, notice
     val scope = rememberCoroutineScope()
     var export by remember { mutableStateOf<File?>(null) }
     var refreshNonce by remember { mutableIntStateOf(0) }
+    var confirmDeletePath by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(confirmDeletePath) {
+        if (confirmDeletePath != null) {
+            delay(5000)
+            confirmDeletePath = null
+        }
+    }
     val saveFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val source = export
         if (uri != null && source != null) scope.launch {
@@ -158,11 +193,8 @@ internal fun SyncInbox(zh: Boolean, snapshot: AndroidHostServiceSnapshot, notice
         export = null
     }
     val received by produceState<List<File>>(emptyList(), snapshot.pendingFiles, snapshot.sharedItems, refreshNonce) {
-        while (true) {
-            value = withContext(Dispatchers.IO) {
-                receivedEntries(File(context.filesDir, "received_files"))
-            }
-            kotlinx.coroutines.delay(5000)
+        value = withContext(Dispatchers.IO) {
+            receivedEntries(File(context.filesDir, "received_files"))
         }
     }
     fun copy(value: String) {
@@ -208,7 +240,13 @@ internal fun SyncInbox(zh: Boolean, snapshot: AndroidHostServiceSnapshot, notice
                     TextButton(onClick = { openReceivedFile(file) }) { Text(zh.tr("打开", "Open")) }
                     TextButton(onClick = { shareReceivedFile(file) }) { Text(zh.tr("分享", "Share")) }
                     TextButton(onClick = { export = file; saveFile.launch(file.name) }) { Text(zh.tr("另存为", "Save as")) }
+                    val confirmingDelete = confirmDeletePath == file.absolutePath
                     TextButton(onClick = {
+                        if (!confirmingDelete) {
+                            confirmDeletePath = file.absolutePath
+                            return@TextButton
+                        }
+                        confirmDeletePath = null
                         scope.launch {
                             val deleted = withContext(Dispatchers.IO) { runCatching { file.delete() }.getOrDefault(false) }
                             if (deleted) {
@@ -218,7 +256,12 @@ internal fun SyncInbox(zh: Boolean, snapshot: AndroidHostServiceSnapshot, notice
                                 notice(zh.tr("删除失败", "Delete failed"))
                             }
                         }
-                    }) { Text(zh.tr("删除", "Delete"), color = LocalPrismColors.current.statusDanger) }
+                    }) {
+                        Text(
+                            if (confirmingDelete) zh.tr("确认删除?", "Confirm?") else zh.tr("删除", "Delete"),
+                            color = LocalPrismColors.current.statusDanger,
+                        )
+                    }
                 }
             }
         }
@@ -306,9 +349,10 @@ internal fun SyncInbox(zh: Boolean, snapshot: AndroidHostServiceSnapshot, notice
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                val thumb = remember(item.itemId, item.thumbnailBytes.contentHashCode()) {
-                    decodeClipThumbnail(item.thumbnailBytes)
-                }
+                val thumb = rememberAsyncDecodedImage(
+                    cacheKey = "clip:${item.itemId}:${item.thumbnailBytes.size}",
+                    data = item.thumbnailBytes,
+                )
                 if (thumb != null) {
                     Image(
                         bitmap = thumb,

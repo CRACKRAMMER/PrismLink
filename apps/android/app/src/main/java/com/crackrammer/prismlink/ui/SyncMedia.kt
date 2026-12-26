@@ -1,6 +1,5 @@
 package com.crackrammer.prismlink.ui
 
-import android.graphics.BitmapFactory
 import android.text.format.DateUtils
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -11,7 +10,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -25,14 +23,6 @@ import com.crackrammer.prismlink.host.supports
 import kotlinx.coroutines.launch
 import uniffi.prismlink_client_ffi.AndroidPairedPeer
 import uniffi.prismlink_client_ffi.AndroidPlayer
-
-private fun decodeCover(data: ByteArray) = runCatching {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
-    if (bounds.outWidth in 1..512 && bounds.outHeight in 1..512) {
-        BitmapFactory.decodeByteArray(data, 0, data.size)?.asImageBitmap()
-    } else null
-}.getOrNull()
 
 @Composable
 internal fun PlayerCard(
@@ -86,7 +76,10 @@ internal fun PlayerCard(
             return@SyncCard
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            val cover = remember(player.cover.contentHashCode()) { decodeCover(player.cover) }
+            val cover = rememberAsyncDecodedImage(
+                cacheKey = "cover:${player.deviceId}:${player.playerId}:${player.trackId}:${player.cover.size}",
+                data = player.cover,
+            )
             val tile = Modifier.size(52.dp).clip(RoundedCornerShape(12.dp))
             if (cover != null) Image(cover, null, tile) else Box(tile.background(colors.accentSoft), contentAlignment = Alignment.Center) {
                 Text("♫", fontSize = 23.sp, color = colors.accentPrimary)

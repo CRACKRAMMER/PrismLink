@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cli;
 mod collaboration_clipboard;
 mod collaboration_inbox;
 mod daemon_ipc;
 mod desktop_integration;
 mod discovery;
+mod global_shortcut;
 mod host_access;
 mod local_host;
 mod session_ipc;
@@ -26,6 +28,7 @@ enum UnifiedSubcommand {
     Host(Vec<OsString>),
     Greeter(Vec<OsString>),
     Stream(Vec<OsString>),
+    Cli(Vec<OsString>),
     Help,
     Version,
 }
@@ -66,6 +69,12 @@ fn dispatch_subcommand(raw_args: &[OsString]) -> Option<UnifiedSubcommand> {
             forwarded.extend(raw_args.iter().skip(2).cloned());
             Some(UnifiedSubcommand::Stream(forwarded))
         }
+        "config" | "status" | "peers" | "clipboard" | "adb" => {
+            let mut forwarded = Vec::with_capacity(raw_args.len());
+            forwarded.push(OsString::from("prismlink"));
+            forwarded.extend(raw_args.iter().skip(1).cloned());
+            Some(UnifiedSubcommand::Cli(forwarded))
+        }
         "-h" | "--help" | "help" => Some(UnifiedSubcommand::Help),
         "-V" | "--version" | "version" => Some(UnifiedSubcommand::Version),
         _ => None,
@@ -74,14 +83,20 @@ fn dispatch_subcommand(raw_args: &[OsString]) -> Option<UnifiedSubcommand> {
 
 fn print_unified_help() {
     println!(
-        "PrismLink v{ver} — Unified ultra-low-latency remote desktop & game streaming\n\
+        "PrismLink v{ver} — Unified ultra-low-latency remote desktop & cross-device collaboration\n\
          \n\
          USAGE:\n\
-         \x20 prismlink                     Launch the unified PrismLink desktop app (GUI workbench)\n\
-         \x20 prismlink daemon [OPTIONS]    Run persistent user-session collaboration & control-plane daemon\n\
-         \x20 prismlink host [OPTIONS]      Run headless remote-control host daemon (~30 MB RAM)\n\
-         \x20 prismlink greeter [OPTIONS]   Run Linux SDDM/plasmalogin DRM/KMS greeter daemon\n\
-         \x20 prismlink stream [OPTIONS]    Run native zero-copy SDL3 + Vulkan/wgpu streaming player\n\
+         \x20 prismlink                        Launch the unified PrismLink desktop app (GUI workbench)\n\
+         \x20 prismlink --clipboard            Summon/toggle standalone clipboard history popup\n\
+         \x20 prismlink daemon [OPTIONS]       Run persistent user-session collaboration & control-plane daemon\n\
+         \x20 prismlink host [OPTIONS]         Run headless remote-control host daemon (~30 MB RAM)\n\
+         \x20 prismlink greeter [OPTIONS]      Run Linux SDDM/plasmalogin DRM/KMS greeter daemon\n\
+         \x20 prismlink stream [OPTIONS]       Run native zero-copy SDL3 + Vulkan/wgpu streaming player\n\
+         \x20 prismlink config <SUBCOMMAND>    Manage client.toml, host.toml & daemon.toml (path|init|show|get|set|validate)\n\
+         \x20 prismlink status [--json]        Show live Host and Collaboration Daemon status\n\
+         \x20 prismlink peers <SUBCOMMAND>     Manage paired peers (list|connect|reconnect|rename|revoke)\n\
+         \x20 prismlink clipboard [SUBCMD]     Toggle popup or inspect/push/apply/clear clipboard history\n\
+         \x20 prismlink adb <SUBCOMMAND>       Wireless/USB ADB activation helper (discover|pair|activate|usb)\n\
          \n\
          Run `prismlink <subcommand> --help` for full options of each mode.",
         ver = env!("CARGO_PKG_VERSION")
@@ -93,6 +108,59 @@ fn show_main_window(app: &tauri::AppHandle) {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+    }
+}
+
+struct ClipboardPopupPinned(std::sync::atomic::AtomicBool);
+
+pub(crate) fn toggle_clipboard_window(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    let work = move || {
+        if let Some(win) = handle.get_webview_window("clipboard") {
+            if win.is_visible().unwrap_or(false) {
+                let _ = win.hide();
+            } else {
+                let _ = win.show();
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+                let _ = win.emit("prismlink-clipboard-refresh", ());
+            }
+            return;
+        }
+        let url = tauri::WebviewUrl::App("index.html#clipboard-popup".into());
+        let builder = tauri::WebviewWindowBuilder::new(&handle, "clipboard", url)
+            .title("PrismLink Clipboard")
+            .inner_size(420.0, 560.0)
+            .min_inner_size(340.0, 400.0)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(true)
+            .visible(true)
+            .focused(true);
+        if let Ok(win) = builder.build() {
+            let _ = win.set_focus();
+            let _ = win.emit("prismlink-clipboard-refresh", ());
+        }
+    };
+    #[cfg(target_os = "linux")]
+    gio::glib::idle_add_once(work);
+    #[cfg(not(target_os = "linux"))]
+    let _ = app.run_on_main_thread(work);
+}
+
+#[tauri::command]
+fn toggle_clipboard_popup(app: tauri::AppHandle) {
+    toggle_clipboard_window(&app);
+}
+
+#[tauri::command]
+fn set_clipboard_popup_pinned(app: tauri::AppHandle, pinned: bool) {
+    app.state::<ClipboardPopupPinned>()
+        .0
+        .store(pinned, std::sync::atomic::Ordering::Release);
+    if let Some(win) = app.get_webview_window("clipboard") {
+        let _ = win.set_always_on_top(true);
     }
 }
 
@@ -278,12 +346,13 @@ fn load_linux_indicator<T>(open: impl FnMut(&'static str) -> Option<T>) -> std::
     })
 }
 
-fn launcher_tray_labels(lang: TrayLocale) -> [&'static str; 9] {
+fn launcher_tray_labels(lang: TrayLocale) -> [&'static str; 10] {
     [
         lang.open(),
         lang.text("Toggle Remote Control", "切换远程控制"),
         lang.text("Remote Access PIN && QR", "生成远控配对码和二维码"),
         lang.text("Collaboration", "跨端协同"),
+        lang.text("Clipboard History", "剪贴板历史"),
         lang.text("Pause / Resume Collaboration", "暂停或恢复协同"),
         lang.text("Previous Track", "上一曲"),
         lang.text("Play / Pause", "播放或暂停"),
@@ -307,11 +376,12 @@ fn setup_unified_tray(
         unsafe { libloading::Library::new(name) }.ok()
     })?;
 
-    let [open, toggle, pin, hub, sync, prev, play, next, quit] = launcher_tray_labels(lang);
+    let [open, toggle, pin, hub, clip, sync, prev, play, next, quit] = launcher_tray_labels(lang);
     let open_item = MenuItemBuilder::with_id("open", open).build(app)?;
     let toggle_host_item = MenuItemBuilder::with_id("toggle_host", toggle).build(app)?;
     let pin_item = MenuItemBuilder::with_id("pin_qr", pin).build(app)?;
     let hub_item = MenuItemBuilder::with_id("collaboration", hub).build(app)?;
+    let clip_item = MenuItemBuilder::with_id("clipboard_popup", clip).build(app)?;
     let sync_item = MenuItemBuilder::with_id("toggle_sync", sync).build(app)?;
     let prev_item = MenuItemBuilder::with_id("media_previous", prev).build(app)?;
     let play_item = MenuItemBuilder::with_id("media_play", play).build(app)?;
@@ -324,6 +394,7 @@ fn setup_unified_tray(
         .item(&pin_item)
         .separator()
         .item(&hub_item)
+        .item(&clip_item)
         .item(&sync_item)
         .separator()
         .item(&prev_item)
@@ -350,6 +421,7 @@ fn setup_unified_tray(
                 show_main_window(app);
                 let _ = app.emit("prismlink-tray-action", "pin_qr");
             }
+            "clipboard_popup" => toggle_clipboard_window(app),
             action @ ("collaboration" | "toggle_sync" | "media_previous" | "media_play"
             | "media_next") => {
                 if action == "collaboration" {
@@ -387,6 +459,7 @@ fn setup_unified_tray(
         toggle_host_item,
         pin_item,
         hub_item,
+        clip_item,
         sync_item,
         prev_item,
         play_item,
@@ -414,54 +487,72 @@ fn setup_unified_tray(
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn attach_windows_parent_console_for_cli() {
+    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() {
     let raw_args: Vec<OsString> = std::env::args_os().collect();
-    match dispatch_subcommand(&raw_args) {
-        Some(UnifiedSubcommand::Daemon(args)) => {
-            if let Err(e) = daemon_ipc::run_daemon_cli(args) {
-                eprintln!("prismlink daemon error: {e}");
-                std::process::exit(1);
+    if let Some(subcmd) = dispatch_subcommand(&raw_args) {
+        #[cfg(target_os = "windows")]
+        attach_windows_parent_console_for_cli();
+        match subcmd {
+            UnifiedSubcommand::Daemon(args) => {
+                if let Err(e) = daemon_ipc::run_daemon_cli(args) {
+                    eprintln!("prismlink daemon error: {e}");
+                    std::process::exit(1);
+                }
+                return;
             }
-            return;
-        }
-        Some(UnifiedSubcommand::Host(args)) | Some(UnifiedSubcommand::Greeter(args)) => {
-            let default_user_host = !args.iter().any(|arg| {
-                let value = arg.to_string_lossy();
-                matches!(
-                    value.as_ref(),
-                    "--system-greeter" | "--data-dir" | "--help" | "-h" | "--version" | "-V"
-                ) || value.starts_with("--data-dir=")
-            });
-            if default_user_host && let Err(e) = daemon_ipc::initialize_device_identity() {
-                eprintln!("Failed to initialize PrismLink device identity: {e}");
-                std::process::exit(1);
+            UnifiedSubcommand::Host(args) | UnifiedSubcommand::Greeter(args) => {
+                let default_user_host = !args.iter().any(|arg| {
+                    let value = arg.to_string_lossy();
+                    matches!(
+                        value.as_ref(),
+                        "--system-greeter" | "--data-dir" | "--help" | "-h" | "--version" | "-V"
+                    ) || value.starts_with("--data-dir=")
+                });
+                if default_user_host && let Err(e) = daemon_ipc::initialize_device_identity() {
+                    eprintln!("Failed to initialize PrismLink device identity: {e}");
+                    std::process::exit(1);
+                }
+                if let Err(e) = prismlink_host_bin::run_host_cli(args) {
+                    eprintln!("prismlink host error: {e}");
+                    std::process::exit(1);
+                }
+                return;
             }
-            if let Err(e) = prismlink_host_bin::run_host_cli(args) {
-                eprintln!("prismlink host error: {e}");
-                std::process::exit(1);
+            UnifiedSubcommand::Stream(args) => {
+                if let Err(e) = daemon_ipc::initialize_device_identity() {
+                    eprintln!("Failed to initialize PrismLink device identity: {e}");
+                    std::process::exit(1);
+                }
+                if let Err(e) = prismlink_client_desktop::run_stream_cli(args) {
+                    eprintln!("prismlink stream error: {e}");
+                    std::process::exit(1);
+                }
+                return;
             }
-            return;
-        }
-        Some(UnifiedSubcommand::Stream(args)) => {
-            if let Err(e) = daemon_ipc::initialize_device_identity() {
-                eprintln!("Failed to initialize PrismLink device identity: {e}");
-                std::process::exit(1);
+            UnifiedSubcommand::Cli(args) => {
+                if let Err(e) = cli::run_cli(args) {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+                return;
             }
-            if let Err(e) = prismlink_client_desktop::run_stream_cli(args) {
-                eprintln!("prismlink stream error: {e}");
-                std::process::exit(1);
+            UnifiedSubcommand::Help => {
+                print_unified_help();
+                return;
             }
-            return;
+            UnifiedSubcommand::Version => {
+                println!("prismlink {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
         }
-        Some(UnifiedSubcommand::Help) => {
-            print_unified_help();
-            return;
-        }
-        Some(UnifiedSubcommand::Version) => {
-            println!("prismlink {}", env!("CARGO_PKG_VERSION"));
-            return;
-        }
-        None => {}
     }
 
     // Guardrail #1 & #4: Configure Linux Wayland WebKitGTK DMABUF compatibility BEFORE spawning
@@ -475,18 +566,40 @@ fn main() {
         )
         .try_init();
 
+    let launch_clipboard_only = raw_args
+        .iter()
+        .skip(1)
+        .any(|a| a.to_str() == Some("--clipboard"));
     let builder = tauri::Builder::default();
-    // Only the launcher is single-instance. Host and stream subcommands have
-    // already returned above and must be able to run independently.
-    #[cfg(target_os = "linux")]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
-        show_main_window(app);
+    // Only the launcher is single-instance across Linux, Windows, and macOS.
+    // Daemon, host, stream, and CLI subcommands have already returned above.
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _| {
+        if argv.iter().any(|a| a == "--clipboard") {
+            toggle_clipboard_window(app);
+        } else {
+            show_main_window(app);
+        }
     }));
     builder
-        .setup(|app| {
+        .setup(move |app| {
             daemon_ipc::initialize_device_identity().map_err(std::io::Error::other)?;
             desktop_integration::ensure_linux_desktop_integration();
             tauri::async_runtime::spawn(host_access::watch(app.handle().clone()));
+            tauri::async_runtime::spawn(daemon_ipc::watch_daemon_events(app.handle().clone()));
+            let daemon_cfg = prismlink_peer_daemon::DaemonConfig::load_from_path(
+                &prismlink_peer_daemon::default_daemon_config_path(),
+            )
+            .unwrap_or_default();
+            global_shortcut::register_clipboard_hotkey(
+                app.handle().clone(),
+                daemon_cfg.clipboard_hotkey,
+            );
+            if launch_clipboard_only {
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let _ = main_win.hide();
+                }
+                toggle_clipboard_window(app.handle());
+            }
             if let Some(win) = app.get_webview_window("main")
                 && let Ok(icon) =
                     tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png"))
@@ -526,6 +639,7 @@ fn main() {
         .manage(session_ipc::SessionIpcState::default())
         .manage(local_host::LocalHostManager::default())
         .manage(TrayAvailable(std::sync::atomic::AtomicBool::new(false)))
+        .manage(ClipboardPopupPinned(std::sync::atomic::AtomicBool::new(false)))
         .invoke_handler(tauri::generate_handler![
             discovery::list_hosts,
             discovery::update_known_host,
@@ -560,6 +674,9 @@ fn main() {
             settings::request_macos_accessibility,
             settings::reset_macos_accessibility,
             show_collaboration_window,
+            toggle_clipboard_popup,
+            set_clipboard_popup_pinned,
+            global_shortcut::get_clipboard_hotkey_status,
             open_external_url,
             daemon_ipc::daemon_get_status,
             daemon_ipc::daemon_set_collaboration,
@@ -569,16 +686,37 @@ fn main() {
             daemon_ipc::daemon_issue_pin,
             daemon_ipc::daemon_update_peer_acl,
             daemon_ipc::daemon_revoke_peer,
+            daemon_ipc::daemon_rename_peer,
+            daemon_ipc::daemon_set_local_device_name,
+            daemon_ipc::daemon_reconnect_all,
+            daemon_ipc::daemon_get_config,
+            daemon_ipc::daemon_patch_config,
+            daemon_ipc::daemon_update_config,
             daemon_ipc::daemon_ring_peer,
             daemon_ipc::daemon_list_pending_approvals,
             daemon_ipc::daemon_resolve_media_approval,
             daemon_ipc::daemon_plugin_action,
-            daemon_ipc::adb_discover_wireless,
-            daemon_ipc::adb_pair_wireless,
-            daemon_ipc::adb_activate_android_host,
-            daemon_ipc::adb_detect_usb_devices,
         ])
         .on_window_event(|win, ev| {
+            if win.label() == "clipboard" {
+                match ev {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let _ = win.hide();
+                    }
+                    tauri::WindowEvent::Focused(false) => {
+                        let pinned = win
+                            .state::<ClipboardPopupPinned>()
+                            .0
+                            .load(std::sync::atomic::Ordering::Acquire);
+                        if !pinned {
+                            let _ = win.hide();
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
                 let action = close_action(
                     win.state::<local_host::LocalHostManager>().is_host_running() || daemon_ipc::collaboration_active(),
@@ -661,6 +799,7 @@ mod tests {
                 "切换远程控制",
                 "生成远控配对码和二维码",
                 "跨端协同",
+                "剪贴板历史",
                 "暂停或恢复协同",
                 "上一曲",
                 "播放或暂停",
@@ -735,6 +874,35 @@ mod tests {
             Some(UnifiedSubcommand::Stream(os_args(&[
                 "prismlink stream",
                 "--session-ipc"
+            ])))
+        );
+        assert_eq!(
+            dispatch_subcommand(&os_args(&["prismlink", "config", "path", "--json"])),
+            Some(UnifiedSubcommand::Cli(os_args(&[
+                "prismlink",
+                "config",
+                "path",
+                "--json"
+            ])))
+        );
+        assert_eq!(
+            dispatch_subcommand(&os_args(&["prismlink", "status"])),
+            Some(UnifiedSubcommand::Cli(os_args(&["prismlink", "status"])))
+        );
+        assert_eq!(
+            dispatch_subcommand(&os_args(&["prismlink", "peers", "reconnect"])),
+            Some(UnifiedSubcommand::Cli(os_args(&[
+                "prismlink",
+                "peers",
+                "reconnect"
+            ])))
+        );
+        assert_eq!(
+            dispatch_subcommand(&os_args(&["prismlink", "adb", "discover"])),
+            Some(UnifiedSubcommand::Cli(os_args(&[
+                "prismlink",
+                "adb",
+                "discover"
             ])))
         );
         assert_eq!(

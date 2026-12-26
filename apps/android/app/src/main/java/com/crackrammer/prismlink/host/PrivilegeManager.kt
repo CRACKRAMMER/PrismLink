@@ -215,11 +215,11 @@ object PrivilegeManager {
     /**
      * Generate a true 256-bit (32-byte) cryptographically random single-use token for Binder registration.
      */
-    fun issueBinderToken(): String {
+    fun issueBinderToken(ttlMs: Long = PrismLinkBinderProvider.TOKEN_TTL_MS): String {
         val bytes = ByteArray(32)
         SecureRandom().nextBytes(bytes)
         val hex = bytes.joinToString("") { "%02x".format(it) }
-        PrismLinkBinderProvider.armExpectedToken(hex)
+        PrismLinkBinderProvider.armExpectedToken(hex, ttlMs = ttlMs)
         return hex
     }
 

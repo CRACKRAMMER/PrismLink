@@ -33,8 +33,8 @@ pub use clipboard_v2::{
     ClipboardImageLruCache, ClipboardItemKind, ClipboardOsMetadata, ClipboardV2History,
     LocalClipboardV2Ingest, NormalizedClipboardImage, RemoteClipboardApplyAction,
     blake3_hash_bytes, decide_remote_clipboard_action, is_sensitive_clipboard_metadata,
-    is_sensitive_prismlink_payload, normalize_clipboard_image, validate_blob_id,
-    validate_clipboard_png_bytes,
+    is_sensitive_prismlink_payload, normalize_clipboard_image, serde_bytes_b64, validate_blob_id,
+    validate_clipboard_png_bytes, validate_clipboard_thumbnail,
 };
 pub use file_transfer::{
     FILE_TRANSFER_CHUNK_BYTES, FileRatePacer, IncomingFileReceiver, allocate_non_clobbering_path,

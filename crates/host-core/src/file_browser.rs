@@ -85,6 +85,7 @@ impl FileBrowserService {
                     | "commands.toml"
                     | "admin_session.json"
                     | "daemon-ipc.json"
+                    | "daemon.toml"
                     | "host.toml"
                     | "authorized_clients.toml"
                     | "known_hosts.toml"

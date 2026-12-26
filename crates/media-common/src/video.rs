@@ -81,9 +81,9 @@ pub struct CameraFrameI420 {
     pub width: u32,
     pub height: u32,
     pub pts_us: u64,
-    pub y_plane: Vec<u8>,
-    pub u_plane: Vec<u8>,
-    pub v_plane: Vec<u8>,
+    pub y_plane: Bytes,
+    pub u_plane: Bytes,
+    pub v_plane: Bytes,
 }
 
 /// Generate a crisp animated 720p/1080p SMPTE-style color bar + moving block synthetic I420 camera frame.
@@ -152,9 +152,9 @@ pub fn generate_synthetic_camera_i420(
         width: w as u32,
         height: h as u32,
         pts_us,
-        y_plane,
-        u_plane,
-        v_plane,
+        y_plane: Bytes::from(y_plane),
+        u_plane: Bytes::from(u_plane),
+        v_plane: Bytes::from(v_plane),
     }
 }
 

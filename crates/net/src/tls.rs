@@ -185,6 +185,20 @@ pub fn export_udp_session_secrets<T>(
     Ok(secrets)
 }
 
+/// Export the 32-byte RFC 5705 TLS 1.3 channel binding used by SPAKE25519 PIN PAKE pairing.
+pub fn export_pake_channel_binding<T>(
+    conn: &ConnectionCommon<T>,
+) -> Result<Zeroizing<[u8; prismlink_protocol::PRISMLINK_PAKE_EKM_LEN]>, NetError> {
+    let mut ekm = Zeroizing::new([0u8; prismlink_protocol::PRISMLINK_PAKE_EKM_LEN]);
+    conn.export_keying_material(
+        ekm.as_mut_slice(),
+        prismlink_protocol::PRISMLINK_PAKE_EKM_LABEL,
+        Some(prismlink_protocol::PRISMLINK_PAKE_EKM_CONTEXT),
+    )
+    .map_err(|e| NetError::Tls(format!("RFC 5705 PAKE export_keying_material failed: {e}")))?;
+    Ok(ekm)
+}
+
 #[derive(Debug)]
 struct Ed25519CertVerifier {
     policy: PeerTrustPolicy,
@@ -203,7 +217,7 @@ impl Ed25519CertVerifier {
             && &node_id != expected
         {
             return Err(RustlsError::General(format!(
-                "peer NodeId mismatch: expected {expected}, got {node_id}"
+                "[ERR_IDENTITY_MISMATCH] peer NodeId mismatch: expected {expected}, got {node_id}"
             )));
         }
         Ok(())

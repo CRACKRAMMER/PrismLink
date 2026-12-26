@@ -125,7 +125,7 @@ pub struct WgpuVideoRenderer {
     tex_y: Option<wgpu::Texture>,
     tex_uv: Option<wgpu::Texture>,
     tex_v: Option<wgpu::Texture>,
-    bind_group: Option<wgpu::BindGroup>,
+    bind_group: Option<std::sync::Arc<wgpu::BindGroup>>,
     has_video_frame: bool,
     render_path_label: &'static str,
 
@@ -581,6 +581,7 @@ impl WgpuVideoRenderer {
         #[cfg(target_os = "linux")]
         {
             self.active_zero_copy_pin = None;
+            self.dmabuf_importer.clear_cache();
         }
     }
 
@@ -616,48 +617,51 @@ impl WgpuVideoRenderer {
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
         let frame_layout = frame.pixel_layout();
 
-        // 1. Linux Vulkan Zero-Copy DMA-BUF attempt (single-probe + latched fallback)
+        // 1. Linux Vulkan Zero-Copy DMA-BUF attempt (single-probe + latched fallback, with
+        //    DRM GEM inode LRU cache reusing VkImage/VkDeviceMemory/wgpu::BindGroup across frames)
         #[cfg(target_os = "linux")]
         let mut frame = {
             let frame_arc = Arc::new(frame);
-            if let Some(imported) =
-                self.dmabuf_importer
-                    .try_import(&self.device, &frame_arc, self.supports_16bit_norm)
-            {
-                let view_y = imported
-                    .tex_y
-                    .create_view(&wgpu::TextureViewDescriptor::default());
-                let view_uv = imported
-                    .tex_uv
-                    .create_view(&wgpu::TextureViewDescriptor::default());
-
-                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("dmabuf-zero-copy-bind-group"),
-                    layout: &self.bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&view_y),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&view_uv),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(&self.sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: self.color_uniform_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::TextureView(&self.dummy_tex_v_view),
-                        },
-                    ],
-                });
-
+            let bind_group_layout = &self.bind_group_layout;
+            let sampler = &self.sampler;
+            let color_uniform_buf = &self.color_uniform_buf;
+            let dummy_tex_v_view = &self.dummy_tex_v_view;
+            let dev = &self.device;
+            if let Some(imported) = self.dmabuf_importer.try_import(
+                dev,
+                &frame_arc,
+                self.supports_16bit_norm,
+                |tex_y, tex_uv| {
+                    let view_y = tex_y.create_view(&wgpu::TextureViewDescriptor::default());
+                    let view_uv = tex_uv.create_view(&wgpu::TextureViewDescriptor::default());
+                    dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("dmabuf-zero-copy-bind-group"),
+                        layout: bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&view_y),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&view_uv),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: color_uniform_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::TextureView(dummy_tex_v_view),
+                            },
+                        ],
+                    })
+                },
+            ) {
                 self.write_color_uniform_if_changed(ColorUniform {
                     matrix_kind,
                     full_range,
@@ -669,8 +673,8 @@ impl WgpuVideoRenderer {
                     _pad2: 0,
                 });
 
+                self.bind_group = Some(std::sync::Arc::clone(&imported.bind_group));
                 self.active_zero_copy_pin = Some(imported);
-                self.bind_group = Some(bind_group);
                 self.upload_kind = None; // force re-bind if we later fall back to CPU upload
                 self.video_width = w;
                 self.video_height = h;
@@ -1090,7 +1094,7 @@ impl WgpuVideoRenderer {
         self.tex_y = Some(tex_y);
         self.tex_uv = Some(tex_uv);
         self.tex_v = tex_v;
-        self.bind_group = Some(bind_group);
+        self.bind_group = Some(std::sync::Arc::new(bind_group));
     }
 
     /// Render the current video frame (if streaming) and optional `egui` overlay pass.
@@ -1167,7 +1171,7 @@ impl WgpuVideoRenderer {
                 let (vx, vy, vw, vh) = self.compute_video_viewport();
                 rpass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
                 rpass.set_pipeline(&self.pipeline);
-                rpass.set_bind_group(0, bg, &[]);
+                rpass.set_bind_group(0, bg.as_ref(), &[]);
                 rpass.draw(0..3, 0..1);
             }
         }

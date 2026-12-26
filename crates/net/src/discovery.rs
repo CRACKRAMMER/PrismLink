@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
@@ -12,9 +12,21 @@ use crate::NetError;
 use crate::tailscale::TailscaleLocalApi;
 
 pub const PRISMLINK_MDNS_SERVICE_TYPE: &str = "_prismlink._tcp.local.";
+/// Dedicated mDNS service type for PrismLink 2.0 persistent collaboration peers (TCP 48990).
+pub const PRISMLINK_PEER_MDNS_SERVICE_TYPE: &str = "_prismlink-peer._tcp.local.";
 /// Default PrismLink control and media ports (48989/48990) chosen to avoid conflicts with other streaming tools.
 pub const DEFAULT_TCP_PORT: u16 = 48989;
 pub const DEFAULT_UDP_PORT: u16 = 48990;
+
+/// Discovered collaboration peer over LAN mDNS (`_prismlink-peer._tcp.local.`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredPeerRecord {
+    pub device_id: NodeId,
+    pub display_name: String,
+    pub platform_os: String,
+    pub peer_port: u16,
+    pub addresses: Vec<IpAddr>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EndpointSource {
@@ -356,6 +368,110 @@ impl Drop for MdnsAdvertisementGuard {
     }
 }
 
+/// Process-wide singleton long-lived mDNS browser eliminating repeated `ServiceDaemon`
+/// socket/thread churn on every discovery cycle while staying event-driven for arrivals & removals.
+struct SharedMdnsBrowser {
+    _daemon: ServiceDaemon,
+    hosts: Arc<RwLock<HashMap<String, ServiceInfo>>>,
+    peers: Arc<RwLock<HashMap<String, ServiceInfo>>>,
+    started_at: Instant,
+}
+
+impl SharedMdnsBrowser {
+    fn get() -> Result<&'static Self, NetError> {
+        static BROWSER: OnceLock<Result<SharedMdnsBrowser, String>> = OnceLock::new();
+        match BROWSER.get_or_init(Self::start) {
+            Ok(b) => Ok(b),
+            Err(e) => Err(NetError::Mdns(e.clone())),
+        }
+    }
+
+    fn start() -> Result<Self, String> {
+        let mdns = ServiceDaemon::new().map_err(|e| e.to_string())?;
+        let host_rx = mdns
+            .browse(PRISMLINK_MDNS_SERVICE_TYPE)
+            .map_err(|e| e.to_string())?;
+        let peer_rx = mdns
+            .browse(PRISMLINK_PEER_MDNS_SERVICE_TYPE)
+            .map_err(|e| e.to_string())?;
+        let hosts = Arc::new(RwLock::new(HashMap::<String, ServiceInfo>::new()));
+        let peers = Arc::new(RwLock::new(HashMap::<String, ServiceInfo>::new()));
+
+        let hosts_bg = Arc::clone(&hosts);
+        let _ = std::thread::Builder::new()
+            .name("prismlink-mdns-hosts".into())
+            .spawn(move || {
+                while let Ok(ev) = host_rx.recv() {
+                    match ev {
+                        ServiceEvent::ServiceResolved(info) => {
+                            let key = info.get_fullname().to_owned();
+                            if let Ok(mut guard) = hosts_bg.write() {
+                                guard.insert(key, info);
+                            }
+                        }
+                        ServiceEvent::ServiceRemoved(_, fullname) => {
+                            if let Ok(mut guard) = hosts_bg.write() {
+                                guard.remove(&fullname);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+        let peers_bg = Arc::clone(&peers);
+        let _ = std::thread::Builder::new()
+            .name("prismlink-mdns-peers".into())
+            .spawn(move || {
+                while let Ok(ev) = peer_rx.recv() {
+                    match ev {
+                        ServiceEvent::ServiceResolved(info) => {
+                            let key = info.get_fullname().to_owned();
+                            if let Ok(mut guard) = peers_bg.write() {
+                                guard.insert(key, info);
+                            }
+                        }
+                        ServiceEvent::ServiceRemoved(_, fullname) => {
+                            if let Ok(mut guard) = peers_bg.write() {
+                                guard.remove(&fullname);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+        Ok(Self {
+            _daemon: mdns,
+            hosts,
+            peers,
+            started_at: Instant::now(),
+        })
+    }
+
+    async fn await_initial_warmup(&self, timeout: Duration) {
+        let warmup_cap = timeout.min(Duration::from_millis(500));
+        let elapsed = self.started_at.elapsed();
+        if elapsed < warmup_cap {
+            tokio::time::sleep(warmup_cap - elapsed).await;
+        }
+    }
+
+    fn snapshot_hosts(&self) -> Vec<ServiceInfo> {
+        self.hosts
+            .read()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn snapshot_peers(&self) -> Vec<ServiceInfo> {
+        self.peers
+            .read()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
 impl MdnsDiscoveryProvider {
     pub fn new(browse_timeout: Duration) -> Self {
         Self { browse_timeout }
@@ -406,6 +522,7 @@ impl MdnsDiscoveryProvider {
             ("host_id".to_owned(), host_id.to_string()),
             ("os".to_owned(), platform_os.to_owned()),
             ("udp_port".to_owned(), udp_port.to_string()),
+            ("peer_port".to_owned(), "48990".to_owned()),
             ("ver".to_owned(), "1".to_owned()),
         ];
         if let Some(mac) = wol_mac {
@@ -431,6 +548,168 @@ impl MdnsDiscoveryProvider {
             service_fullname,
         })
     }
+
+    /// Advertise a local PrismLink collaboration peer daemon via mDNS (`_prismlink-peer._tcp.local.`)
+    /// so paired devices automatically discover updated LAN IPs even when remote-control hosting is off.
+    pub fn advertise_peer(
+        device_id: NodeId,
+        display_name: &str,
+        platform_os: &str,
+        peer_tcp_port: u16,
+    ) -> Result<MdnsAdvertisementGuard, NetError> {
+        let mdns = ServiceDaemon::new().map_err(|e| NetError::Mdns(e.to_string()))?;
+        let _ = mdns.disable_interface(IfKind::IPv6);
+        #[cfg(target_os = "linux")]
+        if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+            let mut ifaces: Vec<(String, bool, bool)> = Vec::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let path = entry.path();
+                let is_physical = path.join("device").exists();
+                let is_up = std::fs::read_to_string(path.join("operstate"))
+                    .map(|s| s.trim().eq_ignore_ascii_case("up"))
+                    .unwrap_or(false);
+                ifaces.push((name, is_physical, is_up));
+            }
+            let has_physical_up = ifaces.iter().any(|(name, is_phys, is_up)| {
+                *is_phys && *is_up && !is_virtual_or_tunnel_interface(name)
+            });
+            for (name, is_phys, is_up) in ifaces {
+                let should_disable = if has_physical_up {
+                    !is_phys || !is_up || is_virtual_or_tunnel_interface(&name)
+                } else {
+                    !is_up || is_virtual_or_tunnel_interface(&name)
+                };
+                if should_disable {
+                    let _ = mdns.disable_interface(IfKind::Name(name));
+                }
+            }
+        }
+        let instance_name = format!(
+            "{}-{}",
+            display_name.trim().chars().take(40).collect::<String>(),
+            &device_id.short_fingerprint()[..8.min(device_id.short_fingerprint().len())]
+        );
+        let host_fqdn = format!("prismlink-peer-{}.local.", device_id.short_fingerprint());
+        let props = [
+            ("device_id", device_id.to_string()),
+            ("name", display_name.chars().take(64).collect()),
+            ("os", platform_os.to_owned()),
+            ("ver", "2".to_owned()),
+        ];
+        let prop_refs: Vec<(&str, &str)> = props.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let service = ServiceInfo::new(
+            PRISMLINK_PEER_MDNS_SERVICE_TYPE,
+            &instance_name,
+            &host_fqdn,
+            "",
+            peer_tcp_port,
+            prop_refs.as_slice(),
+        )
+        .map_err(|e| NetError::Mdns(e.to_string()))?
+        .enable_addr_auto();
+        let service_fullname = service.get_fullname().to_owned();
+        mdns.register(service)
+            .map_err(|e| NetError::Mdns(e.to_string()))?;
+        Ok(MdnsAdvertisementGuard {
+            daemon: Some(mdns),
+            service_fullname,
+        })
+    }
+
+    /// Browse LAN mDNS for collaboration peers (`_prismlink-peer._tcp.local.`) and also fold
+    /// Host advertisements (`_prismlink._tcp.local.`) as fallback IPs for matching `DeviceId`s.
+    pub async fn discover_peers(timeout: Duration) -> Result<Vec<DiscoveredPeerRecord>, NetError> {
+        let browser = SharedMdnsBrowser::get()?;
+        browser.await_initial_warmup(timeout).await;
+        let peer_infos = browser.snapshot_peers();
+        let host_infos = browser.snapshot_hosts();
+
+        let mut by_id: BTreeMap<NodeId, DiscoveredPeerRecord> = BTreeMap::new();
+        for info in peer_infos {
+            if let Some(id_str) = info.get_property_val_str("device_id")
+                && let Ok(device_id) = id_str.parse::<NodeId>()
+            {
+                let mut ips: Vec<IpAddr> = info
+                    .get_addresses()
+                    .iter()
+                    .copied()
+                    .filter(|&ip| is_usable_mdns_ip(ip))
+                    .collect();
+                ips.sort_by_key(|&ip| mdns_ip_sort_key(ip));
+                ips.dedup();
+                if !ips.is_empty() {
+                    let name = info
+                        .get_property_val_str("name")
+                        .unwrap_or_else(|| info.get_fullname())
+                        .to_owned();
+                    let os = info
+                        .get_property_val_str("os")
+                        .unwrap_or("unknown")
+                        .to_owned();
+                    let port = info.get_port();
+                    let entry = by_id
+                        .entry(device_id)
+                        .or_insert_with(|| DiscoveredPeerRecord {
+                            device_id,
+                            display_name: name.clone(),
+                            platform_os: os.clone(),
+                            peer_port: if port == 0 { 48990 } else { port },
+                            addresses: Vec::new(),
+                        });
+                    if port > 0 {
+                        entry.peer_port = port;
+                    }
+                    for ip in ips {
+                        if !entry.addresses.contains(&ip) {
+                            entry.addresses.push(ip);
+                        }
+                    }
+                    entry.addresses.sort_by_key(|&ip| mdns_ip_sort_key(ip));
+                }
+            }
+        }
+        for info in host_infos {
+            if let Some(id_str) = info.get_property_val_str("host_id")
+                && let Ok(device_id) = id_str.parse::<NodeId>()
+            {
+                let mut ips: Vec<IpAddr> = info
+                    .get_addresses()
+                    .iter()
+                    .copied()
+                    .filter(|&ip| is_usable_mdns_ip(ip))
+                    .collect();
+                ips.sort_by_key(|&ip| mdns_ip_sort_key(ip));
+                ips.dedup();
+                if !ips.is_empty() {
+                    let peer_port = info
+                        .get_property_val_str("peer_port")
+                        .and_then(|v| v.parse::<u16>().ok())
+                        .filter(|&p| p > 0)
+                        .unwrap_or(48990);
+                    let entry = by_id
+                        .entry(device_id)
+                        .or_insert_with(|| DiscoveredPeerRecord {
+                            device_id,
+                            display_name: info.get_fullname().to_owned(),
+                            platform_os: info
+                                .get_property_val_str("os")
+                                .unwrap_or("unknown")
+                                .to_owned(),
+                            peer_port,
+                            addresses: Vec::new(),
+                        });
+                    for ip in ips {
+                        if !entry.addresses.contains(&ip) {
+                            entry.addresses.push(ip);
+                        }
+                    }
+                    entry.addresses.sort_by_key(|&ip| mdns_ip_sort_key(ip));
+                }
+            }
+        }
+        Ok(by_id.into_values().collect())
+    }
 }
 
 #[async_trait]
@@ -440,74 +719,57 @@ impl DiscoveryProvider for MdnsDiscoveryProvider {
     }
 
     async fn discover(&self) -> Result<Vec<DiscoveredRecord>, NetError> {
-        let timeout = self.browse_timeout;
-        tokio::task::spawn_blocking(move || {
-            let mdns = ServiceDaemon::new().map_err(|e| NetError::Mdns(e.to_string()))?;
-            let receiver = mdns
-                .browse(PRISMLINK_MDNS_SERVICE_TYPE)
-                .map_err(|e| NetError::Mdns(e.to_string()))?;
+        let browser = SharedMdnsBrowser::get()?;
+        browser.await_initial_warmup(self.browse_timeout).await;
+        let mut records = Vec::new();
+        for info in browser.snapshot_hosts() {
+            let Some(host_id_str) = info.get_property_val_str("host_id") else {
+                continue;
+            };
+            let Ok(host_id) = host_id_str.parse::<NodeId>() else {
+                continue;
+            };
+            let platform_os = info
+                .get_property_val_str("os")
+                .unwrap_or("unknown")
+                .to_owned();
+            let udp_port: u16 = info
+                .get_property_val_str("udp_port")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_UDP_PORT);
+            let wol_mac = info.get_property_val_str("wol_mac").and_then(parse_mac);
 
-            let deadline = std::time::Instant::now() + timeout;
-            let mut records = Vec::new();
-
-            while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
-                match receiver.recv_timeout(remaining.min(Duration::from_millis(50))) {
-                    Ok(ServiceEvent::ServiceResolved(info)) => {
-                        let Some(host_id_str) = info.get_property_val_str("host_id") else {
-                            continue;
-                        };
-                        let Ok(host_id) = host_id_str.parse::<NodeId>() else {
-                            continue;
-                        };
-                        let platform_os = info
-                            .get_property_val_str("os")
-                            .unwrap_or("unknown")
-                            .to_owned();
-                        let udp_port: u16 = info
-                            .get_property_val_str("udp_port")
-                            .and_then(|v| v.parse().ok())
-                            .unwrap_or(DEFAULT_UDP_PORT);
-                        let wol_mac = info.get_property_val_str("wol_mac").and_then(parse_mac);
-
-                        let tcp_port = info.get_port();
-                        let mut usable_ips: Vec<IpAddr> = info
-                            .get_addresses()
-                            .iter()
-                            .copied()
-                            .filter(|&ip| is_usable_mdns_ip(ip))
-                            .collect();
-                        usable_ips.sort_by_key(|&ip| mdns_ip_sort_key(ip));
-                        usable_ips.dedup();
-                        if usable_ips.is_empty() {
-                            continue;
-                        }
-                        let endpoints: Vec<CandidateEndpoint> = usable_ips
-                            .into_iter()
-                            .map(|ip: IpAddr| CandidateEndpoint {
-                                source: EndpointSource::LanMdns,
-                                tcp_addr: SocketAddr::new(ip, tcp_port),
-                                udp_addr: SocketAddr::new(ip, udp_port),
-                                tailscale_derp_region: None,
-                            })
-                            .collect();
-
-                        records.push(DiscoveredRecord {
-                            host_id,
-                            display_name: info.get_fullname().to_owned(),
-                            platform_os,
-                            wol_mac,
-                            endpoints,
-                        });
-                    }
-                    Ok(_) => {}
-                    Err(_) => {}
-                }
+            let tcp_port = info.get_port();
+            let mut usable_ips: Vec<IpAddr> = info
+                .get_addresses()
+                .iter()
+                .copied()
+                .filter(|&ip| is_usable_mdns_ip(ip))
+                .collect();
+            usable_ips.sort_by_key(|&ip| mdns_ip_sort_key(ip));
+            usable_ips.dedup();
+            if usable_ips.is_empty() {
+                continue;
             }
-            let _ = mdns.shutdown();
-            Ok(records)
-        })
-        .await
-        .map_err(|e| NetError::Mdns(e.to_string()))?
+            let endpoints: Vec<CandidateEndpoint> = usable_ips
+                .into_iter()
+                .map(|ip: IpAddr| CandidateEndpoint {
+                    source: EndpointSource::LanMdns,
+                    tcp_addr: SocketAddr::new(ip, tcp_port),
+                    udp_addr: SocketAddr::new(ip, udp_port),
+                    tailscale_derp_region: None,
+                })
+                .collect();
+
+            records.push(DiscoveredRecord {
+                host_id,
+                display_name: info.get_fullname().to_owned(),
+                platform_os,
+                wol_mac,
+                endpoints,
+            });
+        }
+        Ok(records)
     }
 }
 

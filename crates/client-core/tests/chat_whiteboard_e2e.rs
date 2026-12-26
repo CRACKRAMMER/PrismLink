@@ -220,8 +220,8 @@ async fn managed_native_session_respects_device_approval_revocation_and_reconnec
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             if let Some(active) = admin.active_sessions().first() {
-                assert!(!active.permissions.can_clipboard());
-                assert!(!active.permissions.can_file_transfer());
+                assert!(active.permissions.can_clipboard());
+                assert!(active.permissions.can_file_transfer());
                 assert!(active.permissions.allow_keyboard_mouse);
                 break;
             }
@@ -233,7 +233,7 @@ async fn managed_native_session_respects_device_approval_revocation_and_reconnec
     let controller =
         prismlink_plugin_core::DeviceTrustStore::load_from_path(&client_store).unwrap();
     let paired = controller.get(&sess.host_id).unwrap();
-    assert!(!paired.revoked && !paired.acl.allow_clipboard && !paired.acl.allow_notifications);
+    assert!(!paired.revoked && paired.acl.allow_clipboard && !paired.acl.allow_notifications);
     let policy = std::fs::read_to_string(&path).unwrap();
     let restrict = |old: &str, new: &str| {
         let changed = policy.replace(old, new);

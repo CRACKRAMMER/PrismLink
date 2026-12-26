@@ -15,6 +15,7 @@ pub enum HotkeyAction {
     SwitchDisplay,
     ForceIdr,
     ToggleShortcutPassthrough,
+    ToggleClipboard,
 }
 
 /// Evaluates SDL3 `Keycode` + `Mod` events against user-configured `ClientHotkeySettings`.
@@ -56,6 +57,10 @@ impl HotkeyMatcher {
             (
                 HotkeyAction::ToggleShortcutPassthrough,
                 &self.settings.toggle_shortcut_passthrough,
+            ),
+            (
+                HotkeyAction::ToggleClipboard,
+                &self.settings.toggle_clipboard,
             ),
         ];
         for &(action, chord) in table {
@@ -108,6 +113,10 @@ impl HotkeyMatcher {
             (
                 HotkeyAction::ToggleShortcutPassthrough,
                 &self.settings.toggle_shortcut_passthrough,
+            ),
+            (
+                HotkeyAction::ToggleClipboard,
+                &self.settings.toggle_clipboard,
             ),
         ];
         for &(action, chord) in table {

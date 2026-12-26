@@ -53,7 +53,7 @@ object PairUriParser {
 
     fun parse(raw: String?): ParsedPairUri? {
         val trimmed = raw?.trim() ?: return null
-        if (!trimmed.startsWith("prismlink://pair?")) return null
+        if (!trimmed.startsWith("prismlink://pair?", ignoreCase = true)) return null
         val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
         val params = parseQueryParams(uri.rawQuery)
         val hid = params["hid"] ?: params["host"] ?: return null

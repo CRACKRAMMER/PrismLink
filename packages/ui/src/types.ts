@@ -70,6 +70,8 @@ export interface ParsedPairUri {
   tcpPort: number;
   udpPort: number;
   pin?: string;
+  scope?: "remote" | "collab";
+  relay?: string;
   expiresUnixSecs?: number;
   expired: boolean;
 }
@@ -450,9 +452,23 @@ export interface AdminSettingsPatch {
 export interface ChatLogEntry {
   message_id: number;
   sender_name: string;
+  sender_session_id?: string | null;
   from_host: boolean;
   text: string;
   timestamp_unix: number;
+}
+
+export interface RoomChatParticipant {
+  session_id: string;
+  client_name: string;
+  transport: string;
+  is_controller?: boolean;
+}
+
+export interface RoomChatSnapshot {
+  messages: ChatLogEntry[];
+  participants: RoomChatParticipant[];
+  idle_clear_secs?: number;
 }
 
 export interface HostAdminAdapter {
@@ -487,6 +503,10 @@ export interface HostAdminAdapter {
   checkAppUpdate?(includePrerelease?: boolean): Promise<AppUpdateCheckResult>;
   listSessionChat?(sessionId: string): Promise<ChatLogEntry[]>;
   sendSessionChat?(sessionId: string, text: string): Promise<ChatLogEntry>;
+  listRoomChat?(): Promise<RoomChatSnapshot>;
+  sendRoomChat?(text: string): Promise<ChatLogEntry>;
+  clearRoomChat?(): Promise<{ cleared: number }>;
+  subscribeEvents?(onEvent: (kind: string) => void): () => void;
   shutdownHost?(): Promise<void>;
 }
 
@@ -532,7 +552,8 @@ export type HotkeyActionKey =
   | "toggle_fullscreen"
   | "switch_display"
   | "force_idr"
-  | "toggle_shortcut_passthrough";
+  | "toggle_shortcut_passthrough"
+  | "toggle_clipboard";
 
 export interface ClientHotkeySettings {
   profile: HotkeyProfile;
@@ -548,6 +569,7 @@ export interface ClientHotkeySettings {
   switch_display: KeyChord;
   force_idr: KeyChord;
   toggle_shortcut_passthrough: KeyChord;
+  toggle_clipboard?: KeyChord;
 }
 
 export interface ClientVideoSettings {
@@ -753,6 +775,13 @@ export interface MacosAccessibilityDto {
   granted: boolean;
 }
 
+export interface ClipboardHotkeyStatus {
+  spec: string;
+  registered: boolean;
+  backend: string;
+  detail?: string | null;
+}
+
 export interface FileTransferItemDto {
   id: string;
   filename: string;
@@ -778,6 +807,7 @@ export const HOTKEY_ACTIONS: HotkeyActionKey[] = [
   "switch_display",
   "force_idr",
   "toggle_shortcut_passthrough",
+  "toggle_clipboard",
 ];
 
 export function presetDefaultHotkeys(): ClientHotkeySettings {
@@ -795,6 +825,7 @@ export function presetDefaultHotkeys(): ClientHotkeySettings {
     switch_display: { ctrl: true, alt: true, shift: true, super_key: false, key: "D" },
     force_idr: { ctrl: true, alt: true, shift: true, super_key: false, key: "I" },
     toggle_shortcut_passthrough: { ctrl: true, alt: true, shift: true, super_key: false, key: "K" },
+    toggle_clipboard: { ctrl: true, alt: true, shift: false, super_key: false, key: "V" },
   };
 }
 
@@ -813,6 +844,7 @@ export function presetKdeSafeHotkeys(): ClientHotkeySettings {
     switch_display: { ctrl: true, alt: false, shift: true, super_key: false, key: "F7" },
     force_idr: { ctrl: true, alt: false, shift: true, super_key: false, key: "F8" },
     toggle_shortcut_passthrough: { ctrl: true, alt: false, shift: true, super_key: false, key: "F9" },
+    toggle_clipboard: { ctrl: true, alt: false, shift: true, super_key: false, key: "F12" },
   };
 }
 
@@ -831,7 +863,7 @@ export function findHotkeyConflicts(h: ClientHotkeySettings): Array<[HotkeyActio
   const conflicts: Array<[HotkeyActionKey, HotkeyActionKey, string]> = [];
   const fallback = h.profile === "kde_safe" ? presetKdeSafeHotkeys() : presetDefaultHotkeys();
   for (const act of HOTKEY_ACTIONS) {
-    const chord = h[act] ?? fallback[act];
+    const chord = (h[act] ?? fallback[act])!;
     const sig = `${chord.ctrl ? 1 : 0}:${chord.alt ? 1 : 0}:${chord.shift ? 1 : 0}:${chord.super_key ? 1 : 0}:${chord.key.toUpperCase()}`;
     const prev = seen.get(sig);
     if (prev) {

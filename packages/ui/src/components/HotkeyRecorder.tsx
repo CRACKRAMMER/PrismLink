@@ -91,6 +91,12 @@ const ACTION_LABELS: Record<HotkeyActionKey, { zh: string; en: string; hintZh: s
     hintZh: "临时释放 Alt+Tab / Meta 回宿主机",
     hintEn: "Temporarily toggle host shortcut capture",
   },
+  toggle_clipboard: {
+    zh: "唤出 / 隐藏剪贴板历史浮窗",
+    en: "Toggle Clipboard History Popup",
+    hintZh: "远控窗口内随时呼出独立剪贴板历史浮窗",
+    hintEn: "Summon or hide the standalone clipboard history popup while streaming",
+  },
 };
 
 function eventToKeyChord(ev: KeyboardEvent): KeyChord | null {
@@ -263,9 +269,10 @@ export const HotkeyRecorder: React.FC<HotkeyRecorderProps> = ({ value, onChange 
         {HOTKEY_ACTIONS.map((action) => {
           const meta = ACTION_LABELS[action];
           const isRecording = recordingAction === action;
-          const chord =
+          const chord = (
             value[action] ??
-            (value.profile === "kde_safe" ? presetKdeSafeHotkeys()[action] : presetDefaultHotkeys()[action]);
+            (value.profile === "kde_safe" ? presetKdeSafeHotkeys()[action] : presetDefaultHotkeys()[action])
+          )!;
           const hasConflict = conflicts.some(([a, b]) => a === action || b === action);
           return (
             <div

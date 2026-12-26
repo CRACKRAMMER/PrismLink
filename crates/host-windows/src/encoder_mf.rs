@@ -1,5 +1,6 @@
 use std::mem::ManuallyDrop;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -19,20 +20,22 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
     D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
     ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorOutputView,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
-    ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator,
-    IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput, METransformNeedInput,
+    ICodecAPI, IMFActivate, IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult,
+    IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
+    IMFShutdown, IMFTransform, METransformHaveOutput, METransformNeedInput,
     MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
     MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
-    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET,
-    MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFASYNC_CALLBACK_QUEUE_MULTITHREADED,
+    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
+    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1,
     MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
@@ -41,7 +44,7 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::Variant::VARIANT;
-use windows::core::{GUID, Interface};
+use windows::core::{GUID, IUnknown, IUnknownImpl, Interface, Ref, implement};
 
 use crate::capture_dxgi::{DxgiCaptureSource, enumerate_all_dxgi_displays};
 
@@ -241,6 +244,129 @@ impl Drop for MftOutBufGuard {
     }
 }
 
+struct MfAsyncCounts {
+    need_input: u32,
+    have_output: u32,
+}
+
+struct MfAsyncEventState {
+    closed: AtomicBool,
+    counts: Mutex<MfAsyncCounts>,
+    cv: Condvar,
+}
+
+impl MfAsyncEventState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            closed: AtomicBool::new(false),
+            counts: Mutex::new(MfAsyncCounts {
+                need_input: 0,
+                have_output: 0,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn record_event(&self, ev_type: i32) {
+        let mut counts = self.counts.lock().unwrap();
+        if ev_type == METransformNeedInput.0 {
+            counts.need_input = counts.need_input.saturating_add(1);
+            self.cv.notify_all();
+        } else if ev_type == METransformHaveOutput.0 {
+            counts.have_output = counts.have_output.saturating_add(1);
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait_input_or_output(&self, timeout: Duration) -> (u32, u32) {
+        let guard = self.counts.lock().unwrap();
+        if guard.need_input > 0 || guard.have_output > 0 {
+            return (guard.need_input, guard.have_output);
+        }
+        let (guard, _) = self
+            .cv
+            .wait_timeout_while(guard, timeout, |c| {
+                c.need_input == 0 && c.have_output == 0 && !self.closed.load(Ordering::Acquire)
+            })
+            .unwrap();
+        (guard.need_input, guard.have_output)
+    }
+
+    fn take_need_input(&self) -> bool {
+        let mut guard = self.counts.lock().unwrap();
+        if guard.need_input > 0 {
+            guard.need_input -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn wait_and_take_output(&self, timeout: Duration) -> bool {
+        let guard = self.counts.lock().unwrap();
+        let (mut guard, _) = self
+            .cv
+            .wait_timeout_while(guard, timeout, |c| {
+                c.have_output == 0 && !self.closed.load(Ordering::Acquire)
+            })
+            .unwrap();
+        if guard.have_output > 0 {
+            guard.have_output -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn restore_have_output(&self) {
+        let mut guard = self.counts.lock().unwrap();
+        guard.have_output = guard.have_output.saturating_add(1);
+        self.cv.notify_all();
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        let _guard = self.counts.lock().unwrap();
+        self.cv.notify_all();
+    }
+}
+
+#[implement(IMFAsyncCallback)]
+struct MfEventCallback {
+    state: Arc<MfAsyncEventState>,
+}
+
+impl IMFAsyncCallback_Impl for MfEventCallback_Impl {
+    fn GetParameters(&self, pdwflags: *mut u32, pdwqueue: *mut u32) -> windows::core::Result<()> {
+        unsafe {
+            if !pdwflags.is_null() {
+                *pdwflags = 0;
+            }
+            if !pdwqueue.is_null() {
+                *pdwqueue = MFASYNC_CALLBACK_QUEUE_MULTITHREADED;
+            }
+        }
+        Ok(())
+    }
+
+    fn Invoke(&self, pasyncresult: Ref<'_, IMFAsyncResult>) -> windows::core::Result<()> {
+        if let Some(res) = pasyncresult.as_ref()
+            && let Ok(unk) = unsafe { res.GetState() }
+            && let Ok(eg) = unk.cast::<IMFMediaEventGenerator>()
+        {
+            if let Ok(ev) = unsafe { eg.EndGetEvent(res) } {
+                let ev_type = unsafe { ev.GetType() }.unwrap_or(0) as i32;
+                self.state.record_event(ev_type);
+            }
+            if !self.state.closed.load(Ordering::Acquire) {
+                let cb: IMFAsyncCallback = self.to_interface();
+                let _ = unsafe { eg.BeginGetEvent(&cb, &unk) };
+            }
+        }
+        Ok(())
+    }
+}
+
 struct D3d11MfEncoder {
     // Kept alive for the lifetime of the Media Foundation DXGI device manager / MFT.
     #[allow(dead_code)]
@@ -255,9 +381,15 @@ struct D3d11MfEncoder {
     nv12_tex: [ID3D11Texture2D; 2],
     nv12_out_view: [ID3D11VideoProcessorOutputView; 2],
     nv12_slot: usize,
+    /// Cached VideoProcessorInputView keyed by retained capture texture (eliminates per-frame
+    /// CreateVideoProcessorInputView COM allocation while preventing raw-pointer ABA).
+    cached_in_view: Option<(ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
+    /// Reusable output sample/buffer for MFTs that do not allocate output samples themselves.
+    cached_out_sample: Option<(IMFSample, IMFMediaBuffer)>,
     _dxgi_mgr: IMFDXGIDeviceManager,
     mft: IMFTransform,
     event_gen: Option<IMFMediaEventGenerator>,
+    async_state: Option<Arc<MfAsyncEventState>>,
     async_need_input: u32,
     async_have_output: u32,
     codec_api: Option<ICodecAPI>,
@@ -447,6 +579,18 @@ impl D3d11MfEncoder {
             let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
             let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
+            // Attach event-driven IMFAsyncCallback to eliminate 300-400us GetEvent sleep polling.
+            let mut async_state: Option<Arc<MfAsyncEventState>> = None;
+            if let Some(ref eg) = event_gen
+                && let Ok(unk) = eg.cast::<IUnknown>()
+            {
+                let st = MfAsyncEventState::new();
+                let cb: IMFAsyncCallback = MfEventCallback { state: st.clone() }.into();
+                if eg.BeginGetEvent(&cb, &unk).is_ok() {
+                    async_state = Some(st);
+                }
+            }
+
             let out_info = mft.GetOutputStreamInfo(0).unwrap_or_default();
             let provides_mask = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
                 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
@@ -460,6 +604,7 @@ impl D3d11MfEncoder {
                 fps,
                 is_hardware,
                 async_mft = event_gen.is_some(),
+                event_driven_async = async_state.is_some(),
                 mft_provides_samples,
                 "Windows D3D11 VideoProcessor -> Media Foundation encoder initialized"
             );
@@ -474,9 +619,12 @@ impl D3d11MfEncoder {
                 nv12_tex,
                 nv12_out_view,
                 nv12_slot: 0,
+                cached_in_view: None,
+                cached_out_sample: None,
                 _dxgi_mgr: dxgi_mgr,
                 mft,
                 event_gen,
+                async_state,
                 async_need_input: 0,
                 async_have_output: 0,
                 codec_api,
@@ -597,6 +745,7 @@ impl D3d11MfEncoder {
             self.vp_enum = vp_enum;
             self.vp = vp;
             self.nv12_out_view = [v0, v1];
+            self.cached_in_view = None;
             self.src_width = sw;
             self.src_height = sh;
         }
@@ -637,6 +786,7 @@ impl D3d11MfEncoder {
                     as u32;
                 self.mft_provides_samples = (out_info.dwFlags & provides_mask) != 0;
                 self.output_buf_size = out_info.cbSize.max(512 * 1024);
+                self.cached_out_sample = None;
             }
         }
     }
@@ -663,27 +813,35 @@ impl D3d11MfEncoder {
 
         unsafe {
             let t_conv = Instant::now();
-            // 1. GPU-resident BGRA -> NV12 VideoProcessorBlt (zero CPU readback!)
-            let mut in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0::default(),
+            // 1. GPU-resident BGRA -> NV12 VideoProcessorBlt (zero CPU readback, cached input view!)
+            let in_view = if let Some((ref cached_tex, ref view)) = self.cached_in_view
+                && cached_tex.as_raw() == bgra_tex.as_raw()
+            {
+                view.clone()
+            } else {
+                let mut in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0::default(),
+                };
+                in_view_desc.Anonymous.Texture2D.MipSlice = 0;
+                in_view_desc.Anonymous.Texture2D.ArraySlice = 0;
+                let mut in_view_opt = None;
+                self.video_device
+                    .CreateVideoProcessorInputView(
+                        bgra_tex,
+                        &self.vp_enum,
+                        &in_view_desc,
+                        Some(&mut in_view_opt),
+                    )
+                    .map_err(|e| {
+                        HostError::Encoder(format!("CreateVideoProcessorInputView failed: {e}"))
+                    })?;
+                let view = in_view_opt
+                    .ok_or_else(|| HostError::Encoder("null VideoProcessorInputView".into()))?;
+                self.cached_in_view = Some((bgra_tex.clone(), view.clone()));
+                view
             };
-            in_view_desc.Anonymous.Texture2D.MipSlice = 0;
-            in_view_desc.Anonymous.Texture2D.ArraySlice = 0;
-            let mut in_view_opt = None;
-            self.video_device
-                .CreateVideoProcessorInputView(
-                    bgra_tex,
-                    &self.vp_enum,
-                    &in_view_desc,
-                    Some(&mut in_view_opt),
-                )
-                .map_err(|e| {
-                    HostError::Encoder(format!("CreateVideoProcessorInputView failed: {e}"))
-                })?;
-            let in_view = in_view_opt
-                .ok_or_else(|| HostError::Encoder("null VideoProcessorInputView".into()))?;
             let stream_guard = VPStreamGuard(D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 pInputSurface: ManuallyDrop::new(Some(in_view)),
@@ -702,7 +860,10 @@ impl D3d11MfEncoder {
             blt_res.map_err(|e| HostError::Encoder(format!("VideoProcessorBlt failed: {e}")))?;
 
             let t_enc = Instant::now();
-            if self.event_gen.is_some() {
+            let should_feed_input = if let Some(ref st) = self.async_state {
+                let (need_in, _) = st.wait_input_or_output(Duration::from_millis(4));
+                need_in > 0 && st.take_need_input()
+            } else if self.event_gen.is_some() {
                 self.pump_async_events();
                 if self.async_need_input == 0 && self.async_have_output == 0 {
                     for _ in 0..8 {
@@ -713,9 +874,17 @@ impl D3d11MfEncoder {
                         }
                     }
                 }
-            }
+                if self.async_need_input > 0 {
+                    self.async_need_input -= 1;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
 
-            if self.event_gen.is_none() || self.async_need_input > 0 {
+            if should_feed_input {
                 if force_idr && let Some(ref api) = self.codec_api {
                     let v_one = VARIANT::from(1u32);
                     let _ = api.SetValue(&CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME, &v_one);
@@ -741,12 +910,13 @@ impl D3d11MfEncoder {
                 self.mft
                     .ProcessInput(0, &in_sample, 0)
                     .map_err(|e| HostError::Encoder(format!("MFT ProcessInput failed: {e}")))?;
-                if self.async_need_input > 0 {
-                    self.async_need_input -= 1;
-                }
             }
 
-            if self.event_gen.is_some() {
+            if let Some(ref st) = self.async_state {
+                if !st.wait_and_take_output(Duration::from_millis(4)) {
+                    return Ok(None);
+                }
+            } else if self.event_gen.is_some() {
                 self.pump_async_events();
                 if self.async_have_output == 0 {
                     for _ in 0..8 {
@@ -768,16 +938,22 @@ impl D3d11MfEncoder {
                 let provided_sample: Option<IMFSample> = if self.mft_provides_samples {
                     None
                 } else {
-                    let s: IMFSample = MFCreateSample().map_err(|e| {
-                        HostError::Encoder(format!("MFCreateSample(out) failed: {e}"))
-                    })?;
-                    let b: IMFMediaBuffer =
-                        MFCreateMemoryBuffer(self.output_buf_size).map_err(|e| {
-                            HostError::Encoder(format!("MFCreateMemoryBuffer failed: {e}"))
+                    if self.cached_out_sample.is_none() {
+                        let s: IMFSample = MFCreateSample().map_err(|e| {
+                            HostError::Encoder(format!("MFCreateSample(out) failed: {e}"))
                         })?;
-                    s.AddBuffer(&b)
-                        .map_err(|e| HostError::Encoder(format!("AddBuffer(out) failed: {e}")))?;
-                    Some(s)
+                        let b: IMFMediaBuffer = MFCreateMemoryBuffer(self.output_buf_size)
+                            .map_err(|e| {
+                                HostError::Encoder(format!("MFCreateMemoryBuffer failed: {e}"))
+                            })?;
+                        s.AddBuffer(&b).map_err(|e| {
+                            HostError::Encoder(format!("AddBuffer(out) failed: {e}"))
+                        })?;
+                        self.cached_out_sample = Some((s, b));
+                    }
+                    let (ref s, ref b) = *self.cached_out_sample.as_ref().unwrap();
+                    let _ = b.SetCurrentLength(0);
+                    Some(s.clone())
                 };
 
                 let mut guard = MftOutBufGuard([MFT_OUTPUT_DATA_BUFFER {
@@ -803,7 +979,9 @@ impl D3d11MfEncoder {
                         drop(guard);
                         self.renegotiate_output_type();
                         if attempt == 1 {
-                            if self.event_gen.is_some() {
+                            if let Some(ref st) = self.async_state {
+                                st.restore_have_output();
+                            } else if self.event_gen.is_some() {
                                 self.async_have_output = self.async_have_output.saturating_add(1);
                             }
                             return Ok(None);
@@ -866,8 +1044,15 @@ impl D3d11MfEncoder {
 
 impl Drop for D3d11MfEncoder {
     fn drop(&mut self) {
+        if let Some(ref st) = self.async_state {
+            st.close();
+        }
         unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            if let Ok(shutdown) = self.mft.cast::<IMFShutdown>() {
+                let _ = shutdown.Shutdown();
+            }
         }
     }
 }

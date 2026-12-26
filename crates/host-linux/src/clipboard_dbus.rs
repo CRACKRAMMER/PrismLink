@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -50,15 +50,30 @@ struct DbusClipboardShared {
     changes_tx: broadcast::Sender<ClipboardOfferMeta>,
     remote_cache: Mutex<PendingRemoteOffer>,
     local_cache: Mutex<Option<CachedLocalItem>>,
+    last_remote_written: Mutex<Option<([u8; 32], Instant)>>,
     next_offer_id: AtomicU64,
 }
 
 impl DbusClipboardShared {
+    fn mark_remote_written(&self, hash: [u8; 32]) {
+        *self.last_remote_written.lock().unwrap() = Some((hash, Instant::now()));
+    }
+
+    fn is_recent_remote_echo(&self, hash: [u8; 32]) -> bool {
+        let guard = self.last_remote_written.lock().unwrap();
+        guard
+            .as_ref()
+            .is_some_and(|(h, at)| *h == hash && at.elapsed() <= Duration::from_secs(3))
+    }
+
     fn publish_local_snapshot(&self, mime_type: &str, data: Bytes) {
         if data.is_empty() {
             return;
         }
         let hash = sha256_bytes(&data);
+        if self.is_recent_remote_echo(hash) {
+            return;
+        }
         let byte_len = data.len() as u64;
         *self.local_cache.lock().unwrap() = Some(CachedLocalItem {
             mime_type: mime_type.to_owned(),
@@ -143,21 +158,27 @@ impl DbusSessionClipboardBackend {
             changes_tx,
             remote_cache: Mutex::new(None),
             local_cache: Mutex::new(None),
+            last_remote_written: Mutex::new(None),
             next_offer_id: AtomicU64::new(1),
         });
-        let listener_task = conn.as_ref().and_then(|c| match &active_mode {
+        let listener_task = match &active_mode {
             DbusClipboardMode::GnomeMutter { session_path }
-            | DbusClipboardMode::XdgPortal { session_path } => {
+            | DbusClipboardMode::XdgPortal { session_path } => conn.as_ref().map(|c| {
                 let c_bg = c.clone();
                 let mode_bg = active_mode.clone();
                 let session_bg = session_path.clone();
                 let shared_bg = shared.clone();
-                Some(tokio::spawn(async move {
+                tokio::spawn(async move {
                     run_dbus_signal_loop(c_bg, mode_bg, session_bg, shared_bg).await;
+                })
+            }),
+            DbusClipboardMode::CommandLineFallback => {
+                let shared_bg = shared.clone();
+                Some(tokio::spawn(async move {
+                    run_cli_clipboard_watcher(shared_bg).await;
                 }))
             }
-            DbusClipboardMode::CommandLineFallback => None,
-        });
+        };
         Ok(Self {
             mode: active_mode,
             conn,
@@ -167,20 +188,11 @@ impl DbusSessionClipboardBackend {
     }
 
     /// Synchronously set UTF-8 text into the fallback clipboard (used by EIS CJK/long-text paste
-    /// on GNOME/Portal/wlroots hosts when `ext-data-control-v1` is unavailable).
+    /// on GNOME/Portal/wlroots/X11 hosts when `ext-data-control-v1` is unavailable).
     pub fn set_direct_utf8_for_paste(&self, text: String) {
-        if let Ok(mut child) = std::process::Command::new("wl-copy")
-            .args(["--type", "text/plain;charset=utf-8"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            let _ = child.wait();
-        }
+        self.shared
+            .mark_remote_written(sha256_bytes(text.as_bytes()));
+        let _ = write_cli_clipboard("text/plain;charset=utf-8", text.as_bytes());
     }
 
     /// Parse and filter supported MIME types in preferred order (UTF-8 text & lossless PNG).
@@ -540,7 +552,7 @@ impl ClipboardBackend for DbusSessionClipboardBackend {
             }
         }
 
-        // Best-effort lazy pull + wl-copy fallback for compositors without ext-data-control-v1
+        // Best-effort lazy pull + wl-copy / xclip fallback for compositors without ext-data-control-v1
         if let Some(first_mime) = preferred.first()
             && offer
                 .formats
@@ -549,21 +561,11 @@ impl ClipboardBackend for DbusSessionClipboardBackend {
                 .is_some_and(|f| f.byte_len <= 8 * 1024 * 1024)
             && let Ok(bytes) = fetcher.fetch_mime(offer.offer_id, first_mime).await
         {
+            self.shared.mark_remote_written(sha256_bytes(&bytes));
             let mime_owned = first_mime.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(mut child) = std::process::Command::new("wl-copy")
-                    .args(["--type", &mime_owned])
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let _ = stdin.write_all(&bytes);
-                    }
-                    let _ = child.wait();
-                } else {
-                    warn!("wl-copy not found for D-Bus fallback clipboard");
+                if let Err(err) = write_cli_clipboard(&mime_owned, &bytes) {
+                    warn!(%err, "wl-copy/xclip unavailable for fallback clipboard write");
                 }
             })
             .await;
@@ -622,63 +624,307 @@ impl ClipboardBackend for DbusSessionClipboardBackend {
             }
         }
         let mime_owned = mime_type.to_owned();
-        tokio::task::spawn_blocking(move || {
-            // Mandatory password-manager sensitivity guard before reading via wl-paste.
-            if let Ok(list_out) = std::process::Command::new("wl-paste")
-                .arg("--list-types")
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
-                && list_out.status.success()
-            {
-                let types: Vec<String> = String::from_utf8_lossy(&list_out.stdout)
-                    .lines()
-                    .map(|l| l.trim().to_owned())
-                    .filter(|l| !l.is_empty())
-                    .collect();
-                if is_sensitive_clipboard_metadata(&ClipboardOsMetadata {
-                    format_names: types,
-                    android_is_sensitive: false,
-                    windows_can_include_in_history: None,
-                }) {
-                    return Err(HostError::Clipboard(
-                        "sensitive clipboard selection skipped".into(),
-                    ));
-                }
-            }
-            let mut child = std::process::Command::new("wl-paste")
-                .args(["--no-newline", "--type", &mime_owned])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|e| HostError::Clipboard(format!("wl-paste unavailable: {e}")))?;
-            let Some(stdout) = child.stdout.take() else {
-                let _ = child.wait();
-                return Err(HostError::Clipboard("wl-paste stdout unavailable".into()));
-            };
-            let mut buf = Vec::new();
-            std::io::Read::take(stdout, (MAX_WL_PASTE_BYTES + 1) as u64)
-                .read_to_end(&mut buf)
-                .map_err(HostError::Io)?;
-            let status = child.wait().map_err(HostError::Io)?;
-            if buf.len() > MAX_WL_PASTE_BYTES {
-                return Err(HostError::Clipboard(format!(
-                    "wl-paste output exceeded {}B cap",
-                    MAX_WL_PASTE_BYTES
-                )));
-            }
-            if !status.success() {
-                return Err(HostError::Clipboard("wl-paste returned non-zero".into()));
-            }
-            Ok(Bytes::from(buf))
-        })
-        .await
-        .map_err(|e| HostError::Clipboard(format!("wl-paste task failed: {e}")))?
+        tokio::task::spawn_blocking(move || read_cli_clipboard(&mime_owned))
+            .await
+            .map_err(|e| HostError::Clipboard(format!("cli clipboard read task failed: {e}")))?
     }
 
     fn subscribe_local_changes(&self) -> broadcast::Receiver<ClipboardOfferMeta> {
         self.shared.changes_tx.subscribe()
+    }
+}
+
+fn has_wayland_display() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+fn has_x11_display() -> bool {
+    std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+fn write_cli_clipboard(mime_type: &str, bytes: &[u8]) -> Result<(), String> {
+    if has_wayland_display()
+        && let Ok(mut child) = std::process::Command::new("wl-copy")
+            .args(["--type", mime_type])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(bytes);
+        }
+        let _ = child.wait();
+        return Ok(());
+    }
+    if has_x11_display() {
+        let target = if mime_type.starts_with("text/plain") {
+            "UTF8_STRING"
+        } else {
+            mime_type
+        };
+        if let Ok(mut child) = std::process::Command::new("xclip")
+            .args(["-selection", "clipboard", "-t", target, "-i"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(bytes);
+            }
+            let _ = child.wait();
+            return Ok(());
+        }
+    }
+    Err("neither wl-copy nor xclip succeeded".into())
+}
+
+fn read_bounded_stdout(mut child: std::process::Child, label: &str) -> Result<Bytes, HostError> {
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.wait();
+        return Err(HostError::Clipboard(format!("{label} stdout unavailable")));
+    };
+    let mut buf = Vec::new();
+    std::io::Read::take(stdout, (MAX_WL_PASTE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(HostError::Io)?;
+    let status = child.wait().map_err(HostError::Io)?;
+    if buf.len() > MAX_WL_PASTE_BYTES {
+        return Err(HostError::Clipboard(format!(
+            "{label} output exceeded {}B cap",
+            MAX_WL_PASTE_BYTES
+        )));
+    }
+    if !status.success() {
+        return Err(HostError::Clipboard(format!("{label} returned non-zero")));
+    }
+    Ok(Bytes::from(buf))
+}
+
+fn cli_list_mimes_wayland() -> Option<Vec<String>> {
+    let out = std::process::Command::new("wl-paste")
+        .arg("--list-types")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !l.is_empty())
+            .collect(),
+    )
+}
+
+fn cli_list_mimes_x11() -> Option<Vec<String>> {
+    let out = std::process::Command::new("xclip")
+        .args(["-selection", "clipboard", "-o", "-t", "TARGETS"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !l.is_empty())
+            .collect(),
+    )
+}
+
+fn read_cli_clipboard(mime_type: &str) -> Result<Bytes, HostError> {
+    if has_wayland_display()
+        && let Some(types) = cli_list_mimes_wayland()
+    {
+        if is_sensitive_clipboard_metadata(&ClipboardOsMetadata {
+            format_names: types,
+            android_is_sensitive: false,
+            windows_can_include_in_history: None,
+        }) {
+            return Err(HostError::Clipboard(
+                "sensitive clipboard selection skipped".into(),
+            ));
+        }
+        let child = std::process::Command::new("wl-paste")
+            .args(["--no-newline", "--type", mime_type])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| HostError::Clipboard(format!("wl-paste unavailable: {e}")))?;
+        return read_bounded_stdout(child, "wl-paste");
+    }
+    if has_x11_display() {
+        if let Some(types) = cli_list_mimes_x11()
+            && is_sensitive_clipboard_metadata(&ClipboardOsMetadata {
+                format_names: types,
+                android_is_sensitive: false,
+                windows_can_include_in_history: None,
+            })
+        {
+            return Err(HostError::Clipboard(
+                "sensitive clipboard selection skipped".into(),
+            ));
+        }
+        let target = if mime_type.starts_with("text/plain") {
+            "UTF8_STRING"
+        } else {
+            mime_type
+        };
+        let child = std::process::Command::new("xclip")
+            .args(["-selection", "clipboard", "-o", "-t", target])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| HostError::Clipboard(format!("xclip unavailable: {e}")))?;
+        return read_bounded_stdout(child, "xclip");
+    }
+    Err(HostError::Clipboard(
+        "no Wayland/X11 CLI clipboard tool available".into(),
+    ))
+}
+
+fn capture_cli_selection_snapshot(shared: &DbusClipboardShared, last_hash: &mut Option<[u8; 32]>) {
+    let mimes = if has_wayland_display() {
+        cli_list_mimes_wayland()
+    } else if has_x11_display() {
+        cli_list_mimes_x11()
+    } else {
+        None
+    };
+    let Some(types) = mimes else {
+        return;
+    };
+    if is_sensitive_clipboard_metadata(&ClipboardOsMetadata {
+        format_names: types.clone(),
+        android_is_sensitive: false,
+        windows_can_include_in_history: None,
+    }) {
+        debug!("skipping sensitive Linux CLI clipboard selection");
+        return;
+    }
+    let normalized_types: Vec<String> = types
+        .iter()
+        .map(|t| {
+            if t == "UTF8_STRING" {
+                "text/plain;charset=utf-8".to_owned()
+            } else {
+                t.clone()
+            }
+        })
+        .collect();
+    let preferred = DbusSessionClipboardBackend::select_preferred_mime_types(&normalized_types);
+    let Some(mime) = preferred.first() else {
+        return;
+    };
+    let Ok(bytes) = read_cli_clipboard(mime) else {
+        return;
+    };
+    if bytes.is_empty() {
+        return;
+    }
+    let hash = sha256_bytes(&bytes);
+    if *last_hash == Some(hash) {
+        return;
+    }
+    *last_hash = Some(hash);
+    shared.publish_local_snapshot(mime, bytes);
+}
+
+async fn run_cli_clipboard_watcher(shared: Arc<DbusClipboardShared>) {
+    // Prefer event-driven `wl-paste --watch` on Wayland (GNOME Mutter without ext-data-control);
+    // fall back to gentle 750ms polling on X11 via `xclip`.
+    if has_wayland_display() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        if let Ok(mut child) = tokio::process::Command::new("wl-paste")
+            .args(["--watch", "echo", "changed"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            && let Some(stdout) = child.stdout.take()
+        {
+            info!("Linux GNOME/Wayland outbound clipboard watcher active via wl-paste --watch");
+            let mut lines = BufReader::new(stdout).lines();
+            let last_hash = Arc::new(Mutex::new(None::<[u8; 32]>));
+            // Seed initial selection without broadcasting startup contents.
+            {
+                let lh = last_hash.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Some(types) = cli_list_mimes_wayland() {
+                        let pref = DbusSessionClipboardBackend::select_preferred_mime_types(&types);
+                        if let Some(m) = pref.first()
+                            && let Ok(b) = read_cli_clipboard(m)
+                            && !b.is_empty()
+                        {
+                            *lh.lock().unwrap() = Some(sha256_bytes(&b));
+                        }
+                    }
+                })
+                .await;
+            }
+            while let Ok(Some(_)) = lines.next_line().await {
+                let s = shared.clone();
+                let lh = last_hash.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let mut guard = lh.lock().unwrap();
+                    capture_cli_selection_snapshot(&s, &mut guard);
+                })
+                .await;
+            }
+            return;
+        }
+    }
+
+    if !has_x11_display() {
+        return;
+    }
+    // X11 fallback watcher via `xclip` (seed baseline without emitting startup clipboard).
+    let last_hash = Arc::new(Mutex::new(None::<[u8; 32]>));
+    {
+        let lh = last_hash.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(types) = cli_list_mimes_x11() {
+                let norm: Vec<String> = types
+                    .iter()
+                    .map(|t| {
+                        if t == "UTF8_STRING" {
+                            "text/plain;charset=utf-8".to_owned()
+                        } else {
+                            t.clone()
+                        }
+                    })
+                    .collect();
+                let pref = DbusSessionClipboardBackend::select_preferred_mime_types(&norm);
+                if let Some(m) = pref.first()
+                    && let Ok(b) = read_cli_clipboard(m)
+                    && !b.is_empty()
+                {
+                    *lh.lock().unwrap() = Some(sha256_bytes(&b));
+                }
+            }
+        })
+        .await;
+    }
+    loop {
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        let s = shared.clone();
+        let lh = last_hash.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut guard = lh.lock().unwrap();
+            capture_cli_selection_snapshot(&s, &mut guard);
+        })
+        .await;
     }
 }
 

@@ -1,9 +1,18 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
 use crate::NetError;
+
+type StatusCacheEntry = (Instant, Result<TailscaleStatus, String>);
+
+fn status_cache() -> &'static tokio::sync::Mutex<HashMap<String, StatusCacheEntry>> {
+    static CACHE: OnceLock<tokio::sync::Mutex<HashMap<String, StatusCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
 
 /// Parsed Tailscale LocalAPI `/localapi/v0/status` summary.
 #[derive(Debug, Clone)]
@@ -230,6 +239,26 @@ impl TailscaleLocalApi {
     }
 
     pub async fn status(&self) -> Result<TailscaleStatus, NetError> {
+        const OK_TTL: Duration = Duration::from_secs(30);
+        const ERR_TTL: Duration = Duration::from_secs(10);
+        let cache = status_cache();
+        let mut guard = cache.lock().await;
+        if let Some((ts, cached)) = guard.get(&self.socket_path) {
+            let ttl = if cached.is_ok() { OK_TTL } else { ERR_TTL };
+            if ts.elapsed() < ttl {
+                return cached.clone().map_err(NetError::TailscaleApi);
+            }
+        }
+        let fresh = self.status_uncached().await;
+        let stored = match &fresh {
+            Ok(s) => Ok(s.clone()),
+            Err(e) => Err(e.to_string()),
+        };
+        guard.insert(self.socket_path.clone(), (Instant::now(), stored));
+        fresh
+    }
+
+    pub async fn status_uncached(&self) -> Result<TailscaleStatus, NetError> {
         #[cfg(unix)]
         if let Ok(body) = self.get_localapi("/localapi/v0/status").await
             && let Ok(parsed) = parse_status_json(&body)

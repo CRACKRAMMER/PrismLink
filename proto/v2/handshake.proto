@@ -54,10 +54,18 @@ message Capabilities {
 message ClientAuthClaim {
   oneof method {
     bool already_paired = 1;
+    // Deprecated legacy plaintext PIN (rejected by PAKE-enforcing peers).
     string pairing_pin = 2;
     bool tailscale_whois = 3;
     string unattended_password = 4;
+    // 32-byte SPAKE25519 + TLS 1.3 EKM channel-bound initiator message.
+    bytes pake_client_msg = 5;
   }
+}
+
+// Final PAKE client key-confirmation flight sent in response to PAKE_CHALLENGE.
+message PakeConfirm {
+  bytes client_confirm = 1;
 }
 
 // Persistent Control Plane (ALPN: "prismlink-ctrl/2") symmetric peer handshake.
@@ -86,6 +94,7 @@ enum PeerWelcomeStatus {
   // Simultaneous bidirectional dial collision resolved deterministically by DeviceId ordering.
   PEER_WELCOME_STATUS_DUPLICATE_KEEP_REVERSE = 5;
   PEER_WELCOME_STATUS_RATE_LIMITED = 6;
+  PEER_WELCOME_STATUS_PAKE_CHALLENGE = 7;
 }
 
 message PeerWelcome {
@@ -104,6 +113,8 @@ message PeerWelcome {
   bytes resume_token = 13;
   uint32 max_parallel_bulk_streams = 14;
   uint32 listen_tcp_port = 15;
+  bytes pake_server_msg = 16;
+  bytes pake_server_confirm = 17;
 }
 
 // On-demand Media Plane session handshake (invoked ONLY when remote control is requested).
@@ -130,6 +141,7 @@ enum AuthStatus {
   AUTH_STATUS_REJECTED = 4;
   AUTH_STATUS_PENDING_APPROVAL = 5;
   AUTH_STATUS_APPROVAL_DENIED = 6;
+  AUTH_STATUS_PAKE_CHALLENGE = 7;
 }
 
 message HealthCheckItem {
@@ -169,4 +181,6 @@ message HostHello {
   bytes resume_token = 10;
   // Explicit one-time PIN consumed for this accepted connection. Never set for resume.
   bool pairing_pin_verified = 11;
+  bytes pake_server_msg = 12;
+  bytes pake_server_confirm = 13;
 }

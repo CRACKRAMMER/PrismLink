@@ -130,3 +130,22 @@ EOF""")
                 text,
                 f'{rel} should still ship opt-in Polkit template',
             )
+
+    def test_all_linux_manifests_ship_daemon_user_unit(self):
+        host_unit = (ROOT / 'packaging/linux/prismlink.service').read_text(encoding='utf-8')
+        self.assertIn('Wants=prismlink-daemon.service', host_unit)
+        self.assertTrue((ROOT / 'packaging/linux/prismlink-daemon.service').is_file())
+        for rel in (
+            'scripts/build_local_release.py',
+            'packaging/linux/build-deb.sh',
+            'packaging/linux/build-rpm.sh',
+            'packaging/linux/prismlink.spec',
+            'packaging/arch/prismlink/PKGBUILD',
+            'packaging/aur/prismlink-git/PKGBUILD',
+        ):
+            text = (ROOT / rel).read_text(encoding='utf-8')
+            self.assertIn(
+                'prismlink-daemon.service',
+                text,
+                f'{rel} must distribute prismlink-daemon.service alongside prismlink.service',
+            )

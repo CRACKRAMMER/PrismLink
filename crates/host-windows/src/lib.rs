@@ -100,14 +100,16 @@ pub mod windows_impl {
             let input = Arc::new(WindowsInputInjector::default());
             let audio = Arc::new(WindowsWasapiAudioBackend);
             let gamepad = Arc::new(WindowsVigemGamepadInjector::new());
-            let clipboard = Arc::new(Win32DelayedClipboard::new());
             let virtual_display = Arc::new(WindowsIddVirtualDisplayBackend::new());
             let privacy = Arc::new(crate::privacy_win32::WindowsPrivacyGuard::new());
             let server =
                 HostServer::new_managed(config, PlatformOs::Windows, video_factory, input)?
                     .with_audio(audio)
                     .with_gamepad(gamepad)
-                    .with_clipboard(clipboard)
+                    .with_lazy_clipboard_fallback(Arc::new(|| {
+                        Arc::new(Win32DelayedClipboard::new())
+                    }))
+                    .with_daemon_clipboard_bridge(true)
                     .with_virtual_display(virtual_display)
                     .with_privacy_backend(privacy)
                     .with_health_checks(collect_health_checks());
@@ -131,6 +133,8 @@ pub mod windows_impl {
                 // and every child is reaped via `.status()` (prevents process storms on bursts).
                 let ps = r#"Add-Type -AssemblyName System.Windows.Forms; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(5000, $env:PL_N_TITLE, $env:PL_N_BODY, [System.Windows.Forms.ToolTipIcon]::Info); Start-Sleep -Milliseconds 5200; $n.Dispose()"#;
                 while let Ok((title, body)) = notif_rx.recv() {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                     let _ = std::process::Command::new("powershell.exe")
                         .args([
                             "-NoProfile",
@@ -140,6 +144,7 @@ pub mod windows_impl {
                             "-Command",
                             ps,
                         ])
+                        .creation_flags(CREATE_NO_WINDOW)
                         .env("PL_N_TITLE", title)
                         .env("PL_N_BODY", body)
                         .stdin(std::process::Stdio::null())

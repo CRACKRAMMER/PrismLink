@@ -225,7 +225,6 @@ mod native_opus {
         raw: *mut PlOpusDecoderOpaque,
         sample_rate: u32,
         channels: u16,
-        decode_scratch: Vec<f32>,
     }
 
     unsafe impl Send for OpusAudioDecoder {}
@@ -251,7 +250,6 @@ mod native_opus {
                 raw,
                 sample_rate,
                 channels,
-                decode_scratch: vec![0.0f32; 2880 * usize::from(channels)],
             })
         }
 
@@ -290,17 +288,35 @@ mod native_opus {
             self.decode_internal(None, frame_samples_per_ch, false)
         }
 
-        fn decode_internal(
+        /// Decode into a caller-owned scratch buffer without per-frame heap allocation.
+        pub fn decode_into(
+            &mut self,
+            opus_data: &[u8],
+            max_samples_per_ch: usize,
+            out: &mut Vec<f32>,
+        ) -> Result<usize, String> {
+            self.decode_internal_into(Some(opus_data), max_samples_per_ch, false, out)
+        }
+
+        /// Packet Loss Concealment (PLC) directly into a caller-owned scratch buffer.
+        pub fn decode_plc_into(
+            &mut self,
+            frame_samples_per_ch: usize,
+            out: &mut Vec<f32>,
+        ) -> Result<usize, String> {
+            self.decode_internal_into(None, frame_samples_per_ch, false, out)
+        }
+
+        fn decode_internal_into(
             &mut self,
             opus_data: Option<&[u8]>,
             samples_per_ch: usize,
             decode_fec: bool,
-        ) -> Result<Vec<f32>, String> {
+            out: &mut Vec<f32>,
+        ) -> Result<usize, String> {
             let ch = usize::from(self.channels);
             let needed = samples_per_ch * ch;
-            if self.decode_scratch.len() < needed {
-                self.decode_scratch.resize(needed, 0.0);
-            }
+            out.resize(needed, 0.0);
             let mut err_buf = [0 as c_char; 256];
             let (ptr, len) = match opus_data {
                 Some(d) => (d.as_ptr(), d.len() as c_int),
@@ -311,7 +327,7 @@ mod native_opus {
                     self.raw,
                     ptr,
                     len,
-                    self.decode_scratch.as_mut_ptr(),
+                    out.as_mut_ptr(),
                     samples_per_ch as c_int,
                     c_int::from(decode_fec),
                     err_buf.as_mut_ptr(),
@@ -319,13 +335,26 @@ mod native_opus {
                 )
             };
             if decoded < 0 {
+                out.clear();
                 let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
                     .to_string_lossy()
                     .into_owned();
                 return Err(msg);
             }
             let exact_len = (decoded as usize) * ch;
-            Ok(self.decode_scratch[..exact_len].to_vec())
+            out.truncate(exact_len);
+            Ok(exact_len)
+        }
+
+        fn decode_internal(
+            &mut self,
+            opus_data: Option<&[u8]>,
+            samples_per_ch: usize,
+            decode_fec: bool,
+        ) -> Result<Vec<f32>, String> {
+            let mut out = Vec::new();
+            self.decode_internal_into(opus_data, samples_per_ch, decode_fec, &mut out)?;
+            Ok(out)
         }
     }
 
@@ -449,6 +478,33 @@ mod fallback_opus {
 
         pub fn decode_plc_f32(&mut self, frame_samples_per_ch: usize) -> Result<Vec<f32>, String> {
             Ok(vec![0.0; frame_samples_per_ch * usize::from(self.channels)])
+        }
+
+        pub fn decode_into(
+            &mut self,
+            opus_data: &[u8],
+            max_samples_per_ch: usize,
+            out: &mut Vec<f32>,
+        ) -> Result<usize, String> {
+            let ch = usize::from(self.channels);
+            let max_total = max_samples_per_ch * ch;
+            out.clear();
+            for pair in opus_data.as_chunks::<2>().0.iter().take(max_total) {
+                let v = i16::from_le_bytes(*pair);
+                out.push(f32::from(v) / 32768.0);
+            }
+            Ok(out.len())
+        }
+
+        pub fn decode_plc_into(
+            &mut self,
+            frame_samples_per_ch: usize,
+            out: &mut Vec<f32>,
+        ) -> Result<usize, String> {
+            let total = frame_samples_per_ch * usize::from(self.channels);
+            out.clear();
+            out.resize(total, 0.0);
+            Ok(total)
         }
     }
 }

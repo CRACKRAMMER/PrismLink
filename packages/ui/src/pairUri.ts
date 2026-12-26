@@ -5,10 +5,11 @@ import type { HumanErrorGuide, Locale, ParsedPairUri } from "./types";
  */
 export function parsePairUri(raw: string): ParsedPairUri | null {
   const trimmed = raw.trim();
-  if (!trimmed.startsWith("prismlink://pair?")) {
+  const prefix = /^prismlink:\/\/pair\?/i.exec(trimmed);
+  if (!prefix) {
     return null;
   }
-  const query = trimmed.slice("prismlink://pair?".length);
+  const query = trimmed.slice(prefix[0].length);
   const params = new URLSearchParams(query);
   const hid = params.get("hid") ?? params.get("host");
   if (!hid || hid.trim().length < 8) {
@@ -25,6 +26,10 @@ export function parsePairUri(raw: string): ParsedPairUri | null {
   const tcpPort = Number(params.get("tcp") ?? "48989");
   const udpPort = Number(params.get("udp") ?? "48990");
   const pinRaw = (params.get("pin") ?? "").replace(/\D/g, "");
+  const scopeRaw = (params.get("scope") ?? "").trim().toLowerCase();
+  const scope: "remote" | "collab" | undefined =
+    scopeRaw === "collab" || scopeRaw === "remote" ? scopeRaw : undefined;
+  const relay = params.get("relay")?.trim() || undefined;
   const expRaw = params.get("exp");
   const expiresUnixSecs = expRaw && /^\d+$/.test(expRaw) ? Number(expRaw) : undefined;
   const nowUnix = Math.floor(Date.now() / 1000);
@@ -36,9 +41,22 @@ export function parsePairUri(raw: string): ParsedPairUri | null {
     tcpPort: Number.isFinite(tcpPort) && tcpPort > 0 && tcpPort <= 65535 ? tcpPort : 48989,
     udpPort: Number.isFinite(udpPort) && udpPort > 0 && udpPort <= 65535 ? udpPort : 48990,
     pin: pinRaw.length === 6 ? pinRaw : undefined,
+    scope,
+    relay,
     expiresUnixSecs,
     expired: expiresUnixSecs !== undefined ? nowUnix > expiresUnixSecs : false,
   };
+}
+
+/**
+ * Format an IP/host + port pair safely for IPv6 (preserving `[::1]:48989` brackets).
+ */
+export function formatHostPort(host: string, port: number): string {
+  const clean = host.trim().replace(/^\[|\]$/g, "");
+  if (clean.includes(":")) {
+    return `[${clean}]:${port}`;
+  }
+  return `${clean}:${port}`;
 }
 
 /**
@@ -144,7 +162,34 @@ export function translateErrorToGuide(
     };
   }
 
-  if (lower.includes("invalid_pin") || lower.includes("pininvalid") || lower.includes("401")) {
+  if (
+    lower.includes("err_protocol_upgrade_required") ||
+    lower.includes("plaintext pin") ||
+    lower.includes("skipped pake")
+  ) {
+    return {
+      code: "PROTOCOL_UPGRADE_REQUIRED",
+      severity: "warn",
+      title: zh ? "双方 PrismLink 版本不兼容，请先升级" : "PrismLink version upgrade required",
+      summary: zh
+        ? "当前版本已启用端到端 PAKE 加密配对，不再兼容旧版明文配对协议。请将两端更新至 PrismLink 0.3.0 或更高版本后重试。"
+        : "This version requires encrypted PAKE pairing and no longer accepts legacy plaintext PIN handshakes. Update both devices to PrismLink 0.3.0+ and retry.",
+      fixSteps: zh
+        ? ["在两端打开「设置 → 检查更新」升级至 PrismLink 0.3.0 或更高版本", "升级完成后重新生成 6 位配对码并建立配对"]
+        : ["Update both devices to PrismLink 0.3.0 or newer in Settings → Updates", "Generate a fresh 6-digit pairing code after updating"],
+      primaryActionLabel: zh ? "重试连接" : "Retry",
+      primaryActionKind: "retry",
+    };
+  }
+
+  if (
+    lower.includes("err_pake_pin_invalid") ||
+    lower.includes("pin_invalid") ||
+    lower.includes("invalid_pin") ||
+    lower.includes("pininvalid") ||
+    lower.includes("invalid or expired pairing pin") ||
+    lower.includes("401")
+  ) {
     return {
       code: "PIN_INVALID",
       severity: "warn",

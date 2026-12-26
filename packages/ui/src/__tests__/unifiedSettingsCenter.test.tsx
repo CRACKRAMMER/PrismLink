@@ -192,4 +192,34 @@ describe("UnifiedSettingsCenter (Phase 4.3 overhaul)", () => {
     expect(html).toContain("统一中继服务器地址");
     expect(html).toContain("需点击保存");
   });
+
+  it("renders Tier-1 global hotkey status and Tier-2 per-device jump in collab category", () => {
+    const html = renderToStaticMarkup(
+      <PrismUiProvider initialLocale="zh-CN">
+        <UnifiedSettingsCenter
+          settings={makeSettings()}
+          onChange={vi.fn()}
+          audioDevices={{ outputs: [], inputs: [] }}
+          cameras={[]}
+          initialCategory="collab"
+          localHostRunning={false}
+          adminAdapter={dummyAdminAdapter}
+          clipboardHotkey="Ctrl+Alt+V"
+          clipboardHotkeyStatus={{
+            spec: "Ctrl+Alt+V",
+            registered: false,
+            backend: "xdg-portal",
+            detail: "portal unavailable",
+          }}
+          onSaveClipboardHotkey={vi.fn()}
+          onOpenClipboardPopup={vi.fn()}
+          onOpenCollaboration={vi.fn()}
+        />
+      </PrismUiProvider>,
+    );
+    expect(html).toContain("第一层：全局默认策略与独立剪贴板浮窗快捷键");
+    expect(html).toContain("第二层：单设备精细覆盖");
+    expect(html).toContain("prismlink --clipboard");
+    expect(html).toContain("前往协同中心配置");
+  });
 });

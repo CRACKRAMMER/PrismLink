@@ -357,6 +357,7 @@ def build_arch_packages(
                     f'  install -Dm644 "{root}/packaging/linux/com.crackrammer.prismlink.desktop" "$pkgdir/usr/share/applications/com.crackrammer.prismlink.desktop"\n'
                     f'  install -Dm644 "{root}/packaging/linux/com.crackrammer.prismlink.stream.desktop" "$pkgdir/usr/share/applications/com.crackrammer.prismlink.stream.desktop"\n'
                     f'  install -Dm644 "{root}/packaging/linux/prismlink.service" "$pkgdir/usr/lib/systemd/user/prismlink.service"\n'
+                    f'  install -Dm644 "{root}/packaging/linux/prismlink-daemon.service" "$pkgdir/usr/lib/systemd/user/prismlink-daemon.service"\n'
                     f'  install -Dm644 "{root}/packaging/linux/prismlink-greeter.service" "$pkgdir/usr/lib/systemd/system/prismlink-greeter.service"\n'
                     f'  install -Dm644 "{root}/packaging/linux/50-prismlink-unlock.rules" "$pkgdir/usr/share/prismlink/50-prismlink-unlock.rules"\n'
                     f'  install -Dm755 "{root}/packaging/linux/setup-sddm-unattended.sh" "$pkgdir/usr/share/prismlink/setup-sddm-unattended.sh"\n'
@@ -441,6 +442,7 @@ def build_linux_tarball(
         shutil.copy2(root / 'packaging' / 'linux' / 'com.crackrammer.prismlink.desktop', stage / 'share' / 'applications' / 'com.crackrammer.prismlink.desktop')
         shutil.copy2(root / 'packaging' / 'linux' / 'com.crackrammer.prismlink.stream.desktop', stage / 'share' / 'applications' / 'com.crackrammer.prismlink.stream.desktop')
         shutil.copy2(root / 'packaging' / 'linux' / 'prismlink.service', stage / 'lib' / 'systemd' / 'user' / 'prismlink.service')
+        shutil.copy2(root / 'packaging' / 'linux' / 'prismlink-daemon.service', stage / 'lib' / 'systemd' / 'user' / 'prismlink-daemon.service')
         shutil.copy2(root / 'packaging' / 'linux' / 'prismlink-greeter.service', stage / 'lib' / 'systemd' / 'system' / 'prismlink-greeter.service')
         shutil.copy2(root / 'packaging' / 'linux' / '50-prismlink-unlock.rules', stage / 'share' / 'prismlink' / '50-prismlink-unlock.rules')
         _copy_atomic(root / 'packaging' / 'linux' / 'setup-sddm-unattended.sh', stage / 'share' / 'prismlink' / 'setup-sddm-unattended.sh', mode=0o755)
@@ -470,6 +472,20 @@ def build_linux_tarball(
             doc_path = root / doc
             if doc_path.is_file():
                 shutil.copy2(doc_path, stage / doc)
+        (stage / 'INSTALL-LINUX.txt').write_text(
+            'PrismLink Linux Tarball Installation Notes\n'
+            '==========================================\n\n'
+            'The bundled systemd user units (lib/systemd/user/prismlink.service and\n'
+            'lib/systemd/user/prismlink-daemon.service) expect /usr/bin/prismlink.\n\n'
+            'Install binaries and user units:\n'
+            '  sudo install -Dm755 bin/prismlink /usr/bin/prismlink\n'
+            '  sudo install -Dm755 bin/prismlink-relay /usr/bin/prismlink-relay\n'
+            '  install -Dm644 lib/systemd/user/prismlink.service ~/.config/systemd/user/prismlink.service\n'
+            '  install -Dm644 lib/systemd/user/prismlink-daemon.service ~/.config/systemd/user/prismlink-daemon.service\n'
+            '  systemctl --user daemon-reload\n'
+            '  systemctl --user enable --now prismlink-daemon.service prismlink.service\n',
+            encoding='utf-8',
+        )
 
         tmp = dest.with_name(f'.{dest.name}.tmp.{os.getpid()}')
         with tarfile.open(tmp, 'w:gz') as tar:

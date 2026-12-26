@@ -9,13 +9,13 @@ use crossbeam_channel::{Receiver, Sender};
 use prismlink_host_core::{AudioBackend, AudioStreamHandle, HostError, VirtualMicStatus};
 use prismlink_media_common::{AudioCaptureConfig, AudioPcmFrame, VirtualMicConfig};
 use tracing::{info, warn};
-use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, IAudioCaptureClient,
-    IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eConsole, eRender,
+    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE,
+    IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
+    MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eConsole, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PropVariantClear, PropVariantToStringAlloc,
@@ -24,6 +24,7 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize, STGM_READ,
 };
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::core::GUID;
 
@@ -46,6 +47,16 @@ impl Drop for ComInitGuard {
     fn drop(&mut self) {
         if self.0 {
             unsafe { CoUninitialize() };
+        }
+    }
+}
+
+struct EventHandleGuard(HANDLE);
+
+impl Drop for EventHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            let _ = unsafe { CloseHandle(self.0) };
         }
     }
 }
@@ -216,14 +227,46 @@ impl AudioBackend for WindowsWasapiAudioBackend {
                             sub_format == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
                         });
                     let buf_duration_100ns: i64 = 200_000; // 20 ms
-                    let init_res = client.Initialize(
-                        AUDCLNT_SHAREMODE_SHARED,
-                        AUDCLNT_STREAMFLAGS_LOOPBACK,
-                        buf_duration_100ns,
-                        0,
-                        mix_ptr,
-                        None,
-                    );
+                    // Prefer event-driven WASAPI loopback where supported; automatically fall back
+                    // to standard loopback if the endpoint driver rejects EVENTCALLBACK+LOOPBACK.
+                    let mut event_guard: Option<EventHandleGuard> = None;
+                    let init_res = match CreateEventW(None, false, false, None) {
+                        Ok(ev) => {
+                            let guard = EventHandleGuard(ev);
+                            match client.Initialize(
+                                AUDCLNT_SHAREMODE_SHARED,
+                                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                buf_duration_100ns,
+                                0,
+                                mix_ptr,
+                                None,
+                            ) {
+                                Ok(()) if client.SetEventHandle(guard.0).is_ok() => {
+                                    event_guard = Some(guard);
+                                    Ok(())
+                                }
+                                _ => {
+                                    drop(guard);
+                                    client.Initialize(
+                                        AUDCLNT_SHAREMODE_SHARED,
+                                        AUDCLNT_STREAMFLAGS_LOOPBACK,
+                                        buf_duration_100ns,
+                                        0,
+                                        mix_ptr,
+                                        None,
+                                    )
+                                }
+                            }
+                        }
+                        Err(_) => client.Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            AUDCLNT_STREAMFLAGS_LOOPBACK,
+                            buf_duration_100ns,
+                            0,
+                            mix_ptr,
+                            None,
+                        ),
+                    };
                     CoTaskMemFree(Some(mix_ptr.cast()));
                     if let Err(e) = init_res {
                         warn!(error = %e, "WASAPI Loopback Initialize failed; retrying");
@@ -245,6 +288,7 @@ impl AudioBackend for WindowsWasapiAudioBackend {
                         src_sample_rate,
                         bits,
                         is_float,
+                        event_driven = event_guard.is_some(),
                         requested_layout = ?config.layout,
                         "WASAPI Loopback system audio capture active"
                     );
@@ -269,7 +313,11 @@ impl AudioBackend for WindowsWasapiAudioBackend {
                             Err(_) => 0,
                         };
                         if pkt_frames == 0 {
-                            thread::sleep(Duration::from_millis(3));
+                            if let Some(ref ev) = event_guard {
+                                let _ = WaitForSingleObject(ev.0, 20);
+                            } else {
+                                thread::sleep(Duration::from_millis(8));
+                            }
                             continue;
                         }
                         while pkt_frames > 0 && !stop_bg.load(Ordering::Acquire) {

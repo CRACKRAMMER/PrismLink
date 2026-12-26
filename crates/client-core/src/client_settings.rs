@@ -528,6 +528,7 @@ pub struct ClientHotkeySettings {
     pub switch_display: KeyChord,
     pub force_idr: KeyChord,
     pub toggle_shortcut_passthrough: KeyChord,
+    pub toggle_clipboard: KeyChord,
 }
 
 impl Default for ClientHotkeySettings {
@@ -552,6 +553,7 @@ impl ClientHotkeySettings {
             switch_display: KeyChord::new(true, true, true, false, "D"),
             force_idr: KeyChord::new(true, true, true, false, "I"),
             toggle_shortcut_passthrough: KeyChord::new(true, true, true, false, "K"),
+            toggle_clipboard: KeyChord::new(true, true, false, false, "V"),
         }
     }
 
@@ -574,10 +576,11 @@ impl ClientHotkeySettings {
             switch_display: KeyChord::new(true, false, true, false, "F7"),
             force_idr: KeyChord::new(true, false, true, false, "F8"),
             toggle_shortcut_passthrough: KeyChord::new(true, false, true, false, "F9"),
+            toggle_clipboard: KeyChord::new(true, false, true, false, "F12"),
         }
     }
 
-    pub fn named_bindings(&self) -> [(&'static str, &KeyChord); 12] {
+    pub fn named_bindings(&self) -> [(&'static str, &KeyChord); 13] {
         [
             ("toggle_hud", &self.toggle_hud),
             ("toggle_hud_visibility", &self.toggle_hud_visibility),
@@ -594,6 +597,7 @@ impl ClientHotkeySettings {
                 "toggle_shortcut_passthrough",
                 &self.toggle_shortcut_passthrough,
             ),
+            ("toggle_clipboard", &self.toggle_clipboard),
         ]
     }
 

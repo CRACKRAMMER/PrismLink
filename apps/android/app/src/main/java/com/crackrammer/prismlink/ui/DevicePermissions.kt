@@ -379,9 +379,6 @@ internal fun DevicePermissions(zh: Boolean, peer: AndroidPairedPeer, notice: (St
     fun rule(key: String, enabled: Boolean) = save(acl.copy(rules = acl.rules + (key to enabled)))
     val blockedClipboard = acl.rules["block.clipboard"] == true
     val blockedFiles = acl.rules["block.files"] == true
-    val inputAllowed = acl.rules["remote.input"] != false
-    val remoteAllowed = acl.incomingRemoteControl != "deny" && inputAllowed
-    val viewHint = zh.tr("仅查看时暂停剪贴板、文件、手柄和电源操作，保留原有偏好。", "View-only pauses clipboard, files, gamepad and power controls. Your preferences are kept.")
     val policies = mapOf(
         "deny" to zh.tr("禁止", "Deny"),
         "ask" to zh.tr("每次询问", "Ask each time"),
@@ -413,7 +410,26 @@ internal fun DevicePermissions(zh: Boolean, peer: AndroidPairedPeer, notice: (St
                 Text(zh.tr("我已核对", "Reviewed"))
             }
         }
-        SyncDetail(zh.tr("按需套用场景预设，或展开下方逐项微调（不会自动放开无人值守远控）。", "Apply an opt-in preset or fine-tune below (never auto-enables unattended remote access)."))
+        RuleGroup(zh.tr("连接审批（允许远控本机）", "Connection approval"), policies[acl.incomingRemoteControl].orEmpty()) {
+            policies.forEach { (key, label) ->
+                Row(
+                    Modifier.fillMaxWidth().clickable {
+                        if (key == "unattended") pendingUnattended = true else save(acl.copy(incomingRemoteControl = key))
+                    },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(
+                        selected = acl.incomingRemoteControl == key,
+                        onClick = {
+                            if (key == "unattended") pendingUnattended = true else save(acl.copy(incomingRemoteControl = key))
+                        },
+                    )
+                    Text(label)
+                }
+            }
+            SyncDetail(zh.tr("远控期间默认启用触控、键鼠与手柄输入，剪贴板与传文件自动遵循下方日常协同权限。", "Touch, keyboard, mouse and gamepad are enabled by default during remote control; clipboard and files follow everyday collaboration below."))
+        }
+        SyncDetail(zh.tr("日常协同：按需套用场景预设，或展开下方逐项微调（不会自动放开无人值守远控）。", "Everyday collaboration: apply an opt-in preset or fine-tune below (never auto-enables unattended remote access)."))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             FilterChip(
                 selected = acl.allowClipboard && acl.allowNotifications && acl.allowFileShare && acl.allowMediaControl,
@@ -470,24 +486,18 @@ internal fun DevicePermissions(zh: Boolean, peer: AndroidPairedPeer, notice: (St
                     Toggle(zh.tr("仅在应用内保留", "In-app only"), acl.clipboardInAppOnly) { save(acl.copy(clipboardInAppOnly = it)) }
                     if (!acl.clipboardInAppOnly) {
                         SyncDetail(zh.tr("局域网自动获取上限 · MB", "LAN auto-fetch limit · MB"))
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            listOf(0u, 1u, 5u, 16u, 64u).forEach { mb ->
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            listOf(0u, 1u, 2u, 4u, 8u, 16u, 64u).forEach { mb ->
                                 FilterChip(
                                     selected = acl.clipboardAutoFetchLanMb == mb,
                                     onClick = { save(acl.copy(clipboardAutoFetchLanMb = mb)) },
-                                    label = { Text(if (mb == 0u) zh.tr("关", "Off") else mb.toString()) },
+                                    label = { Text(if (mb == 0u) zh.tr("关", "Off") else "${mb}MB") },
                                 )
                             }
                         }
                     }
                     SyncDetail(zh.tr("自动跳过系统标记的敏感内容。", "Sensitive clipboard content is skipped."))
                 }
-                Toggle(
-                    zh.tr("远控期间允许", "Allow during remote control"),
-                    acl.rules["remote.clipboard"] == true,
-                    remoteAllowed,
-                ) { rule("remote.clipboard", it) }
-                if (!inputAllowed) SyncDetail(viewHint)
             }
         }
         RuleGroup(
@@ -512,12 +522,6 @@ internal fun DevicePermissions(zh: Boolean, peer: AndroidPairedPeer, notice: (St
                     )
                     FileRules(zh, acl, ::save)
                 }
-                Toggle(
-                    zh.tr("远控期间允许传文件", "Transfers during remote control"),
-                    acl.rules["remote.files"] == true,
-                    remoteAllowed,
-                ) { rule("remote.files", it) }
-                if (!inputAllowed) SyncDetail(viewHint)
             }
         }
         RuleGroup(
@@ -538,31 +542,6 @@ internal fun DevicePermissions(zh: Boolean, peer: AndroidPairedPeer, notice: (St
                     ::save,
                 )
                 NotificationRules(zh, acl, ::save)
-            }
-        }
-        RuleGroup(zh.tr("允许对方远控本机", "Incoming remote control"), policies[acl.incomingRemoteControl].orEmpty()) {
-            policies.forEach { (key, label) ->
-                Row(
-                    Modifier.fillMaxWidth().clickable {
-                        if (key == "unattended") pendingUnattended = true else save(acl.copy(incomingRemoteControl = key))
-                    },
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    RadioButton(
-                        selected = acl.incomingRemoteControl == key,
-                        onClick = {
-                            if (key == "unattended") pendingUnattended = true else save(acl.copy(incomingRemoteControl = key))
-                        },
-                    )
-                    Text(label)
-                }
-            }
-            if (acl.incomingRemoteControl != "deny") {
-                Toggle(zh.tr("键鼠与触控输入", "Keyboard, mouse and touch"), inputAllowed) { rule("remote.input", it) }
-                if (!inputAllowed) SyncDetail(viewHint)
-                Toggle(zh.tr("手柄", "Gamepad"), acl.rules["remote.gamepad"] == true, remoteAllowed) { rule("remote.gamepad", it) }
-                Toggle(zh.tr("电源操作", "Power controls"), acl.rules["remote.power"] == true, remoteAllowed) { rule("remote.power", it) }
-                SyncDetail(zh.tr("剪贴板与传文件可在上方对应功能中设置。", "Set clipboard and file access above."))
             }
         }
         TextButton(onClick = { revoke = true }) { Text(zh.tr("解除配对", "Remove pairing"), color = LocalPrismColors.current.statusDanger) }

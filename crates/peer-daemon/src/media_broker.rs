@@ -209,7 +209,7 @@ impl MediaSessionBroker {
         let current_policy = || {
             let store = self.trust_store.read().unwrap();
             match store.get(&peer_id) {
-                Some(rec) if !rec.revoked => rec.acl.incoming_remote_control,
+                Some(rec) if !rec.revoked => rec.acl.effective_incoming_remote_policy(),
                 _ => IncomingRemotePolicy::Deny,
             }
         };

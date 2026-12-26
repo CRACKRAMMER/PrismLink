@@ -227,6 +227,7 @@ impl Drop for PeerSlotGuard {
                 .control_arbiter
                 .unregister(sid, auto_promote, allow_handoff);
             admin.active_sessions.write().unwrap().remove(&sid);
+            admin.on_session_left();
         }
         let prev = self.gw.active_peers.fetch_sub(1, Ordering::AcqRel);
         if prev <= 1 {
@@ -1097,7 +1098,8 @@ impl Str0mWebRtcGateway {
         let admin_session_id = 0x5745_4200_0000_0000u64 | (peer_id & 0x0000_FFFF_FFFF);
         let (peer_kick_tx, peer_kick_rx) = watch::channel(false);
         let (permissions_tx, permissions_rx) = watch::channel(approved_perms);
-        let (admin_chat_tx, admin_chat_rx) = mpsc::unbounded_channel::<ChatLogEntry>();
+        let (admin_chat_tx, admin_chat_rx) =
+            mpsc::channel::<ChatLogEntry>(crate::admin_http::ROOM_CHAT_CHANNEL_CAP);
         let chat_history = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
 
         self.active_peer_handles.lock().unwrap().insert(
@@ -1112,7 +1114,7 @@ impl Str0mWebRtcGateway {
         let mut effective_perms = approved_perms;
         let mut initial_control_snap: Option<crate::ControlStateSnapshot> = None;
         let mut arbiter_ev_rx: Option<mpsc::UnboundedReceiver<crate::ControlArbiterEvent>> = None;
-        let registered_admin_sid = if let Some(admin) = self
+        let (registered_admin_sid, initial_chat_replay) = if let Some(admin) = self
             .admin_state
             .read()
             .unwrap()
@@ -1180,12 +1182,12 @@ impl Str0mWebRtcGateway {
                     permissions_tx,
                     file_send_tx: None,
                     chat_tx: admin_chat_tx,
-                    chat_history: chat_history.clone(),
                 },
             );
-            Some(admin_session_id)
+            let replay = admin.on_session_joined(None);
+            (Some(admin_session_id), replay)
         } else {
-            None
+            (None, Vec::new())
         };
         let slot_guard = PeerSlotGuard {
             gw: Arc::clone(self),
@@ -1283,6 +1285,7 @@ impl Str0mWebRtcGateway {
                 permissions_rx,
                 admin_chat_rx,
                 chat_history,
+                initial_chat_replay,
             )
             .await;
         });
@@ -1534,8 +1537,9 @@ async fn run_str0m_peer_loop(
     mut arbiter_ev_rx: Option<mpsc::UnboundedReceiver<crate::ControlArbiterEvent>>,
     mut peer_kick_rx: watch::Receiver<bool>,
     mut permissions_rx: watch::Receiver<SessionPermissions>,
-    mut admin_chat_rx: mpsc::UnboundedReceiver<ChatLogEntry>,
+    mut admin_chat_rx: mpsc::Receiver<ChatLogEntry>,
     chat_history: Arc<Mutex<VecDeque<ChatLogEntry>>>,
+    mut initial_chat_replay: Vec<ChatLogEntry>,
 ) {
     let mut video_rx = gw.video_tx.subscribe();
     let mut audio_rx = gw.audio_tx.subscribe();
@@ -1655,6 +1659,19 @@ async fn run_str0m_peer_loop(
                             if let Some(snap) = initial_control_snap.take() {
                                 let ctrl_msg = control_state_to_web_json(&snap);
                                 pending_replies.push_back(ctrl_msg);
+                            }
+                            for past in initial_chat_replay.drain(..) {
+                                pending_replies.push_back(
+                                    serde_json::json!({
+                                        "type": "chat",
+                                        "message_id": past.message_id,
+                                        "sender": past.sender_name,
+                                        "from_host": past.from_host,
+                                        "text": past.text,
+                                        "timestamp_unix": past.timestamp_unix,
+                                    })
+                                    .to_string(),
+                                );
                             }
                         }
                     }
@@ -2130,6 +2147,15 @@ struct WebPeerState {
     pending_downloads: VecDeque<PendingWebDownload>,
     chat_history: Option<Arc<Mutex<VecDeque<ChatLogEntry>>>>,
     on_drop_gw: Option<Arc<Str0mWebRtcGateway>>,
+    task_sem: WebPeerTaskSem,
+}
+
+struct WebPeerTaskSem(Arc<tokio::sync::Semaphore>);
+
+impl Default for WebPeerTaskSem {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(2)))
+    }
 }
 
 fn flush_web_replies<E>(
@@ -2263,6 +2289,7 @@ impl Default for WebPeerState {
             pending_downloads: VecDeque::new(),
             chat_history: None,
             on_drop_gw: None,
+            task_sem: WebPeerTaskSem::default(),
         }
     }
 }
@@ -2869,6 +2896,20 @@ async fn handle_web_control_json_async(
                     "WebRTC",
                     format!("{action:?} dry_run={dry_run} => {message}"),
                 );
+                if accepted
+                    && !dry_run
+                    && matches!(
+                        action,
+                        proto::RemotePowerAction::Shutdown
+                            | proto::RemotePowerAction::Restart
+                            | proto::RemotePowerAction::Sleep
+                    )
+                {
+                    admin
+                        .shutdown_kind
+                        .store(crate::HostShutdownKind::OsPowerOff as u8, Ordering::Release);
+                    let _ = admin.shutdown_tx.send(true);
+                }
             }
             replies.push(
                 serde_json::json!({
@@ -3023,11 +3064,14 @@ fn handle_web_control_json(
         "switch_display" if !state.effective_view_only() => {
             let display_id = val.get("display_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             state.active_display_id = display_id;
-            let gw_c = Arc::clone(gw);
-            tokio::task::spawn_blocking(move || {
-                gw_c.switch_standalone_display(display_id);
-                gw_c.request_keyframe_from_peer(true);
-            });
+            if let Ok(permit) = state.task_sem.0.clone().try_acquire_owned() {
+                let gw_c = Arc::clone(gw);
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    gw_c.switch_standalone_display(display_id);
+                    gw_c.request_keyframe_from_peer(true);
+                });
+            }
             replies.push(
                 serde_json::json!({
                     "type": "display_switched",
@@ -3221,29 +3265,39 @@ fn handle_web_control_json(
         }
         "chat" => {
             if let Some(text) = val.get("text").and_then(|v| v.as_str()) {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() && trimmed.len() <= 2048 {
+                if let Some(admin) = gw
+                    .admin_state
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                {
+                    let sid = state.admin_session_id.unwrap_or(0);
+                    let _ = admin.submit_peer_room_chat(sid, state.client_name.clone(), text);
+                } else if let Some(clean) = crate::admin_http::sanitize_room_chat_text(text) {
                     let ts = unix_now_secs();
                     let msg_id = (ts << 16) ^ u64::from(rand::random::<u16>());
+                    let entry = ChatLogEntry {
+                        message_id: msg_id,
+                        sender_name: state.client_name.clone(),
+                        sender_session_id: state.admin_session_id.map(|s| s.to_string()),
+                        from_host: false,
+                        text: clean.clone(),
+                        timestamp_unix: ts,
+                    };
                     if let Some(hist_arc) = &state.chat_history {
                         let mut hist = hist_arc.lock().unwrap();
                         if hist.len() >= 64 {
                             hist.pop_front();
                         }
-                        hist.push_back(ChatLogEntry {
-                            message_id: msg_id,
-                            sender_name: state.client_name.clone(),
-                            from_host: false,
-                            text: trimmed.to_owned(),
-                            timestamp_unix: ts,
-                        });
+                        hist.push_back(entry);
                     }
                     let msg = serde_json::json!({
                         "type": "chat",
                         "message_id": msg_id,
                         "sender": state.client_name,
                         "from_host": false,
-                        "text": trimmed,
+                        "text": clean,
                         "timestamp_unix": ts,
                     })
                     .to_string();
@@ -3346,42 +3400,23 @@ fn handle_web_control_json(
                         .unwrap()
                         .as_ref()
                         .and_then(Weak::upgrade)
+                    && !admin.try_claim_vcam(sid)
                 {
-                    let cur_owner = admin.vcam_owner_session_id.load(Ordering::Acquire);
-                    let owner_alive = cur_owner != 0
-                        && cur_owner != sid
-                        && admin
-                            .active_sessions
-                            .read()
-                            .unwrap()
-                            .contains_key(&cur_owner);
-                    if owner_alive {
-                        replies.push(
-                            serde_json::json!({
-                                "type": "camera_status",
-                                "active": false,
-                                "error": "virtual camera is currently in use by another session",
-                            })
-                            .to_string(),
-                        );
-                        return replies;
-                    }
+                    replies.push(
+                        serde_json::json!({
+                            "type": "camera_status",
+                            "active": false,
+                            "error": "virtual camera is currently in use by another session",
+                        })
+                        .to_string(),
+                    );
+                    return replies;
                 }
                 state.camera_width = width;
                 state.camera_height = height;
                 match vcam.start(width, height, fps) {
                     Ok(()) => {
                         state.camera_active = true;
-                        if let Some(sid) = state.admin_session_id
-                            && let Some(admin) = gw
-                                .admin_state
-                                .read()
-                                .unwrap()
-                                .as_ref()
-                                .and_then(Weak::upgrade)
-                        {
-                            admin.vcam_owner_session_id.store(sid, Ordering::Release);
-                        }
                         replies.push(
                             serde_json::json!({
                                 "type": "camera_status",
@@ -3395,6 +3430,21 @@ fn handle_web_control_json(
                     }
                     Err(e) => {
                         state.camera_active = false;
+                        if let Some(sid) = state.admin_session_id
+                            && let Some(admin) = gw
+                                .admin_state
+                                .read()
+                                .unwrap()
+                                .as_ref()
+                                .and_then(Weak::upgrade)
+                        {
+                            let _ = admin.vcam_owner_session_id.compare_exchange(
+                                sid,
+                                0,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
+                        }
                         replies.push(
                             serde_json::json!({
                                 "type": "camera_status",
@@ -3476,13 +3526,14 @@ fn handle_web_control_json(
                         uv_len.checked_mul(2).and_then(|u2| y_len.checked_add(u2))
                     && raw_bytes.len() == expected
                 {
+                    let buf = Bytes::from(raw_bytes);
                     let frame = CameraFrameI420 {
                         width,
                         height,
                         pts_us,
-                        y_plane: raw_bytes[..y_len].to_vec(),
-                        u_plane: raw_bytes[y_len..y_len + uv_len].to_vec(),
-                        v_plane: raw_bytes[y_len + uv_len..].to_vec(),
+                        y_plane: buf.slice(..y_len),
+                        u_plane: buf.slice(y_len..y_len + uv_len),
+                        v_plane: buf.slice(y_len + uv_len..),
                     };
                     let _ = vcam.push_frame_i420(&frame);
                 }
@@ -3513,11 +3564,16 @@ fn handle_web_control_json(
                         byte_len: bytes.len() as u64,
                     }],
                 };
-                let fetcher: Arc<dyn ClipboardLazyFetcher> =
-                    Arc::new(InlineStaticClipboardFetcher { data: bytes });
-                tokio::spawn(async move {
-                    let _ = cb.advertise_remote_offer(meta, fetcher).await;
-                });
+                if let Ok(permit) = state.task_sem.0.clone().try_acquire_owned() {
+                    let fetcher: Arc<dyn ClipboardLazyFetcher> =
+                        Arc::new(InlineStaticClipboardFetcher { data: bytes });
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Err(err) = cb.advertise_remote_offer(meta, fetcher).await {
+                            tracing::warn!(%err, "WebRTC remote text clipboard apply failed");
+                        }
+                    });
+                }
             }
         }
         "clipboard_image" => {
@@ -3544,11 +3600,16 @@ fn handle_web_control_json(
                         byte_len: bytes.len() as u64,
                     }],
                 };
-                let fetcher: Arc<dyn ClipboardLazyFetcher> =
-                    Arc::new(InlineStaticClipboardFetcher { data: bytes });
-                tokio::spawn(async move {
-                    let _ = cb.advertise_remote_offer(meta, fetcher).await;
-                });
+                if let Ok(permit) = state.task_sem.0.clone().try_acquire_owned() {
+                    let fetcher: Arc<dyn ClipboardLazyFetcher> =
+                        Arc::new(InlineStaticClipboardFetcher { data: bytes });
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Err(err) = cb.advertise_remote_offer(meta, fetcher).await {
+                            tracing::warn!(%err, "WebRTC remote image clipboard apply failed");
+                        }
+                    });
+                }
             }
         }
         _ => {}

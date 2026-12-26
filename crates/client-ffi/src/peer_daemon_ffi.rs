@@ -4,7 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use prismlink_media_common::{ClipboardOsMetadata, LocalClipboardV2Ingest};
 use prismlink_peer_daemon::{PeerDaemon, PeerDaemonOptions};
@@ -90,6 +90,9 @@ impl From<AndroidPerPeerAcl> for PerPeerAcl {
 pub struct AndroidPairedPeer {
     pub device_id: String,
     pub display_name: String,
+    pub custom_alias: Option<String>,
+    pub trust_source: String,
+    pub last_dial_error: Option<String>,
     pub platform_os: String,
     pub connected: bool,
     pub via_relay: bool,
@@ -139,14 +142,14 @@ pub struct AndroidClipboardHistoryItem {
 /// Unified PrismLink 2.0 Android Peer Daemon handle hosted inside `ForegroundService`.
 #[derive(uniffi::Object)]
 pub struct PrismLinkPeerDaemon {
-    rt: Mutex<Option<tokio::runtime::Runtime>>,
+    rt: RwLock<Option<tokio::runtime::Runtime>>,
     daemon: Arc<PeerDaemon>,
     ui_queue: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl PrismLinkPeerDaemon {
     fn block_on<F: std::future::Future>(&self, fut: F) -> Result<F::Output, PrismLinkFfiError> {
-        let guard = self.rt.lock().unwrap();
+        let guard = self.rt.read().unwrap();
         let rt = guard
             .as_ref()
             .ok_or_else(|| PrismLinkFfiError::ConnectionFailed {
@@ -159,7 +162,7 @@ impl PrismLinkPeerDaemon {
 impl Drop for PrismLinkPeerDaemon {
     fn drop(&mut self) {
         self.daemon.shutdown_connections();
-        if let Ok(mut guard) = self.rt.lock()
+        if let Ok(mut guard) = self.rt.write()
             && let Some(rt) = guard.take()
         {
             rt.shutdown_timeout(std::time::Duration::from_millis(500));
@@ -222,7 +225,7 @@ impl PrismLinkPeerDaemon {
         });
 
         Ok(Arc::new(Self {
-            rt: Mutex::new(Some(rt)),
+            rt: RwLock::new(Some(rt)),
             daemon,
             ui_queue,
         }))
@@ -292,6 +295,9 @@ impl PrismLinkPeerDaemon {
                 AndroidPairedPeer {
                     device_id: p.record.device_id.to_string(),
                     display_name: p.record.display_name,
+                    custom_alias: p.record.custom_alias,
+                    trust_source: p.record.trust_source.clone(),
+                    last_dial_error: p.last_dial_error,
                     platform_os: p.record.platform_os,
                     connected: p.connected,
                     via_relay: p.via_relay,
@@ -350,6 +356,32 @@ impl PrismLinkPeerDaemon {
                 reason: e.to_string(),
             })?;
         Ok(())
+    }
+
+    pub fn rename_peer(
+        &self,
+        device_id: String,
+        alias: Option<String>,
+    ) -> Result<(), PrismLinkFfiError> {
+        let id = device_id
+            .parse::<DeviceId>()
+            .map_err(|e| PrismLinkFfiError::InvalidAddress {
+                reason: e.to_string(),
+            })?;
+        self.daemon
+            .rename_peer(id, alias)
+            .map_err(|e| PrismLinkFfiError::ConnectionFailed {
+                reason: e.to_string(),
+            })?;
+        Ok(())
+    }
+
+    pub fn set_local_device_name(&self, name: String) -> Result<String, PrismLinkFfiError> {
+        self.daemon.set_local_device_name(name).map_err(ffi_failure)
+    }
+
+    pub fn reconnect_all(&self) {
+        self.daemon.trigger_reconnect_all();
     }
 
     pub fn set_collaboration_enabled(&self, enabled: bool) -> Result<(), PrismLinkFfiError> {
@@ -933,13 +965,14 @@ impl MediaPlatformBridge for AndroidBridge {
         let (command, value) = match action {
             MediaControlAction::Play => ("play", 0),
             MediaControlAction::Pause => ("pause", 0),
+            MediaControlAction::PlayPause => ("play_pause", 0),
             MediaControlAction::Next => ("next", 0),
             MediaControlAction::Previous => ("previous", 0),
             MediaControlAction::Seek(ms) => ("seek", ms),
             MediaControlAction::SetVolume(pct) => ("set_volume", u64::from(pct.min(100))),
             MediaControlAction::Mute => ("mute", 0),
             MediaControlAction::Unmute => ("unmute", 0),
-            _ => return Err("unsupported".to_owned()),
+            MediaControlAction::ToggleMute => ("toggle_mute", 0),
         };
         let cb = Arc::clone(&self.0);
         let pid_owned = player_id.to_owned();
@@ -949,5 +982,44 @@ impl MediaPlatformBridge for AndroidBridge {
                 .await
                 .map_err(|_| "execution_failed".to_owned())?;
         if code.is_empty() { Ok(()) } else { Err(code) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rwlock_runtime_allows_concurrent_block_on_without_deadlock() {
+        let rt_lock: Arc<RwLock<Option<tokio::runtime::Runtime>>> = Arc::new(RwLock::new(Some(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        )));
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let lock = Arc::clone(&rt_lock);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let guard = lock.read().unwrap();
+                let rt = guard.as_ref().unwrap();
+                rt.block_on(async move {
+                    tokio::time::timeout(std::time::Duration::from_secs(2), b.wait())
+                        .await
+                        .expect("concurrent FFI block_on calls must not serialize or deadlock");
+                });
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let rt = rt_lock.write().unwrap().take();
+        if let Some(rt) = rt {
+            rt.shutdown_timeout(std::time::Duration::from_secs(1));
+        }
     }
 }

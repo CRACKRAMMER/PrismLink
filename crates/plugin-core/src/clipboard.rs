@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -88,6 +89,10 @@ pub struct ClipboardPlugin {
     lru_cache: Mutex<ClipboardImageLruCache>,
     pending_grants: Mutex<HashMap<(DeviceId, String), oneshot::Sender<ClipboardBlobGrantMsg>>>,
     applier: Arc<dyn OsClipboardApplier>,
+    global_enabled: AtomicBool,
+    global_enabled_tx: tokio::sync::watch::Sender<bool>,
+    global_in_app_only: AtomicBool,
+    global_lan_auto_fetch_mb: AtomicU32,
 }
 
 impl ClipboardPlugin {
@@ -102,6 +107,7 @@ impl ClipboardPlugin {
             max_cache_bytes
         };
         let lru_cache = ClipboardImageLruCache::open(cache_dir, cap)?;
+        let (global_enabled_tx, _) = tokio::sync::watch::channel(true);
         Ok(Self {
             history: Mutex::new(ClipboardV2History::new()),
             advertised: Mutex::new(HashMap::new()),
@@ -109,7 +115,61 @@ impl ClipboardPlugin {
             lru_cache: Mutex::new(lru_cache),
             pending_grants: Mutex::new(HashMap::new()),
             applier,
+            global_enabled: AtomicBool::new(true),
+            global_enabled_tx,
+            global_in_app_only: AtomicBool::new(false),
+            global_lan_auto_fetch_mb: AtomicU32::new(4),
         })
+    }
+
+    /// Global master switch for clipboard history, sync, fetching, and OS writes.
+    /// Turning it off immediately invalidates in-flight clipboard tasks without affecting
+    /// other plugins (file transfer, media control) or active peer connections.
+    pub fn set_global_enabled(&self, enabled: bool) {
+        self.global_enabled.store(enabled, Ordering::Release);
+        self.global_enabled_tx.send_replace(enabled);
+        if !enabled {
+            self.watches.lock().unwrap().clear();
+            self.advertised.lock().unwrap().clear();
+            self.pending_grants.lock().unwrap().clear();
+        }
+    }
+
+    pub fn is_globally_enabled(&self) -> bool {
+        self.global_enabled.load(Ordering::Acquire)
+    }
+
+    fn require_globally_enabled(&self) -> Result<(), PluginError> {
+        if self.is_globally_enabled() {
+            Ok(())
+        } else {
+            Err(PluginError::AclDenied {
+                plugin_id: PLUGIN_ID_CLIPBOARD.into(),
+            })
+        }
+    }
+
+    /// Update global clipboard policy defaults from `daemon.toml` (hot-reloadable).
+    pub fn set_global_policy(&self, in_app_only: bool, lan_auto_fetch_mb: u32) {
+        self.global_in_app_only
+            .store(in_app_only, Ordering::Release);
+        self.global_lan_auto_fetch_mb
+            .store(lan_auto_fetch_mb.min(64), Ordering::Release);
+    }
+
+    fn effective_in_app_only(&self, acl: &PerPeerAcl) -> bool {
+        acl.clipboard_in_app_only || self.global_in_app_only.load(Ordering::Acquire)
+    }
+
+    fn effective_lan_auto_fetch_mb(&self, acl: &PerPeerAcl) -> u32 {
+        let global = self.global_lan_auto_fetch_mb.load(Ordering::Acquire);
+        if global == 0 {
+            0
+        } else if acl.clipboard_auto_fetch_lan_mb == 4 {
+            global
+        } else {
+            acl.clipboard_auto_fetch_lan_mb
+        }
     }
 
     fn watch(&self, id: DeviceId, key: &'static str) -> tokio::sync::watch::Receiver<()> {
@@ -147,6 +207,101 @@ impl ClipboardPlugin {
         self.history.lock().unwrap().list()
     }
 
+    pub fn latest_item(&self) -> Option<ClipboardHistoryItem> {
+        self.history.lock().unwrap().latest()
+    }
+
+    pub fn latest_os_applied_item(&self) -> Option<ClipboardHistoryItem> {
+        self.history.lock().unwrap().latest_os_applied()
+    }
+
+    pub fn delete_item(&self, item_id: &str) -> bool {
+        self.history.lock().unwrap().delete_item(item_id)
+    }
+
+    pub fn clear_history(&self, include_pinned: bool) -> usize {
+        self.history.lock().unwrap().clear_history(include_pinned)
+    }
+
+    pub fn toggle_pin(&self, item_id: &str) -> Option<bool> {
+        self.history.lock().unwrap().toggle_pin(item_id)
+    }
+
+    /// Apply any clipboard history entry (LOCAL or REMOTE) back to the OS clipboard with
+    /// anti-loop protection armed. Local items bypass per-peer ACL checks.
+    pub async fn apply_item(
+        &self,
+        ctx: &PluginContext,
+        item_id: &str,
+    ) -> Result<usize, PluginError> {
+        self.require_globally_enabled()?;
+        let item = self
+            .history
+            .lock()
+            .unwrap()
+            .find_by_item_id(item_id)
+            .cloned()
+            .ok_or_else(|| {
+                PluginError::InvalidPayload(format!("unknown clipboard item {item_id}"))
+            })?;
+        let local_id = ctx.local_device_id().to_string();
+        if item.origin_device_id == local_id {
+            if let Some(text) = item.inline_text {
+                self.history
+                    .lock()
+                    .unwrap()
+                    .arm_remote_anti_loop(Instant::now(), item.blake3_hash);
+                self.applier
+                    .apply_text(&text)
+                    .await
+                    .map_err(PluginError::Config)?;
+                return Ok(text.len());
+            }
+            let blob_id = item.blob_id.as_deref().ok_or_else(|| {
+                PluginError::InvalidPayload("local clipboard item missing blob_id".into())
+            })?;
+            let bytes = self.lru_cache.lock().unwrap().get(blob_id).ok_or_else(|| {
+                PluginError::InvalidPayload("local clipboard blob was evicted from cache".into())
+            })?;
+            self.history
+                .lock()
+                .unwrap()
+                .arm_remote_anti_loop(Instant::now(), item.blake3_hash);
+            self.apply_bytes_to_os(item.kind, &bytes).await?;
+            return Ok(bytes.len());
+        }
+        let pid: DeviceId = item
+            .origin_device_id
+            .parse()
+            .map_err(|_| PluginError::InvalidPayload("invalid origin_device_id".into()))?;
+        let bytes = self.fetch_blob_from_peer(ctx, pid, item_id, true).await?;
+        Ok(bytes.len())
+    }
+
+    /// Apply externally bridged clipboard content (e.g. from local Host WebRTC DataChannel)
+    /// onto the OS clipboard via the single daemon watcher while arming anti-loop protection.
+    pub async fn apply_bridged_content(
+        &self,
+        kind: ClipboardItemKind,
+        bytes: &[u8],
+    ) -> Result<(), PluginError> {
+        self.require_globally_enabled()?;
+        if bytes.len() as u64 > CLIPBOARD_MAX_BLOB_BYTES {
+            return Err(PluginError::InvalidPayload(
+                "bridged clipboard payload exceeds 64 MiB limit".into(),
+            ));
+        }
+        if kind == ClipboardItemKind::Image {
+            validate_clipboard_png_bytes(bytes).map_err(PluginError::SecurityRejected)?;
+        }
+        let hash = blake3_hash_bytes(bytes);
+        self.history
+            .lock()
+            .unwrap()
+            .arm_remote_anti_loop(Instant::now(), hash);
+        self.apply_bytes_to_os(kind, bytes).await
+    }
+
     pub fn get_cached_blob(&self, blob_id: &str) -> Option<Vec<u8>> {
         self.lru_cache.lock().unwrap().get(blob_id)
     }
@@ -172,6 +327,7 @@ impl ClipboardPlugin {
         text: &str,
         os_meta: &ClipboardOsMetadata,
     ) -> Result<LocalClipboardV2Ingest, PluginError> {
+        self.require_globally_enabled()?;
         if is_sensitive_clipboard_metadata(os_meta) || is_sensitive_prismlink_payload(text) {
             return Ok(LocalClipboardV2Ingest::RejectedSensitive);
         }
@@ -203,6 +359,8 @@ impl ClipboardPlugin {
             image_height: 0,
             blob_id: blob_id.clone(),
             local_blob_ready: true,
+            pinned: false,
+            applied_to_os: true,
         };
 
         let outcome = self
@@ -227,6 +385,7 @@ impl ClipboardPlugin {
         raw_image_bytes: &[u8],
         os_meta: &ClipboardOsMetadata,
     ) -> Result<LocalClipboardV2Ingest, PluginError> {
+        self.require_globally_enabled()?;
         if is_sensitive_clipboard_metadata(os_meta) {
             return Ok(LocalClipboardV2Ingest::RejectedSensitive);
         }
@@ -258,6 +417,8 @@ impl ClipboardPlugin {
             image_height: normalized.height,
             blob_id: Some(blob_id.clone()),
             local_blob_ready: true,
+            pinned: false,
+            applied_to_os: true,
         };
 
         let outcome = self
@@ -284,6 +445,7 @@ impl ClipboardPlugin {
         item_id: &str,
         apply_to_os: bool,
     ) -> Result<Vec<u8>, PluginError> {
+        self.require_globally_enabled()?;
         let item = self
             .history
             .lock()
@@ -300,10 +462,13 @@ impl ClipboardPlugin {
         }
         let permission = rule(item.kind, true);
         let mut cancel = self.watch(peer_id, permission);
+        let mut enabled_rx = self.global_enabled_tx.subscribe();
         ctx.require(peer_id, permission)?;
+        self.require_globally_enabled()?;
         tokio::select! {
             biased;
             _=cancel.changed()=>Err(PluginError::AclDenied{plugin_id:PLUGIN_ID_CLIPBOARD.into()}),
+            _=enabled_rx.wait_for(|v| !*v)=>Err(PluginError::AclDenied{plugin_id:PLUGIN_ID_CLIPBOARD.into()}),
             res=self.fetch_authorized(ctx,peer_id,item,apply_to_os)=>res,
         }
     }
@@ -325,6 +490,10 @@ impl ClipboardPlugin {
                     .apply_text(&text)
                     .await
                     .map_err(PluginError::Config)?;
+                self.history
+                    .lock()
+                    .unwrap()
+                    .mark_applied_to_os(&item.item_id);
             }
             return Ok(text.into_bytes());
         }
@@ -346,6 +515,10 @@ impl ClipboardPlugin {
                     .unwrap()
                     .arm_remote_anti_loop(Instant::now(), item.blake3_hash);
                 self.apply_bytes_to_os(item.kind, &cached).await?;
+                self.history
+                    .lock()
+                    .unwrap()
+                    .mark_applied_to_os(&item.item_id);
             }
             return Ok(cached);
         }
@@ -442,14 +615,20 @@ impl ClipboardPlugin {
         }
 
         ctx.require(peer_id, rule(item.kind, true))?;
+        self.require_globally_enabled()?;
         self.lru_cache.lock().unwrap().put(&blob_id, &payload)?;
         self.history.lock().unwrap().mark_blob_ready(&blob_id);
         if apply_to_os {
+            self.require_globally_enabled()?;
             self.history
                 .lock()
                 .unwrap()
                 .arm_remote_anti_loop(Instant::now(), item.blake3_hash);
             self.apply_bytes_to_os(item.kind, &payload).await?;
+            self.history
+                .lock()
+                .unwrap()
+                .mark_applied_to_os(&item.item_id);
         }
         Ok(payload)
     }
@@ -471,6 +650,9 @@ impl ClipboardPlugin {
     }
 
     async fn push_item_to_peers(&self, ctx: &PluginContext, item: &ClipboardHistoryItem) {
+        if !self.is_globally_enabled() {
+            return;
+        }
         let msg = item_to_proto(ctx.local_device_id(), item);
         for peer in ctx.list_connected_peers() {
             if ctx.peer_acl(&peer.device_id).is_some_and(|acl| {
@@ -509,11 +691,11 @@ impl PeerPlugin for ClipboardPlugin {
     }
 
     fn is_allowed(&self, acl: &PerPeerAcl) -> bool {
-        acl.allows_plugin(PLUGIN_ID_CLIPBOARD)
+        self.is_globally_enabled() && acl.allows_plugin(PLUGIN_ID_CLIPBOARD)
     }
 
     async fn on_peer_disconnected(&self, _ctx: &PluginContext, peer_id: DeviceId) {
-        self.enforce_policy(peer_id, &PerPeerAcl::default());
+        self.enforce_policy(peer_id, &PerPeerAcl::deny_all());
         self.pending_grants
             .lock()
             .unwrap()
@@ -528,6 +710,9 @@ impl PeerPlugin for ClipboardPlugin {
     ) -> Result<(), PluginError> {
         match env.msg_type {
             MSG_CLIPBOARD_V2_SYNC => {
+                if !self.is_globally_enabled() {
+                    return Ok(());
+                }
                 let msg = ClipboardV2SyncMsg::decode(env.payload.as_ref())
                     .map_err(|e| PluginError::InvalidPayload(e.to_string()))?;
                 if msg.blake3_hash.len() != 32 {
@@ -577,6 +762,12 @@ impl PeerPlugin for ClipboardPlugin {
                     None
                 };
                 let blob_id = (!msg.blob_id.is_empty()).then(|| msg.blob_id.clone());
+                let (thumbnail_bytes, thumbnail_mime) =
+                    prismlink_media_common::validate_clipboard_thumbnail(
+                        &msg.thumbnail_bytes,
+                        &msg.thumbnail_mime,
+                    )
+                    .unwrap_or_default();
                 let item = ClipboardHistoryItem {
                     item_id: msg.item_id.chars().take(128).collect(),
                     origin_device_id: peer_id.to_string(),
@@ -588,22 +779,31 @@ impl PeerPlugin for ClipboardPlugin {
                     byte_len: msg.byte_len,
                     inline_text: inline_text.clone(),
                     preview_text: msg.preview_text.chars().take(256).collect(),
-                    thumbnail_bytes: msg.thumbnail_bytes.to_vec(),
-                    thumbnail_mime: msg.thumbnail_mime.chars().take(64).collect(),
+                    thumbnail_bytes,
+                    thumbnail_mime,
                     image_width: msg.image_width,
                     image_height: msg.image_height,
                     blob_id,
                     local_blob_ready: inline_text.is_some(),
+                    pinned: false,
+                    applied_to_os: false,
                 };
 
-                let acl = ctx.peer_acl(&peer_id).unwrap_or_default();
+                if !self.is_globally_enabled() {
+                    return Ok(());
+                }
+                let Some(acl) = ctx.peer_acl(&peer_id) else {
+                    return Ok(());
+                };
                 let via_relay = ctx.connected_peer(&peer_id).is_some_and(|p| p.via_relay);
+                let eff_in_app_only = self.effective_in_app_only(&acl);
+                let eff_lan_mb = self.effective_lan_auto_fetch_mb(&acl);
                 let action = self.history.lock().unwrap().ingest_remote(
                     Instant::now(),
                     item.clone(),
                     via_relay,
-                    acl.clipboard_in_app_only,
-                    acl.clipboard_auto_fetch_lan_mb,
+                    eff_in_app_only,
+                    eff_lan_mb,
                 );
 
                 if action == RemoteClipboardApplyAction::SuppressedDuplicate {
@@ -614,6 +814,9 @@ impl PeerPlugin for ClipboardPlugin {
                 if action == RemoteClipboardApplyAction::ApplyInlineToOsClipboard
                     && let Some(ref text) = inline_text
                 {
+                    if !self.is_globally_enabled() {
+                        return Ok(());
+                    }
                     ctx.require(peer_id, rule(kind, true))?;
                     auto_applied = self.applier.apply_text(text).await.is_ok();
                 } else if action == RemoteClipboardApplyAction::AutoFetchBulkAndApply
@@ -626,9 +829,11 @@ impl PeerPlugin for ClipboardPlugin {
                         .await
                     {
                         Ok(payload) => {
-                            let still_auto_apply = ctx.peer_acl(&peer_id).is_some_and(|a| {
-                                !a.clipboard_in_app_only && a.permits(rule(item.kind, true))
-                            });
+                            let still_auto_apply = self.is_globally_enabled()
+                                && ctx.peer_acl(&peer_id).is_some_and(|a| {
+                                    !self.effective_in_app_only(&a)
+                                        && a.permits(rule(item.kind, true))
+                                });
                             if still_auto_apply {
                                 self.history
                                     .lock()
@@ -647,6 +852,13 @@ impl PeerPlugin for ClipboardPlugin {
                             );
                         }
                     }
+                }
+
+                if auto_applied {
+                    self.history
+                        .lock()
+                        .unwrap()
+                        .mark_applied_to_os(&item.item_id);
                 }
 
                 ctx.emit_ui_event(PluginUiEvent::ClipboardItemAdded {
@@ -668,6 +880,26 @@ impl PeerPlugin for ClipboardPlugin {
             MSG_CLIPBOARD_BLOB_REQUEST => {
                 let req = ClipboardBlobRequestMsg::decode(env.payload.as_ref())
                     .map_err(|e| PluginError::InvalidPayload(e.to_string()))?;
+                if !self.is_globally_enabled() {
+                    let denied = ClipboardBlobGrantMsg {
+                        blob_id: req.blob_id,
+                        granted: false,
+                        transfer_token: Bytes::new(),
+                        total_bytes: 0,
+                        blake3_hash: Bytes::new(),
+                        mime_type: String::new(),
+                        reason: "clipboard sync disabled".into(),
+                    };
+                    ctx.send_message(
+                        peer_id,
+                        PLUGIN_ID_CLIPBOARD,
+                        MSG_CLIPBOARD_BLOB_GRANT,
+                        env.msg_seq,
+                        &denied,
+                    )
+                    .await?;
+                    return Ok(());
+                }
                 ctx.require(peer_id, self.outbound_rule(peer_id, &req.blob_id)?)?;
                 let effective_cap = if req.max_bytes == 0 {
                     CLIPBOARD_MAX_BLOB_BYTES
@@ -731,6 +963,9 @@ impl PeerPlugin for ClipboardPlugin {
                 Ok(())
             }
             MSG_CLIPBOARD_BLOB_GRANT => {
+                if !self.is_globally_enabled() {
+                    return Ok(());
+                }
                 let grant = ClipboardBlobGrantMsg::decode(env.payload.as_ref())
                     .map_err(|e| PluginError::InvalidPayload(e.to_string()))?;
                 if let Some(tx) = self
@@ -763,9 +998,12 @@ impl PeerPlugin for ClipboardPlugin {
         }
         validate_blob_id(&meta.item_id)
             .map_err(|e| PluginError::SecurityRejected(e.to_string()))?;
+        self.require_globally_enabled()?;
         let permission = self.outbound_rule(peer_id, &meta.item_id)?;
         let mut cancel = self.watch(peer_id, permission);
+        let mut enabled_rx = self.global_enabled_tx.subscribe();
         ctx.require(peer_id, permission)?;
+        self.require_globally_enabled()?;
         let Some(data) = self.lru_cache.lock().unwrap().get(&meta.item_id) else {
             return Err(PluginError::InvalidPayload(format!(
                 "clipboard blob '{}' unavailable for bulk download",
@@ -776,6 +1014,7 @@ impl PeerPlugin for ClipboardPlugin {
         tokio::select! {
             biased;
             _=cancel.changed()=>return Err(PluginError::AclDenied{plugin_id:PLUGIN_ID_CLIPBOARD.into()}),
+            _=enabled_rx.wait_for(|v| !*v)=>return Err(PluginError::AclDenied{plugin_id:PLUGIN_ID_CLIPBOARD.into()}),
             res=stream.write_all(&data)=>res?,
         }
         stream.flush().await?;

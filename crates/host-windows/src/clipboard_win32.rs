@@ -1,7 +1,7 @@
 #![cfg(target_os = "windows")]
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -24,9 +24,10 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, WM_APP,
-    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
+    GetWindowLongPtrW, HWND_MESSAGE, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetWindowLongPtrW, TranslateMessage, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_NCDESTROY,
+    WM_RENDERALLFORMATS, WM_RENDERFORMAT, WNDCLASSW,
 };
 use windows::core::PCWSTR;
 
@@ -46,8 +47,6 @@ struct SharedClipboardState {
     next_offer_id: std::sync::atomic::AtomicU64,
 }
 
-static GLOBAL_CLIP_STATE: Mutex<Option<Weak<SharedClipboardState>>> = Mutex::new(None);
-
 unsafe extern "system" fn clip_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -62,31 +61,40 @@ unsafe extern "system" fn clip_wnd_proc(
         }
         return LRESULT(0);
     }
-    let state_opt = GLOBAL_CLIP_STATE
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().and_then(Weak::upgrade));
-    if let Some(st) = state_opt {
+    if msg == WM_NCDESTROY {
+        let ptr =
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *const SharedClipboardState;
+        if !ptr.is_null() {
+            // Reclaim the owned `Arc<SharedClipboardState>` stored in GWLP_USERDATA on window creation.
+            unsafe { drop(Arc::from_raw(ptr)) };
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const SharedClipboardState;
+    if !ptr.is_null() {
+        // SAFETY: `ptr` was created via `Arc::into_raw` and remains valid until `WM_NCDESTROY` on
+        // this exact window thread.
+        let st = unsafe { &*ptr };
         match msg {
             WM_CLIPBOARDUPDATE => {
-                unsafe { capture_local_win32_clipboard(hwnd, &st) };
+                unsafe { capture_local_win32_clipboard(hwnd, st) };
                 return LRESULT(0);
             }
             WM_PRISMLINK_SET_REMOTE_OFFER => {
-                unsafe { register_delayed_render_formats(hwnd, &st) };
+                unsafe { register_delayed_render_formats(hwnd, st) };
                 return LRESULT(0);
             }
             WM_RENDERFORMAT => {
                 let fmt = wparam.0 as u32;
-                unsafe { handle_render_format(&st, fmt) };
+                unsafe { handle_render_format(st, fmt) };
                 return LRESULT(0);
             }
             WM_RENDERALLFORMATS => {
                 unsafe {
                     if OpenClipboard(Some(hwnd)).is_ok() {
-                        handle_render_format(&st, CF_UNICODETEXT_ID);
+                        handle_render_format(st, CF_UNICODETEXT_ID);
                         if st.cf_png != 0 {
-                            handle_render_format(&st, st.cf_png);
+                            handle_render_format(st, st.cf_png);
                         }
                         let _ = CloseClipboard();
                     }
@@ -356,7 +364,7 @@ impl Win32DelayedClipboard {
             cf_viewer_ignore,
             next_offer_id: std::sync::atomic::AtomicU64::new(1),
         });
-        *GLOBAL_CLIP_STATE.lock().unwrap() = Some(Arc::downgrade(&state));
+        let state_bg = Arc::clone(&state);
         let hwnd_raw = Arc::new(std::sync::atomic::AtomicIsize::new(0));
         let hwnd_bg = hwnd_raw.clone();
         let stop_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -391,6 +399,8 @@ impl Win32DelayedClipboard {
                     None,
                     None,
                 ) {
+                    let raw_state = Arc::into_raw(state_bg) as isize;
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_state);
                     hwnd_bg.store(hwnd.0 as isize, std::sync::atomic::Ordering::Release);
                     let _ = ready_tx.try_send(());
                     if stop_bg.load(std::sync::atomic::Ordering::Acquire) {
@@ -440,12 +450,6 @@ impl Drop for Win32DelayedClipboard {
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
-        }
-        if let Ok(mut g) = GLOBAL_CLIP_STATE.lock()
-            && g.as_ref()
-                .is_some_and(|w| w.ptr_eq(&Arc::downgrade(&self.state)))
-        {
-            *g = None;
         }
         if let Ok(mut j) = self.join.lock()
             && let Some(handle) = j.take()

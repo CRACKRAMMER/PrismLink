@@ -1,0 +1,14 @@
+[Unit]
+Description=PrismLink Persistent User-Session Collaboration Daemon
+After=graphical-session.target network-online.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/prismlink daemon
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=graphical-session.target

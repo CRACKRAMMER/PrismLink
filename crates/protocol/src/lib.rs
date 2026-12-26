@@ -8,6 +8,7 @@ pub mod link;
 pub mod negotiation;
 pub mod packet;
 pub mod pair_uri;
+pub mod pake;
 
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/prismlink.v2.rs"));
@@ -42,6 +43,10 @@ pub use packet::{
 };
 pub use pair_uri::{
     MAX_PAIR_URI_ADDRS, PairUriPayload, encode_node_id_b64url, parse_compact_or_full_node_id,
+};
+pub use pake::{
+    PRISMLINK_PAKE_EKM_CONTEXT, PRISMLINK_PAKE_EKM_LABEL, PRISMLINK_PAKE_EKM_LEN, PakeRole,
+    PakeServerChallenge, PrismPakeSession,
 };
 
 #[cfg(test)]

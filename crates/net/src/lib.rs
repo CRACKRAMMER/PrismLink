@@ -17,11 +17,12 @@ pub use bulk::{
     resolve_inbound_collision, write_bulk_proto_msg,
 };
 pub use discovery::{
-    CandidateEndpoint, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, DiscoveredHost, DiscoveredRecord,
-    DiscoveryAggregator, DiscoveryProvider, EndpointSource, MdnsAdvertisementGuard,
-    MdnsDiscoveryProvider, PRISMLINK_MDNS_SERVICE_TYPE, StaticHostProvider,
-    TailscaleDiscoveryProvider, detect_primary_lan_mac, format_mac, is_unscoped_ipv6_link_local,
-    is_usable_mdns_ip, mdns_ip_sort_key, parse_mac,
+    CandidateEndpoint, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT, DiscoveredHost, DiscoveredPeerRecord,
+    DiscoveredRecord, DiscoveryAggregator, DiscoveryProvider, EndpointSource,
+    MdnsAdvertisementGuard, MdnsDiscoveryProvider, PRISMLINK_MDNS_SERVICE_TYPE,
+    PRISMLINK_PEER_MDNS_SERVICE_TYPE, StaticHostProvider, TailscaleDiscoveryProvider,
+    detect_primary_lan_mac, format_mac, is_unscoped_ipv6_link_local, is_usable_mdns_ip,
+    is_virtual_or_tunnel_interface, mdns_ip_sort_key, parse_mac,
 };
 pub use error::NetError;
 pub use prober::{
@@ -51,9 +52,9 @@ pub use tailscale::{
 pub use tls::{
     AlpnRoute, PeerTrustPolicy, build_tls13_client_config, build_tls13_client_config_with_alpn,
     build_tls13_server_config, build_tls13_server_config_with_alpn, build_v2_bulk_client_config,
-    build_v2_control_client_config, build_v2_server_config, export_udp_session_secrets,
-    extract_peer_ed25519_identity, generate_ed25519_tls_identity, generate_self_signed_web_tls_pem,
-    negotiated_alpn_route,
+    build_v2_control_client_config, build_v2_server_config, export_pake_channel_binding,
+    export_udp_session_secrets, extract_peer_ed25519_identity, generate_ed25519_tls_identity,
+    generate_self_signed_web_tls_pem, negotiated_alpn_route,
 };
 pub use transport::{
     NativeTransport, TcpMuxReader, Transport, TransportEvent, read_tcp_mux_frame,

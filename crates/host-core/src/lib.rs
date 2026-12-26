@@ -2,6 +2,7 @@ pub mod admin_http;
 pub mod audit;
 pub mod config;
 pub mod control_arbiter;
+pub mod daemon_clipboard;
 mod device_policy;
 pub mod error;
 pub mod file_browser;
@@ -22,8 +23,9 @@ pub mod webrtc_str0m;
 pub use admin_http::{
     ActiveSessionInfo, AdminHealthItem, AdminOverviewResponse, AdminSettingsPatch,
     AuthorizedClientPolicyPatch, BOOTSTRAP_TOKEN_TTL, ChatLogEntry, HostAdminHandle,
-    HostEventNotification, HostEventNotifier, HostShutdownKind, RunningAdminServer,
-    start_admin_http_server,
+    HostEventNotification, HostEventNotifier, HostShutdownKind, ROOM_CHAT_CHANNEL_CAP,
+    ROOM_CHAT_IDLE_CLEAR_SECS, ROOM_CHAT_MAX_MESSAGES, ROOM_CHAT_REPLAY_COUNT, RoomChatParticipant,
+    RoomChatSnapshot, RunningAdminServer, sanitize_room_chat_text, start_admin_http_server,
 };
 pub use audit::{AuditLogEntry, AuditLogStore};
 pub use config::{DEFAULT_ADMIN_PORT, DEFAULT_WEB_PORT, HostConfig, WaylandBackendMode};

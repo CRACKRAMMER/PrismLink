@@ -1,57 +1,99 @@
-import { Button, Card, Input, Select, Slider, Switch } from "../controls";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
-  Camera,
-  Check,
-  CheckCircle2,
-  Clipboard,
-  Copy,
-  Download,
   FileUp,
-  Globe,
-  KeyRound,
+  MessageSquare,
   Monitor,
   Network,
-  Plus,
-  PowerOff,
   RefreshCw,
-  RotateCcw,
-  Send,
-  Settings,
   Shield,
   Terminal,
-  Trash2,
-  TriangleAlert,
-  Upload,
   Volume2,
-  X,
 } from "lucide-react";
+import { Button, Switch } from "../controls";
 import { usePrismUi } from "../i18n";
 import type {
+  ActiveSessionInfo,
   AdminHealthItem,
   AdminOverviewResponse,
-  AdminSettingsPatch,
   AuthorizedClient,
   AuthorizedClientPolicyPatch,
-  ForcedEncoder,
+  ChatLogEntry,
   HostAdminAdapter,
-  HostAppConfig,
   PendingApprovalInfo,
   PinStatusSnapshot,
-  SessionPermissionsDto,
-  SwEncoderPreset,
-  SwRateControl,
   UnifiedSettingsCategory,
 } from "../types";
-import { downloadSettings } from "./downloadSettings";
-import { SessionChat, useChatReplies } from "./SessionChat";
 import { AuditLogSection } from "./AuditLogSection";
-import { AppUpdateCard } from "./AppUpdateCard";
 import { QrPairingPanel } from "./QrPairingPanel";
+import { RoomChatTab } from "./RoomChatTab";
 import { useToast } from "./ToastViewport";
+import { ActiveSessionsCard } from "./admin/ActiveSessionsCard";
+import { ApprovalsBanner } from "./admin/ApprovalsBanner";
+import { FilePushBar } from "./admin/FilePushBar";
+import {
+  AdminCaptureTab,
+  AdminFullOpsSections,
+  AdminNetworkTab,
+  AdminPeripheralsTab,
+} from "./admin/FullModeSettingsTabs";
+import { HealthCheckTab } from "./admin/HealthCheckTab";
+import { KpiStrip } from "./admin/KpiStrip";
+import { TrustedDevicesCard } from "./admin/TrustedDevicesCard";
+import { UnattendedPasswordBlock } from "./settings/host/SecurityPolicyForm";
+import { SwitchRow } from "./settings/SettingsPrimitives";
+import { useHostSettingsForm } from "./settings/useHostSettingsForm";
 
-export type AdminTab = "pair" | "network" | "capture" | "peripherals" | "ops" | "health";
+export type AdminTab = "pair" | "chat" | "network" | "capture" | "peripherals" | "ops" | "health";
+
+export interface AdminRefreshTargets {
+  pinStatus: boolean;
+  overview: boolean;
+  devices: boolean;
+  approvals: boolean;
+}
+
+export function resolveAdminRefreshTargets(kinds: ReadonlySet<string>): AdminRefreshTargets {
+  const full = kinds.size === 0 || kinds.has("full") || kinds.has("ready");
+  return {
+    pinStatus: full || kinds.has("pin_status") || kinds.has("overview"),
+    overview: full || kinds.has("overview"),
+    devices: full || kinds.has("overview") || kinds.has("devices"),
+    approvals: full || kinds.has("approvals") || kinds.has("overview"),
+  };
+}
+
+export function createAdminEventBatcher(
+  onFlush: (kinds: Set<string>) => void,
+  delayMs = 40,
+) {
+  const pendingKinds = new Set<string>();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
+
+  return {
+    push(kind: string) {
+      if (disposed || kind === "room_chat") return;
+      pendingKinds.add(kind || "overview");
+      if (timer !== undefined) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (disposed) return;
+        const batch = new Set(pendingKinds);
+        pendingKinds.clear();
+        onFlush(batch);
+      }, delayMs);
+    },
+    dispose() {
+      disposed = true;
+      pendingKinds.clear();
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    },
+  };
+}
 
 export interface HostAdminConsoleProps {
   adapter: HostAdminAdapter;
@@ -62,6 +104,7 @@ export interface HostAdminConsoleProps {
   onOpenSettings?: (category?: UnifiedSettingsCategory) => void;
   onOpenCollaboration?: (deviceId?: string) => void;
   onPickFile?: () => Promise<string | null>;
+  onBeforeCopy?: (payload: string) => Promise<void> | void;
   onAdminPortRebound?: (newPort: number, bootstrapUrl?: string | null) => void;
 }
 
@@ -73,6 +116,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
   onOpenSettings,
   onOpenCollaboration,
   onPickFile,
+  onBeforeCopy,
   onAdminPortRebound,
 }) => {
   const { locale, t } = usePrismUi();
@@ -82,10 +126,11 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
 
   const [tab, setTab] = useState<AdminTab>(() => {
     if (initialTab) {
-      if (opsOnly && !["pair", "ops", "health"].includes(initialTab)) return "pair";
+      if (opsOnly && !["pair", "chat", "ops", "health"].includes(initialTab)) return "pair";
       return initialTab;
     }
     const h = typeof window !== "undefined" ? window.location.hash.replace("#", "") : "";
+    if (h === "chat") return "chat";
     if (!opsOnly && (h === "network" || h === "ports")) return "network";
     if (!opsOnly && (h === "capture" || h === "media" || h === "settings")) return "capture";
     if (!opsOnly && (h === "peripherals" || h === "audio")) return "peripherals";
@@ -100,47 +145,21 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
   const [health, setHealth] = useState<AdminHealthItem[]>([]);
   const [auditRevision, refreshAudit] = React.useReducer((value: number) => value + 1, 0);
   const [approvals, setApprovals] = useState<PendingApprovalInfo[]>([]);
-  const [unattendedPwDraft, setUnattendedPwDraft] = useState("");
-  const [fileBrowserRootDraft, setFileBrowserRootDraft] = useState("");
-  const [openChatSessionId, setOpenChatSessionId] = useState<string | null>(null);
-
-  // Drafts for multi-field explicit save groups (ports, host name, hooks, send file)
-  const [hostNameDraft, setHostNameDraft] = useState("");
-  const [bindIpDraft, setBindIpDraft] = useState("0.0.0.0");
-  const [tcpPortDraft, setTcpPortDraft] = useState("48989");
-  const [udpPortDraft, setUdpPortDraft] = useState("48990");
-  const [webPortDraft, setWebPortDraft] = useState("48991");
-  const [adminPortDraft, setAdminPortDraft] = useState("48992");
-  const [tlsCertDraft, setTlsCertDraft] = useState("");
-  const [tlsKeyDraft, setTlsKeyDraft] = useState("");
-  const [relayServerDraft, setRelayServerDraft] = useState("");
-  const [relayKeyDraft, setRelayKeyDraft] = useState("");
-  const [fileSaveDirDraft, setFileSaveDirDraft] = useState("");
-  const [sendFilePath, setSendFilePath] = useState("");
-  const [sendFileSessionId, setSendFileSessionId] = useState("");
-  const [prepCmdDraft, setPrepCmdDraft] = useState("");
-  const [undoCmdDraft, setUndoCmdDraft] = useState("");
-  const [appsDraft, setAppsDraft] = useState<HostAppConfig[]>([]);
-  const draftsInitializedRef = useRef(false);
-
-  const [bitrateMbpsDraft, setBitrateMbpsDraft] = useState<number>(80);
-  const [fecMinParityDraft, setFecMinParityDraft] = useState<string>("10");
-  const [swThreadsDraft, setSwThreadsDraft] = useState<string>("0");
-  const [swVbvMsDraft, setSwVbvMsDraft] = useState<string>("40");
-  const [swCrfDraft, setSwCrfDraft] = useState<string>("23");
-  const [fileRateLimitDraft, setFileRateLimitDraft] = useState<string>("25");
+  const [roomChatDraft, setRoomChatDraft] = useState("");
+  const [roomChatSending, setRoomChatSending] = useState(false);
 
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
-  const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const replyFor = useChatReplies(overview, adapter, setErrorMsg);
   const [copiedCmdId, setCopiedCmdId] = useState<string | null>(null);
   const [liveStatus, setLiveStatus] = useState("");
+
+  const draftsInitializedRef = useRef(false);
   const lastAnnounceRef = useRef("");
   const lastPinJsonRef = useRef("");
   const lastOverviewJsonRef = useRef("");
-  const importInputRef = useRef<HTMLInputElement | null>(null);
+  const tabList = useRef<HTMLDivElement>(null);
+  const previousTab = useRef(tab);
 
   useEffect(() => {
     setConfirmReset(false);
@@ -159,11 +178,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
   const announce = useCallback(
     (msg: string) => {
       if (toast.hasProvider) {
-        toast.pushToast({
-          id: "host-admin-status",
-          tone: "info",
-          message: msg,
-        });
+        toast.pushToast({ id: "host-admin-status", tone: "info", message: msg });
         return;
       }
       let text = msg;
@@ -186,30 +201,35 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
     setErrorMsg(null);
   }, [errorMsg, toast, zh]);
 
-  const hydrateDrafts = useCallback((ov: AdminOverviewResponse) => {
-    setHostNameDraft(ov.settings.host_name);
-    setBindIpDraft(ov.settings.bind_ip);
-    setTcpPortDraft(String(ov.settings.tcp_port));
-    setUdpPortDraft(String(ov.settings.udp_port));
-    setWebPortDraft(String(ov.settings.web_port));
-    setAdminPortDraft(String(ov.settings.admin_port));
-    setTlsCertDraft(ov.settings.web_tls_cert ?? "");
-    setTlsKeyDraft(ov.settings.web_tls_key ?? "");
-    setRelayServerDraft(ov.settings.relay_server ?? "");
-    setRelayKeyDraft("");
-    setFileSaveDirDraft(ov.settings.file_save_dir);
-    setFileBrowserRootDraft(ov.settings.file_browser_root ?? "");
-    setPrepCmdDraft(ov.settings.global_prep_cmd ?? "");
-    setUndoCmdDraft(ov.settings.global_undo_cmd ?? "");
-    setAppsDraft(ov.settings.apps ?? []);
-    setBitrateMbpsDraft(Math.max(5, Math.min(200, Math.round(ov.settings.max_bitrate_kbps / 1000))));
-    setFecMinParityDraft(String(ov.settings.fec_min_parity_percent));
-    setSwThreadsDraft(String(ov.settings.sw_threads));
-    setSwVbvMsDraft(String(ov.settings.sw_vbv_ms));
-    setSwCrfDraft(String(ov.settings.sw_crf));
-    setFileRateLimitDraft(String(ov.settings.file_rate_limit_mbps));
-    draftsInitializedRef.current = true;
-  }, []);
+  const handleAdminPortRebound = useCallback(
+    (newPort: number, bootstrapUrl?: string | null) => {
+      announce(
+        zh
+          ? `/admin 端口已热切换至 127.0.0.1:${newPort}，正在跳转…`
+          : `/admin rebound to 127.0.0.1:${newPort}, redirecting…`,
+      );
+      onAdminPortRebound?.(newPort, bootstrapUrl);
+    },
+    [announce, onAdminPortRebound, zh],
+  );
+
+  const form = useHostSettingsForm({
+    adapter,
+    overview,
+    setOverview,
+    onSuccess: announce,
+    onError: setErrorMsg,
+    onAfterPatch: async (patch) => {
+      setErrorMsg(null);
+      if (patch.enable_webrtc_gateway !== undefined || patch.tcp_port !== undefined) {
+        setPinStatus(await adapter.getPinStatus().catch(() => pinStatus));
+      }
+      refreshAudit();
+    },
+    onAdminPortRebound: handleAdminPortRebound,
+  });
+
+  const { hydrateDrafts, busy, setBusy } = form;
 
   const refreshAll = useCallback(async () => {
     try {
@@ -227,6 +247,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
       setApprovals(apprs);
       if (!draftsInitializedRef.current) {
         hydrateDrafts(ov);
+        draftsInitializedRef.current = true;
       }
       setErrorMsg(null);
     } catch (err) {
@@ -235,50 +256,102 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
   }, [adapter, hydrateDrafts]);
 
   useEffect(() => {
+    let active = true;
     void refreshAll();
-    const id = window.setInterval(() => {
-      if (typeof document !== "undefined" && document.visibilityState !== "visible") {
-        return;
+    const refreshLiveSlices = (kinds: Set<string>) => {
+      if (!active) return;
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      const targets = resolveAdminRefreshTargets(kinds);
+      if (targets.pinStatus) {
+        void adapter
+          .getPinStatus()
+          .then((next) => {
+            if (!active) return;
+            const sig = JSON.stringify(next);
+            if (sig !== lastPinJsonRef.current) {
+              lastPinJsonRef.current = sig;
+              setPinStatus(next);
+            }
+          })
+          .catch(() => {});
       }
-      void adapter
-        .getPinStatus()
-        .then((next) => {
-          const sig = JSON.stringify(next);
-          if (sig !== lastPinJsonRef.current) {
-            lastPinJsonRef.current = sig;
-            setPinStatus(next);
-          }
-        })
-        .catch(() => {});
-      void adapter
-        .getOverview()
-        .then((next) => {
-          const sig = JSON.stringify(next);
-          if (sig !== lastOverviewJsonRef.current) {
-            lastOverviewJsonRef.current = sig;
-            setOverview(next);
-          }
-        })
-        .catch(() => {});
-      if (adapter.listApprovals) {
-        void adapter.listApprovals().then(setApprovals).catch(() => {});
+      if (targets.overview) {
+        void adapter
+          .getOverview()
+          .then((next) => {
+            if (!active) return;
+            const sig = JSON.stringify(next);
+            if (sig !== lastOverviewJsonRef.current) {
+              lastOverviewJsonRef.current = sig;
+              setOverview(next);
+            }
+          })
+          .catch(() => {});
       }
-    }, 1500);
-    return () => window.clearInterval(id);
+      if (targets.devices) {
+        void adapter
+          .listDevices()
+          .then((next) => {
+            if (active) setDevices(next);
+          })
+          .catch(() => {});
+      }
+      if (targets.approvals && adapter.listApprovals) {
+        void adapter
+          .listApprovals()
+          .then((next) => {
+            if (active) setApprovals(next);
+          })
+          .catch(() => {});
+      }
+    };
+    const batcher = createAdminEventBatcher((batch) => {
+      refreshLiveSlices(batch);
+    }, 40);
+    const unsubscribe = adapter.subscribeEvents?.((kind) => {
+      if (!active) return;
+      batcher.push(kind);
+    });
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        refreshLiveSlices(new Set(["full"]));
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
+    const fallbackMs = adapter.subscribeEvents ? 15000 : 4000;
+    const id = window.setInterval(() => refreshLiveSlices(new Set(["full"])), fallbackMs);
+    return () => {
+      active = false;
+      batcher.dispose();
+      window.clearInterval(id);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
+      unsubscribe?.();
+    };
   }, [adapter, refreshAll]);
 
-  const handleGeneratePin = async () => {
-    setBusy(true);
-    try {
-      const next = await adapter.issuePin();
-      setPinStatus(next);
-      setErrorMsg(null);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
+  React.useLayoutEffect(() => {
+    const list = tabList.current;
+    const selected = list?.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (!list || !selected) return;
+    if (previousTab.current !== tab) {
+      previousTab.current = tab;
+      const panel = list.nextElementSibling;
+      if (panel instanceof HTMLElement && panel.getBoundingClientRect().top < list.getBoundingClientRect().bottom) {
+        const inset = Number.parseFloat(getComputedStyle(list).insetBlockStart) || 0;
+        panel.style.scrollMarginBlockStart = `${inset + list.offsetHeight + 12}px`;
+        panel.scrollIntoView({ block: "start", inline: "nearest" });
+        panel.style.removeProperty("scroll-margin-block-start");
+      }
     }
-  };
+    const { left, right } = list.getBoundingClientRect();
+    const rect = selected.getBoundingClientRect();
+    if (rect.left < left) list.scrollLeft += rect.left - left;
+    else if (rect.right > right) list.scrollLeft += rect.right - right;
+  }, [tab, locale, opsOnly]);
 
   const runAdminAction = async (action: () => Promise<void>) => {
     setBusy(true);
@@ -292,13 +365,27 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
     }
   };
 
+  const handleGeneratePin = async () => {
+    setBusy(true);
+    try {
+      setPinStatus(await adapter.issuePin());
+      setErrorMsg(null);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const decide = (request: PendingApprovalInfo, choice: "control" | "view" | "reject") =>
-    runAdminAction(async () => {
+    void runAdminAction(async () => {
       const { decided } = await adapter.decideApproval!(
         request.request_id,
-        choice === "reject" ? { accepted: false, reason: "rejected_by_host" } : { accepted: true, view_only: choice === "view" },
+        choice === "reject"
+          ? { accepted: false, reason: "rejected_by_host" }
+          : { accepted: true, view_only: choice === "view" },
       );
-      setApprovals(prev => prev.filter(item => item.request_id !== request.request_id));
+      setApprovals((prev) => prev.filter((item) => item.request_id !== request.request_id));
       if (!decided) throw new Error(zh ? "此请求已失效" : "This request is no longer pending");
       const name = request.client_name;
       if (choice === "reject") announce(zh ? `已拒绝 ${name}` : `Rejected ${name}`);
@@ -306,275 +393,117 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
       else announce(zh ? `已允许 ${name} 控制` : `Approved ${name}`);
     });
 
-  const handleRevoke = async (clientId: string) => {
+  const handleRevoke = (clientId: string) => {
     if (confirmRevokeId !== clientId) {
       setConfirmRevokeId(clientId);
       return;
     }
-    setBusy(true);
-    try {
+    void runAdminAction(async () => {
       await adapter.revokeDevice(clientId);
       setConfirmRevokeId(null);
       setDevices(await adapter.listDevices());
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
+    });
   };
 
-  const handleDisconnectSession = async (sessionId: string) => {
-    setBusy(true);
-    try {
+  const handleDisconnectSession = (sessionId: string) =>
+    void runAdminAction(async () => {
       await adapter.disconnectSession(sessionId);
       setOverview(await adapter.getOverview());
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
 
-  const handlePatch = async (patch: AdminSettingsPatch, successMsg?: string) => {
-    setBusy(true);
-    try {
-      const next = await adapter.updateSettings(patch);
-      setOverview(next);
-      // Sync only fields actually modified by this patch so unrelated dirty form drafts stay intact
-      if (patch.host_name !== undefined) setHostNameDraft(next.settings.host_name);
-      if (patch.bind_ip !== undefined) setBindIpDraft(next.settings.bind_ip);
-      if (patch.tcp_port !== undefined) setTcpPortDraft(String(next.settings.tcp_port));
-      if (patch.udp_port !== undefined) setUdpPortDraft(String(next.settings.udp_port));
-      if (patch.web_port !== undefined) setWebPortDraft(String(next.settings.web_port));
-      if (patch.admin_port !== undefined) setAdminPortDraft(String(next.settings.admin_port));
-      if (patch.web_tls_cert !== undefined) setTlsCertDraft(next.settings.web_tls_cert ?? "");
-      if (patch.web_tls_key !== undefined) setTlsKeyDraft(next.settings.web_tls_key ?? "");
-      if (patch.relay_server !== undefined) setRelayServerDraft(next.settings.relay_server ?? "");
-      if (patch.relay_key !== undefined) setRelayKeyDraft("");
-      if (patch.file_save_dir !== undefined) setFileSaveDirDraft(next.settings.file_save_dir);
-      if (patch.file_browser_root !== undefined) setFileBrowserRootDraft(next.settings.file_browser_root ?? "");
-      if (patch.global_prep_cmd !== undefined) setPrepCmdDraft(next.settings.global_prep_cmd ?? "");
-      if (patch.global_undo_cmd !== undefined) setUndoCmdDraft(next.settings.global_undo_cmd ?? "");
-      if (patch.apps !== undefined) setAppsDraft(next.settings.apps ?? []);
-      if (patch.max_bitrate_kbps !== undefined) {
-        setBitrateMbpsDraft(Math.max(5, Math.min(200, Math.round(next.settings.max_bitrate_kbps / 1000))));
-      }
-      if (patch.fec_min_parity_percent !== undefined) {
-        setFecMinParityDraft(String(next.settings.fec_min_parity_percent));
-      }
-      if (patch.sw_threads !== undefined) setSwThreadsDraft(String(next.settings.sw_threads));
-      if (patch.sw_vbv_ms !== undefined) setSwVbvMsDraft(String(next.settings.sw_vbv_ms));
-      if (patch.sw_crf !== undefined) setSwCrfDraft(String(next.settings.sw_crf));
-      if (patch.file_rate_limit_mbps !== undefined) {
-        setFileRateLimitDraft(String(next.settings.file_rate_limit_mbps));
-      }
-      setErrorMsg(null);
-      if (patch.enable_webrtc_gateway !== undefined || patch.tcp_port !== undefined) {
-        setPinStatus(await adapter.getPinStatus().catch(() => pinStatus));
-      }
-      refreshAudit();
-      if (next.rebound_admin_port) {
-        announce(
-          zh
-            ? `/admin 端口已热切换至 127.0.0.1:${next.rebound_admin_port}，正在跳转…`
-            : `/admin rebound to 127.0.0.1:${next.rebound_admin_port}, redirecting…`,
-        );
-        if (onAdminPortRebound) {
-          onAdminPortRebound(next.rebound_admin_port, next.rebound_bootstrap_url);
-        }
-      } else if (successMsg) {
-        announce(successMsg);
-      }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const handleGrantControl = (sess: ActiveSessionInfo) =>
+    void runAdminAction(async () => {
+      const granted = await adapter.grantControl!(sess.session_id);
+      if (!granted) throw new Error(zh ? "未能移交控制权" : "Control transfer failed");
+      setOverview(await adapter.getOverview());
+      announce(zh ? `已将控制权移交给 ${sess.client_name}` : `Granted control to ${sess.client_name}`);
+    });
 
-  const handleUpdateDevicePolicy = async (
+  const handleUpdateDevicePolicy = (
     clientId: string,
     patch: AuthorizedClientPolicyPatch,
     successMsg: string,
   ) => {
     if (!adapter.updateDevicePolicy) return;
-    setBusy(true);
-    try {
-      const updated = await adapter.updateDevicePolicy(clientId, patch);
+    void runAdminAction(async () => {
+      const updated = await adapter.updateDevicePolicy!(clientId, patch);
       setDevices((prev) => prev.map((d) => (d.client_id === clientId ? updated : d)));
       setErrorMsg(null);
       announce(successMsg);
-      refreshAudit();
+    });
+  };
+
+  const handleCopyCommand = (id: string, cmd: string) => {
+    void navigator.clipboard
+      .writeText(cmd)
+      .then(() => {
+        setCopiedCmdId(id);
+        announce(t("admin.pin.copied"));
+        window.setTimeout(() => setCopiedCmdId(null), 2000);
+      })
+      .catch(() => announce(t("common.copy_failed")));
+  };
+
+  const sessions = overview?.active_sessions ?? [];
+  const handleSendRoomChat = async (): Promise<ChatLogEntry | null> => {
+    const trimmed = roomChatDraft.trim();
+    if (!trimmed || roomChatSending) return null;
+    setRoomChatSending(true);
+    try {
+      let sent: ChatLogEntry;
+      if (adapter.sendRoomChat) {
+        sent = await adapter.sendRoomChat(trimmed);
+      } else if (adapter.sendSessionChat && sessions.length > 0) {
+        sent = await adapter.sendSessionChat(sessions[0].session_id, trimmed);
+      } else {
+        throw new Error(zh ? "当前管理通道不支持会议室聊天" : "Room chat is unavailable");
+      }
+      setRoomChatDraft("");
+      setErrorMsg(null);
+      return sent;
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
+      return null;
     } finally {
-      setBusy(false);
+      setRoomChatSending(false);
     }
   };
-
-  const handleCopyCommand = async (id: string, cmd: string) => {
-    try {
-      await navigator.clipboard.writeText(cmd);
-      setCopiedCmdId(id);
-      announce(t("admin.pin.copied"));
-      window.setTimeout(() => setCopiedCmdId(null), 2000);
-    } catch {
-      announce(t("common.copy_failed"));
-    }
-  };
-
-  const tabList = React.useRef<HTMLDivElement>(null);
-  const previousTab = useRef(tab);
-  React.useLayoutEffect(() => {
-    const list = tabList.current;
-    const selected = list?.querySelector<HTMLElement>('[aria-selected="true"]');
-    if (!list || !selected) return;
-    if (previousTab.current !== tab) {
-      previousTab.current = tab;
-      const panel = list.nextElementSibling;
-      if (panel instanceof HTMLElement && panel.getBoundingClientRect().top < list.getBoundingClientRect().bottom) {
-        // The tab list is sticky. Anchor on the panel below it in the scrollable content.
-        const inset = Number.parseFloat(getComputedStyle(list).insetBlockStart) || 0;
-        panel.style.scrollMarginBlockStart = `${inset + list.offsetHeight + 12}px`;
-        panel.scrollIntoView({ block: "start", inline: "nearest" });
-        panel.style.removeProperty("scroll-margin-block-start");
-      }
-    }
-    // Reveal the selected tab without scrolling the page on a deep link.
-    const { left, right } = list.getBoundingClientRect();
-    const rect = selected.getBoundingClientRect();
-    if (rect.left < left) list.scrollLeft += rect.left - left;
-    else if (rect.right > right) list.scrollLeft += rect.right - right;
-  }, [tab, locale, opsOnly]);
 
   const okCount = health.filter((h) => h.ok).length;
   const s = overview?.settings;
-
-  // Bind the draft to the displayed session. A polling refresh must never
-  // redirect a pending push when the selected client leaves or reconnects.
-  const sessions = overview?.active_sessions ?? [];
-  const recipientId = sendFileSessionId || (!sendFilePath && sessions.length === 1 ? sessions[0].session_id : "");
-  const recipient = sessions.find((session) => session.session_id === recipientId);
-  const canReceive = (session: (typeof sessions)[number]) =>
-    session.transport !== "webrtc-str0m" && session.is_controller !== false
-      && !session.permissions?.view_only && session.permissions?.allow_file_transfer !== false;
-  const canPush = s?.file_transfer_enabled !== false && recipient && canReceive(recipient);
-  const filePushControls = (
-    <>
-      <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
-        {onPickFile && (
-          <Button
-            type="button"
-            className="pl-btn"
-            disabled={busy}
-            onClick={async () => {
-              const picked = await onPickFile();
-              if (picked) {
-                if (!sendFileSessionId && recipientId) setSendFileSessionId(recipientId);
-                setSendFilePath(picked);
-              }
-            }}
-          >
-            <FileUp size={13} aria-hidden="true" />
-            <span>{zh ? "选择文件…" : "Browse…"}</span>
-          </Button>
-        )}
-        <Input
-          type="text"
-          className="pl-input font-mono"
-          style={{ flex: "1 1 240px", minInlineSize: 0 }}
-          aria-label={zh ? "本机文件路径" : "Local file path"}
-          placeholder={onPickFile ? (zh ? "点击左侧「选择文件」或粘贴路径…" : "Click Browse or paste path…") : "/tmp/sample.bin"}
-          value={sendFilePath}
-          disabled={busy}
-          onChange={(ev) => {
-            if (!sendFileSessionId && recipientId) setSendFileSessionId(recipientId);
-            setSendFilePath(ev.target.value);
-          }}
-        />
-        <Select
-          className="pl-select"
-          style={{ inlineSize: "210px", maxInlineSize: "100%" }}
-          aria-label={zh ? "文件接收会话" : "File recipient"}
-          value={recipientId}
-          disabled={busy || sessions.length === 0}
-          onChange={(ev) => setSendFileSessionId(ev.target.value)}
-        >
-          <option value="" disabled>{zh ? "选择接收端" : "Choose a recipient"}</option>
-          {recipientId && !recipient && (
-            <option value={recipientId} disabled>{zh ? "接收端已断开" : "Recipient disconnected"}</option>
-          )}
-          {sessions.map((session) => (
-            <option key={session.session_id} value={session.session_id} disabled={!canReceive(session)}>
-              {session.client_name} ({session.session_id})
-              {session.transport === "webrtc-str0m"
-                ? (zh ? " · Web 端需主动下载" : " · Web clients download directly")
-                : canReceive(session) ? "" : zh ? " · 不可接收" : " · Unavailable"}
-            </option>
-          ))}
-        </Select>
-        <Button
-          type="button"
-          className="pl-btn pl-btn-primary"
-          disabled={busy || !sendFilePath.trim() || !canPush}
-          onClick={async () => {
-            if (!adapter.sendFileToSession || !canPush || !recipient) return;
-            setBusy(true);
-            try {
-              const res = await adapter.sendFileToSession(sendFilePath.trim(), recipient.session_id);
-              if (!res.transfer_started) throw new Error(zh ? "文件未加入发送队列" : "File was not queued");
-              setSendFilePath("");
-              setErrorMsg(null);
-              announce(zh ? `已将文件加入发往 ${recipient.client_name} 的队列` : `File queued for ${recipient.client_name}`);
-            } catch (err) {
-              setErrorMsg(err instanceof Error ? err.message : String(err));
-            } finally {
-              setBusy(false);
-            }
-          }}
-        >
-          <Send size={13} aria-hidden="true" />
-          <span>{zh ? "立即推送" : "Push File"}</span>
-        </Button>
-      </div>
-      {!canPush && (
-        <div className="pl-muted" style={{ fontSize: "12px" }}>
-          {s?.file_transfer_enabled === false
-            ? (zh ? "被控端已关闭文件传输" : "File transfer is disabled on the host")
-            : !sessions.length
-              ? (zh ? "等待主控端连接" : "Waiting for a client to connect")
-              : recipient?.transport === "webrtc-str0m"
-                ? (zh ? "Web 端不接收推送，请在远端文件浏览器中下载" : "Web clients cannot receive pushes. Download from Remote Files instead.")
-              : recipient
-                ? (zh ? "此会话没有文件接收权限" : "This session cannot receive files")
-                : (zh ? "请选择接收文件的会话" : "Select the session that should receive this file")}
-        </div>
-      )}
-    </>
-  );
-
   const adminTabs: Array<{ id: AdminTab; label: string; Icon: React.FC<{ size?: number }> }> = opsOnly
     ? [
         { id: "pair", label: zh ? "配对与信任设备" : "Pairing & Trusted Devices", Icon: Shield },
+        { id: "chat", label: zh ? "会议室聊天" : "Room Chat", Icon: MessageSquare },
         { id: "ops", label: zh ? "审计日志与传文件" : "Audit & File Push", Icon: Terminal },
-        {
-          id: "health",
-          label: `${zh ? "环境体检" : "Health"} (${okCount}/${health.length})`,
-          Icon: Activity,
-        },
+        { id: "health", label: `${zh ? "环境体检" : "Health"} (${okCount}/${health.length})`, Icon: Activity },
       ]
     : [
         { id: "pair", label: zh ? "配对与设备" : "Pairing & Devices", Icon: Shield },
+        { id: "chat", label: zh ? "会议室聊天" : "Room Chat", Icon: MessageSquare },
         { id: "network", label: zh ? "端口与网络" : "Ports & Network", Icon: Network },
         { id: "capture", label: zh ? "采集编码与隐私" : "Capture & Encoder", Icon: Monitor },
         { id: "peripherals", label: zh ? "音频外设与传输" : "Audio & Transfer", Icon: Volume2 },
         { id: "ops", label: zh ? "钩子与审计日志" : "Apps, Hooks & Audit", Icon: Terminal },
-        {
-          id: "health",
-          label: `${zh ? "环境体检" : "Health"} (${okCount}/${health.length})`,
-          Icon: Activity,
-        },
+        { id: "health", label: `${zh ? "环境体检" : "Health"} (${okCount}/${health.length})`, Icon: Activity },
       ];
+
+  const filePushBar = adapter.sendFileToSession ? (
+    <FilePushBar
+      zh={zh}
+      adapter={adapter}
+      sessions={sessions}
+      fileTransferEnabled={s?.file_transfer_enabled !== false}
+      busy={busy}
+      setBusy={setBusy}
+      onPickFile={onPickFile}
+      onSuccess={(msg) => {
+        setErrorMsg(null);
+        announce(msg);
+      }}
+      onError={setErrorMsg}
+    />
+  ) : null;
 
   return (
     <div
@@ -589,15 +518,7 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
       }}
     >
       {showHeader && (
-        <header
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: "12px",
-          }}
-        >
+        <header style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
           <div>
             <h1 style={{ margin: 0, fontSize: "20px", fontWeight: 700, letterSpacing: "-0.025em" }}>
               {t("admin.title")}
@@ -618,26 +539,14 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                   gap: "6px",
                   padding: "4px 11px",
                   borderRadius: "999px",
-                  background:
-                    overview.active_sessions.length > 0
-                      ? "var(--status-lan-soft)"
-                      : "var(--bg-elevated)",
-                  color:
-                    overview.active_sessions.length > 0
-                      ? "var(--status-lan)"
-                      : "var(--text-secondary)",
+                  background: sessions.length > 0 ? "var(--status-lan-soft)" : "var(--bg-elevated)",
+                  color: sessions.length > 0 ? "var(--status-lan)" : "var(--text-secondary)",
                   fontSize: "12px",
                   fontWeight: 600,
                 }}
               >
-                <span
-                  className="pl-status-radar"
-                  data-live={overview.active_sessions.length > 0 ? "true" : "false"}
-                  aria-hidden="true"
-                />
-                {overview.active_sessions.length > 0
-                  ? `${overview.active_sessions.length} ${zh ? "个活跃会话" : "active"}`
-                  : `127.0.0.1:${overview.admin_port}`}
+                <span className="pl-status-radar" data-live={sessions.length > 0 ? "true" : "false"} aria-hidden="true" />
+                {sessions.length > 0 ? `${sessions.length} ${zh ? "个活跃会话" : "active"}` : `127.0.0.1:${overview.admin_port}`}
               </span>
             )}
             <Button type="button" className="pl-btn" onClick={() => { refreshAudit(); void refreshAll(); }}>
@@ -648,120 +557,15 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
         </header>
       )}
 
-      {/* Compact Host Hardware, Network & Health KPI Strip */}
       {overview && (
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 210px), 1fr))",
-            gap: "10px",
-          }}
-        >
-          <Card className="pl-section" style={{ padding: "12px 14px", gap: "6px" }}>
-            <div style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
-              {zh ? "设备身份指纹 (Ed25519)" : "Host Identity (Ed25519)"}
-            </div>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
-              <span className="font-mono" style={{ fontSize: "13.5px", fontWeight: 600, color: "var(--text-primary)" }}>
-                {overview.short_fingerprint}
-              </span>
-              <Button
-                type="button"
-                className="pl-btn pl-btn-ghost"
-                style={{ padding: "2px 6px", minBlockSize: "24px", fontSize: "11px" }}
-                onClick={() => void handleCopyCommand("host-fp", overview.host_id)}
-              >
-                {copiedCmdId === "host-fp" ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
-                <span>{copiedCmdId === "host-fp" ? (zh ? "已复制" : "Copied") : (zh ? "复制 ID" : "Copy ID")}</span>
-              </Button>
-            </div>
-          </Card>
-
-          <Card className="pl-section" style={{ padding: "12px 14px", gap: "6px" }}>
-            <div style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
-              {zh ? "硬件编码与显示" : "Hardware Codecs & Displays"}
-            </div>
-            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "5px" }}>
-              {(overview.hardware_codecs.length > 0 ? overview.hardware_codecs : ["SW"]).map((c) => (
-                <span
-                  key={c}
-                  className="font-mono"
-                  style={{
-                    padding: "2px 7px",
-                    borderRadius: "999px",
-                    background: "var(--accent-soft)",
-                    color: "var(--accent-text)",
-                    fontSize: "11px",
-                    fontWeight: 600,
-                  }}
-                >
-                  {c.toUpperCase()}
-                </span>
-              ))}
-              <span className="font-mono" style={{ fontSize: "11.5px", color: "var(--text-secondary)" }}>
-                · {overview.displays.length} {zh ? "显示器" : overview.displays.length === 1 ? "Display" : "Displays"}
-              </span>
-            </div>
-          </Card>
-
-          <Card className="pl-section" style={{ padding: "12px 14px", gap: "6px" }}>
-            <div style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
-              {zh ? "接入地址与 Web 端" : "Reachable Endpoints"}
-            </div>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px", minInlineSize: 0 }}>
-              <span
-                className="font-mono"
-                style={{
-                  fontSize: "12px",
-                  color: "var(--text-primary)",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                }}
-                title={[...overview.local_addrs, overview.tailscale_ip, overview.web_url].filter(Boolean).join(" · ")}
-              >
-                {overview.local_addrs[0] ?? overview.tailscale_ip ?? `127.0.0.1:${overview.tcp_port}`}
-              </span>
-              {overview.web_url && (
-                <Button
-                  type="button"
-                  className="pl-btn pl-btn-ghost"
-                  style={{ padding: "2px 6px", minBlockSize: "24px", fontSize: "11px", flexShrink: 0 }}
-                  onClick={() => void handleCopyCommand("web-url", overview.web_url!)}
-                >
-                  {copiedCmdId === "web-url" ? <Check size={12} aria-hidden="true" /> : <Globe size={12} aria-hidden="true" />}
-                  <span>Web</span>
-                </Button>
-              )}
-            </div>
-          </Card>
-
-          <Card className="pl-section" style={{ padding: "12px 14px", gap: "6px" }}>
-            <div style={{ fontSize: "11px", fontWeight: 600, color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
-              {zh ? "环境健康度" : "Host Health"}
-            </div>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
-              <span
-                className="font-mono"
-                style={{
-                  fontSize: "13.5px",
-                  fontWeight: 600,
-                  color: okCount === health.length && health.length > 0 ? "var(--status-lan)" : "var(--status-derp)",
-                }}
-              >
-                {okCount}/{health.length} {zh ? "通过" : "OK"}
-              </span>
-              <Button
-                type="button"
-                className="pl-btn pl-btn-ghost"
-                style={{ padding: "2px 7px", minBlockSize: "24px", fontSize: "11px" }}
-                onClick={() => setTab("health")}
-              >
-                {zh ? "查看体检" : "Inspect"}
-              </Button>
-            </div>
-          </Card>
-        </div>
+        <KpiStrip
+          zh={zh}
+          overview={overview}
+          health={health}
+          copiedCmdId={copiedCmdId}
+          onCopyCommand={handleCopyCommand}
+          onInspectHealth={() => setTab("health")}
+        />
       )}
 
       {!toast.hasProvider && errorMsg && (
@@ -792,70 +596,10 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
         </div>
       )}
 
-      {/* Global Pending Connection Approvals Banner (visible across ALL admin tabs) */}
-      {approvals.length > 0 && adapter.decideApproval && (
-        <section
-          className="pl-section"
-          style={{ borderColor: "var(--status-derp)", background: "var(--status-derp-soft)" }}
-        >
-          <h3 className="pl-section-title" style={{ color: "var(--status-derp)" }}>
-            {zh ? `待审批接入请求 (${approvals.length})` : `Pending Connection Approvals (${approvals.length})`}
-          </h3>
-          <div style={{ display: "grid", gap: "8px" }}>
-            {approvals.map((ap) => (
-              <div
-                key={ap.request_id}
-                style={{
-                  display: "flex",
-                  flexWrap: "wrap",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: "8px",
-                  padding: "10px 12px",
-                  borderRadius: "9px",
-                  border: "1px solid var(--border-subtle)",
-                  background: "var(--bg-surface)",
-                }}
-              >
-                <div>
-                  <div style={{ fontWeight: 600, fontSize: "13px" }}>{ap.client_name}</div>
-                  <div className="font-mono" style={{ fontSize: "11px", color: "var(--text-muted)" }}>
-                    {ap.peer_addr} · {ap.remaining_secs}s
-                  </div>
-                </div>
-                <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
-                  <Button
-                    type="button"
-                    className="pl-btn pl-btn-primary"
-                    disabled={busy}
-                    onClick={() => void decide(ap, "control")}
-                  >
-                    {zh ? "按已授权权限接入" : "Accept within policy"}
-                  </Button>
-                  <Button
-                    type="button"
-                    className="pl-btn"
-                    disabled={busy}
-                    onClick={() => void decide(ap, "view")}
-                  >
-                    {zh ? "仅观看" : "View-Only"}
-                  </Button>
-                  <Button
-                    type="button"
-                    className="pl-btn pl-btn-danger"
-                    disabled={busy}
-                    onClick={() => void decide(ap, "reject")}
-                  >
-                    {zh ? "拒绝" : "Reject"}
-                  </Button>
-                </div>
-              </div>
-            ))}
-          </div>
-        </section>
+      {adapter.decideApproval && (
+        <ApprovalsBanner zh={zh} approvals={approvals} busy={busy} onDecide={decide} />
       )}
 
-      {/* Single-row scrollable WAI-ARIA sticky Tablist */}
       <div ref={tabList} className="pl-tablist pl-tablist-sticky" role="tablist" aria-label={zh ? "主机管理模块" : "Host admin sections"}>
         {adminTabs.map(({ id, label, Icon }, index) => (
           <Button
@@ -892,7 +636,6 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
         ))}
       </div>
 
-      {/* Tab 1: Pairing, Active Sessions & Trusted Devices */}
       {tab === "pair" && (
         <div
           role="tabpanel"
@@ -904,336 +647,44 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
             alignItems: "start",
           }}
         >
-          <QrPairingPanel status={pinStatus} busy={busy} onGenerate={handleGeneratePin} />
-
+          <QrPairingPanel status={pinStatus} busy={busy} onGenerate={handleGeneratePin} onBeforeCopy={onBeforeCopy} />
           <div style={{ display: "grid", gap: "16px" }}>
-            <section className="pl-section">
-              <h3 className="pl-section-title">{t("admin.sessions.heading")}</h3>
-              {overview && overview.active_sessions.length > 0 ? (
-                <div style={{ display: "grid", gap: "8px" }}>
-                  {overview.active_sessions.map((sess) => {
-                    const perms: SessionPermissionsDto = sess.permissions ?? {
-                      allow_keyboard_mouse: true,
-                      allow_gamepad: true,
-                      allow_clipboard: true,
-                      allow_file_transfer: true,
-                      allow_remote_power: false,
-                      view_only: false,
-                    };
-                    const permChips: Array<[keyof SessionPermissionsDto, string]> = [
-                      ["view_only", zh ? "仅观看" : "View-Only"],
-                      ["allow_keyboard_mouse", zh ? "键鼠" : "KBM"],
-                      ["allow_gamepad", zh ? "手柄" : "Pad"],
-                      ["allow_clipboard", zh ? "剪贴板" : "Clip"],
-                      ["allow_file_transfer", zh ? "文件" : "Files"],
-                      ["allow_remote_power", zh ? "电源" : "Power"],
-                    ];
-                    return (
-                      <div
-                        key={sess.session_id}
-                        style={{
-                          display: "grid",
-                          gap: "8px",
-                          padding: "10px 12px",
-                          borderRadius: "9px",
-                          border: "1px solid var(--border-subtle)",
-                          background: "var(--bg-input)",
-                        }}
-                      >
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
-                          <div>
-                            <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                              <span style={{ fontWeight: 600, fontSize: "13px" }}>{sess.client_name}</span>
-                              <span
-                                className="font-mono"
-                                style={{
-                                  padding: "1px 6px",
-                                  borderRadius: "999px",
-                                  fontSize: "10.5px",
-                                  fontWeight: 600,
-                                  background:
-                                    sess.transport === "webrtc-str0m"
-                                      ? "var(--status-p2p-soft)"
-                                      : "var(--accent-soft)",
-                                  color:
-                                    sess.transport === "webrtc-str0m"
-                                      ? "var(--status-p2p)"
-                                      : "var(--accent-text)",
-                                }}
-                              >
-                                {sess.transport === "webrtc-str0m" ? "WebRTC" : "Native"}
-                              </span>
-                              {sess.is_controller !== undefined && (
-                                <span
-                                  style={{
-                                    padding: "1px 7px",
-                                    borderRadius: "999px",
-                                    fontSize: "10.5px",
-                                    fontWeight: 620,
-                                    background: sess.is_controller
-                                      ? "var(--status-lan-soft)"
-                                      : "var(--status-derp-soft)",
-                                    color: sess.is_controller
-                                      ? "var(--status-lan)"
-                                      : "var(--status-derp)",
-                                  }}
-                                >
-                                  {sess.is_controller
-                                    ? zh
-                                      ? "主控端"
-                                      : "Controller"
-                                    : zh
-                                      ? "观看中"
-                                      : "Observer"}
-                                </span>
-                              )}
-                            </div>
-                            <div className="font-mono" style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
-                              {sess.link_profile} · {sess.peer_addr}
-                            </div>
-                          </div>
-                          <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                            {!sess.is_controller && adapter.grantControl && (
-                              <Button
-                                type="button"
-                                className="pl-btn pl-btn-primary"
-                                disabled={busy}
-                                onClick={async () => {
-                                  setBusy(true);
-                                  try {
-                                    const granted = await adapter.grantControl!(sess.session_id);
-                                    if (!granted) throw new Error(zh ? "未能移交控制权" : "Control transfer failed");
-                                    setOverview(await adapter.getOverview());
-                                    announce(
-                                      zh
-                                        ? `已将控制权移交给 ${sess.client_name}`
-                                        : `Granted control to ${sess.client_name}`,
-                                    );
-                                  } catch (err) {
-                                    announce(err instanceof Error ? err.message : String(err));
-                                  } finally {
-                                    setBusy(false);
-                                  }
-                                }}
-                              >
-                                <Check size={13} aria-hidden="true" />
-                                <span>{zh ? "设为控端" : "Grant Control"}</span>
-                              </Button>
-                            )}
-                            <Button
-                              type="button"
-                              className="pl-btn pl-btn-danger"
-                              disabled={busy}
-                              onClick={() => void handleDisconnectSession(sess.session_id)}
-                            >
-                              <PowerOff size={13} aria-hidden="true" />
-                              <span>{t("admin.sessions.disconnect")}</span>
-                            </Button>
-                          </div>
-                        </div>
-                        {adapter.updateSessionPermissions && (
-                          <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-                            {permChips.map(([key, label]) => {
-                              const active = Boolean(perms[key]);
-                              return (
-                                <Button
-                                  key={key}
-                                  type="button"
-                                  className="pl-btn"
-                                  disabled={busy}
-                                  aria-pressed={active}
-                                  style={{
-                                    padding: "2px 8px",
-                                    fontSize: "11px",
-                                    minBlockSize: "24px",
-                                    borderColor: active ? "var(--accent-primary)" : "var(--border-subtle)",
-                                    color: active ? "var(--accent-text)" : "var(--text-muted)",
-                                  }}
-                                  onClick={() => void runAdminAction(async () => {
-                                    const nextVal = !active;
-                                    await adapter.updateSessionPermissions!(sess.session_id, {
-                                      [key]: nextVal,
-                                    });
-                                    setOverview(await adapter.getOverview());
-                                    announce(zh ? "已实时更新会话权限" : "Updated session permissions");
-                                  })}
-                                >
-                                  {active ? (
-                                    <Check size={11} aria-hidden="true" />
-                                  ) : (
-                                    <X size={11} aria-hidden="true" />
-                                  )}
-                                  <span>{label}</span>
-                                </Button>
-                              );
-                            })}
-                            {adapter.listSessionChat && adapter.sendSessionChat && (
-                              <Button
-                                type="button"
-                                className="pl-btn"
-                                style={{
-                                  padding: "2px 8px",
-                                  fontSize: "11px",
-                                  minBlockSize: "24px",
-                                  borderColor:
-                                    openChatSessionId === sess.session_id
-                                      ? "var(--accent-primary)"
-                                      : "var(--border-subtle)",
-                                }}
-                                aria-expanded={openChatSessionId === sess.session_id}
-                                onClick={() => setOpenChatSessionId(prev => prev === sess.session_id ? null : sess.session_id)}
-                              >
-                                {zh ? "聊天" : "Chat"}
-                              </Button>
-                            )}
-                          </div>
-                        )}
-                        {adapter.listSessionChat && adapter.sendSessionChat && (
-                          <SessionChat
-                            sessionId={sess.session_id}
-                            adapter={adapter}
-                            open={openChatSessionId === sess.session_id}
-                            {...replyFor(sess.session_id)}
-                          />
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div style={{ fontSize: "12.5px", color: "var(--text-muted)" }}>
-                  {t("admin.sessions.none")}
-                </div>
-              )}
-            </section>
+            <ActiveSessionsCard
+              zh={zh}
+              sessions={sessions}
+              busy={busy}
+              canGrantControl={Boolean(adapter.grantControl)}
+              onGrantControl={handleGrantControl}
+              onDisconnect={handleDisconnectSession}
+            />
 
-            {!opsOnly && overview && adapter.setUnattendedPassword && (() => {
-              const unattendedPwConfigured = Boolean(
-                overview.unattended_password_configured ?? overview.settings.unattended_password_configured,
-              );
-              return (
+            {!opsOnly && overview && adapter.setUnattendedPassword && (
               <section className="pl-section" style={{ display: "grid", gap: "10px" }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
-                  <div>
-                    <div style={{ fontWeight: 600, fontSize: "13.5px" }}>
-                      {zh ? "固定无人值守密码（Argon2id）" : "Fixed Unattended Password (Argon2id)"}
-                    </div>
-                    <div style={{ fontSize: "11.5px", color: "var(--text-muted)", marginTop: "2px" }}>
-                      {unattendedPwConfigured
-                        ? zh
-                          ? "已配置固定访问密码（仅保存 Argon2id 哈希，永不明文回显）"
-                          : "Configured (stored strictly as Argon2id PHC hash; never echoed)"
-                        : zh
-                          ? "可设置至少 8 位的密码替代 PIN。仍需满足设备审批策略。"
-                          : "An optional 8+ character password replaces the PIN. Device approval still applies."}
-                    </div>
-                  </div>
-                  <span
-                    className="font-mono"
-                    style={{
-                      fontSize: "11px",
-                      padding: "2px 8px",
-                      borderRadius: "999px",
-                      background: unattendedPwConfigured
-                        ? "var(--status-lan-soft)"
-                        : "var(--bg-sidebar)",
-                      color: unattendedPwConfigured
-                        ? "var(--status-lan)"
-                        : "var(--text-muted)",
-                    }}
-                  >
-                    {unattendedPwConfigured
-                      ? zh ? "已启用" : "Active"
-                      : zh ? "未设置" : "Off"}
-                  </span>
-                </div>
-                <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-                  <Input
-                    type="password"
-                    visibilityToggle={false}
-                    nativeAppearance
-                    className="pl-input font-mono"
-                    style={{ flex: "1 1 180px" }}
-                    placeholder={zh ? "输入新无人值守密码（至少 8 位）" : "New password (min 8 chars)"}
-                    value={unattendedPwDraft}
-                    onChange={(ev) => setUnattendedPwDraft(ev.target.value)}
+                <UnattendedPasswordBlock
+                  zh={zh}
+                  overview={overview}
+                  adapter={adapter}
+                  form={form}
+                  setOverview={setOverview}
+                  onSuccess={announce}
+                  onError={setErrorMsg}
+                />
+                <div className="pl-row-divider">
+                  <SwitchRow
+                    label={zh ? "Web 连接需本机审批" : "Require approval for web sessions"}
+                    hint={zh ? "弹出 30 秒倒计时通知，可选择完全控制、仅观看或拒绝" : "Prompts a 30s approval window (Accept / View-Only / Reject)"}
+                    checked={Boolean(overview.settings.require_session_approval)}
+                    disabled={busy}
+                    onChange={(val) =>
+                      void form.patchHost(
+                        { require_session_approval: val },
+                        zh ? "已更新连接审批策略" : "Updated approval policy",
+                      )
+                    }
                   />
-                  <Button
-                    type="button"
-                    className="pl-btn pl-btn-primary"
-                    disabled={busy || unattendedPwDraft.length < 8}
-                    onClick={async () => {
-                      setBusy(true);
-                      try {
-                        await adapter.setUnattendedPassword!(unattendedPwDraft);
-                        setUnattendedPwDraft("");
-                        setOverview(await adapter.getOverview());
-                        announce(zh ? "已更新固定无人值守密码" : "Unattended password updated");
-                      } catch (err) {
-                        setErrorMsg(err instanceof Error ? err.message : String(err));
-                      } finally {
-                        setBusy(false);
-                      }
-                    }}
-                  >
-                    {zh ? "保存密码" : "Set Password"}
-                  </Button>
-                  {unattendedPwConfigured && (
-                    <Button
-                      type="button"
-                      className="pl-btn pl-btn-danger"
-                      disabled={busy}
-                      onClick={async () => {
-                        setBusy(true);
-                        try {
-                          await adapter.setUnattendedPassword!(null);
-                          setOverview(await adapter.getOverview());
-                          announce(zh ? "已清除固定无人值守密码" : "Unattended password cleared");
-                        } catch (err) {
-                          setErrorMsg(err instanceof Error ? err.message : String(err));
-                        } finally {
-                          setBusy(false);
-                        }
-                      }}
-                    >
-                      {zh ? "清除" : "Clear"}
-                    </Button>
-                  )}
-                </div>
-
-                <div
-                  style={{
-                    display: "grid",
-                    gap: "8px",
-                    paddingBlockStart: "8px",
-                    borderBlockStart: "1px solid var(--border-subtle)",
-                  }}
-                >
-                  <label className="pl-switch-row" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-                    <div>
-                      <div style={{ fontWeight: 560, fontSize: "13px" }}>
-                        {zh ? "Web 连接需本机审批" : "Require approval for web sessions"}
-                      </div>
-                      <div style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
-                        {zh ? "弹出 30 秒倒计时通知，可选择完全控制、仅观看或拒绝" : "Prompts a 30s approval window (Accept / View-Only / Reject)"}
-                      </div>
-                    </div>
-                    <Switch
-                      className="pl-switch"
-                      checked={Boolean(overview.settings.require_session_approval)}
-                      disabled={busy}
-                      onChange={(ev) =>
-                        void handlePatch(
-                          { require_session_approval: ev.target.checked },
-                          zh ? "已更新连接审批策略" : "Updated approval policy",
-                        )
-                      }
-                    />
-                  </label>
                 </div>
               </section>
-              );
-            })()}
+            )}
 
             {!opsOnly && overview && (
               <section className="pl-section" style={{ display: "grid", gap: "12px" }}>
@@ -1250,48 +701,26 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
                     checked={!overview.require_pin_always}
                     disabled={busy}
                     onChange={(ev) =>
-                      void handlePatch(
+                      void form.patchHost(
                         { require_pin_always: !ev.target.checked },
                         zh ? "已更新 WhoIs 互信策略" : "Updated WhoIs trust policy",
                       )
                     }
                   />
                 </div>
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: "14px",
-                    paddingBlockStart: "10px",
-                    borderBlockStart: "1px solid var(--border-subtle)",
-                    opacity: overview.require_pin_always ? 0.55 : 1,
-                  }}
-                >
-                  <div>
-                    <div style={{ fontWeight: 560, fontSize: "13px" }}>
-                      {zh
-                        ? "将 Tailscale WhoIs 互信持久化写入本地信任库"
-                        : "Persist Tailscale WhoIs Trust to Local Store"}
-                    </div>
-                    <div style={{ fontSize: "11.5px", color: "var(--text-muted)", marginTop: "2px" }}>
-                      {zh
-                        ? "默认关闭（推荐）：每次建连实时验证 Tailscale 节点归属，ACL 撤销后立即生效；带 ACL 标签的节点始终拒绝自动互信。"
-                        : "Off by default (recommended): re-evaluates Tailscale ownership on every session so ACL revocations apply immediately. Tagged nodes are always rejected."}
-                    </div>
-                  </div>
-                  <Switch
-                    className="pl-switch"
-                    aria-label={
+                <div className="pl-row-divider" style={{ opacity: overview.require_pin_always ? 0.55 : 1 }}>
+                  <SwitchRow
+                    label={zh ? "将 Tailscale WhoIs 互信持久化写入本地信任库" : "Persist Tailscale WhoIs Trust to Local Store"}
+                    hint={
                       zh
-                        ? "将 Tailscale WhoIs 互信持久化写入本地信任库"
-                        : "Persist Tailscale WhoIs Trust to Local Store"
+                        ? "默认关闭（推荐）：每次建连实时验证 Tailscale 节点归属，ACL 撤销后立即生效；带 ACL 标签的节点始终拒绝自动互信。"
+                        : "Off by default (recommended): re-evaluates Tailscale ownership on every session so ACL revocations apply immediately. Tagged nodes are always rejected."
                     }
                     checked={Boolean(overview.settings.persist_tailscale_whois_trust)}
                     disabled={busy || overview.require_pin_always}
-                    onChange={(ev) =>
-                      void handlePatch(
-                        { persist_tailscale_whois_trust: ev.target.checked },
+                    onChange={(val) =>
+                      void form.patchHost(
+                        { persist_tailscale_whois_trust: val },
                         zh ? "已更新 WhoIs 持久化策略" : "Updated WhoIs persistence policy",
                       )
                     }
@@ -1300,1702 +729,96 @@ export const HostAdminConsole: React.FC<HostAdminConsoleProps> = ({
               </section>
             )}
 
-            <section className="pl-section">
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", flexWrap: "wrap" }}>
-                <div>
-                  <h3 className="pl-section-title">
-                    {t("admin.devices.heading")} ({devices.length})
-                  </h3>
-                  <p style={{ margin: "3px 0 0", fontSize: "11.5px", color: "var(--text-muted)" }}>
-                    {zh
-                      ? "自动解锁需双方开启。原生设备默认逐次审批，可在桌面端「跨端协同 → 设备与权限」中单独调整。"
-                      : "Auto-Unlock requires mutual consent. Native devices require approval by default. Manage access under Collaboration → Devices & permissions in the desktop app."}
-                  </p>
-                </div>
-                {opsOnly && onOpenSettings && (
-                  <Button
-                    type="button"
-                    className="pl-btn"
-                    style={{ fontSize: "12px" }}
-                    onClick={() => onOpenSettings("network")}
-                  >
-                    <Settings size={13} aria-hidden="true" />
-                    <span>{zh ? "安全与被控设置" : "Host Settings"}</span>
-                  </Button>
-                )}
-              </div>
-              {devices.length === 0 ? (
-                <div style={{ fontSize: "12.5px", color: "var(--text-muted)" }}>
-                  {t("admin.devices.empty")}
-                </div>
-              ) : (
-                <div style={{ display: "grid", gap: "10px" }}>
-                  {devices.map((d) => {
-                    const confirming = confirmRevokeId === d.client_id;
-                    const allowUnlock = Boolean(d.allow_auto_unlock);
-                    return (
-                      <div key={d.client_id} className="pl-device-card">
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "flex-start",
-                            justifyContent: "space-between",
-                            gap: "12px",
-                          }}
-                        >
-                          <div style={{ minInlineSize: 0, flex: 1 }}>
-                            <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
-                              <span style={{ fontWeight: 600, fontSize: "13.5px" }}>
-                                {d.client_name || d.client_id}
-                              </span>
-                              <span className="pl-role-badge">{d.trust_source}</span>
-                              {allowUnlock && (
-                                <span
-                                  className="pl-role-badge"
-                                  data-role="host"
-                                  style={{ gap: "4px" }}
-                                >
-                                  <KeyRound size={10} aria-hidden="true" />
-                                  <span>{zh ? "可自动解锁" : "Auto-Unlock"}</span>
-                                </span>
-                              )}
-                            </div>
-                            <div className="font-mono" style={{ fontSize: "11px", color: "var(--text-muted)", marginTop: "2px" }}>
-                              {d.client_id.slice(0, 22)}…
-                            </div>
-                          </div>
-                          <div style={{ display: "flex", gap: "6px", flexShrink: 0 }}>
-                            {onOpenCollaboration && (
-                              <Button
-                                type="button"
-                                className="pl-btn"
-                                disabled={busy}
-                                onClick={() => onOpenCollaboration(d.client_id)}
-                                style={{ fontSize: "12px" }}
-                              >
-                                <span>{zh ? "协同权限" : "Sync ACL"}</span>
-                              </Button>
-                            )}
-                            <Button
-                              type="button"
-                              className={confirming ? "pl-btn pl-btn-danger" : "pl-btn"}
-                              disabled={busy}
-                              onClick={() => void handleRevoke(d.client_id)}
-                              style={{ fontSize: "12px", flexShrink: 0 }}
-                            >
-                              <Trash2 size={13} aria-hidden="true" />
-                              <span>
-                                {confirming ? t("admin.devices.confirm_revoke") : t("admin.devices.revoke")}
-                              </span>
-                            </Button>
-                          </div>
-                        </div>
-
-                        {adapter.updateDevicePolicy && (
-                          <div
-                            style={{
-                              display: "grid",
-                              gap: "8px",
-                              paddingBlockStart: "8px",
-                              borderBlockStart: "1px solid var(--border-subtle)",
-                            }}
-                          >
-                            <label
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: "12px",
-                                cursor: "pointer",
-                              }}
-                            >
-                              <div>
-                                <div style={{ fontSize: "12.5px", fontWeight: 540 }}>
-                                  {zh ? "允许此设备连入时自动解锁（SDDM / 锁屏）" : "Allow Auto-Unlock (SDDM / Lock Screen)"}
-                                </div>
-                                <div style={{ fontSize: "11px", color: "var(--text-muted)" }}>
-                                  {zh
-                                    ? "默认关闭；仅此设备在主控端也开启自动解锁时触发"
-                                    : "Off by default; triggers only when this client also requests auto-unlock"}
-                                </div>
-                              </div>
-                              <Switch
-                                className="pl-switch"
-                                checked={allowUnlock}
-                                disabled={busy}
-                                onChange={(ev) =>
-                                  void handleUpdateDevicePolicy(
-                                    d.client_id,
-                                    { allow_auto_unlock: ev.target.checked },
-                                    ev.target.checked
-                                      ? zh
-                                        ? `已允许 ${d.client_name} 连入自动解锁`
-                                        : `Enabled Auto-Unlock for ${d.client_name}`
-                                      : zh
-                                        ? `已关闭 ${d.client_name} 自动解锁`
-                                        : `Disabled Auto-Unlock for ${d.client_name}`,
-                                  )
-                                }
-                              />
-                            </label>
-
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
+            <TrustedDevicesCard
+              zh={zh}
+              devices={devices}
+              busy={busy}
+              opsOnly={opsOnly}
+              confirmRevokeId={confirmRevokeId}
+              canUpdatePolicy={Boolean(adapter.updateDevicePolicy)}
+              onRevoke={handleRevoke}
+              onUpdateDevicePolicy={handleUpdateDevicePolicy}
+              onOpenSettings={onOpenSettings}
+              onOpenCollaboration={onOpenCollaboration}
+            />
           </div>
         </div>
       )}
 
-      {/* Tab 2: Ports & Network (Custom 4 Ports + Rollback + FEC/MTU/WebRTC) */}
-      {tab === "network" && overview && s && (
-        <div role="tabpanel" aria-labelledby="admin-tab-network" style={{ display: "grid", gap: "14px" }}>
-          <section className="pl-section">
-            <div>
-              <h3 className="pl-section-title">
-                {zh ? "服务端口与监听地址" : "Service Ports & Bind IP"}
-              </h3>
-              <p style={{ margin: "4px 0 0", fontSize: "12px", color: "var(--text-secondary)" }}>
-                {zh
-                  ? "监听 IP 仅作用于主服务 TCP/UDP 与 Web 门户；/admin 永久锁定在 127.0.0.1。支持热切换与端口冲突自动回滚。"
-                  : "Bind IP applies only to TCP/UDP & Web portal. /admin stays locked to 127.0.0.1. Conflicts return 409 without dropping existing listeners."}
-              </p>
-            </div>
-
-            <div className="pl-grid-2">
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "主服务绑定 IP" : "Service Bind IP"}</span>
-                <Input
-                  type="text"
-                  className="pl-input font-mono"
-                  value={bindIpDraft}
-                  onChange={(ev) => setBindIpDraft(ev.target.value)}
-                />
-              </label>
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "信令 TCP 端口" : "Signaling TCP Port"}</span>
-                <Input
-                  type="number"
-                  className="pl-input font-mono"
-                  min={1024}
-                  max={65535}
-                  value={tcpPortDraft}
-                  onChange={(ev) => setTcpPortDraft(ev.target.value)}
-                />
-              </label>
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "数据面 UDP 端口" : "Media UDP Port"}</span>
-                <Input
-                  type="number"
-                  className="pl-input font-mono"
-                  min={1024}
-                  max={65535}
-                  value={udpPortDraft}
-                  onChange={(ev) => setUdpPortDraft(ev.target.value)}
-                />
-              </label>
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "Web 精简远控端口" : "Web Portal Port"}</span>
-                <Input
-                  type="number"
-                  className="pl-input font-mono"
-                  min={1024}
-                  max={65535}
-                  value={webPortDraft}
-                  onChange={(ev) => setWebPortDraft(ev.target.value)}
-                />
-              </label>
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
-                  {zh ? "/admin 本机管理端口" : "/admin Loopback Port"}
-                </span>
-                <Input
-                  type="number"
-                  className="pl-input font-mono"
-                  min={1024}
-                  max={65535}
-                  value={adminPortDraft}
-                  onChange={(ev) => setAdminPortDraft(ev.target.value)}
-                />
-              </label>
-            </div>
-
-            <div style={{ display: "flex", justifyContent: "flex-end" }}>
-              <Button
-                type="button"
-                className="pl-btn pl-btn-primary"
-                disabled={busy}
-                onClick={() =>
-                  void handlePatch(
-                    {
-                      bind_ip: bindIpDraft.trim(),
-                      tcp_port: Number(tcpPortDraft),
-                      udp_port: Number(udpPortDraft),
-                      web_port: Number(webPortDraft),
-                      admin_port: Number(adminPortDraft),
-                    },
-                    zh ? "端口已热切换并持久化至 host.toml" : "Ports rebound & saved to host.toml",
-                  )
-                }
-              >
-                {zh ? "应用端口并热切换监听" : "Apply & Live-Rebind Ports"}
-              </Button>
-            </div>
-          </section>
-
-          <section className="pl-section">
-            <h3 className="pl-section-title">{zh ? "发现、WebRTC 门户与 TLS 证书" : "Discovery, Web Portal & TLS"}</h3>
-            <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-              <div>
-                <div style={{ fontWeight: 560, fontSize: "13px" }}>{zh ? "局域网 mDNS 广播发现" : "LAN mDNS Broadcast Discovery"}</div>
-                <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
-                  {zh ? "自动广播最新主机名与自定义 TCP/UDP 端口" : "Broadcasts updated host name & custom TCP/UDP ports"}
-                </div>
-              </div>
-              <Switch
-                className="pl-switch"
-                checked={s.enable_mdns}
-                disabled={busy}
-                onChange={(ev) => void handlePatch({ enable_mdns: ev.target.checked })}
-              />
-            </label>
-
-            <label className="pl-row-divider" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-              <div>
-                <div style={{ fontWeight: 560, fontSize: "13px" }}>{zh ? "Tailscale LocalAPI 节点发现" : "Tailscale LocalAPI Discovery"}</div>
-                <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
-                  {overview.tailscale_ip
-                    ? `Tailscale IP: ${overview.tailscale_ip} (${overview.tailscale_state})`
-                    : overview.tailscale_state}
-                </div>
-              </div>
-              <Switch
-                className="pl-switch"
-                checked={s.enable_tailscale_discovery}
-                disabled={busy}
-                onChange={(ev) => void handlePatch({ enable_tailscale_discovery: ev.target.checked })}
-              />
-            </label>
-
-            <label className="pl-row-divider" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-              <div style={{ display: "flex", alignItems: "flex-start", gap: "10px" }}>
-                <Globe size={16} style={{ color: "var(--accent-primary)", marginTop: "2px" }} aria-hidden="true" />
-                <div>
-                  <div style={{ fontWeight: 560, fontSize: "13px" }}>{t("admin.media.web_title")}</div>
-                  <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
-                    {overview.web_url ? overview.web_url : t("admin.media.web_desc")}
-                  </div>
-                </div>
-              </div>
-              <Switch
-                className="pl-switch"
-                checked={overview.web_enabled}
-                disabled={busy}
-                onChange={(ev) => void handlePatch({ enable_webrtc_gateway: ev.target.checked })}
-              />
-            </label>
-
-            <div className="pl-grid-2">
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "Web HTTPS 证书路径" : "Web TLS Cert Path"}</span>
-                <Input
-                  type="text"
-                  className="pl-input font-mono"
-                  placeholder="/path/to/tailscale.crt"
-                  value={tlsCertDraft}
-                  onChange={(ev) => setTlsCertDraft(ev.target.value)}
-                />
-              </label>
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "Web HTTPS 私钥路径" : "Web TLS Key Path"}</span>
-                <Input
-                  type="text"
-                  className="pl-input font-mono"
-                  placeholder="/path/to/tailscale.key"
-                  value={tlsKeyDraft}
-                  onChange={(ev) => setTlsKeyDraft(ev.target.value)}
-                />
-              </label>
-            </div>
-            <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                <Button
-                type="button"
-                className="pl-btn"
-                disabled={busy}
-                onClick={() =>
-                  void handlePatch(
-                    {
-                      web_tls_cert: tlsCertDraft.trim() || null,
-                      web_tls_key: tlsKeyDraft.trim() || null,
-                    },
-                    zh ? "已更新 Web TLS 配置" : "Updated Web TLS paths",
-                  )
-                }
-              >
-                {zh ? "保存 TLS 路径" : "Save TLS Paths"}
-              </Button>
-            </div>
-
-            <div
-              className="pl-grid-2"
-              style={{ paddingBlockStart: "10px", borderBlockStart: "1px solid var(--border-subtle)" }}
-            >
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
-                  {zh ? "自建中继 / 打洞服务器 (prismlink-relay)" : "Self-Hosted Relay / Rendezvous Server"}
-                </span>
-                <Input
-                  type="text"
-                  className="pl-input font-mono"
-                  placeholder="relay.example.com:48995"
-                  value={relayServerDraft}
-                  onChange={(ev) => setRelayServerDraft(ev.target.value)}
-                />
-              </label>
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
-                  {zh ? "中继鉴权密钥 (可选)" : "Relay Auth Key (Optional)"}{" "}
-                  {overview.relay_key_configured ? (zh ? "· 已配置" : "· Configured") : ""}
-                </span>
-                <Input
-                  type="password"
-                  visibilityToggle={false}
-                  nativeAppearance
-                  className="pl-input font-mono"
-                  placeholder={
-                    overview.relay_key_configured
-                      ? zh
-                        ? "••••••••（留空则保持原密钥）"
-                        : "•••••••• (leave blank to keep)"
-                      : zh
-                        ? "HMAC 共享密钥"
-                        : "HMAC shared key"
-                  }
-                  value={relayKeyDraft}
-                  onChange={(ev) => setRelayKeyDraft(ev.target.value)}
-                />
-              </label>
-            </div>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px" }}>
-              {overview.relay_key_configured && (
-                <Button
-                  type="button"
-                  className="pl-btn"
-                  disabled={busy}
-                  onClick={() =>
-                    void handlePatch(
-                      { relay_key: "" },
-                      zh ? "已清除中继鉴权密钥" : "Cleared relay auth key",
-                    )
-                  }
-                >
-                  {zh ? "清除密钥" : "Clear Key"}
-                </Button>
-              )}
-              <Button
-                type="button"
-                className="pl-btn"
-                disabled={busy}
-                onClick={() => {
-                  const patch: AdminSettingsPatch = {
-                    relay_server: relayServerDraft.trim() || null,
-                  };
-                  if (relayKeyDraft.trim()) {
-                    patch.relay_key = relayKeyDraft.trim();
-                  }
-                  void handlePatch(
-                    patch,
-                    zh ? "已保存自建中继配置" : "Saved self-hosted relay settings",
-                  );
-                }}
-              >
-                {zh ? "保存中继配置" : "Save Relay Config"}
-              </Button>
-            </div>
-          </section>
-
-          <section className="pl-section">
-            <h3 className="pl-section-title">{zh ? "码率上限、RS-FEC 与链路档位覆盖" : "Bitrate Ceiling, RS-FEC & Link Profile"}</h3>
-            <div className="pl-grid-2">
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
-                  {zh ? `全局最高码率上限 (${bitrateMbpsDraft} Mbps)` : `Max Bitrate Ceiling (${bitrateMbpsDraft} Mbps)`}
-                </span>
-                <Slider
-                  className="pl-range"
-                  min={5}
-                  max={200}
-                  value={bitrateMbpsDraft}
-                  style={
-                    {
-                      "--range-val": bitrateMbpsDraft,
-                      "--range-min": 5,
-                      "--range-max": 200,
-                    } as React.CSSProperties
-                  }
-                  onChange={(ev) => setBitrateMbpsDraft(Number(ev.target.value))}
-                  onPointerUp={() => void handlePatch({ max_bitrate_kbps: bitrateMbpsDraft * 1000 })}
-                  onKeyUp={() => void handlePatch({ max_bitrate_kbps: bitrateMbpsDraft * 1000 })}
-                  onBlur={() => {
-                    if (bitrateMbpsDraft * 1000 !== s.max_bitrate_kbps) {
-                      void handlePatch({ max_bitrate_kbps: bitrateMbpsDraft * 1000 });
-                    }
-                  }}
-                />
-              </label>
-
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "链路档位覆盖" : "Link Profile Override"}</span>
-                <Select
-                  className="pl-select"
-                  value={s.link_profile_override}
-                  onChange={(ev) => void handlePatch({ link_profile_override: ev.target.value })}
-                >
-                  <option value="auto">{zh ? "自动选路" : "Auto"}</option>
-                  <option value="lan">{zh ? "LAN 直连 · 1420B" : "LAN Direct · 1420B"}</option>
-                  <option value="tailscale_p2p">{zh ? "Tailscale P2P · 1180B" : "Tailscale P2P · 1180B"}</option>
-                  <option value="relay_p2p">{zh ? "Relay P2P 打洞 · 1180B" : "Relay P2P · 1180B"}</option>
-                  <option value="tailscale_derp">{zh ? "DERP 应急 · 1150B" : "DERP Safe · 1150B"}</option>
-                  <option value="relay_tunnel">{zh ? "自建中继隧道 · 1150B" : "Relay Tunnel · 1150B"}</option>
-                </Select>
-              </label>
-
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "RS-FEC 冗余策略" : "RS-FEC Mode"}</span>
-                <Select
-                  className="pl-select"
-                  value={s.fec_mode}
-                  onChange={(ev) => void handlePatch({ fec_mode: ev.target.value })}
-                >
-                  <option value="auto">{zh ? "动态自适应" : "Auto Adaptive"}</option>
-                  <option value="manual">{zh ? "手动最低冗余比例" : "Manual Minimum Parity"}</option>
-                </Select>
-              </label>
-
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "最低 RS-FEC 冗余 (%)" : "Min FEC Parity (%)"}</span>
-                <Input
-                  type="number"
-                  className="pl-input font-mono"
-                  min={0}
-                  max={50}
-                  disabled={s.fec_mode !== "manual"}
-                  value={fecMinParityDraft}
-                  onChange={(ev) => setFecMinParityDraft(ev.target.value)}
-                  onBlur={() => {
-                    const clamped = Math.min(50, Math.max(0, Math.round(Number(fecMinParityDraft) || 0)));
-                    setFecMinParityDraft(String(clamped));
-                    if (clamped !== s.fec_min_parity_percent) {
-                      void handlePatch({ fec_min_parity_percent: clamped });
-                    }
-                  }}
-                />
-              </label>
-            </div>
-          </section>
+      {tab === "chat" && (
+        <div role="tabpanel" aria-labelledby="admin-tab-chat" style={{ display: "grid", gap: "14px" }}>
+          <RoomChatTab
+            adapter={adapter}
+            hostName={overview?.host_name ?? ""}
+            activeSessions={sessions}
+            draft={roomChatDraft}
+            sending={roomChatSending}
+            onDraftChange={setRoomChatDraft}
+            onSend={handleSendRoomChat}
+            onNotify={announce}
+            onError={setErrorMsg}
+          />
         </div>
       )}
 
-      {/* Tab 3: Capture, Encoder (No-GPU VM SW First-Class) & Privacy */}
-      {tab === "capture" && overview && s && (
-        <div role="tabpanel" aria-labelledby="admin-tab-capture" style={{ display: "grid", gap: "14px" }}>
-          <section className="pl-section">
-            <h3 className="pl-section-title">{zh ? "本机名称、显示器与虚拟屏" : "Host Identity, Display & Virtual Output"}</h3>
-            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "end", gap: "10px" }}>
-              <label style={{ display: "grid", gap: "6px", flex: "1 1 240px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{t("admin.media.host_name")}</span>
-                <Input
-                  type="text"
-                  className="pl-input"
-                  value={hostNameDraft}
-                  onChange={(ev) => setHostNameDraft(ev.target.value)}
-                />
-              </label>
-              <Button
-                type="button"
-                className="pl-btn pl-btn-primary"
-                disabled={busy}
-                onClick={() => void handlePatch({ host_name: hostNameDraft }, zh ? "已保存主机名称" : "Host name saved")}
-              >
-                {t("admin.media.save_name")}
-              </Button>
-            </div>
+      {tab === "network" && overview && <AdminNetworkTab zh={zh} overview={overview} form={form} />}
 
-            <div className="pl-grid-2">
-              {overview.platform_os === "linux" && (
-                <label style={{ display: "grid", gap: "6px" }}>
-                  <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "Wayland 采集后端" : "Wayland Capture Backend"}</span>
-                  <Select
-                    className="pl-select"
-                    value={s.wayland_backend}
-                    onChange={(ev) => void handlePatch({ wayland_backend: ev.target.value })}
-                  >
-                    <option value="auto">{zh ? "自动路由" : "Auto"}</option>
-                    <option value="kde">KDE Plasma 6</option>
-                    <option value="gnome">GNOME Mutter</option>
-                    <option value="portal">XDG Desktop Portal</option>
-                  </Select>
-                </label>
-              )}
-
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "默认采集物理显示器" : "Default Physical Display"}</span>
-                <Select
-                  className="pl-select"
-                  value={s.selected_display_id}
-                  onChange={(ev) => void handlePatch({ selected_display_id: Number(ev.target.value) })}
-                >
-                  {overview.displays.length > 0 ? (
-                    overview.displays.map((d) => (
-                      <option key={d.display_id} value={d.display_id}>
-                        #{d.display_id} {d.name} ({d.width}×{d.height}@{Math.round(d.refresh_mhz / 1000)}Hz)
-                      </option>
-                    ))
-                  ) : (
-                    <option value={0}>{zh ? "#0 主显示器" : "#0 Primary Display"}</option>
-                  )}
-                </Select>
-              </label>
-            </div>
-
-            <div
-              style={{
-                display: "flex",
-                flexWrap: "wrap",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: "12px",
-                padding: "12px 14px",
-                borderRadius: "10px",
-                border: "1px solid var(--border-subtle)",
-                background: "var(--bg-input)",
-              }}
-            >
-              <div>
-                <div style={{ fontWeight: 600, fontSize: "13px" }}>{t("admin.media.vd_title")}</div>
-                <div className="font-mono" style={{ fontSize: "12px", color: "var(--text-muted)", marginTop: "2px" }}>
-                  {s.virtual_display_width}×{s.virtual_display_height}@{s.virtual_display_refresh_hz}Hz
-                  {s.virtual_display_hdr ? " · HDR" : ""}
-                  {overview.active_virtual_display_id !== null
-                    ? zh
-                      ? ` · 已启用 (#${overview.active_virtual_display_id})`
-                      : ` · Active (#${overview.active_virtual_display_id})`
-                    : ""}
-                </div>
-              </div>
-              <Switch
-                className="pl-switch"
-                aria-label={t("admin.media.vd_title")}
-                checked={overview.active_virtual_display_id !== null}
-                disabled={busy || !overview.virtual_display_supported}
-                onChange={(ev) => void handlePatch({ virtual_display_active: ev.target.checked })}
-              />
-            </div>
-          </section>
-
-          <section className="pl-section">
-            <div>
-              <h3 className="pl-section-title">
-                {zh ? "编码器与无显卡 VM 软件编码精调" : "Encoder & No-GPU VM Software Tuning"}
-              </h3>
-              <p style={{ margin: "4px 0 0", fontSize: "12px", color: "var(--text-secondary)" }}>
-                {zh
-                  ? `硬件能力：${overview.hardware_codecs.join(", ") || "纯软件编码"} · 自动模式下无 GPU 时默认优选 libx264 低延迟编码。`
-                  : `Hardware codecs: ${overview.hardware_codecs.join(", ") || "Software-only"} · Auto prefers libx264 low-latency when no GPU is present.`}
-              </p>
-            </div>
-
-            <div className="pl-grid-2">
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "编码后端选择" : "Encoder Backend"}</span>
-                <Select
-                  className="pl-select"
-                  value={s.forced_encoder}
-                  onChange={(ev) => void handlePatch({ forced_encoder: ev.target.value as ForcedEncoder })}
-                >
-                  <option value="auto">{zh ? "自动" : "Auto"}</option>
-                  <option value="vaapi">VA-API</option>
-                  <option value="sw_x264">{zh ? "软件 libx264" : "Software libx264"}</option>
-                  <option value="sw_x265">{zh ? "软件 libx265" : "Software libx265"}</option>
-                  <option value="nvenc">NVENC</option>
-                  <option value="amf">AMF</option>
-                  <option value="qsv">Intel QSV</option>
-                  <option value="video_toolbox">Apple VideoToolbox</option>
-                </Select>
-              </label>
-
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "软件编码速度档位" : "SW Encoder Preset"}</span>
-                <Select
-                  className="pl-select"
-                  value={s.sw_preset}
-                  onChange={(ev) => void handlePatch({ sw_preset: ev.target.value as SwEncoderPreset })}
-                >
-                  <option value="ultrafast">ultrafast</option>
-                  <option value="superfast">superfast</option>
-                  <option value="veryfast">veryfast</option>
-                </Select>
-              </label>
-
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "软编码率控制" : "SW Rate Control"}</span>
-                <Select
-                  className="pl-select"
-                  value={s.sw_rate_control}
-                  onChange={(ev) => void handlePatch({ sw_rate_control: ev.target.value as SwRateControl })}
-                >
-                  <option value="cbr">CBR</option>
-                  <option value="vbr">VBR</option>
-                  <option value="crf">CRF</option>
-                </Select>
-              </label>
-
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
-                  {zh ? "软编切片线程数" : "SW Slice Threads"}
-                </span>
-                <Input
-                  type="number"
-                  className="pl-input font-mono"
-                  min={0}
-                  max={32}
-                  value={swThreadsDraft}
-                  onChange={(ev) => setSwThreadsDraft(ev.target.value)}
-                  onBlur={() => {
-                    const clamped = Math.min(32, Math.max(0, Math.round(Number(swThreadsDraft) || 0)));
-                    setSwThreadsDraft(String(clamped));
-                    if (clamped !== s.sw_threads) {
-                      void handlePatch({ sw_threads: clamped });
-                    }
-                  }}
-                />
-              </label>
-
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "VBV 缓冲区时长 (ms)" : "VBV Buffer (ms)"}</span>
-                <Input
-                  type="number"
-                  className="pl-input font-mono"
-                  min={16}
-                  max={500}
-                  value={swVbvMsDraft}
-                  onChange={(ev) => setSwVbvMsDraft(ev.target.value)}
-                  onBlur={() => {
-                    const clamped = Math.min(500, Math.max(16, Math.round(Number(swVbvMsDraft) || 40)));
-                    setSwVbvMsDraft(String(clamped));
-                    if (clamped !== s.sw_vbv_ms) {
-                      void handlePatch({ sw_vbv_ms: clamped });
-                    }
-                  }}
-                />
-              </label>
-
-              {s.sw_rate_control === "crf" && (
-                <label style={{ display: "grid", gap: "6px" }}>
-                  <span style={{ fontSize: "12.5px", fontWeight: 540 }}>CRF</span>
-                  <Input
-                    type="number"
-                    className="pl-input font-mono"
-                    min={18}
-                    max={35}
-                    value={swCrfDraft}
-                    onChange={(ev) => setSwCrfDraft(ev.target.value)}
-                    onBlur={() => {
-                      const clamped = Math.min(35, Math.max(18, Math.round(Number(swCrfDraft) || 23)));
-                      setSwCrfDraft(String(clamped));
-                      if (clamped !== s.sw_crf) {
-                        void handlePatch({ sw_crf: clamped });
-                      }
-                    }}
-                  />
-                </label>
-              )}
-            </div>
-
-            <label className="pl-row-divider" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-              <span style={{ fontSize: "13px" }}>{zh ? "静帧降频节能" : "Static-Frame Downclocking"}</span>
-              <Switch
-                className="pl-switch"
-                checked={s.static_frame_downclock}
-                disabled={busy}
-                onChange={(ev) => void handlePatch({ static_frame_downclock: ev.target.checked })}
-              />
-            </label>
-
-            <label className="pl-row-divider" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-              <span style={{ fontSize: "13px" }}>{zh ? "客户端断开连接后自动锁屏" : "Lock Host Screen on Disconnect"}</span>
-              <Switch
-                className="pl-switch"
-                checked={s.lock_on_disconnect}
-                disabled={busy}
-                onChange={(ev) => void handlePatch({ lock_on_disconnect: ev.target.checked })}
-              />
-            </label>
-
-            <div className="pl-row-divider" style={{ display: "grid", gap: "10px" }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" }}>
-                <div>
-                  <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                    <span style={{ fontSize: "13px", fontWeight: 560 }}>
-                      {zh ? "连入时自动解锁锁屏（按单台设备独立授权）" : "Auto-Unlock Lock Screen (Per-Device Policy)"}
-                    </span>
-                    {(() => {
-                      const polkitCheck = health.find((h) => h.component === "polkit-auto-unlock");
-                      if (!polkitCheck) return null;
-                      return (
-                        <span
-                          className="font-mono"
-                          style={{
-                            padding: "1px 7px",
-                            borderRadius: "999px",
-                            fontSize: "10.5px",
-                            fontWeight: 600,
-                            background: polkitCheck.ok ? "var(--status-lan-soft)" : "var(--status-derp-soft)",
-                            color: polkitCheck.ok ? "var(--status-lan)" : "var(--status-derp)",
-                          }}
-                          title={polkitCheck.detail}
-                        >
-                          {polkitCheck.ok
-                            ? zh
-                              ? "Polkit 已就绪"
-                              : "Polkit Ready"
-                            : zh
-                              ? "缺少 Polkit 规则"
-                              : "Polkit Missing"}
-                        </span>
-                      );
-                    })()}
-                  </div>
-                  <div style={{ fontSize: "11.5px", color: "var(--text-muted)", marginBlockStart: "2px" }}>
-                    {zh
-                      ? "已改为在「配对与设备 → 已信任设备」中按单台设备独立授权；需被控端对该设备开启且主控端同时勾选，并记入审计日志。"
-                      : "Granted independently per trusted device under Pairing & Devices; requires mutual opt-in on both devices and is recorded in the audit log."}
-                  </div>
-                </div>
-                <Button
-                  type="button"
-                  className="pl-btn"
-                  style={{ fontSize: "12px" }}
-                  onClick={() => setTab("pair")}
-                >
-                  <KeyRound size={13} aria-hidden="true" />
-                  <span>{zh ? "按设备管理" : "Manage Per Device"}</span>
-                </Button>
-              </div>
-              {overview.platform_os === "linux" && (
-                <div
-                  style={{
-                    display: "grid",
-                    gap: "6px",
-                    padding: "10px 12px",
-                    borderRadius: "10px",
-                    background: "var(--bg-elevated)",
-                    border: "1px solid var(--border-subtle)",
-                    fontSize: "11.5px",
-                    color: "var(--text-secondary)",
-                  }}
-                >
-                  <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>
-                    {zh ? "Linux SDDM 开机无人值守一键配置（终端执行）" : "Linux SDDM Unattended Setup (Run in Terminal)"}
-                  </div>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
-                    <code className="font-mono" style={{ fontSize: "11px", wordBreak: "break-all" }}>
-                      sudo /usr/share/prismlink/setup-sddm-unattended.sh --mode autologin-lock --user "$USER" --session plasma
-                    </code>
-                    <Button
-                      type="button"
-                      className="pl-btn pl-btn-ghost"
-                      style={{ padding: "2px 8px", fontSize: "11px" }}
-                      onClick={() =>
-                        void handleCopyCommand("sddm-b",
-                          'sudo /usr/share/prismlink/setup-sddm-unattended.sh --mode autologin-lock --user "$USER" --session plasma',
-                        )
-                      }
-                    >
-                      {copiedCmdId === "sddm-b" ? (zh ? "已复制方案 B" : "Copied B") : zh ? "复制方案 B" : "Copy Scheme B"}
-                    </Button>
-                  </div>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
-                    <code className="font-mono" style={{ fontSize: "11px", wordBreak: "break-all" }}>
-                      sudo /usr/share/prismlink/setup-sddm-unattended.sh --mode greeter-kms --user "$USER"
-                    </code>
-                    <Button
-                      type="button"
-                      className="pl-btn pl-btn-ghost"
-                      style={{ padding: "2px 8px", fontSize: "11px" }}
-                      onClick={() =>
-                        void handleCopyCommand("sddm-a",
-                          'sudo /usr/share/prismlink/setup-sddm-unattended.sh --mode greeter-kms --user "$USER"',
-                        )
-                      }
-                    >
-                      {copiedCmdId === "sddm-a" ? (zh ? "已复制方案 A" : "Copied A") : zh ? "复制方案 A" : "Copy Scheme A"}
-                    </Button>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <label className="pl-row-divider" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-              <span style={{ fontSize: "13px" }}>{zh ? "隐私黑屏保护" : "Privacy Black Screen"}</span>
-              <Switch
-                className="pl-switch"
-                checked={s.privacy_black_screen}
-                disabled={busy}
-                onChange={(ev) => void handlePatch({ privacy_black_screen: ev.target.checked })}
-              />
-            </label>
-
-            <label className="pl-row-divider" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-              <div>
-                <div style={{ fontSize: "13px" }}>
-                  {zh ? "隐私模式同时锁定本机物理键鼠（EVIOCGRAB）" : "Lock Local Physical Input in Privacy Mode (EVIOCGRAB)"}
-                </div>
-                <div style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
-                  {zh ? "默认关闭；断开连接或进程退出时由内核自动释放，不会永久锁死" : "Off by default; kernel automatically releases grab on disconnect or exit"}
-                </div>
-              </div>
-              <Switch
-                className="pl-switch"
-                checked={Boolean(s.privacy_lock_physical_input)}
-                disabled={busy}
-                onChange={(ev) => void handlePatch({ privacy_lock_physical_input: ev.target.checked })}
-              />
-            </label>
-          </section>
-
-          <section className="pl-section">
-            <h3 className="pl-section-title">{zh ? "被控端桌面通知提醒" : "Host Desktop Notifications"}</h3>
-            <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-              <div>
-                <div style={{ fontSize: "13px", fontWeight: 560 }}>
-                  {zh ? "启用本机系统通知" : "Enable Host OS Notifications"}
-                </div>
-                <div style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
-                  {zh
-                    ? "远程设备连入、断开、发送聊天消息或上传文件时通过系统通知栏即时提醒。"
-                    : "Sends native OS notifications on client connect/disconnect, chat messages, and incoming files."}
-                </div>
-              </div>
-              <Switch
-                className="pl-switch"
-                checked={s.notifications_enabled ?? true}
-                disabled={busy}
-                onChange={(ev) => void handlePatch({ notifications_enabled: ev.target.checked })}
-              />
-            </label>
-            {(s.notifications_enabled ?? true) && (
-              <div style={{ display: "grid", gap: "8px", paddingInlineStart: "10px", marginBlockStart: "8px" }}>
-                {(
-                  [
-                    ["notify_on_connect", zh ? "设备连入时通知" : "Notify on Device Connected"],
-                    ["notify_on_disconnect", zh ? "设备断开时通知" : "Notify on Device Disconnected"],
-                    ["notify_on_chat", zh ? "收到聊天消息时通知" : "Notify on Chat Message"],
-                    ["notify_on_file_transfer", zh ? "接收文件完成时通知" : "Notify on File Received"],
-                  ] as const
-                ).map(([field, label]) => (
-                  <label
-                    key={field}
-                    className="pl-row-divider"
-                    style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}
-                  >
-                    <span style={{ fontSize: "13px" }}>{label}</span>
-                    <Switch
-                      className="pl-switch"
-                      checked={s[field] ?? true}
-                      disabled={busy}
-                      onChange={(ev) => void handlePatch({ [field]: ev.target.checked })}
-                    />
-                  </label>
-                ))}
-              </div>
-            )}
-          </section>
-        </div>
+      {tab === "capture" && overview && (
+        <AdminCaptureTab
+          zh={zh}
+          overview={overview}
+          health={health}
+          form={form}
+          copiedCmdId={copiedCmdId}
+          onCopyCommand={handleCopyCommand}
+          onJumpToPair={() => setTab("pair")}
+        />
       )}
 
-      {/* Tab 4: Audio, Virtual Camera, Input & Bidirectional File Transfer */}
-      {tab === "peripherals" && overview && s && (
-        <div role="tabpanel" aria-labelledby="admin-tab-peripherals" style={{ display: "grid", gap: "14px" }}>
-          <section className="pl-section">
-            <h3 className="pl-section-title">{zh ? "被控端音频、虚拟麦克风与虚拟摄像头" : "Host Audio, Virtual Mic & Virtual Camera"}</h3>
-            <div className="pl-grid-2">
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "采集音频输出设备" : "Capture Audio Output Device"}</span>
-                <Select
-                  className="pl-select"
-                  value={s.preferred_audio_device ?? ""}
-                  onChange={(ev) => void handlePatch({ preferred_audio_device: ev.target.value || null })}
-                >
-                  <option value="">{zh ? "系统默认输出设备" : "System Default Sink"}</option>
-                  {overview.audio_outputs.map((dev) => (
-                    <option key={dev} value={dev}>
-                      {dev}
-                    </option>
-                  ))}
-                </Select>
-              </label>
-
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "虚拟手柄模拟类型" : "Virtual Gamepad Emulation"}</span>
-                <Select
-                  className="pl-select"
-                  value={s.gamepad_emulation}
-                  onChange={(ev) => void handlePatch({ gamepad_emulation: ev.target.value })}
-                >
-                  <option value="dualsense">DualSense</option>
-                  <option value="xbox360">Xbox 360</option>
-                </Select>
-              </label>
-            </div>
-
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: "12px",
-                padding: "10px 12px",
-                borderRadius: "9px",
-                border: "1px solid var(--border-subtle)",
-                background: "var(--bg-input)",
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: "9px" }}>
-                <Camera size={16} style={{ color: "var(--accent-primary)" }} aria-hidden="true" />
-                <div>
-                  <div style={{ fontWeight: 560, fontSize: "13px" }}>
-                    {overview.platform_os === "linux"
-                      ? zh
-                        ? "PipeWire 虚拟摄像头"
-                        : "PipeWire Virtual Camera"
-                      : zh
-                        ? "虚拟摄像头接收"
-                        : "Virtual Camera Receiver"}
-                  </div>
-                  <div className="font-mono" style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
-                    {overview.virtual_camera_supported
-                      ? `${zh ? "就绪 · 累计接收帧数" : "Ready · Frames received"}: ${overview.virtual_camera_frames}`
-                      : zh
-                        ? "当前平台暂不支持用户态虚拟摄像头"
-                        : "Not available on this platform"}
-                  </div>
-                </div>
-              </div>
-              <Switch
-                className="pl-switch"
-                checked={s.virtual_camera_enabled}
-                disabled={busy || !overview.virtual_camera_supported}
-                onChange={(ev) => void handlePatch({ virtual_camera_enabled: ev.target.checked })}
-              />
-            </div>
-
-            <label className="pl-row-divider" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-              <span style={{ fontSize: "13px" }}>{zh ? "客户端连接时默认静音本机扬声器" : "Mute Host Speakers on Client Connect"}</span>
-              <Switch
-                className="pl-switch"
-                checked={s.mute_host_on_connect}
-                disabled={busy}
-                onChange={(ev) => void handlePatch({ mute_host_on_connect: ev.target.checked })}
-              />
-            </label>
-            <label className="pl-row-divider" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-              <span style={{ fontSize: "13px" }}>{zh ? "允许全双工虚拟麦克风注入" : "Enable Virtual Microphone Uplink"}</span>
-              <Switch
-                className="pl-switch"
-                checked={s.virtual_mic_enabled}
-                disabled={busy}
-                onChange={(ev) => void handlePatch({ virtual_mic_enabled: ev.target.checked })}
-              />
-            </label>
-            <label className="pl-row-divider" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-              <span style={{ fontSize: "13px" }}>{zh ? "允许远端键鼠输入控制" : "Allow Remote Keyboard & Mouse Input"}</span>
-              <Switch
-                className="pl-switch"
-                checked={s.allow_keyboard_mouse}
-                disabled={busy}
-                onChange={(ev) => void handlePatch({ allow_keyboard_mouse: ev.target.checked })}
-              />
-            </label>
-            <label className="pl-row-divider" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-              <span style={{ fontSize: "13px" }}>{zh ? "允许远端手柄输入控制" : "Allow Remote Gamepad Input"}</span>
-              <Switch
-                className="pl-switch"
-                checked={s.allow_gamepad}
-                disabled={busy}
-                onChange={(ev) => void handlePatch({ allow_gamepad: ev.target.checked })}
-              />
-            </label>
-            <label
-              className="pl-row-divider"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: "12px",
-              }}
-            >
-              <div>
-                <div style={{ fontSize: "13px", fontWeight: 560 }}>
-                  {zh ? "允许远端电源操作（锁屏 / 休眠 / 重启 / 关机）" : "Allow Remote Power Actions (Lock / Sleep / Restart / Shutdown)"}
-                </div>
-                <div style={{ fontSize: "11.5px", color: "var(--text-muted)", marginTop: "2px" }}>
-                  {zh
-                    ? "默认关闭。开启后，已授权主控端可触发本机锁屏、休眠、重启或关机。"
-                    : "Disabled by default. When enabled, trusted clients can lock, sleep, restart, or shut down this host."}
-                </div>
-              </div>
-              <Switch
-                className="pl-switch"
-                checked={Boolean(s.allow_remote_power)}
-                disabled={busy}
-                onChange={(ev) =>
-                  void handlePatch(
-                    { allow_remote_power: ev.target.checked },
-                    zh ? "已更新远端电源控制策略" : "Updated remote power policy",
-                  )
-                }
-              />
-            </label>
-
-            <div className="pl-row-divider" style={{ display: "grid", gap: "10px", paddingTop: "10px" }}>
-              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-                <div>
-                  <div style={{ fontSize: "13px", fontWeight: 560 }}>
-                    {zh ? "最大并发客户端数（多观看端共享硬编流）" : "Max Concurrent Clients"}
-                  </div>
-                  <div style={{ fontSize: "11.5px", color: "var(--text-muted)", marginTop: "2px" }}>
-                    {zh
-                      ? "控制端与观看端的总并发会话上限（1–16）"
-                      : "Total concurrent controller & observer sessions (1–16)"}
-                  </div>
-                </div>
-                <Input
-                  type="number"
-                  className="pl-input font-mono"
-                  style={{ inlineSize: "76px", textAlign: "center" }}
-                  min={1}
-                  max={16}
-                  value={s.max_concurrent_sessions ?? 8}
-                  disabled={busy}
-                  onChange={(ev) => {
-                    const n = Math.max(1, Math.min(16, Math.round(Number(ev.target.value) || 1)));
-                    void handlePatch({ max_concurrent_sessions: n });
-                  }}
-                />
-              </label>
-
-              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-                <div>
-                  <div style={{ fontSize: "13px", fontWeight: 560 }}>
-                    {zh ? "多控制端协作模式" : "Multi-Controller Control Mode"}
-                  </div>
-                  <div style={{ fontSize: "11.5px", color: "var(--text-muted)", marginTop: "2px" }}>
-                    {zh
-                      ? "单控独占仅 1 台主控操作（其余观看）；多控共享允许所有非只读控制端同时键鼠控制并混音语音输入"
-                      : "Exclusive allows 1 active controller; Shared lets all non-view-only clients control and mix voice input simultaneously"}
-                  </div>
-                </div>
-                <Select
-                  className="pl-select"
-                  style={{ inlineSize: "160px" }}
-                  value={s.control_mode === "shared" ? "shared" : "exclusive"}
-                  disabled={busy}
-                  onChange={(ev) =>
-                    void handlePatch({
-                      control_mode: ev.target.value === "shared" ? "shared" : "exclusive",
-                    })
-                  }
-                >
-                  <option value="exclusive">{zh ? "单控独占（默认）" : "Exclusive (Default)"}</option>
-                  <option value="shared">{zh ? "多控共享（同时操作）" : "Shared (Simultaneous)"}</option>
-                </Select>
-              </label>
-
-              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-                <div>
-                  <div style={{ fontSize: "13px", fontWeight: 560 }}>
-                    {zh ? "独立多视频流上限（1–4）" : "Max Independent Video Streams (1–4)"}
-                  </div>
-                  <div style={{ fontSize: "11.5px", color: "var(--text-muted)", marginTop: "2px" }}>
-                    {zh
-                      ? "同配置自动去重共享 1 路 GPU 编码，不同分辨率/帧率各自独立编码；>1 时观看端也可自由调整画质"
-                      : "Identical profiles share 1 GPU encoder; distinct resolution/FPS spawn independent streams (observers can adjust their own quality when >1)"}
-                  </div>
-                </div>
-                <Input
-                  type="number"
-                  className="pl-input font-mono"
-                  style={{ inlineSize: "76px", textAlign: "center" }}
-                  min={1}
-                  max={4}
-                  value={s.max_video_streams ?? 3}
-                  disabled={busy}
-                  onChange={(ev) => {
-                    const n = Math.max(1, Math.min(4, Math.round(Number(ev.target.value) || 1)));
-                    void handlePatch({ max_video_streams: n });
-                  }}
-                />
-              </label>
-
-              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", cursor: "pointer" }}>
-                <div>
-                  <div style={{ fontSize: "13px", fontWeight: 560 }}>
-                    {zh ? "允许观看端请求接管控制权（独占模式）" : "Allow Observer Control Handoff Requests (Exclusive)"}
-                  </div>
-                </div>
-                <Switch
-                  className="pl-switch"
-                  checked={s.allow_control_handoff ?? true}
-                  disabled={busy || s.control_mode === "shared"}
-                  onChange={(ev) => void handlePatch({ allow_control_handoff: ev.target.checked })}
-                />
-              </label>
-
-              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", cursor: "pointer" }}>
-                <div>
-                  <div style={{ fontSize: "13px", fontWeight: 560 }}>
-                    {zh ? "主控断开后自动递补并接管分辨率/键鼠（独占模式）" : "Auto-Promote Observer on Controller Disconnect (Exclusive)"}
-                  </div>
-                </div>
-                <Switch
-                  className="pl-switch"
-                  checked={s.auto_promote_observer_on_disconnect ?? true}
-                  disabled={busy || s.control_mode === "shared"}
-                  onChange={(ev) =>
-                    void handlePatch({ auto_promote_observer_on_disconnect: ev.target.checked })
-                  }
-                />
-              </label>
-            </div>
-          </section>
-
-          <section className="pl-section">
-            <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-              <Clipboard size={15} style={{ color: "var(--accent-primary)" }} aria-hidden="true" />
-              <h3 className="pl-section-title">{zh ? "剪贴板与双向文件传输治理" : "Clipboard & Bidirectional File Transfer"}</h3>
-            </div>
-
-            <div className="pl-grid-2">
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "剪贴板方向限制" : "Clipboard Direction"}</span>
-                <Select
-                  className="pl-select"
-                  value={s.clipboard_direction}
-                  onChange={(ev) => void handlePatch({ clipboard_direction: ev.target.value })}
-                >
-                  <option value="bidirectional">{zh ? "双向同步" : "Bidirectional"}</option>
-                  <option value="client_to_host">{zh ? "仅接收客户端 → 本机" : "Client → Host Only"}</option>
-                  <option value="host_to_client">{zh ? "仅发送本机 → 客户端" : "Host → Client Only"}</option>
-                </Select>
-              </label>
-
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "文件传输限速上限 (MB/s)" : "File Rate Limit (MB/s)"}</span>
-                <Input
-                  type="number"
-                  className="pl-input font-mono"
-                  min={5}
-                  max={100}
-                  value={fileRateLimitDraft}
-                  onChange={(ev) => setFileRateLimitDraft(ev.target.value)}
-                  onBlur={() => {
-                    const clamped = Math.min(100, Math.max(5, Math.round(Number(fileRateLimitDraft) || 25)));
-                    setFileRateLimitDraft(String(clamped));
-                    if (clamped !== s.file_rate_limit_mbps) {
-                      void handlePatch({ file_rate_limit_mbps: clamped });
-                    }
-                  }}
-                />
-              </label>
-            </div>
-
-            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "end", gap: "10px" }}>
-              <label style={{ display: "grid", gap: "6px", flex: "1 1 260px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "客户端上传文件保存目录" : "Incoming File Save Directory"}</span>
-                <Input
-                  type="text"
-                  className="pl-input font-mono"
-                  value={fileSaveDirDraft}
-                  onChange={(ev) => setFileSaveDirDraft(ev.target.value)}
-                />
-              </label>
-              <Button
-                type="button"
-                className="pl-btn"
-                disabled={busy}
-                onClick={() =>
-                  void handlePatch({ file_save_dir: fileSaveDirDraft }, zh ? "已保存接收目录" : "Save directory updated")
-                }
-              >
-                {t("common.save")}
-              </Button>
-            </div>
-
-            <div
-              style={{
-                display: "grid",
-                gap: "10px",
-                paddingBlockStart: "10px",
-                borderBlockStart: "1px solid var(--border-subtle)",
-              }}
-            >
-              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-                <div>
-                  <div style={{ fontSize: "13px", fontWeight: 560 }}>
-                    {zh ? "允许双栏远程文件管理浏览" : "Enable Dual-Pane Remote File Browser"}
-                  </div>
-                  <div style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
-                    {zh ? "严格限制在下方根目录内，自动拦截路径穿越与符号链接逃逸" : "Strictly sandboxed within the canonical root below (blocks traversal & symlink escape)"}
-                  </div>
-                </div>
-                <Switch
-                  className="pl-switch"
-                  checked={s.file_browser_enabled ?? true}
-                  disabled={busy}
-                  onChange={(ev) => void handlePatch({ file_browser_enabled: ev.target.checked })}
-                />
-              </label>
-              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "end", gap: "10px" }}>
-                <label style={{ display: "grid", gap: "6px", flex: "1 1 260px" }}>
-                  <span style={{ fontSize: "12.5px", fontWeight: 540 }}>
-                    {zh ? "远程文件浏览根目录（留空默认 PrismLink 共享目录）" : "Remote File Browser Root (blank = Scoped Share Dir)"}
-                  </span>
-                  <Input
-                    type="text"
-                    className="pl-input font-mono"
-                    placeholder={zh ? "留空使用安全共享目录" : "Scoped PrismLink share directory"}
-                    value={fileBrowserRootDraft}
-                    onChange={(ev) => setFileBrowserRootDraft(ev.target.value)}
-                  />
-                </label>
-                <Button
-                  type="button"
-                  className="pl-btn"
-                  disabled={busy}
-                  onClick={() =>
-                    void handlePatch(
-                      { file_browser_root: fileBrowserRootDraft.trim() || null },
-                      zh ? "已更新远程文件浏览根目录" : "Updated file browser root",
-                    )
-                  }
-                >
-                  {t("common.save")}
-                </Button>
-              </div>
-              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-                <div>
-                  <div style={{ fontSize: "13px", color: "var(--status-danger)" }}>
-                    {zh ? "允许远程删除文件/目录（高风险，默认关闭）" : "Allow Remote File/Folder Deletion (High Risk, Off by Default)"}
-                  </div>
-                </div>
-                <Switch
-                  className="pl-switch"
-                  checked={Boolean(s.allow_file_browser_delete)}
-                  disabled={busy}
-                  onChange={(ev) => void handlePatch({ allow_file_browser_delete: ev.target.checked })}
-                />
-              </label>
-            </div>
-
-            {adapter.sendFileToSession && (
-              <div
-                style={{
-                  display: "grid",
-                  gap: "10px",
-                  padding: "12px 14px",
-                  borderRadius: "10px",
-                  border: "1px solid var(--border-subtle)",
-                  background: "var(--bg-input)",
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: "7px", fontWeight: 600, fontSize: "13px" }}>
-                  <FileUp size={14} style={{ color: "var(--accent-primary)" }} aria-hidden="true" />
-                  <span>{zh ? "主动推送本机文件至已连接主控端" : "Push Local File to Connected Client"}</span>
-                </div>
-                {filePushControls}
-              </div>
-            )}
-          </section>
-        </div>
+      {tab === "peripherals" && overview && (
+        <AdminPeripheralsTab zh={zh} overview={overview} form={form} filePushSlot={filePushBar} />
       )}
 
-      {/* Tab 5: Startup & Backup, Global Prep/Undo Hooks, Applications & Audit Log (or focused Push File + Audit in ops mode) */}
-      {tab === "ops" && overview && s && (
+      {tab === "ops" && overview && (
         <div role="tabpanel" aria-labelledby="admin-tab-ops" style={{ display: "grid", gap: "14px" }}>
-          {opsOnly && adapter.sendFileToSession && (
+          {opsOnly && filePushBar && (
             <section className="pl-section">
               <div style={{ display: "flex", alignItems: "center", gap: "7px", fontWeight: 600, fontSize: "13.5px" }}>
                 <FileUp size={15} style={{ color: "var(--accent-primary)" }} aria-hidden="true" />
                 <span>{zh ? "主动推送本机文件至已连接主控端" : "Push Local File to Connected Client"}</span>
               </div>
-              {filePushControls}
+              {filePushBar}
             </section>
           )}
-
           {!opsOnly && (
-          <>
-          <section className="pl-section">
-            <h3 className="pl-section-title">{zh ? "启动策略与配置备份" : "Startup & Configuration Backup"}</h3>
-            <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px" }}>
-              <div>
-                <div style={{ fontSize: "13px", fontWeight: 560 }}>
-                  {zh ? "开机自启被控端服务" : "Launch Host on System Startup"}
-                </div>
-                <div style={{ fontSize: "11.5px", color: "var(--text-muted)", marginTop: "2px" }}>
-                  {zh
-                    ? "登录桌面时自动启动 PrismLink Host 守护进程"
-                    : "Automatically starts the PrismLink Host daemon on sign-in"}
-                </div>
-              </div>
-              <Switch
-                className="pl-switch"
-                checked={s.autostart_enabled}
-                disabled={busy}
-                onChange={(ev) => void handlePatch({ autostart_enabled: ev.target.checked })}
-              />
-            </label>
-            <div className="pl-row-divider" style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
-              {adapter.exportConfig && (
-                <Button
-                  type="button"
-                  className="pl-btn"
-                  disabled={busy}
-                  onClick={async () => {
-                    setBusy(true);
-                    try {
-                      downloadSettings(await adapter.exportConfig!(), "host");
-                      announce(zh ? "已导出 Host 配置 JSON" : "Exported Host JSON");
-                    } catch (err) {
-                      setErrorMsg(err instanceof Error ? err.message : String(err));
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                >
-                  <Download size={13} aria-hidden="true" />
-                  <span>{zh ? "导出 Host JSON" : "Export JSON"}</span>
-                </Button>
-              )}
-              {adapter.importConfig && (
-                <>
-                  <Button
-                    type="button"
-                    className="pl-btn"
-                    disabled={busy}
-                    onClick={() => importInputRef.current?.click()}
-                  >
-                    <Upload size={13} aria-hidden="true" />
-                    <span>{zh ? "导入 Host JSON" : "Import JSON"}</span>
-                  </Button>
-                  <Input
-                    ref={importInputRef}
-                    type="file"
-                    accept="application/json,.json"
-                    hidden
-                    onChange={async (ev) => {
-                      const f = ev.target.files?.[0];
-                      ev.target.value = "";
-                      if (!f) return;
-                      setBusy(true);
-                      try {
-                        const ov = await adapter.importConfig!(await f.text());
-                        setOverview(ov);
-                        hydrateDrafts(ov);
-                        refreshAudit();
-                        announce(zh ? "已导入 Host 配置" : "Imported Host config");
-                      } catch (err) {
-                        setErrorMsg(err instanceof Error ? err.message : String(err));
-                      } finally {
-                        setBusy(false);
-                      }
-                    }}
-                  />
-                </>
-              )}
-              {adapter.resetConfig && (
-                <Button
-                  type="button"
-                  disabled={busy}
-                  className={confirmReset ? "pl-btn pl-btn-danger" : "pl-btn"}
-                  onClick={async () => {
-                    if (!confirmReset) {
-                      setConfirmReset(true);
-                      return;
-                    }
-                    setConfirmReset(false);
-                    setBusy(true);
-                    try {
-                      const ov = await adapter.resetConfig!();
-                      setOverview(ov);
-                      hydrateDrafts(ov);
-                      refreshAudit();
-                      announce(zh ? "已恢复 Host 默认配置" : "Host config reset");
-                    } catch (err) {
-                      setErrorMsg(err instanceof Error ? err.message : String(err));
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                >
-                  <RotateCcw size={13} aria-hidden="true" />
-                  <span>{confirmReset ? (zh ? "确认恢复默认？" : "Confirm Reset?") : zh ? "恢复默认" : "Reset"}</span>
-                </Button>
-              )}
-            </div>
-          </section>
-
-          <section className="pl-section">
-            <div>
-              <h3 className="pl-section-title">
-                {zh ? "全局会话生命周期钩子" : "Global Lifecycle Hooks"}
-              </h3>
-              <p style={{ margin: "4px 0 0", fontSize: "12px", color: "var(--text-secondary)" }}>
-                {zh
-                  ? "仅允许在本机 127.0.0.1 /admin 修改；每条命令严格限时 15 秒并自动终止残留子进程。"
-                  : "Editable strictly via local 127.0.0.1 /admin only. Enforced 15s timeout with kill_on_drop."}
-              </p>
-            </div>
-            <div className="pl-grid-2">
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "连接前执行命令" : "Global Prep Command"}</span>
-                <Input
-                  type="text"
-                  className="pl-input font-mono"
-                  placeholder="echo prep >> /tmp/prismlink_hook.log"
-                  value={prepCmdDraft}
-                  onChange={(ev) => setPrepCmdDraft(ev.target.value)}
-                />
-              </label>
-              <label style={{ display: "grid", gap: "6px" }}>
-                <span style={{ fontSize: "12.5px", fontWeight: 540 }}>{zh ? "断开后清理命令" : "Global Undo Command"}</span>
-                <Input
-                  type="text"
-                  className="pl-input font-mono"
-                  placeholder="echo undo >> /tmp/prismlink_hook.log"
-                  value={undoCmdDraft}
-                  onChange={(ev) => setUndoCmdDraft(ev.target.value)}
-                />
-              </label>
-            </div>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px", alignItems: "center" }}>
-              <Button
-                type="button"
-                className="pl-btn pl-btn-primary"
-                disabled={busy}
-                onClick={() =>
-                  void handlePatch(
-                    {
-                      global_prep_cmd: prepCmdDraft.trim() || null,
-                      global_undo_cmd: undoCmdDraft.trim() || null,
-                    },
-                    zh ? "已保存生命周期钩子" : "Saved lifecycle hooks",
-                  )
-                }
-              >
-                {zh ? "保存钩子命令" : "Save Lifecycle Hooks"}
-              </Button>
-            </div>
-          </section>
-
-          <section className="pl-section">
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
-              <h3 className="pl-section-title">{zh ? "应用列表与启动项" : "Applications & Launch Commands"}</h3>
-              <Button
-                type="button"
-                className="pl-btn"
-                onClick={() =>
-                  setAppsDraft((prev) => [
-                    ...prev,
-                    {
-                      id: `app-${Date.now().toString(36)}`,
-                      name: zh ? "新应用" : "New App",
-                      launch_cmd: null,
-                      prep_cmd: null,
-                      undo_cmd: null,
-                      working_dir: null,
-                    },
-                  ])
-                }
-              >
-                <Plus size={13} aria-hidden="true" />
-                <span>{zh ? "添加应用" : "Add App"}</span>
-              </Button>
-            </div>
-            <div style={{ display: "grid", gap: "10px" }}>
-              {appsDraft.map((app, idx) => (
-                <div
-                  key={app.id}
-                  style={{
-                    display: "grid",
-                    gap: "8px",
-                    padding: "12px",
-                    borderRadius: "10px",
-                    border: "1px solid var(--border-subtle)",
-                    background: "var(--bg-input)",
-                  }}
-                >
-                  <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-                    <Input
-                      type="text"
-                      className="pl-input"
-                      value={app.name}
-                      onChange={(ev) =>
-                        setAppsDraft((prev) =>
-                          prev.map((item, i) => (i === idx ? { ...item, name: ev.target.value } : item)),
-                        )
-                      }
-                    />
-                    <Input
-                      type="text"
-                      className="pl-input font-mono"
-                      placeholder={zh ? "启动命令（Desktop 可留空）" : "Launch command (optional)"}
-                      value={app.launch_cmd ?? ""}
-                      onChange={(ev) =>
-                        setAppsDraft((prev) =>
-                          prev.map((item, i) =>
-                            i === idx ? { ...item, launch_cmd: ev.target.value || null } : item,
-                          ),
-                        )
-                      }
-                    />
-                    {appsDraft.length > 1 && (
-                      <Button
-                        type="button"
-                        className="pl-btn pl-btn-danger"
-                        aria-label={zh ? "删除应用" : "Remove app"}
-                        onClick={() => setAppsDraft((prev) => prev.filter((_, i) => i !== idx))}
-                      >
-                        <Trash2 size={13} aria-hidden="true" />
-                      </Button>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-            <div style={{ display: "flex", justifyContent: "flex-end", flexWrap: "wrap", gap: "8px" }}>
-              <Button
-                type="button"
-                className="pl-btn pl-btn-primary"
-                disabled={busy}
-                onClick={() =>
-                  void handlePatch({ apps: appsDraft }, zh ? "已保存应用列表" : "Applications saved")
-                }
-              >
-                {zh ? "保存应用列表" : "Save Applications"}
-              </Button>
-            </div>
-          </section>
-          </>
+            <AdminFullOpsSections
+              zh={zh}
+              overview={overview}
+              adapter={adapter}
+              form={form}
+              confirmReset={confirmReset}
+              setConfirmReset={setConfirmReset}
+              setOverview={setOverview}
+              refreshAudit={refreshAudit}
+              onSuccess={announce}
+              onError={setErrorMsg}
+            />
           )}
-
           <AuditLogSection adapter={adapter} revision={auditRevision} onRefresh={refreshAudit} />
         </div>
       )}
 
-      {/* Tab 6: One-Click Environment Health Check */}
       {tab === "health" && (
-        <div role="tabpanel" aria-labelledby="admin-tab-health" style={{ display: "grid", gap: "12px" }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            <h3 style={{ margin: 0, fontSize: "15px", fontWeight: 600 }}>{t("admin.health.heading")}</h3>
-            <Button type="button" className="pl-btn" onClick={() => void refreshAll()}>
-              <RefreshCw size={14} aria-hidden="true" />
-              <span>{t("admin.health.recheck")}</span>
-            </Button>
-          </div>
-
-          <div style={{ display: "grid", gap: "10px" }}>
-            {health.map((item) => {
-              const color = item.ok
-                ? "var(--status-lan)"
-                : item.severity === "error"
-                  ? "var(--status-danger)"
-                  : "var(--status-derp)";
-              const bg = item.ok
-                ? "var(--status-lan-soft)"
-                : item.severity === "error"
-                  ? "var(--status-danger-soft)"
-                  : "var(--status-derp-soft)";
-              return (
-                <article key={item.component} className="pl-section" style={{ gap: "10px", padding: "16px 18px" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-                    <span
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        inlineSize: "28px",
-                        blockSize: "28px",
-                        borderRadius: "8px",
-                        background: bg,
-                        color,
-                        flexShrink: 0,
-                      }}
-                    >
-                      {item.ok ? (
-                        <CheckCircle2 size={15} aria-hidden="true" />
-                      ) : (
-                        <TriangleAlert size={15} aria-hidden="true" />
-                      )}
-                    </span>
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: "13.5px" }}>{item.title}</div>
-                      <div style={{ fontSize: "12.5px", color: "var(--text-secondary)" }}>{item.detail}</div>
-                    </div>
-                  </div>
-                  {item.fix_guide && (
-                    <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>{item.fix_guide}</div>
-                  )}
-                  {item.fix_command && (
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: "8px",
-                        padding: "8px 10px",
-                        borderRadius: "8px",
-                        background: "var(--bg-input)",
-                        border: "1px solid var(--border-subtle)",
-                      }}
-                    >
-                      <code className="font-mono" style={{ fontSize: "12px", overflowX: "auto" }}>
-                        {item.fix_command}
-                      </code>
-                      <Button
-                        type="button"
-                        className="pl-btn"
-                        onClick={() => void handleCopyCommand(item.component, item.fix_command!)}
-                        style={{ padding: "4px 9px", minBlockSize: "28px", fontSize: "12px", flexShrink: 0 }}
-                      >
-                        {copiedCmdId === item.component ? (
-                          <Check size={13} aria-hidden="true" />
-                        ) : (
-                          <Copy size={13} aria-hidden="true" />
-                        )}
-                        <span>
-                          {copiedCmdId === item.component ? t("admin.pin.copied") : t("admin.health.copy_cmd")}
-                        </span>
-                      </Button>
-                    </div>
-                  )}
-                </article>
-              );
-            })}
-          </div>
-          {mode === "full" && adapter.checkAppUpdate && (
-            <section className="pl-section" style={{ marginTop: "12px" }}>
-              <AppUpdateCard
-                onCheckUpdate={(includePre) => adapter.checkAppUpdate!(includePre)}
-                onNotify={(msg, severity) => severity === "error" ? setErrorMsg(msg) : announce(msg)}
-              />
-            </section>
-          )}
-        </div>
+        <HealthCheckTab
+          health={health}
+          mode={mode}
+          adapter={adapter}
+          copiedCmdId={copiedCmdId}
+          onCopyCommand={handleCopyCommand}
+          onRecheck={() => void refreshAll()}
+          onNotify={announce}
+          onError={setErrorMsg}
+        />
       )}
 
       {!toast.hasProvider && (

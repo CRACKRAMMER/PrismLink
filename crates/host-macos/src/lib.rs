@@ -124,7 +124,10 @@ pub mod macos_impl {
             let server = HostServer::new_managed(config, PlatformOs::Macos, video_factory, input)?
                 .with_audio(Arc::new(MacOsSckAudioBackend))
                 .with_gamepad(Arc::new(MacOsUnsupportedGamepadInjector))
-                .with_clipboard(Arc::new(MacOsPasteboardClipboard::new()))
+                .with_lazy_clipboard_fallback(Arc::new(
+                    || Arc::new(MacOsPasteboardClipboard::new()),
+                ))
+                .with_daemon_clipboard_bridge(true)
                 .with_virtual_display(Arc::new(MacOsCgVirtualDisplayBackend::new()))
                 .with_privacy_backend(Arc::new(crate::privacy_macos::MacOsPrivacyGuard::new()))
                 .with_health_checks(checks);

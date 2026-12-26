@@ -58,6 +58,17 @@ describe("CollaborationHub", () => {
         preview_text: "Image 1080x2400",
         local_blob_ready: false,
       },
+      {
+        item_id: "local-1",
+        origin_device_id: "pl-local-self",
+        origin_device_name: "This Machine",
+        created_at_ms: 1700000000500,
+        kind: "text",
+        mime_type: "text/plain",
+        byte_len: 16,
+        preview_text: "Local clipboard note",
+        local_blob_ready: true,
+      },
     ];
 
     const notifications: SyncedNotificationDto[] = [
@@ -92,13 +103,18 @@ describe("CollaborationHub", () => {
       },
     ];
 
-    const renderHub = (enabled = true, allowRepair = false) =>
+    const renderHub = (enabled = true, allowRepair = false, focusDeviceId?: string) =>
       renderToStaticMarkup(
         <PrismUiProvider initialLocale="zh-CN">
           <CollaborationHub
             enabled={enabled}
+            localDeviceId="pl-local-self"
+            focusDeviceId={focusDeviceId}
             onPairAgain={allowRepair ? noop : undefined}
             onReconnect={noop}
+            onOpenRemotePeer={noop}
+            onRenamePeer={noop}
+            onOpenClipboardPopup={noop}
             peers={peers}
             clipboardItems={clipboardItems}
             notifications={notifications}
@@ -120,14 +136,33 @@ describe("CollaborationHub", () => {
     expect(html).toContain("88%");
     expect(html).toContain("shell_adb");
     expect(html).toContain("响铃找设备");
-    expect(html).toContain("remote-policy-pl-peer-1");
+    expect(html).toContain("管理");
+    expect(html).toContain("独立浮窗");
     expect(html).toContain("Image 1080x2400");
+    expect(html).toContain("Local clipboard note");
+    expect(html).toContain('class="pl-peer-card-trigger"');
     expect(html).toContain("拉取原图/原文");
     expect(html).toContain("Hello from phone!");
     expect(html).toContain("远控直达");
     expect(html).toContain("发送回复");
     expect(html).toContain("Track One");
     expect(html).toContain("推送链接");
+
+    // Dedicated breadcrumb DeviceDetailView renders when a peer is focused.
+    const detail = renderHub(true, false, "pl-peer-1");
+    expect(detail).toContain("协同中心");
+    expect(detail).toContain("Pixel 9 Pro");
+    expect(detail).toContain("远程控制");
+    expect(detail).toContain("修改名称");
+    expect(detail).toContain('aria-label="Pixel 9 Pro 远控接入审批策略"');
+    expect(detail).toContain("本机控制对方");
+    expect(detail).toContain("对方控制本机");
+    // Connection approval sits ABOVE Everyday Collaboration and "远控期间" is completely removed.
+    expect(detail.indexOf("连接审批")).toBeGreaterThan(-1);
+    expect(detail.indexOf("日常协同")).toBeGreaterThan(detail.indexOf("连接审批"));
+    expect(detail).not.toContain("远控期间");
+    expect(detail).not.toContain("会话剪贴板");
+    expect(detail).not.toContain("电源操作");
 
     const paused = renderHub(false);
     expect(paused).toContain("设备与权限");
@@ -139,24 +174,24 @@ describe("CollaborationHub", () => {
       "media.receive.state": false,
       "notifications.hide_body": true,
       "block.clipboard": true,
-      "remote.clipboard": true,
     };
     const restricted = renderHub();
     expect(restricted).toContain("已隐藏正文");
     expect(restricted).not.toContain("Hello from phone!");
     expect(restricted).not.toContain("Image 1080x2400");
     expect(restricted).not.toContain("Track One");
-    expect(restricted).toContain("查看统一禁止设置");
+    const restrictedDetail = renderHub(true, false, "pl-peer-1");
+    expect(restrictedDetail).toContain("对该设备始终禁止");
 
     peers[0].acl.rules["notifications.block.com.chat"] = true;
     expect(renderHub()).not.toContain("notif-item-0|com.chat|1");
-    expect(html).toContain("本机控制对方");
-    expect(html).toContain("对方控制本机");
     peers[0].acl.rules = {};
     peers[0].connected = false;
+    peers[0].last_dial_error = "connection refused";
     const offline = renderHub(true, true);
     expect(offline).toContain("重新连接");
     expect(offline).toContain("重新配对");
+    expect(offline).toContain("connection refused");
     peers[0].connected = true;
     peers[0].revoked = true;
     expect(renderHub()).not.toContain("Pixel 9 Pro");

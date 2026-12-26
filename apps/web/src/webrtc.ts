@@ -112,6 +112,7 @@ export interface WebChatMessage {
   id: string;
   sender: string;
   fromHost: boolean;
+  isSelf?: boolean;
   text: string;
   timestampUnix: number;
 }
@@ -267,6 +268,7 @@ export class PrismLinkWebRtcSession {
   private statsTimer: number | null = null;
   private prevBytes = 0;
   private prevTs = 0;
+  private connectAbort: AbortController | null = null;
   private connectGen = 0;
   private nextBrowserReqId = 1;
   private browserResolvers = new Map<number, (res: WebFileBrowserResponse, more?: boolean) => void>();
@@ -528,18 +530,28 @@ export class PrismLinkWebRtcSession {
     }
 
     const localSdp = pc.localDescription?.sdp ?? offer.sdp ?? "";
-    const resp = await fetch("/api/webrtc/offer", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        pin: (cfg.pin ?? "").trim(),
-        unattended_password: cfg.unattendedPassword || undefined,
-        client_name: cfg.clientName || "PrismLink-Web",
-        sdp: localSdp,
-        preferred_codec: cfg.codec,
-        max_bitrate_kbps: cfg.bitrateKbps,
-      }),
-    });
+    const abort = new AbortController();
+    this.connectAbort = abort;
+    let resp: Response;
+    try {
+      resp = await fetch("/api/webrtc/offer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: abort.signal,
+        body: JSON.stringify({
+          pin: (cfg.pin ?? "").trim(),
+          unattended_password: cfg.unattendedPassword || undefined,
+          client_name: cfg.clientName || "PrismLink-Web",
+          sdp: localSdp,
+          preferred_codec: cfg.codec,
+          max_bitrate_kbps: cfg.bitrateKbps,
+        }),
+      });
+    } finally {
+      if (this.connectAbort === abort) {
+        this.connectAbort = null;
+      }
+    }
     if (isStale()) {
       pc.close();
       return;
@@ -900,9 +912,19 @@ export class PrismLinkWebRtcSession {
   }
 
   sendChat(text: string): void {
-    const trimmed = text.trim();
+    const trimmed = text.trim().slice(0, 2048);
     if (!trimmed) return;
-    this.sendControl({ type: "chat", text: trimmed.slice(0, 2048) });
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const messageId = nowSecs * 65536 + Math.floor(Math.random() * 65535);
+    this.sendControl({ type: "chat", message_id: messageId, text: trimmed });
+    this.callbacks.onChatMessage?.({
+      id: String(messageId),
+      sender: "Me",
+      fromHost: false,
+      isSelf: true,
+      text: trimmed,
+      timestampUnix: nowSecs,
+    });
   }
 
   sendAnnotation(ev: WebAnnotationEvent): void {
@@ -996,6 +1018,8 @@ export class PrismLinkWebRtcSession {
 
   disconnect(): void {
     this.connectGen += 1;
+    this.connectAbort?.abort();
+    this.connectAbort = null;
     this.stopLocalMediaAndTimers();
     this.fastInputDc?.close();
     this.fastInputDc = null;

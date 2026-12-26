@@ -22,18 +22,19 @@ use prismlink_net::{
     CandidateEndpoint, EndpointSource, LinkWarning, PathProber, PeerTrustPolicy,
     RECOMMENDED_UDP_BUF_BYTES, RelayUdpTicket, TcpMuxReader, bind_tuned_udp_socket,
     build_tls13_client_config, decode_relay_challenge, encode_relay_response,
-    export_udp_session_secrets, extract_peer_ed25519_identity, open_client_relay_tunnel,
-    prime_relay_udp_binding, read_tcp_mux_frame_limited, resolve_relay_addr,
-    unwrap_relay_udp_packet, wrap_relay_udp_packet, write_tcp_mux_frame,
+    export_pake_channel_binding, export_udp_session_secrets, extract_peer_ed25519_identity,
+    open_client_relay_tunnel, prime_relay_udp_binding, read_tcp_mux_frame_limited,
+    resolve_relay_addr, unwrap_relay_udp_packet, wrap_relay_udp_packet, write_tcp_mux_frame,
 };
 use prismlink_protocol::proto::{
     self, AuthStatus, Capabilities, ClientAuthClaim, ClientHello, ControlEnvelope, HostHello,
-    NegotiatedSession, VideoCodecCapability, client_auth_claim, control_envelope,
+    NegotiatedSession, PakeConfirm, VideoCodecCapability, client_auth_claim, control_envelope,
 };
 use prismlink_protocol::{
     ChannelId, DiscreteEventKind, DiscreteInputInnerHeader, DiscreteInputSender, IdentityKeypair,
-    LinkProfile, LinkProfileKind, NodeId, PROTOCOL_VERSION, ReassembledVideoFrame, SessionRole,
-    TcpMuxFrame, UdpCipherSession, UdpPacketType, VideoFecShard, outer_flags,
+    LinkProfile, LinkProfileKind, NodeId, PROTOCOL_VERSION, PrismPakeSession,
+    ReassembledVideoFrame, SessionRole, TcpMuxFrame, UdpCipherSession, UdpPacketType,
+    VideoFecShard, outer_flags,
 };
 use prost::Message;
 use rustls_pki_types::ServerName;
@@ -1758,7 +1759,7 @@ pub async fn connect_to_host_with_progress(
         }
     };
 
-    let (host_node_id, host_key, secrets) = {
+    let (host_node_id, host_key, secrets, tls_ekm) = {
         let (_io, conn) = tls.get_ref();
         let certs = conn.peer_certificates().ok_or_else(|| {
             ClientError::Net(prismlink_net::NetError::Certificate(
@@ -1767,7 +1768,8 @@ pub async fn connect_to_host_with_progress(
         })?;
         let (host_key, host_id) = extract_peer_ed25519_identity(&certs[0])?;
         let secrets = export_udp_session_secrets(conn)?;
-        (host_id, host_key, secrets)
+        let tls_ekm = export_pake_channel_binding(conn)?;
+        (host_id, host_key, secrets, tls_ekm)
     };
 
     let mut local_policy =
@@ -1794,9 +1796,12 @@ pub async fn connect_to_host_with_progress(
     }
     let (mut tcp_rx, mut tcp_tx) = tokio::io::split(tls);
 
-    // Step 3: Send Protobuf ClientHello
+    // Step 3: Send Protobuf ClientHello (hard-cut SPAKE25519 + TLS 1.3 EKM PAKE for PIN pairing)
+    let mut pake_session: Option<PrismPakeSession> = None;
     let auth_method = if let Some(pin) = &options.pairing_pin {
-        client_auth_claim::Method::PairingPin(pin.clone())
+        let (sess, client_msg) = PrismPakeSession::start_client(pin, &tls_ekm);
+        pake_session = Some(sess);
+        client_auth_claim::Method::PakeClientMsg(Bytes::copy_from_slice(&client_msg))
     } else if let Some(pw) = &options.unattended_password
         && (!options.require_pinned_host_for_password || options.expected_host_id.is_some())
     {
@@ -1841,10 +1846,11 @@ pub async fn connect_to_host_with_progress(
         ))
     })??;
 
-    // Step 4: Read HostHello (strictly size-bounded & hard 45s cap; max 1 PendingApproval wait L-1)
+    // Step 4: Read HostHello (strictly size-bounded & hard 45s cap; max 1 PakeChallenge & 1 PendingApproval)
     let mut read_deadline = tls_deadline;
     let max_handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
     let mut approval_extensions: u8 = 0;
+    let mut pake_verified = false;
     let host_hello = loop {
         let resp_frame = tokio::time::timeout_at(
             read_deadline,
@@ -1859,6 +1865,59 @@ pub async fn connect_to_host_with_progress(
         let hello = HostHello::decode(resp_frame.payload.as_ref())
             .map_err(prismlink_protocol::ProtocolError::from)?;
         let status = AuthStatus::try_from(hello.auth_status).unwrap_or(AuthStatus::Rejected);
+        if status == AuthStatus::PakeChallenge {
+            let Some(sess) = pake_session.as_mut() else {
+                return Err(ClientError::AuthRejected(
+                    "unexpected PAKE challenge from host".into(),
+                ));
+            };
+            if pake_verified {
+                return Err(ClientError::AuthRejected(
+                    "duplicate PAKE challenge from host".into(),
+                ));
+            }
+            let hello_host_id = NodeId::try_from_slice(&hello.host_id)?;
+            if hello_host_id != host_node_id
+                || hello.host_ed25519_pubkey.as_ref() != host_key.as_slice()
+            {
+                return Err(ClientError::AuthRejected(
+                    "[ERR_IDENTITY_MISMATCH] HostHello PAKE identity does not match TLS certificate".into(),
+                ));
+            }
+            let client_confirm = sess
+                .finish_client(
+                    &hello.pake_server_msg,
+                    &hello.pake_server_confirm,
+                    &client_identity.public_key_bytes(),
+                    &host_key,
+                )
+                .map_err(|_| {
+                    ClientError::AuthRejected(
+                        "[ERR_PAKE_PIN_INVALID] Pairing code verification failed (wrong or expired PIN)".into(),
+                    )
+                })?;
+            let confirm_msg = PakeConfirm {
+                client_confirm: Bytes::copy_from_slice(&client_confirm),
+            };
+            tokio::time::timeout_at(
+                tls_deadline,
+                write_tcp_mux_frame(
+                    &mut tcp_tx,
+                    &TcpMuxFrame::new(
+                        ChannelId::ControlSignaling,
+                        Bytes::from(confirm_msg.encode_to_vec()),
+                    ),
+                ),
+            )
+            .await
+            .map_err(|_| {
+                ClientError::Net(prismlink_net::NetError::Tls(
+                    "PakeConfirm send timed out".into(),
+                ))
+            })??;
+            pake_verified = true;
+            continue;
+        }
         if status == AuthStatus::PendingApproval {
             if approval_extensions >= 1 {
                 return Err(ClientError::AuthRejected(
@@ -1888,7 +1947,13 @@ pub async fn connect_to_host_with_progress(
 
     let auth_status = AuthStatus::try_from(host_hello.auth_status).unwrap_or(AuthStatus::Rejected);
     match auth_status {
-        AuthStatus::Accepted => {}
+        AuthStatus::Accepted => {
+            if options.pairing_pin.is_some() && !pake_verified {
+                return Err(ClientError::AuthRejected(
+                    "[ERR_PROTOCOL_UPGRADE_REQUIRED] host skipped PAKE challenge during PIN pairing; update both devices to PrismLink 0.3.0+".into(),
+                ));
+            }
+        }
         AuthStatus::PinRequired => {
             return Ok(ConnectOutcome::PinRequired {
                 host_id: host_node_id,
@@ -1898,9 +1963,14 @@ pub async fn connect_to_host_with_progress(
             });
         }
         AuthStatus::PinInvalid => {
-            return Err(ClientError::AuthRejected(
-                "invalid or expired pairing PIN".into(),
-            ));
+            let msg = if host_hello.auth_message.trim().is_empty() {
+                "[ERR_PAKE_PIN_INVALID] invalid or expired pairing PIN".into()
+            } else if host_hello.auth_message.contains("[ERR_") {
+                host_hello.auth_message
+            } else {
+                format!("[ERR_PAKE_PIN_INVALID] {}", host_hello.auth_message)
+            };
+            return Err(ClientError::AuthRejected(msg));
         }
         AuthStatus::ApprovalDenied => {
             return Err(ClientError::ApprovalDenied(
@@ -1944,6 +2014,10 @@ pub async fn connect_to_host_with_progress(
                 "Device revoked during pairing".into(),
             ));
         }
+    } else {
+        let direct =
+            (target_ep.source != EndpointSource::RelayTunnel).then_some(target_ep.tcp_addr.ip());
+        local_policy.touch_endpoint(&host_hello.host_name, direct);
     }
     // Sync client LinkProfile & MTU shard alignment from Host's negotiated decision BEFORE initializing
     // UdpCipherSession, MouseCoalescer, VideoConfig, and TelemetryHudModel (H18).
@@ -2578,12 +2652,12 @@ pub async fn connect_to_host_with_progress(
                         last_pkt_arrival = Some(now_pkt);
 
                         bytes_in_window += n as u64;
-                        let elapsed = window_start.elapsed();
+                        let elapsed = now_pkt.saturating_duration_since(window_start);
                         if elapsed >= Duration::from_millis(500) {
                             let mbps = (bytes_in_window as f32 * 8.0) / (elapsed.as_secs_f32() * 1_000_000.0);
                             rx_telemetry.write().unwrap().bitrate_mbps = mbps;
                             bytes_in_window = 0;
-                            window_start = Instant::now();
+                            window_start = now_pkt;
                         }
 
                         if !plaintext.is_empty() {
@@ -2605,7 +2679,7 @@ pub async fn connect_to_host_with_progress(
                                                 }
                                                 if let Some(frame) = outcome.frame {
                                                     rx_first_video.store(true, Ordering::Release);
-                                                    let now = Instant::now();
+                                                    let now = now_pkt;
                                                     if let Some(prev) = last_frame_at {
                                                         let dt_ms = now
                                                             .saturating_duration_since(prev)
@@ -2705,8 +2779,8 @@ pub async fn connect_to_host_with_progress(
                         }
 
                         // Emit 250 ms telemetry report to activate Host ABR & dynamic RS-FEC!
-                        if tel_window_start.elapsed() >= Duration::from_millis(250) {
-                            tel_window_start = Instant::now();
+                        if now_pkt.saturating_duration_since(tel_window_start) >= Duration::from_millis(250) {
+                            tel_window_start = now_pkt;
                             let (dropped_incomplete, cur_gaps, cur_fec) = (
                                 stream0_engine.take_dropped_incomplete_frames(),
                                 stream0_engine.unrecovered_frame_gaps(),
@@ -2739,14 +2813,13 @@ pub async fn connect_to_host_with_progress(
         }
     });
 
-    // Task 3: Dedicated High-Priority P0 UDP Input/Voice + Tail-Flush Coalescer + Latest-Wins Camera Uplink
+    // Task 3: Dedicated High-Priority P0 UDP Input/Voice + Tail-Flush Coalescer
+    // (Camera uplink is isolated in Task 3b below so multi-chunk camera frames never delay P0 input.)
     {
         let p0_udp_target = udp_target.clone();
         let p0_cipher = tx_cipher.clone();
         let p0_discrete = discrete_tx.clone();
         let mut p0_profile_rx = link_profile_rx;
-        let p0_cam_latest = camera_latest.clone();
-        let p0_cam_notify = camera_notify.clone();
         let mut p0_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             let mut coalescer = MouseCoalescer::from_profile(&p0_profile_rx.borrow());
@@ -2977,14 +3050,36 @@ pub async fn connect_to_host_with_progress(
                             }
                         }
                     }
-                    _ = p0_cam_notify.notified() => {
-                        let chunks = p0_cam_latest.lock().unwrap().take();
+                }
+            }
+        });
+    }
+
+    // Task 3b: Dedicated Low-Priority Latest-Wins Camera Uplink Task (decoupled from P0 Input)
+    {
+        let cam_udp_target = udp_target.clone();
+        let cam_cipher = tx_cipher.clone();
+        let cam_latest = camera_latest.clone();
+        let cam_notify = camera_notify.clone();
+        let mut cam_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut wire_buf = Vec::with_capacity(2048);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cam_shutdown.changed() => break,
+                    _ = cam_notify.notified() => {
+                        let chunks = cam_latest.lock().unwrap().take();
                         if let Some(chunks) = chunks {
                             for datagram in chunks {
-                                if p0_cipher.lock().unwrap().seal_packet_into(
-                                    UdpPacketType::EncryptedData, 0, &datagram, &mut wire_buf
-                                ).is_ok() {
-                                    send_client_udp_datagram(&p0_udp_target, &wire_buf).await;
+                                let sealed = cam_cipher.lock().unwrap().seal_packet_into(
+                                    UdpPacketType::EncryptedData,
+                                    0,
+                                    &datagram,
+                                    &mut wire_buf,
+                                );
+                                if sealed.is_ok() {
+                                    send_client_udp_datagram(&cam_udp_target, &wire_buf).await;
                                 }
                             }
                         }

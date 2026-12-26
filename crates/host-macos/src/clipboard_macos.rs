@@ -166,6 +166,12 @@ impl MacOsPasteboardClipboard {
                         continue;
                     }
                     let prev = st_bg.last_change_count.load(Ordering::Acquire);
+                    if prev < 0 {
+                        // First valid observation after startup: seed baseline changeCount without
+                        // broadcasting pre-existing clipboard contents copied before daemon start.
+                        st_bg.last_change_count.store(cc, Ordering::Release);
+                        continue;
+                    }
                     if cc == prev {
                         continue;
                     }

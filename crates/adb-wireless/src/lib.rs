@@ -6,8 +6,8 @@ pub mod spake25519;
 
 pub use discovery::{
     DiscoveredAdbService, MDNS_ADB_TLS_CONNECT, MDNS_ADB_TLS_PAIRING,
-    detect_external_adb_usb_devices, discover_adb_services, discover_adb_services_filtered,
-    is_safe_adb_target_ip,
+    detect_external_adb_usb_devices, discover_adb_both_filtered, discover_adb_services,
+    discover_adb_services_filtered, is_safe_adb_target_ip,
 };
 pub use error::AdbError;
 pub use protocol::{

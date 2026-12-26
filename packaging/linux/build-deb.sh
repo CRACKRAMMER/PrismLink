@@ -42,6 +42,8 @@ install -Dm644 "$ROOT_DIR/packaging/linux/com.crackrammer.prismlink.stream.deskt
   "$STAGE/usr/share/applications/com.crackrammer.prismlink.stream.desktop"
 install -Dm644 "$ROOT_DIR/packaging/linux/prismlink.service" \
   "$STAGE/usr/lib/systemd/user/prismlink.service"
+install -Dm644 "$ROOT_DIR/packaging/linux/prismlink-daemon.service" \
+  "$STAGE/usr/lib/systemd/user/prismlink-daemon.service"
 install -Dm644 "$ROOT_DIR/packaging/linux/prismlink-greeter.service" \
   "$STAGE/usr/lib/systemd/system/prismlink-greeter.service"
 install -Dm644 "$ROOT_DIR/packaging/linux/50-prismlink-unlock.rules" \

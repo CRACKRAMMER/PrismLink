@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { Button, Input, Select, Switch } from "../controls";
 import {
   presetPatch,
@@ -178,6 +178,7 @@ export function NotificationOptions({ zh, busy, acl, send }: Options) {
 }
 
 export function CollaborationPresets({ zh, busy, send }: Options) {
+  const radioName = useId();
   const [preset, setPreset] = useState<Preset>("my_device");
   const scenarios: Array<{ id: Preset; label: string; desc: string }> = [
     {
@@ -223,7 +224,7 @@ export function CollaborationPresets({ zh, busy, send }: Options) {
             >
               <input
                 type="radio"
-                name="pl-collab-preset"
+                name={radioName}
                 checked={preset === s.id}
                 disabled={busy}
                 onChange={() => setPreset(s.id)}

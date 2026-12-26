@@ -25,6 +25,7 @@ internal class RemotePlayerSession(private val service: PrismLinkPeerService) {
     @Volatile var target: Pair<String, String>? = null
         private set
 
+    @Synchronized
     fun select(next: Pair<String, String>?) {
         session?.release()
         session = null
@@ -34,6 +35,7 @@ internal class RemotePlayerSession(private val service: PrismLinkPeerService) {
         target = next
     }
 
+    @Synchronized
     fun close() {
         select(null)
         worker.shutdownNow()
@@ -55,12 +57,14 @@ internal class RemotePlayerSession(private val service: PrismLinkPeerService) {
         }
     }
 
+    @Synchronized
     fun dispatch(intent: Intent) {
         val player = current ?: return
         if (intent.getStringExtra("device") != player.deviceId || intent.getStringExtra("player") != player.playerId) return
         send(player.address(), intent.getStringExtra("cmd") ?: return)
     }
 
+    @Synchronized
     fun update(snapshot: AndroidHostServiceSnapshot) {
         val id = target ?: return
         val player = snapshot.players.firstOrNull { it.address() == id } ?: return select(null)

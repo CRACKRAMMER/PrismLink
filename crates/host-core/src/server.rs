@@ -20,20 +20,22 @@ use prismlink_net::{
     LineReader, MdnsDiscoveryProvider, PeerTrustPolicy, RECOMMENDED_UDP_BUF_BYTES, RelayUdpTicket,
     TailscaleLocalApi, TcpMuxReader, bind_tuned_udp_socket, build_tls13_server_config,
     clone_std_udp_socket, compute_relay_hmac_hex, decode_hex, decode_relay_challenge,
-    detect_primary_lan_mac, encode_hex, encode_relay_response, export_udp_session_secrets,
-    extract_peer_ed25519_identity, handle_probe_datagram_with_info, read_line_unbuffered,
-    read_tcp_mux_frame_limited, relay_accept_tunnel_signing_bytes, relay_register_canonical_digest,
-    resolve_relay_addr, send_host_udp_keepalive, send_udp_batch_std, unwrap_relay_udp_packet,
-    wrap_relay_udp_packet, wrap_relay_udp_packet_into, write_tcp_mux_frame,
+    detect_primary_lan_mac, encode_hex, encode_relay_response, export_pake_channel_binding,
+    export_udp_session_secrets, extract_peer_ed25519_identity, handle_probe_datagram_with_info,
+    read_line_unbuffered, read_tcp_mux_frame_limited, relay_accept_tunnel_signing_bytes,
+    relay_register_canonical_digest, resolve_relay_addr, send_host_udp_keepalive,
+    send_udp_batch_std, unwrap_relay_udp_packet, wrap_relay_udp_packet, wrap_relay_udp_packet_into,
+    write_tcp_mux_frame,
 };
 use prismlink_protocol::proto::{
     self, AuthStatus, Capabilities, ClientHello, ControlEnvelope, HostHello, NegotiatedSession,
-    RemotePowerAction, SpecialKeyAction, VideoCodecCapability, client_auth_claim, control_envelope,
+    PakeConfirm, RemotePowerAction, SpecialKeyAction, VideoCodecCapability, client_auth_claim,
+    control_envelope,
 };
 use prismlink_protocol::{
     ChannelId, DiscreteEventKind, DiscreteInputReceiver, IdentityKeypair, LinkProfile,
-    LinkProfileKind, NodeId, OuterHeader, PROTOCOL_VERSION, ProbeHostInfo, SessionRole,
-    StatefulFecEncoder, TcpMuxFrame, UdpCipherSession, UdpPacketType, UdpTxCipher,
+    LinkProfileKind, NodeId, OuterHeader, PROTOCOL_VERSION, PrismPakeSession, ProbeHostInfo,
+    SessionRole, StatefulFecEncoder, TcpMuxFrame, UdpCipherSession, UdpPacketType, UdpTxCipher,
     negotiate_capabilities, outer_flags, video_flags,
 };
 use prost::Message;
@@ -250,6 +252,8 @@ pub struct HostServer {
     audio_enabled: bool,
     gamepad: Arc<dyn GamepadInjector>,
     clipboard: Option<Arc<dyn ClipboardBackend>>,
+    lazy_clipboard_fallback: Option<crate::daemon_clipboard::ClipboardFallbackFactory>,
+    use_daemon_clipboard_bridge: bool,
     virtual_display: Arc<dyn VirtualDisplayBackend>,
     virtual_camera: Arc<dyn VirtualCameraBackend>,
     privacy: Arc<dyn PrivacyModeBackend>,
@@ -300,6 +304,8 @@ impl HostServer {
             audio_enabled: false,
             gamepad: Arc::new(DisabledGamepadInjector),
             clipboard: None,
+            lazy_clipboard_fallback: None,
+            use_daemon_clipboard_bridge: false,
             virtual_display: Arc::new(DisabledVirtualDisplayBackend),
             virtual_camera: Arc::new(NoopVirtualCameraBackend),
             privacy: Arc::new(NoopPrivacyModeBackend),
@@ -323,6 +329,21 @@ impl HostServer {
 
     pub fn with_clipboard(mut self, clipboard: Arc<dyn ClipboardBackend>) -> Self {
         self.clipboard = Some(clipboard);
+        self
+    }
+
+    /// Supply a lazy fallback factory used ONLY if `PeerDaemon` is offline (prevents spawning
+    /// duplicate OS clipboard watcher threads on macOS/Windows when the daemon is running).
+    pub fn with_lazy_clipboard_fallback(
+        mut self,
+        factory: crate::daemon_clipboard::ClipboardFallbackFactory,
+    ) -> Self {
+        self.lazy_clipboard_fallback = Some(factory);
+        self
+    }
+
+    pub fn with_daemon_clipboard_bridge(mut self, enabled: bool) -> Self {
+        self.use_daemon_clipboard_bridge = enabled;
         self
     }
 
@@ -572,6 +593,30 @@ impl HostServer {
             udp_demux_stop_rx,
         );
 
+        let (effective_clipboard, daemon_clipboard_tracker) = if self.use_daemon_clipboard_bridge {
+            let tracker = crate::daemon_clipboard::DaemonClipboardTracker::spawn();
+            let bridge: Arc<dyn ClipboardBackend> = if let Some(ref eager) = self.clipboard {
+                crate::daemon_clipboard::DaemonIpcClipboardBridge::new(
+                    tracker.clone(),
+                    Some(eager.clone()),
+                )
+            } else if let Some(ref factory) = self.lazy_clipboard_fallback {
+                crate::daemon_clipboard::DaemonIpcClipboardBridge::new_lazy(
+                    tracker.clone(),
+                    factory.clone(),
+                )
+            } else {
+                crate::daemon_clipboard::DaemonIpcClipboardBridge::new(tracker.clone(), None)
+            };
+            (Some(bridge), Some(tracker))
+        } else {
+            let clip = self
+                .clipboard
+                .clone()
+                .or_else(|| self.lazy_clipboard_fallback.as_ref().map(|f| f()));
+            (clip, None)
+        };
+
         // Optionally spin up built-in sans-I/O `str0m` WebRTC gateway + embedded Vite UI
         let mut initial_webrtc_gw: Option<Arc<Str0mWebRtcGateway>> = None;
         let mut running_webrtc = None;
@@ -586,7 +631,7 @@ impl HostServer {
                 } else {
                     None
                 },
-                self.clipboard.clone(),
+                effective_clipboard.clone(),
                 self.pairing.clone(),
             )
             .with_gamepad(self.gamepad.clone())
@@ -664,7 +709,7 @@ impl HostServer {
             self.input.clone(),
             self.audio.clone(),
             self.audio_enabled,
-            self.clipboard.clone(),
+            effective_clipboard.clone(),
             self.virtual_display.clone(),
             self.virtual_camera.clone(),
             self.health_checks.clone(),
@@ -721,7 +766,8 @@ impl HostServer {
             audio: self.audio,
             audio_enabled: self.audio_enabled,
             gamepad: self.gamepad,
-            clipboard: self.clipboard,
+            clipboard: effective_clipboard,
+            daemon_clipboard_tracker,
             virtual_display: self.virtual_display,
             virtual_camera: self.virtual_camera,
             privacy: self.privacy,
@@ -941,6 +987,7 @@ struct ServerShared {
     audio_enabled: bool,
     gamepad: Arc<dyn GamepadInjector>,
     clipboard: Option<Arc<dyn ClipboardBackend>>,
+    daemon_clipboard_tracker: Option<Arc<crate::daemon_clipboard::DaemonClipboardTracker>>,
     virtual_display: Arc<dyn VirtualDisplayBackend>,
     virtual_camera: Arc<dyn VirtualCameraBackend>,
     privacy: Arc<dyn PrivacyModeBackend>,
@@ -1305,7 +1352,7 @@ async fn handle_client_connection(
         })?
         .map_err(|e| HostError::Net(prismlink_net::NetError::Tls(e.to_string())))?;
 
-    let (client_pubkey, client_node_id, secrets) = {
+    let (client_pubkey, client_node_id, secrets, tls_ekm) = {
         let (_io, conn) = tls.get_ref();
         let certs = conn.peer_certificates().ok_or_else(|| {
             HostError::Net(prismlink_net::NetError::Certificate(
@@ -1314,7 +1361,8 @@ async fn handle_client_connection(
         })?;
         let (pubkey, node_id) = extract_peer_ed25519_identity(&certs[0])?;
         let secrets = export_udp_session_secrets(conn)?;
-        (pubkey, node_id, secrets)
+        let tls_ekm = export_pake_channel_binding(conn)?;
+        (pubkey, node_id, secrets, tls_ekm)
     };
 
     let (mut tcp_rx, tcp_tx_raw) = tokio::io::split(tls);
@@ -1335,17 +1383,25 @@ async fn handle_client_connection(
     let client_hello = ClientHello::decode(hello_frame.payload.as_ref())
         .map_err(prismlink_protocol::ProtocolError::from)?;
 
-    // Tailscale LocalAPI WhoIs lookup ONLY for direct Tailscale sockets — NEVER relayed sockets (C-3)
-    let (peer_whois, host_ts_uid, host_is_tagged) =
-        if relay_tunnel.is_none() && prismlink_net::prober::is_tailscale_cgnat_ip(peer_addr.ip()) {
-            let whois = shared.tailscale_api.whois(peer_addr).await.ok();
-            let status = shared.tailscale_api.status().await.ok();
-            let host_uid = status.as_ref().map(|s| s.self_user_id);
-            let is_tagged = status.as_ref().is_some_and(|s| s.self_is_tagged);
-            (whois, host_uid, is_tagged)
-        } else {
-            (None, None, false)
-        };
+    // Tailscale LocalAPI WhoIs lookup ONLY for direct Tailscale sockets when enabled — NEVER relayed sockets (C-3)
+    let tailscale_discovery_enabled = shared
+        .admin_state
+        .settings
+        .read()
+        .unwrap()
+        .enable_tailscale_discovery;
+    let (peer_whois, host_ts_uid, host_is_tagged) = if tailscale_discovery_enabled
+        && relay_tunnel.is_none()
+        && prismlink_net::prober::is_tailscale_cgnat_ip(peer_addr.ip())
+    {
+        let whois = shared.tailscale_api.whois(peer_addr).await.ok();
+        let status = shared.tailscale_api.status().await.ok();
+        let host_uid = status.as_ref().map(|s| s.self_user_id);
+        let is_tagged = status.as_ref().is_some_and(|s| s.self_is_tagged);
+        (whois, host_uid, is_tagged)
+    } else {
+        (None, None, false)
+    };
 
     // Isolate auth rate-limit buckets per authenticated Ed25519 NodeId for relayed peers (C-3)
     // while ALSO enforcing the relay-reported client source IP + global password failure window (H-4).
@@ -1361,8 +1417,17 @@ async fn handle_client_connection(
     let relayed_client_ip: Option<std::net::IpAddr> =
         relay_tunnel.and_then(|(_, _, client_ip)| client_ip);
 
+    let mut legacy_plaintext_pin_rejected = false;
+    let mut pake_client_msg: Option<Bytes> = None;
     let claim = match client_hello.auth.and_then(|a| a.method) {
-        Some(client_auth_claim::Method::PairingPin(pin)) => AuthClaim::PairingPin(pin),
+        Some(client_auth_claim::Method::PairingPin(_)) => {
+            legacy_plaintext_pin_rejected = true;
+            AuthClaim::AlreadyPaired
+        }
+        Some(client_auth_claim::Method::PakeClientMsg(msg)) => {
+            pake_client_msg = Some(msg);
+            AuthClaim::AlreadyPaired
+        }
         Some(client_auth_claim::Method::TailscaleWhois(true)) => AuthClaim::TailscaleWhoIs,
         Some(client_auth_claim::Method::UnattendedPassword(pw)) => {
             AuthClaim::UnattendedPassword(pw)
@@ -1488,30 +1553,122 @@ async fn handle_client_connection(
     let mut newly_paired_in_trust_store = false;
     let repair_stamp = policy_stamp.filter(|_| device_revoked);
     // A tombstone denies passwords, prior credentials and resume tokens. Only an
-    // explicit new PIN followed by a new operator decision can replace it.
-    let explicit_pin =
-        matches!(claim, AuthClaim::PairingPin(_)) && client_hello.resume_session_id == 0;
-    let mut auth_decision = if device_revoked && (!explicit_pin || repair_stamp.is_none()) {
+    // explicit new PAKE PIN followed by a new operator decision can replace it.
+    let explicit_pin = pake_client_msg.is_some() && client_hello.resume_session_id == 0;
+    let mut auth_decision = if legacy_plaintext_pin_rejected {
+        AuthDecision::Rejected(
+            "[ERR_PROTOCOL_UPGRADE_REQUIRED] plaintext PIN pairing is disabled; please upgrade both devices to PAKE pairing".into(),
+        )
+    } else if device_revoked && (!explicit_pin || repair_stamp.is_none()) {
         AuthDecision::PinRequired
-    } else if explicit_pin
-        && (device_revoked
-            || trusted_peer
-            || shared
-                .pairing
-                .lock()
-                .unwrap()
-                .trust_store()
-                .is_authorized(&client_node_id, &client_pubkey))
-    {
-        let AuthClaim::PairingPin(pin) = &claim else {
-            unreachable!()
-        };
-        shared.pairing.lock().unwrap().consume_native_pin(
+    } else if explicit_pin {
+        let client_msg = pake_client_msg.as_ref().unwrap();
+        let begin_res = shared.pairing.lock().unwrap().begin_native_pake(
             Instant::now(),
             auth_rate_bucket_ip,
             relayed_client_ip,
-            pin,
-        )
+        );
+        match begin_res {
+            Err(dec) => dec,
+            Ok(active_pin) => match PrismPakeSession::respond_server(
+                &active_pin,
+                &tls_ekm,
+                client_msg,
+                &client_pubkey,
+                &shared.identity.public_key_bytes(),
+            ) {
+                Err(_) => shared.pairing.lock().unwrap().fail_native_pake(
+                    Instant::now(),
+                    auth_rate_bucket_ip,
+                    relayed_client_ip,
+                ),
+                Ok(challenge) => {
+                    let host_name_pake = shared
+                        .admin_state
+                        .settings
+                        .read()
+                        .unwrap()
+                        .host_name
+                        .clone();
+                    let challenge_hello = HostHello {
+                        protocol_version: u32::from(PROTOCOL_VERSION),
+                        host_id: Bytes::copy_from_slice(shared.identity.node_id().as_bytes()),
+                        host_name: host_name_pake,
+                        platform: shared.platform_os as i32,
+                        host_ed25519_pubkey: Bytes::copy_from_slice(
+                            &shared.identity.public_key_bytes(),
+                        ),
+                        auth_status: AuthStatus::PakeChallenge as i32,
+                        auth_message: String::new(),
+                        session: None,
+                        pairing_pin_verified: false,
+                        unattended_password_accepted: !device_revoked && stored_pw_hash.is_some(),
+                        resume_token: Bytes::new(),
+                        pake_server_msg: Bytes::copy_from_slice(&challenge.server_msg),
+                        pake_server_confirm: Bytes::copy_from_slice(&challenge.server_confirm),
+                    };
+                    {
+                        let mut w = tcp_tx.lock().await;
+                        write_tcp_mux_frame(
+                            &mut *w,
+                            &TcpMuxFrame::new(
+                                ChannelId::ControlSignaling,
+                                Bytes::from(challenge_hello.encode_to_vec()),
+                            ),
+                        )
+                        .await?;
+                    }
+                    let confirm_ok = match tokio::time::timeout_at(
+                        preauth_deadline,
+                        read_tcp_mux_frame_limited(&mut tcp_rx, PREAUTH_MAX_FRAME_BYTES),
+                    )
+                    .await
+                    {
+                        Ok(Ok(frame)) if frame.channel == ChannelId::ControlSignaling => {
+                            PakeConfirm::decode(frame.payload.as_ref())
+                                .ok()
+                                .is_some_and(|c| {
+                                    challenge.verify_client_confirm(&c.client_confirm).is_ok()
+                                })
+                        }
+                        _ => false,
+                    };
+                    if confirm_ok {
+                        let mut mgr = shared.pairing.lock().unwrap();
+                        let already_trusted = device_revoked
+                            || trusted_peer
+                            || mgr
+                                .trust_store()
+                                .is_authorized(&client_node_id, &client_pubkey);
+                        let persist_trust = !already_trusted;
+                        let dec = mgr.complete_native_pake(
+                            Instant::now(),
+                            auth_rate_bucket_ip,
+                            relayed_client_ip,
+                            &active_pin,
+                            &client_pubkey,
+                            &client_hello.client_name,
+                            persist_trust,
+                        );
+                        newly_paired_in_trust_store = persist_trust
+                            && matches!(
+                                dec,
+                                AuthDecision::Accepted {
+                                    newly_paired: true,
+                                    ..
+                                }
+                            );
+                        dec
+                    } else {
+                        shared.pairing.lock().unwrap().fail_native_pake(
+                            Instant::now(),
+                            auth_rate_bucket_ip,
+                            relayed_client_ip,
+                        )
+                    }
+                }
+            },
+        }
     } else if let Some(ref entry) = resumed_entry {
         let already_paired = trusted_peer
             || shared
@@ -1689,7 +1846,7 @@ async fn handle_client_connection(
     if !device_revoked
         && policy
             .as_ref()
-            .is_some_and(|a| a.incoming_remote_control == IncomingRemotePolicy::Deny)
+            .is_some_and(|a| a.effective_incoming_remote_policy() == IncomingRemotePolicy::Deny)
     {
         auth_decision = AuthDecision::Rejected("remote access denied by device policy".into());
     }
@@ -1738,7 +1895,10 @@ async fn handle_client_connection(
             .is_some_and(|c| c.skip_approval);
         // Validated 30-second `resume_token` reconnects inherit their already-approved session
         // unless the host downgraded policy from Unattended -> Ask after an unapproved connect.
-        let ask = match policy.as_ref().map(|a| a.incoming_remote_control) {
+        let ask = match policy
+            .as_ref()
+            .map(|a| a.effective_incoming_remote_policy())
+        {
             Some(IncomingRemotePolicy::Ask) => !is_unattended_pw || require_approval,
             Some(IncomingRemotePolicy::Unattended) => !(is_pre_paired || is_unattended_pw),
             Some(IncomingRemotePolicy::Deny) => true,
@@ -1750,7 +1910,9 @@ async fn handle_client_connection(
         let resume_satisfies_approval = resumed_entry.as_ref().is_some_and(|e| {
             e.was_explicitly_approved
                 || !matches!(
-                    policy.as_ref().map(|a| a.incoming_remote_control),
+                    policy
+                        .as_ref()
+                        .map(|a| a.effective_incoming_remote_policy()),
                     Some(IncomingRemotePolicy::Ask)
                 )
         });
@@ -1767,6 +1929,8 @@ async fn handle_client_connection(
                 pairing_pin_verified: false,
                 unattended_password_accepted: !device_revoked && stored_pw_hash.is_some(),
                 resume_token: Bytes::new(),
+                pake_server_msg: Bytes::new(),
+                pake_server_confirm: Bytes::new(),
             };
             {
                 let mut w = tcp_tx.lock().await;
@@ -1862,6 +2026,7 @@ async fn handle_client_connection(
             client_node_id,
             &client_pubkey,
             &client_display_name,
+            (!peer_addr.ip().is_unspecified()).then_some(peer_addr.ip()),
             stamp,
         )? {
             approval_denied_reason = Some("device permissions changed".into());
@@ -1878,11 +2043,10 @@ async fn handle_client_connection(
     if matches!(auth_decision, AuthDecision::Accepted { .. })
         && let Some(current) = shared.admin_state.peer_policy(&client_node_id)?
     {
-        if current.incoming_remote_control == IncomingRemotePolicy::Deny
-            || (policy
-                .as_ref()
-                .is_some_and(|p| p.incoming_remote_control == IncomingRemotePolicy::Unattended)
-                && current.incoming_remote_control == IncomingRemotePolicy::Ask)
+        if current.effective_incoming_remote_policy() == IncomingRemotePolicy::Deny
+            || (policy.as_ref().is_some_and(|p| {
+                p.effective_incoming_remote_policy() == IncomingRemotePolicy::Unattended
+            }) && current.effective_incoming_remote_policy() == IncomingRemotePolicy::Ask)
         {
             approval_denied_reason = Some("device permissions changed".into());
         }
@@ -1920,8 +2084,15 @@ async fn handle_client_connection(
                 client_node_id,
                 &client_pubkey,
                 &client_hello.client_name,
+                (!peer_addr.ip().is_unspecified()).then_some(peer_addr.ip()),
             )?;
         }
+    } else if matches!(auth_decision, AuthDecision::Accepted { .. }) {
+        shared.admin_state.touch_trusted_client_endpoint(
+            &client_node_id,
+            (!peer_addr.ip().is_unspecified()).then_some(peer_addr.ip()),
+            &client_hello.client_name,
+        );
     }
     if let Some(rp) = resumed_perms {
         // Intersect resumed permissions with newly approved permissions so resume NEVER escalates (C-1).
@@ -2145,6 +2316,8 @@ async fn handle_client_connection(
         } else {
             Bytes::new()
         },
+        pake_server_msg: Bytes::new(),
+        pake_server_confirm: Bytes::new(),
     };
 
     struct SessionRegistryGuard {
@@ -2256,11 +2429,12 @@ async fn handle_client_connection(
             }
         };
     let (file_send_tx, mut file_send_rx) = mpsc::unbounded_channel::<(PathBuf, u64, [u8; 32])>();
-    let (chat_tx, mut chat_rx) = mpsc::unbounded_channel::<crate::admin_http::ChatLogEntry>();
-    let chat_history = Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(64)));
+    let (chat_tx, mut chat_rx) =
+        mpsc::channel::<crate::admin_http::ChatLogEntry>(crate::admin_http::ROOM_CHAT_CHANNEL_CAP);
     let (browser_download_tx, mut browser_download_rx) =
         mpsc::channel::<(PathBuf, String, u64, [u8; 32])>(32);
     let host_file_send_sem = Arc::new(Semaphore::new(4));
+    let clip_offer_sem = Arc::new(Semaphore::new(2));
     let link_label = match initial_profile.kind {
         LinkProfileKind::LanDirect => "LanDirect",
         LinkProfileKind::TailscaleP2p => "TailscaleP2p",
@@ -2287,10 +2461,12 @@ async fn handle_client_connection(
                 kick_tx,
                 permissions_tx,
                 file_send_tx: Some(file_send_tx),
-                chat_tx,
-                chat_history: chat_history.clone(),
+                chat_tx: chat_tx.clone(),
             },
         );
+    }
+    for past in shared.admin_state.on_session_joined(Some(client_node_id)) {
+        let _ = chat_tx.try_send(past);
     }
 
     // Emit Host desktop notification for newly admitted session.
@@ -2402,10 +2578,83 @@ async fn handle_client_connection(
     let last_mouse_activity_ms = Arc::new(AtomicU64::new(0));
     let last_key_ms_in = last_key_activity_ms.clone();
     let last_mouse_ms_in = last_mouse_activity_ms.clone();
+    // Dedicated bounded channels keep Opus voice decode and I420/H.264 camera uplink
+    // strictly off the P0 1 kHz mouse/keyboard input task.
+    let (voice_up_tx, mut voice_up_rx) = mpsc::channel::<Vec<u8>>(32);
+    let voice_up_settings = input_settings.clone();
+    let voice_up_audio = input_audio.clone();
+    let voice_up_task = tokio::spawn(async move {
+        let mut voice_jitter: Option<AudioJitterDecoder> = None;
+        while let Some(pkt_bytes) = voice_up_rx.recv().await {
+            if let Ok((_ch, pkt)) = decode_audio_datagram(&pkt_bytes) {
+                if voice_jitter.is_none() {
+                    voice_jitter = AudioJitterDecoder::new_with_channels(1, 10).ok();
+                }
+                if let Some(jitter) = &mut voice_jitter {
+                    for frame in jitter.push_and_decode(pkt) {
+                        voice_up_settings.vmic_mixer.push_session_pcm(
+                            input_session_id,
+                            &frame.samples,
+                            &voice_up_audio,
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    let (cam_up_tx, mut cam_up_rx) = mpsc::channel::<Vec<u8>>(64);
+    let cam_up_vcam = input_vcam.clone();
+    let cam_up_task = tokio::spawn(async move {
+        let mut cam_reasm = CameraUplinkReassembler::default();
+        while let Some(pkt_bytes) = cam_up_rx.recv().await {
+            if let Some(frame) = cam_reasm.push_datagram(&pkt_bytes) {
+                if frame.codec_tag == CAMERA_WIRE_CODEC_RAW_I420 {
+                    // Strictly bound frame dimensions & use checked arithmetic to prevent
+                    // huge allocations or integer overflow on untrusted I420 headers (M-6).
+                    let valid_dims = (16..=3840).contains(&frame.width)
+                        && (16..=2160).contains(&frame.height)
+                        && frame.width.is_multiple_of(2)
+                        && frame.height.is_multiple_of(2);
+                    if valid_dims {
+                        let w = frame.width as usize;
+                        let h = frame.height as usize;
+                        if let Some(y_len) = w.checked_mul(h)
+                            && let Some(uv_len) = (w / 2).checked_mul(h / 2)
+                            && let Some(uv2) = uv_len.checked_mul(2)
+                            && let Some(total_len) = y_len.checked_add(uv2)
+                            && frame.payload.len() >= total_len
+                        {
+                            let buf = Bytes::from(frame.payload);
+                            let i420 = CameraFrameI420 {
+                                width: frame.width,
+                                height: frame.height,
+                                pts_us: frame.pts_us,
+                                y_plane: buf.slice(..y_len),
+                                u_plane: buf.slice(y_len..y_len + uv_len),
+                                v_plane: buf.slice(y_len + uv_len..total_len),
+                            };
+                            let _ = cam_up_vcam.push_frame_i420(&i420);
+                        }
+                    }
+                } else if frame.codec_tag == CAMERA_WIRE_CODEC_H264 {
+                    let _ = cam_up_vcam.push_encoded_packet(
+                        VideoCodec::H264,
+                        &frame.payload,
+                        frame.pts_us,
+                    );
+                }
+            }
+        }
+    });
+
+    let active_pad_count = Arc::new(AtomicU8::new(0));
+    let haptics_wake = Arc::new(tokio::sync::Notify::new());
+    let haptics_pad_count_in = active_pad_count.clone();
+    let haptics_wake_in = haptics_wake.clone();
+
     let input_task = tokio::spawn(async move {
         let mut discrete_rx = DiscreteInputReceiver::new();
-        let mut voice_jitter: Option<AudioJitterDecoder> = None;
-        let mut cam_reasm = CameraUplinkReassembler::default();
         let mut plaintext = Vec::with_capacity(1500);
         let mut pending_migration: Option<(PeerUdpDest, [u8; 8], Instant)> = None;
         let mut last_challenge_sent: Option<Instant> = None;
@@ -2737,63 +2986,15 @@ async fn handle_client_connection(
                     if allow_vmic
                         && input_audio_enabled
                         && client_wants_voice_in.load(Ordering::Acquire)
-                        && let Ok((_ch, pkt)) = decode_audio_datagram(&plaintext)
                     {
-                        if voice_jitter.is_none() {
-                            voice_jitter = AudioJitterDecoder::new_with_channels(1, 10).ok();
-                        }
-                        if let Some(jitter) = &mut voice_jitter {
-                            for frame in jitter.push_and_decode(pkt) {
-                                input_settings.vmic_mixer.push_session_pcm(
-                                    input_session_id,
-                                    &frame.samples,
-                                    &input_audio,
-                                );
-                            }
-                        }
+                        let _ = voice_up_tx.try_send(plaintext.clone());
                     }
                 }
                 Ok(ChannelId::CameraUplink) => {
                     let owns_vcam = input_settings.vcam_owner_session_id.load(Ordering::Acquire)
                         == input_session_id;
-                    if allow_vcam
-                        && owns_vcam
-                        && let Some(frame) = cam_reasm.push_datagram(&plaintext)
-                    {
-                        if frame.codec_tag == CAMERA_WIRE_CODEC_RAW_I420 {
-                            // Strictly bound frame dimensions & use checked arithmetic to prevent
-                            // huge allocations or integer overflow on untrusted I420 headers (M-6).
-                            let valid_dims = (16..=3840).contains(&frame.width)
-                                && (16..=2160).contains(&frame.height)
-                                && frame.width.is_multiple_of(2)
-                                && frame.height.is_multiple_of(2);
-                            if valid_dims {
-                                let w = frame.width as usize;
-                                let h = frame.height as usize;
-                                if let Some(y_len) = w.checked_mul(h)
-                                    && let Some(uv_len) = (w / 2).checked_mul(h / 2)
-                                    && let Some(uv2) = uv_len.checked_mul(2)
-                                    && let Some(total_len) = y_len.checked_add(uv2)
-                                    && frame.payload.len() >= total_len
-                                {
-                                    let i420 = CameraFrameI420 {
-                                        width: frame.width,
-                                        height: frame.height,
-                                        pts_us: frame.pts_us,
-                                        y_plane: frame.payload[..y_len].to_vec(),
-                                        u_plane: frame.payload[y_len..y_len + uv_len].to_vec(),
-                                        v_plane: frame.payload[y_len + uv_len..total_len].to_vec(),
-                                    };
-                                    let _ = input_vcam.push_frame_i420(&i420);
-                                }
-                            }
-                        } else if frame.codec_tag == CAMERA_WIRE_CODEC_H264 {
-                            let _ = input_vcam.push_encoded_packet(
-                                VideoCodec::H264,
-                                &frame.payload,
-                                frame.pts_us,
-                            );
-                        }
+                    if allow_vcam && owns_vcam {
+                        let _ = cam_up_tx.try_send(plaintext.clone());
                     }
                 }
                 _ => {}
@@ -2802,6 +3003,7 @@ async fn handle_client_connection(
     });
 
     // Spawn gamepad haptics downlink feedback loop (polls uinput/uhid/ViGEm rumble -> UDP HapticsDown)
+    // Parks lazily via `Notify` at 0 Hz when no gamepad is active on this session!
     let haptics_arbiter = shared.admin_state.control_arbiter.clone();
     let haptics_gamepad = shared.gamepad.clone();
     let haptics_cipher = tx_cipher.clone();
@@ -2813,10 +3015,19 @@ async fn handle_client_connection(
         }
         let mut seq: u16 = 0;
         let mut tick = tokio::time::interval(Duration::from_millis(8));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            if haptics_pad_count_in.load(Ordering::Acquire) == 0 {
+                haptics_wake_in.notified().await;
+                tick.reset();
+                continue;
+            }
             tick.tick().await;
             let events = haptics_arbiter.pad_feedback(session_id, &haptics_gamepad);
             if events.is_empty() {
+                if haptics_arbiter.attached_pad_count(session_id) == 0 {
+                    haptics_pad_count_in.store(0, Ordering::Release);
+                }
                 continue;
             }
             let Some(peer) = *haptics_peer.read().unwrap() else {
@@ -2862,10 +3073,18 @@ async fn handle_client_connection(
         let dir_flag = clipboard_dir_mode.clone();
         let host_admin_ref = shared.admin_state.clone();
         let clip_perms_rx = permissions_rx.clone();
+        let clip_daemon_tracker = shared.daemon_clipboard_tracker.clone();
         Some(tokio::spawn(async move {
             loop {
                 match rx.recv().await {
                     Ok(local_offer) => {
+                        if clip_daemon_tracker
+                            .as_ref()
+                            .is_some_and(|t| t.is_peer_v2_active(client_node_id))
+                        {
+                            // Native paired peer is already syncing via PeerDaemon Clipboard V2.
+                            continue;
+                        }
                         if !enabled_flag.load(std::sync::atomic::Ordering::Acquire) {
                             continue;
                         }
@@ -2967,6 +3186,7 @@ async fn handle_client_connection(
     > = None;
     let mut cursor_probe_tick = tokio::time::interval(Duration::from_millis(50));
     cursor_probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut cursor_idle_skip: u8 = 0;
     let mut tcp_mux_reader = TcpMuxReader::new(tcp_rx);
 
     // TCP Control, Clipboard, VirtualDisplay & FileTransfer loop
@@ -3022,6 +3242,14 @@ async fn handle_client_connection(
                                 session_id, slot as u8, *kind, &shared.gamepad,
                             );
                         }
+                    }
+                    let count = shared
+                        .admin_state
+                        .control_arbiter
+                        .attached_pad_count(session_id);
+                    active_pad_count.store(count, Ordering::Release);
+                    if count > 0 {
+                        haptics_wake.notify_one();
                     }
                 }
             }
@@ -3105,6 +3333,7 @@ async fn handle_client_connection(
                         .await;
                     }
                     crate::ControlArbiterEvent::BecameObserver => {
+                        active_pad_count.store(0, Ordering::Release);
                         // The arbiter already released this session's virtual gamepads.
                         // Also restore privacy black screen, virtual camera ownership, and speaker mute
                         // because an observer can no longer send control messages to turn them off.
@@ -3183,6 +3412,19 @@ async fn handle_client_connection(
                 }
             }
             _ = cursor_probe_tick.tick(), if negotiated_cursor_capture_state && cursor_probe_inflight.is_none() && shared.admin_state.control_arbiter.is_controller(session_id) => {
+                // Back off cursor polling from 50ms -> 300ms when keyboard & mouse have been idle >= 2s.
+                let now_ms = input_activity_epoch.elapsed().as_millis().max(1) as u64;
+                let last_act = last_key_activity_ms
+                    .load(Ordering::Relaxed)
+                    .max(last_mouse_activity_ms.load(Ordering::Relaxed));
+                if now_ms.saturating_sub(last_act) >= 2000 {
+                    cursor_idle_skip = cursor_idle_skip.wrapping_add(1);
+                    if !cursor_idle_skip.is_multiple_of(6) {
+                        continue;
+                    }
+                } else {
+                    cursor_idle_skip = 0;
+                }
                 // Run OS cursor probe off the Tokio worker pool (`spawn_blocking`, max 1 in-flight)
                 // so a slow XWayland/Win32/AppKit query can NEVER stall TCP control signaling.
                 let input_ref = shared.input.clone();
@@ -4357,22 +4599,9 @@ async fn handle_client_connection(
                         }
                         let vcam = shared.virtual_camera.clone();
                         if cam.enabled {
-                            let cur_owner = shared
-                                .admin_state
-                                .vcam_owner_session_id
-                                .load(Ordering::Acquire);
-                            let owner_alive = cur_owner != 0
-                                && cur_owner != session_id
-                                && shared
-                                    .admin_state
-                                    .active_sessions
-                                    .read()
-                                    .unwrap()
-                                    .contains_key(&cur_owner);
-                            if owner_alive {
+                            if !shared.admin_state.try_claim_vcam(session_id) {
                                 debug!(
                                     session_id = format_args!("0x{session_id:016x}"),
-                                    owner = format_args!("0x{cur_owner:016x}"),
                                     "CameraUplinkConfig ignored: another active session owns the virtual camera"
                                 );
                                 continue;
@@ -4381,14 +4610,25 @@ async fn handle_client_connection(
                             let h = cam.height.clamp(240, 1080);
                             let fps = cam.fps.clamp(10, 60);
                             match tokio::task::spawn_blocking(move || vcam.start(w, h, fps)).await {
-                                Ok(Err(e)) => warn!(error = %e, "Failed to start Host virtual camera"),
-                                Err(e) => warn!(error = %e, "Virtual camera start task failed"),
-                                Ok(Ok(())) => {
-                                    shared
-                                        .admin_state
-                                        .vcam_owner_session_id
-                                        .store(session_id, Ordering::Release);
+                                Ok(Err(e)) => {
+                                    let _ = shared.admin_state.vcam_owner_session_id.compare_exchange(
+                                        session_id,
+                                        0,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    );
+                                    warn!(error = %e, "Failed to start Host virtual camera");
                                 }
+                                Err(e) => {
+                                    let _ = shared.admin_state.vcam_owner_session_id.compare_exchange(
+                                        session_id,
+                                        0,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    );
+                                    warn!(error = %e, "Virtual camera start task failed");
+                                }
+                                Ok(Ok(())) => {}
                             }
                         } else if shared
                             .admin_state
@@ -4418,8 +4658,8 @@ async fn handle_client_connection(
                             .read()
                             .unwrap()
                             .allow_remote_power
-                            && perms.allow_remote_power
-                            && !perms.view_only;
+                            && perms.can_remote_power()
+                            && shared.admin_state.control_arbiter.is_controller(session_id);
                         let (accepted, message) = if !allow_power {
                             (
                                 false,
@@ -5048,6 +5288,11 @@ async fn handle_client_connection(
                             let arbiter = &shared.admin_state.control_arbiter;
                             match arbiter.attach_pad(session_id, slot, kind, &shared.gamepad) {
                                 Ok(()) => {
+                                    let count = arbiter.attached_pad_count(session_id);
+                                    active_pad_count.store(count, Ordering::Release);
+                                    if count > 0 {
+                                        haptics_wake.notify_one();
+                                    }
                                     info!(slot, ?kind, "Virtual gamepad attached");
                                 }
                                 Err(e) => {
@@ -5056,7 +5301,10 @@ async fn handle_client_connection(
                             }
                         } else {
                             requested_pads[slot as usize] = None;
-                            shared.admin_state.control_arbiter.detach_pad(session_id, slot);
+                            let arbiter = &shared.admin_state.control_arbiter;
+                            arbiter.detach_pad(session_id, slot);
+                            active_pad_count
+                                .store(arbiter.attached_pad_count(session_id), Ordering::Release);
                             info!(slot, "Virtual gamepad detached");
                         }
                     }
@@ -5131,6 +5379,13 @@ async fn handle_client_connection(
                         }
                     }
                     Some(control_envelope::Payload::ClipboardOffer(offer_proto)) => {
+                        if shared
+                            .daemon_clipboard_tracker
+                            .as_ref()
+                            .is_some_and(|t| t.is_peer_v2_active(client_node_id))
+                        {
+                            continue;
+                        }
                         let hset = shared.admin_state.settings.read().unwrap().clone();
                         let perms = *permissions_rx.borrow();
                         let dir_allows_c2h = clipboard_dir_mode.load(Ordering::Acquire) != 2
@@ -5145,9 +5400,13 @@ async fn handle_client_connection(
                                 .lock()
                                 .unwrap()
                                 .on_remote_offer(Instant::now(), meta.clone());
-                            if accepted && let Some(cb) = shared.clipboard.clone() {
+                            if accepted
+                                && let Some(cb) = shared.clipboard.clone()
+                                && let Ok(permit) = clip_offer_sem.clone().try_acquire_owned()
+                            {
                                 let fetcher = clip_lazy_fetcher.clone();
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     if let Err(e) = cb.advertise_remote_offer(meta, fetcher).await {
                                         warn!(error = %e, "failed to advertise remote clipboard offer");
                                     }
@@ -5689,72 +5948,11 @@ async fn handle_client_connection(
                         .await;
                     }
                     Some(control_envelope::Payload::ChatMessage(chat)) => {
-                        let clipped: String = chat.text.trim().chars().take(2048).collect();
-                        if !clipped.is_empty() {
-                            let ts = if chat.timestamp_unix > 0 {
-                                chat.timestamp_unix
-                            } else {
-                                unix_now_secs()
-                            };
-                            // Always use the authenticated session display name (never trust client-supplied
-                            // `sender_name` which could spoof "Host" or another peer; M-5).
-                            let sender = client_display_name.clone();
-                            let msg_id = if chat.message_id > 0 {
-                                chat.message_id
-                            } else {
-                                (ts << 16) ^ (rand::random::<u16>() as u64)
-                            };
-                            let entry = crate::admin_http::ChatLogEntry {
-                                message_id: msg_id,
-                                sender_name: sender,
-                                from_host: false,
-                                text: clipped,
-                                timestamp_unix: ts,
-                            };
-                            {
-                                let mut hist = chat_history.lock().unwrap();
-                                if hist.len() >= 100 {
-                                    hist.pop_front();
-                                }
-                                hist.push_back(entry.clone());
-                            }
-                            let ws_json = serde_json::json!({
-                                "type": "chat",
-                                "message_id": entry.message_id,
-                                "sender": entry.sender_name,
-                                "from_host": false,
-                                "text": entry.text,
-                                "timestamp_unix": entry.timestamp_unix,
-                            })
-                            .to_string();
-                            shared.webrtc.broadcast_chat_json(&ws_json);
-                            // Also fan out chat to all OTHER concurrent native sessions!
-                            {
-                                let peer_chat_txs: Vec<mpsc::UnboundedSender<crate::admin_http::ChatLogEntry>> =
-                                    shared
-                                        .admin_state
-                                        .active_sessions
-                                        .read()
-                                        .unwrap()
-                                        .iter()
-                                        .filter(|(sid, s)| {
-                                            **sid != session_id && s.info.transport == "native-udp"
-                                        })
-                                        .map(|(_, s)| s.chat_tx.clone())
-                                        .collect();
-                                for tx in peer_chat_txs {
-                                    let _ = tx.send(entry.clone());
-                                }
-                            }
-                            if !permissions_rx.borrow().view_only {
-                                shared.admin_state.emit_event_notification(
-                                    crate::HostEventNotification::ChatMessage {
-                                        sender_name: entry.sender_name,
-                                        text: entry.text,
-                                    },
-                                );
-                            }
-                        }
+                        let _ = shared.admin_state.submit_peer_room_chat(
+                            session_id,
+                            client_display_name.clone(),
+                            &chat.text,
+                        );
                     }
                     Some(control_envelope::Payload::AnnotationEvent(mut ann)) => {
                         let perms = *permissions_rx.borrow();
@@ -6063,8 +6261,11 @@ async fn handle_client_connection(
         .write()
         .unwrap()
         .remove(&session_id);
+    shared.admin_state.on_session_left();
     shared.sessions.write().unwrap().remove(&session_id);
     input_task.abort();
+    voice_up_task.abort();
+    cam_up_task.abort();
     haptics_task.abort();
     if let Some(t) = clipboard_watch_task {
         t.abort();
@@ -6550,7 +6751,10 @@ fn spawn_udp_video_pacer(
                 };
 
                 let frame_id = next_wire_frame(&wire_frame, &mut source_frame, pkt.frame_id);
-                if let Err(e) = fec_encoder.encode_frame_with_sink(
+                // Batch-lock the AEAD cipher once per UDP burst (up to `BURST_CAP` shards) rather
+                // than locking per shard, dropping the lock before socket flush & pacing sleeps.
+                let mut cipher_guard = None;
+                let encode_res = fec_encoder.encode_frame_with_sink(
                     frame_id,
                     pkt.capture_ts_us,
                     pkt.stream_id,
@@ -6573,7 +6777,7 @@ fn spawn_udp_video_pacer(
                         }
 
                         {
-                            let mut c = cipher.lock().unwrap();
+                            let c = cipher_guard.get_or_insert_with(|| cipher.lock().unwrap());
                             let _ = c.seal_parts_into(
                                 UdpPacketType::EncryptedData,
                                 flags,
@@ -6586,6 +6790,7 @@ fn spawn_udp_video_pacer(
                         shards_sent += 1;
 
                         if burst_len == BURST_CAP {
+                            drop(cipher_guard.take());
                             flush_burst(&burst_bufs, burst_len);
                             burst_len = 0;
 
@@ -6606,7 +6811,9 @@ fn spawn_udp_video_pacer(
                         }
                         Ok(())
                     },
-                ) {
+                );
+                drop(cipher_guard);
+                if let Err(e) = encode_res {
                     tracing::warn!(
                         error = %e,
                         stream_id = pkt.stream_id,

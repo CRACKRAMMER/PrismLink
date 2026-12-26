@@ -538,6 +538,9 @@ pub fn start_session(
                         } else if ev_type == "show_launcher" {
                             crate::show_main_window(&app);
                             let _ = app.emit("prismlink://session-event", val);
+                        } else if ev_type == "show_clipboard" {
+                            crate::toggle_clipboard_window(&app);
+                            let _ = app.emit("prismlink://session-event", val);
                         } else {
                             let _ = app.emit("prismlink://session-event", val);
                         }

@@ -196,6 +196,21 @@ impl PluginContext {
         self.local_device_name.read().unwrap().clone()
     }
 
+    pub fn set_local_device_name(&self, name: impl Into<String>) {
+        let cleaned: String = name
+            .into()
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(64)
+            .collect();
+        if !cleaned.is_empty() {
+            *self.local_device_name.write().unwrap() = cleaned;
+        }
+    }
+
     pub fn next_seq(&self) -> u64 {
         self.seq_counter.fetch_add(1, Ordering::Relaxed)
     }

@@ -1020,6 +1020,89 @@ impl PairingManager {
             AuthDecision::PinInvalid
         }
     }
+    pub(crate) fn begin_native_pake(
+        &mut self,
+        now: Instant,
+        peer_ip: IpAddr,
+        secondary_ip: Option<IpAddr>,
+    ) -> Result<String, AuthDecision> {
+        if let Some(retry_after_secs) = self.check_pin_rate_limit(peer_ip, secondary_ip, now) {
+            return Err(AuthDecision::RateLimited { retry_after_secs });
+        }
+        self.expire_revoked_pin();
+        let Some(active) = &self.active_pin else {
+            self.record_pin_failure(peer_ip, secondary_ip, now);
+            return Err(AuthDecision::PinRequired);
+        };
+        if now > active.expires_at {
+            self.active_pin = None;
+            self.active_pin_failed_attempts = 0;
+            self.record_pin_failure(peer_ip, secondary_ip, now);
+            return Err(AuthDecision::PinInvalid);
+        }
+        Ok(active.pin.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn complete_native_pake(
+        &mut self,
+        now: Instant,
+        peer_ip: IpAddr,
+        secondary_ip: Option<IpAddr>,
+        expected_pin: &str,
+        client_pubkey: &[u8; 32],
+        client_name: &str,
+        persist_trust: bool,
+    ) -> AuthDecision {
+        self.expire_revoked_pin();
+        let Some(active) = &self.active_pin else {
+            return AuthDecision::PinInvalid;
+        };
+        if now > active.expires_at || !constant_time_eq_str(expected_pin, &active.pin) {
+            return AuthDecision::PinInvalid;
+        }
+        self.active_pin = None;
+        self.active_pin_failed_attempts = 0;
+        self.last_pin_consumed = true;
+        self.rate_limiter.record_success(peer_ip);
+        if let Some(sec) = secondary_ip
+            && sec != peer_ip
+        {
+            self.rate_limiter.record_success(sec);
+        }
+        if persist_trust {
+            let client_id = NodeId::from_ed25519_pubkey(client_pubkey);
+            self.trust_store.insert(AuthorizedClient {
+                client_id,
+                client_name: client_name.to_owned(),
+                ed25519_pubkey_hex: hex_encode_32(client_pubkey),
+                trust_source: TrustSource::PairingPin,
+                allow_auto_unlock: false,
+                skip_approval: true,
+            });
+        }
+        AuthDecision::Accepted {
+            newly_paired: persist_trust,
+            already_paired: false,
+            via: TrustSource::PairingPin,
+        }
+    }
+
+    pub(crate) fn fail_native_pake(
+        &mut self,
+        now: Instant,
+        peer_ip: IpAddr,
+        secondary_ip: Option<IpAddr>,
+    ) -> AuthDecision {
+        self.record_pin_failure(peer_ip, secondary_ip, now);
+        self.active_pin_failed_attempts += 1;
+        if self.active_pin_failed_attempts >= MAX_GLOBAL_PIN_FAILURES {
+            self.active_pin = None;
+            self.active_pin_failed_attempts = 0;
+        }
+        AuthDecision::PinInvalid
+    }
+
     pub(crate) fn invalidate_pin(&mut self) {
         self.active_pin = None;
         self.active_pin_failed_attempts = 0;

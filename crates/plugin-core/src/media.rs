@@ -149,6 +149,7 @@ pub struct PeerMediaState {
     pub can_seek: bool,
     pub can_volume: bool,
     pub can_mute: bool,
+    #[serde(with = "prismlink_media_common::serde_bytes_b64", default)]
     pub cover_thumbnail: Vec<u8>,
     pub cover_mime: String,
     pub error_code: String,
@@ -301,7 +302,7 @@ impl MediaControlPlugin {
             .read()
             .unwrap()
             .iter()
-            .filter(|(p, s)| visible(p) && s.received.elapsed() < Duration::from_secs(25))
+            .filter(|(p, s)| visible(p) && s.received.elapsed() < Duration::from_secs(90))
             .flat_map(|(_, s)| s.states.iter().cloned())
             .collect();
         rows.sort_by(|a, b| (&a.device_id, &a.player_id).cmp(&(&b.device_id, &b.player_id)));
@@ -363,9 +364,7 @@ impl MediaControlPlugin {
         if !enabled {
             return 0;
         }
-        let Ok(_guard) = self.sampling.try_lock() else {
-            return 0;
-        };
+        let _guard = self.sampling.lock().await;
         let (players, reason) = match timeout(Duration::from_secs(3), self.bridge.players()).await {
             Ok(Ok(players)) => (players, ""),
             Ok(Err(e)) => (Vec::new(), code(&e)),

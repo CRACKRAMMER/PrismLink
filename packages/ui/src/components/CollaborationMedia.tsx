@@ -63,7 +63,10 @@ export function CollaborationMedia({
   onMediaControl,
   mediaBusy,
   zh = true,
-}: CollaborationHubProps) {
+}: Pick<
+  CollaborationHubProps,
+  "peers" | "mediaStates" | "target" | "onTargetChange" | "onMediaControl" | "mediaBusy" | "zh"
+>) {
   const [localTarget, setLocalTarget] = useState<PlayerTarget | null>(null);
   const byId = new Map(
     peers

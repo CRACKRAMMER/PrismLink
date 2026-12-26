@@ -1,8 +1,12 @@
+pub mod config;
 pub mod control_plane;
 pub mod error;
 pub mod ipc;
 mod lifecycle;
 pub mod media_broker;
+pub use config::{
+    DaemonConfig, default_clipboard_hotkey, default_config_dir, default_daemon_config_path,
+};
 pub use prismlink_plugin_core::fileshare::PendingFile;
 pub mod platform_adapters;
 
@@ -33,8 +37,9 @@ pub use control_plane::{
 };
 pub use error::DaemonError;
 pub use ipc::{
-    DaemonIpcClient, DaemonIpcHandler, DaemonIpcRequest, DaemonIpcResponse, DaemonStatusSnapshot,
-    LocalIpcHandle, PairedDeviceWithStatus, default_daemon_ipc_path, start_local_ipc_server,
+    DaemonEventStream, DaemonIpcClient, DaemonIpcEvent, DaemonIpcHandler, DaemonIpcRequest,
+    DaemonIpcResponse, DaemonStatusSnapshot, LocalIpcHandle, PairedDeviceWithStatus,
+    default_daemon_ipc_path, start_local_ipc_server,
 };
 pub use media_broker::{
     ActiveMediaSessionHandle, DEFAULT_APPROVAL_TIMEOUT, MediaDisplayMode, MediaPipelineFactory,
@@ -73,6 +78,9 @@ pub struct PeerDaemonOptions {
     pub media_factory: Option<Arc<dyn MediaPipelineFactory>>,
     pub ring_handler: Option<Arc<dyn RingDeviceHandler>>,
     pub clipboard_applier: Option<Arc<dyn OsClipboardApplier>>,
+    pub clipboard_enabled: bool,
+    pub clipboard_in_app_only: bool,
+    pub clipboard_lan_auto_fetch_mb: u32,
     pub clipboard_cache_max_bytes: u64,
     pub file_save_dir: Option<PathBuf>,
     pub file_rate_limit_mbps: u32,
@@ -84,6 +92,9 @@ pub struct PeerDaemonOptions {
     pub remotefs_allow_delete: bool,
     pub commands_whitelist: Option<CommandWhitelist>,
     pub approval_timeout: Duration,
+    pub config_path: Option<PathBuf>,
+    pub discovery_mdns: bool,
+    pub discovery_tailscale: bool,
 }
 
 impl PeerDaemonOptions {
@@ -100,6 +111,9 @@ impl PeerDaemonOptions {
             media_factory: None,
             ring_handler: None,
             clipboard_applier: None,
+            clipboard_enabled: true,
+            clipboard_in_app_only: false,
+            clipboard_lan_auto_fetch_mb: 4,
             clipboard_cache_max_bytes: CLIPBOARD_DEFAULT_LRU_MAX_BYTES,
             file_save_dir: None,
             file_rate_limit_mbps: 0,
@@ -111,6 +125,9 @@ impl PeerDaemonOptions {
             remotefs_allow_delete: false,
             commands_whitelist: None,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
+            config_path: None,
+            discovery_mdns: true,
+            discovery_tailscale: true,
         }
     }
 }
@@ -156,6 +173,12 @@ pub struct PeerDaemon {
     commands: Arc<RemoteCommandsPlugin>,
     migration_report: MigrationReport,
     listen_addr: SocketAddr,
+    config_path: Option<PathBuf>,
+    default_file_save_dir: PathBuf,
+    clipboard_enabled: std::sync::atomic::AtomicBool,
+    discovery_mdns: std::sync::atomic::AtomicBool,
+    discovery_tailscale: std::sync::atomic::AtomicBool,
+    ipc_events_tx: tokio::sync::broadcast::Sender<DaemonIpcEvent>,
     server_task: tokio::task::JoinHandle<()>,
     _ipc_handle: Option<LocalIpcHandle>,
     plugin_ipc_router: RwLock<Option<Arc<dyn PluginIpcRouter>>>,
@@ -207,11 +230,14 @@ impl PeerDaemon {
             opts.clipboard_cache_max_bytes,
             clip_applier,
         )?);
+        clipboard.set_global_enabled(opts.clipboard_enabled);
+        clipboard.set_global_policy(opts.clipboard_in_app_only, opts.clipboard_lan_auto_fetch_mb);
         plugin_bus.register(Arc::clone(&clipboard));
 
+        let default_file_save_dir = opts.data_dir.join("received_files");
         let save_dir = opts
             .file_save_dir
-            .unwrap_or_else(|| opts.data_dir.join("received_files"));
+            .unwrap_or_else(|| default_file_save_dir.clone());
         let url_handler = opts
             .url_handler
             .unwrap_or_else(|| Arc::new(NoopUrlShareHandler));
@@ -295,6 +321,57 @@ impl PeerDaemon {
             .store(enabled, std::sync::atomic::Ordering::Release);
         let (listen_addr, server_task) = core.bind_and_spawn(opts.bind_addr).await?;
 
+        let discovery_mdns = opts.discovery_mdns;
+        let discovery_tailscale = opts.discovery_tailscale;
+        let clipboard_enabled = opts.clipboard_enabled;
+        let config_path = opts.config_path;
+        let (ipc_events_tx, _) = tokio::sync::broadcast::channel(64);
+
+        // Forward PluginUiEvents onto the local IPC event broadcast channel for instant push.
+        {
+            let mut ui_rx = core.plugin_bus.context().subscribe_ui_events();
+            let ev_tx = ipc_events_tx.clone();
+            tokio::spawn(async move {
+                loop {
+                    match ui_rx.recv().await {
+                        Ok(ev) => {
+                            use prismlink_plugin_core::PluginUiEvent;
+                            let mapped = match ev {
+                                PluginUiEvent::PeerConnected { .. }
+                                | PluginUiEvent::PeerDisconnected { .. }
+                                | PluginUiEvent::TelemetryUpdated { .. } => {
+                                    Some(DaemonIpcEvent::PeersChanged)
+                                }
+                                PluginUiEvent::ClipboardItemAdded { .. } => {
+                                    Some(DaemonIpcEvent::ClipboardChanged)
+                                }
+                                PluginUiEvent::FileShareProgress { .. }
+                                | PluginUiEvent::UrlOrTextShared { .. } => {
+                                    Some(DaemonIpcEvent::InboxChanged)
+                                }
+                                PluginUiEvent::NotificationReceived { .. }
+                                | PluginUiEvent::NotificationDismissed { .. }
+                                | PluginUiEvent::NotificationOpenRemoteRequested { .. } => {
+                                    Some(DaemonIpcEvent::NotificationChanged)
+                                }
+                                PluginUiEvent::MediaStateUpdated { .. } => {
+                                    Some(DaemonIpcEvent::MediaChanged)
+                                }
+                                PluginUiEvent::RingRequested { .. } => None,
+                            };
+                            if let Some(ipc_ev) = mapped {
+                                let _ = ev_tx.send(ipc_ev);
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let _ = ev_tx.send(DaemonIpcEvent::PeersChanged);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+        }
+
         let daemon = Arc::new(Self {
             core,
             telemetry,
@@ -307,6 +384,12 @@ impl PeerDaemon {
             commands,
             migration_report,
             listen_addr,
+            config_path,
+            default_file_save_dir,
+            clipboard_enabled: std::sync::atomic::AtomicBool::new(clipboard_enabled),
+            discovery_mdns: std::sync::atomic::AtomicBool::new(discovery_mdns),
+            discovery_tailscale: std::sync::atomic::AtomicBool::new(discovery_tailscale),
+            ipc_events_tx,
             server_task,
             _ipc_handle: None,
             plugin_ipc_router: RwLock::new(None),
@@ -357,6 +440,62 @@ impl PeerDaemon {
 
     pub fn clipboard(&self) -> &Arc<ClipboardPlugin> {
         &self.clipboard
+    }
+
+    pub fn clipboard_enabled(&self) -> bool {
+        self.clipboard_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn emit_ipc_event(&self, ev: DaemonIpcEvent) {
+        let _ = self.ipc_events_tx.send(ev);
+    }
+
+    pub fn discovery_mdns_enabled(&self) -> bool {
+        self.discovery_mdns
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn discovery_tailscale_enabled(&self) -> bool {
+        self.discovery_tailscale
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Hot-reload `daemon.toml` from disk and apply runtime settings (clipboard policy,
+    /// file save directory & rate limit, discovery toggles, device display name).
+    pub fn reload_config(&self) -> Result<DaemonConfig, DaemonError> {
+        let Some(ref path) = self.config_path else {
+            return Err(DaemonError::Ipc(
+                "daemon has no config_path configured for reload".into(),
+            ));
+        };
+        let cfg = DaemonConfig::load_from_path(path)?;
+        cfg.validate().map_err(DaemonError::Ipc)?;
+        self.clipboard_enabled
+            .store(cfg.clipboard_enabled, std::sync::atomic::Ordering::Release);
+        self.clipboard.set_global_enabled(cfg.clipboard_enabled);
+        self.clipboard
+            .set_global_policy(cfg.clipboard_in_app_only, cfg.clipboard_lan_auto_fetch_mb);
+        let save_dir = if cfg.file_save_dir.trim().is_empty() {
+            self.default_file_save_dir.clone()
+        } else {
+            PathBuf::from(cfg.file_save_dir.trim())
+        };
+        self.fileshare
+            .reconfigure(Some(save_dir), cfg.file_rate_limit_mbps)?;
+        self.discovery_mdns
+            .store(cfg.discovery_mdns, std::sync::atomic::Ordering::Release);
+        self.discovery_tailscale.store(
+            cfg.discovery_tailscale,
+            std::sync::atomic::Ordering::Release,
+        );
+        if !cfg.device_name.trim().is_empty() && cfg.device_name != self.core.device_name() {
+            self.core.set_device_name(cfg.device_name.clone());
+        }
+        self.core.name_change_notify.notify_one();
+        self.core.trigger_reconnect_all();
+        self.emit_ipc_event(DaemonIpcEvent::ConfigReloaded);
+        Ok(cfg)
     }
 
     pub fn fileshare(&self) -> &Arc<FileSharePlugin> {
@@ -452,7 +591,7 @@ impl PeerDaemon {
             pairing_generation: self.core.pairing_generation(),
             collaboration_enabled: self.core.enabled(),
             device_id: self.device_id().to_string(),
-            device_name: self.core.config.device_name.clone(),
+            device_name: self.core.device_name(),
             listen_addr: self.listen_addr.to_string(),
             connected_peer_count: self.core.connections.connected_count(),
             active_media_sessions: self.core.media_broker.active_session_count(),
@@ -477,14 +616,73 @@ impl PeerDaemon {
             .into_iter()
             .map(|rec| {
                 let via_relay = connected_map.get(&rec.device_id).copied();
+                let connected = via_relay.is_some();
                 PairedDeviceWithStatus {
+                    last_dial_error: if connected {
+                        None
+                    } else {
+                        self.core.last_dial_error(&rec.device_id)
+                    },
                     record: rec.clone(),
-                    connected: via_relay.is_some(),
+                    connected,
                     via_relay: via_relay.unwrap_or(false),
                     telemetry: tele_map.get(&rec.device_id).cloned(),
                 }
             })
             .collect()
+    }
+
+    pub fn rename_peer(
+        &self,
+        device_id: DeviceId,
+        alias: Option<String>,
+    ) -> Result<PairedDeviceRecord, DaemonError> {
+        let mut store = self.core.trust_store.write().unwrap();
+        let _lock = self.core.lock_policy(&mut store)?;
+        let mut next = store.clone();
+        if next.get(&device_id).is_some_and(|r| r.revoked) {
+            return Err(DaemonError::Auth("device revoked".into()));
+        }
+        let updated = next
+            .set_custom_alias(&device_id, alias)
+            .ok_or_else(|| DaemonError::Auth(format!("unknown paired device {device_id}")))?;
+        next.save_to_path(&self.core.config.paired_devices_path)?;
+        *store = next;
+        Ok(updated)
+    }
+
+    pub fn set_local_device_name(&self, name: String) -> Result<String, DaemonError> {
+        let clean: String = name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        if clean.is_empty() {
+            return Err(DaemonError::Ipc("device name cannot be empty".into()));
+        }
+        // Persist to disk FIRST under cross-process lock so corrupt/unreadable daemon.toml
+        // is never wiped with defaults, concurrent writers never clobber each other, and
+        // in-memory state never diverges from disk on persistence failure.
+        if let Some(ref cfg_path) = self.config_path {
+            let _lock = DaemonConfig::lock_for_path(cfg_path)?;
+            let mut cfg = if cfg_path.try_exists()? {
+                DaemonConfig::load_from_path(cfg_path)?
+            } else {
+                DaemonConfig::default()
+            };
+            cfg.device_name = clean.clone();
+            cfg.validate().map_err(DaemonError::Ipc)?;
+            cfg.save_to_path(cfg_path)?;
+        }
+        self.core.set_device_name(clean.clone());
+        self.core.name_change_notify.notify_one();
+        self.emit_ipc_event(DaemonIpcEvent::ConfigReloaded);
+        Ok(clean)
+    }
+
+    pub fn trigger_reconnect_all(&self) {
+        self.core.trigger_reconnect_all();
     }
 
     pub fn update_peer_acl(
@@ -505,6 +703,7 @@ impl PeerDaemon {
         *store = next;
         drop(store);
         self.enforce_peer_policy(device_id, &updated.acl);
+        self.core.media_sync_notify.notify_one();
         Ok(updated)
     }
 
@@ -546,6 +745,141 @@ impl PeerDaemon {
             (PLUGIN_ID_CLIPBOARD, "list") => Some(DaemonIpcResponse::Ok {
                 data: serde_json::to_value(self.clipboard.history_snapshot()).unwrap_or_default(),
             }),
+            (PLUGIN_ID_CLIPBOARD, "apply_item") => {
+                let item_id = params["item_id"].as_str().unwrap_or("");
+                match self.clipboard.apply_item(ctx, item_id).await {
+                    Ok(bytes_len) => {
+                        self.emit_ipc_event(DaemonIpcEvent::ClipboardChanged);
+                        Some(DaemonIpcResponse::Ok {
+                            data: serde_json::json!({ "applied": true, "bytes_len": bytes_len }),
+                        })
+                    }
+                    Err(e) => Some(DaemonIpcResponse::Error {
+                        message: e.to_string(),
+                    }),
+                }
+            }
+            (PLUGIN_ID_CLIPBOARD, "delete_item") => {
+                let item_id = params["item_id"].as_str().unwrap_or("");
+                let deleted = self.clipboard.delete_item(item_id);
+                if deleted {
+                    self.emit_ipc_event(DaemonIpcEvent::ClipboardChanged);
+                }
+                Some(DaemonIpcResponse::Ok {
+                    data: serde_json::json!({ "deleted": deleted }),
+                })
+            }
+            (PLUGIN_ID_CLIPBOARD, "clear_history") => {
+                let include_pinned = params["include_pinned"].as_bool().unwrap_or(false);
+                let removed = self.clipboard.clear_history(include_pinned);
+                if removed > 0 {
+                    self.emit_ipc_event(DaemonIpcEvent::ClipboardChanged);
+                }
+                Some(DaemonIpcResponse::Ok {
+                    data: serde_json::json!({ "removed": removed }),
+                })
+            }
+            (PLUGIN_ID_CLIPBOARD, "toggle_pin") => {
+                let item_id = params["item_id"].as_str().unwrap_or("");
+                match self.clipboard.toggle_pin(item_id) {
+                    Some(pinned) => {
+                        self.emit_ipc_event(DaemonIpcEvent::ClipboardChanged);
+                        Some(DaemonIpcResponse::Ok {
+                            data: serde_json::json!({ "pinned": pinned }),
+                        })
+                    }
+                    None => Some(DaemonIpcResponse::Error {
+                        message: format!("unknown clipboard item {item_id}"),
+                    }),
+                }
+            }
+            (PLUGIN_ID_CLIPBOARD, "read_current") => {
+                if !self.clipboard_enabled() {
+                    return Some(DaemonIpcResponse::Ok {
+                        data: serde_json::Value::Null,
+                    });
+                }
+                if let Some(item) = self.clipboard.latest_os_applied_item() {
+                    let blake3_hex = prismlink_plugin_core::hex_encode_32(&item.blake3_hash);
+                    if params["if_none_match_blake3"].as_str() == Some(blake3_hex.as_str()) {
+                        return Some(DaemonIpcResponse::Ok {
+                            data: serde_json::json!({
+                                "unchanged": true,
+                                "blake3_hex": blake3_hex,
+                            }),
+                        });
+                    }
+                    let bytes_opt = if let Some(ref txt) = item.inline_text {
+                        Some(txt.as_bytes().to_vec())
+                    } else if let Some(ref bid) = item.blob_id {
+                        self.clipboard.get_cached_blob(bid)
+                    } else {
+                        None
+                    };
+                    let (data_b64, payload_path) = match bytes_opt {
+                        Some(ref b) if b.len() > 8 * 1024 * 1024 => {
+                            match stage_clipboard_bridge_payload(b) {
+                                Ok(p) => (None, Some(p.to_string_lossy().into_owned())),
+                                Err(e) => {
+                                    return Some(DaemonIpcResponse::Error { message: e });
+                                }
+                            }
+                        }
+                        Some(b) => (Some(encode_base64_std(&b)), None),
+                        None => (None, None),
+                    };
+                    Some(DaemonIpcResponse::Ok {
+                        data: serde_json::json!({
+                            "item_id": item.item_id,
+                            "kind": item.kind,
+                            "mime_type": item.mime_type,
+                            "byte_len": item.byte_len,
+                            "blake3_hex": blake3_hex,
+                            "data_base64": data_b64,
+                            "payload_path": payload_path,
+                        }),
+                    })
+                } else {
+                    Some(DaemonIpcResponse::Ok {
+                        data: serde_json::Value::Null,
+                    })
+                }
+            }
+            (PLUGIN_ID_CLIPBOARD, "write_current") => {
+                if !self.clipboard_enabled() {
+                    return Some(DaemonIpcResponse::Error {
+                        message: "clipboard sync is disabled".into(),
+                    });
+                }
+                let mime = params["mime_type"]
+                    .as_str()
+                    .unwrap_or("text/plain;charset=utf-8");
+                let kind = if mime.starts_with("image/") {
+                    prismlink_media_common::ClipboardItemKind::Image
+                } else {
+                    prismlink_media_common::ClipboardItemKind::Text
+                };
+                let bytes_res = if let Some(text) = params["text"].as_str() {
+                    Ok(text.as_bytes().to_vec())
+                } else if let Some(b64) = params["data_base64"].as_str() {
+                    decode_base64_std(b64)
+                } else if let Some(path_str) = params["payload_path"].as_str() {
+                    read_and_unlink_staged_clipboard_payload(path_str)
+                } else {
+                    Err("missing text, data_base64, or payload_path".to_owned())
+                };
+                match bytes_res {
+                    Ok(bytes) => match self.clipboard.apply_bridged_content(kind, &bytes).await {
+                        Ok(()) => Some(DaemonIpcResponse::Ok {
+                            data: serde_json::json!({ "applied": true }),
+                        }),
+                        Err(e) => Some(DaemonIpcResponse::Error {
+                            message: e.to_string(),
+                        }),
+                    },
+                    Err(e) => Some(DaemonIpcResponse::Error { message: e }),
+                }
+            }
             (PLUGIN_ID_CLIPBOARD, "suppress_text") => {
                 let text = params["text"].as_str().unwrap_or("");
                 self.clipboard.suppress_local_text(text);
@@ -554,19 +888,43 @@ impl PeerDaemon {
                 })
             }
             (PLUGIN_ID_CLIPBOARD, "push_text") => {
+                if !self.clipboard_enabled() {
+                    return Some(DaemonIpcResponse::Error {
+                        message: "clipboard sync is disabled".into(),
+                    });
+                }
                 let text = params["text"].as_str().unwrap_or("");
-                match self
+                let apply_to_os = params["apply_to_os"].as_bool().unwrap_or(false);
+                // Broadcast/ingest FIRST so `apply_bridged_content`'s remote anti-loop lock
+                // does not suppress our own local push from history & peer broadcast.
+                let res = match self
                     .clipboard
                     .broadcast_local_text(ctx, text, &ClipboardOsMetadata::default())
                     .await
                 {
-                    Ok(res) => Some(DaemonIpcResponse::Ok {
-                        data: serde_json::json!({ "status": format!("{res:?}") }),
-                    }),
-                    Err(e) => Some(DaemonIpcResponse::Error {
+                    Ok(res) => res,
+                    Err(e) => {
+                        return Some(DaemonIpcResponse::Error {
+                            message: e.to_string(),
+                        });
+                    }
+                };
+                if apply_to_os
+                    && let Err(e) = self
+                        .clipboard
+                        .apply_bridged_content(
+                            prismlink_media_common::ClipboardItemKind::Text,
+                            text.as_bytes(),
+                        )
+                        .await
+                {
+                    return Some(DaemonIpcResponse::Error {
                         message: e.to_string(),
-                    }),
+                    });
                 }
+                Some(DaemonIpcResponse::Ok {
+                    data: serde_json::json!({ "status": format!("{res:?}"), "applied": apply_to_os }),
+                })
             }
             (PLUGIN_ID_CLIPBOARD, "fetch_blob") => {
                 let peer_str = params["device_id"].as_str().unwrap_or("");
@@ -763,6 +1121,181 @@ fn ipc_result(result: Result<serde_json::Value, DaemonError>) -> DaemonIpcRespon
     }
 }
 
+fn encode_base64_std(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn clipboard_bridge_staging_dir() -> PathBuf {
+    ipc::default_daemon_ipc_path()
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("clipboard-bridge-staging")
+}
+
+fn stage_clipboard_bridge_payload(bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+    const MAX_STAGED_BYTES: usize = 64 * 1024 * 1024;
+    if bytes.len() > MAX_STAGED_BYTES {
+        return Err(format!(
+            "clipboard payload ({} bytes) exceeds 64 MiB limit",
+            bytes.len()
+        ));
+    }
+    let dir = clipboard_bridge_staging_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("failed to create clipboard staging dir: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let nonce = rand::random::<u64>();
+    let path = dir.join(format!("daemon-clip-{pid}-{seq}-{nonce:016x}.bin"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(&path)
+        .map_err(|e| format!("failed to open staged clipboard file: {e}"))?;
+    file.write_all(bytes)
+        .and_then(|()| file.flush())
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&path);
+            format!("failed to write staged clipboard file: {e}")
+        })?;
+    Ok(path)
+}
+
+/// Read and immediately unlink a staged clipboard bridge payload (>8 MiB ..= 64 MiB)
+/// written by the local Host process inside the user-private `clipboard-bridge-staging` dir.
+fn read_and_unlink_staged_clipboard_payload(path_str: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    const MAX_STAGED_BYTES: u64 = 64 * 1024 * 1024;
+    let staging_dir = clipboard_bridge_staging_dir();
+    let canon_dir = std::fs::canonicalize(&staging_dir)
+        .map_err(|e| format!("clipboard staging dir unavailable: {e}"))?;
+    let candidate = std::path::Path::new(path_str);
+    if !candidate.is_absolute() {
+        return Err("staged clipboard path must be absolute".into());
+    }
+    let file_name = candidate
+        .file_name()
+        .ok_or_else(|| "staged clipboard path missing file name".to_owned())?;
+    let expected_parent = candidate
+        .parent()
+        .and_then(|p| std::fs::canonicalize(p).ok());
+    if expected_parent.as_deref() != Some(canon_dir.as_path()) {
+        return Err("staged clipboard path escapes private staging directory".into());
+    }
+    let safe_path = canon_dir.join(file_name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(&safe_path)
+        .map_err(|e| format!("failed to open staged clipboard file: {e}"))?;
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(e) => {
+            drop(file);
+            let _ = std::fs::remove_file(&safe_path);
+            return Err(format!("failed to stat staged clipboard file: {e}"));
+        }
+    };
+    if !meta.is_file() {
+        drop(file);
+        let _ = std::fs::remove_file(&safe_path);
+        return Err("staged clipboard path must be a regular file".into());
+    }
+    if meta.len() > MAX_STAGED_BYTES {
+        let len = meta.len();
+        drop(file);
+        let _ = std::fs::remove_file(&safe_path);
+        return Err(format!(
+            "staged clipboard payload ({len} bytes) exceeds 64 MiB limit"
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+    let read_res = file.take(MAX_STAGED_BYTES + 1).read_to_end(&mut buf);
+    let _ = std::fs::remove_file(&safe_path);
+    read_res.map_err(|e| format!("failed to read staged clipboard payload: {e}"))?;
+    if buf.len() as u64 > MAX_STAGED_BYTES {
+        return Err("staged clipboard payload exceeded 64 MiB limit".into());
+    }
+    Ok(buf)
+}
+
+fn decode_base64_std(input: &str) -> Result<Vec<u8>, String> {
+    let mut vals = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            vals.push(64u8);
+            continue;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err("invalid base64 character".into()),
+        };
+        vals.push(v);
+    }
+    if !vals.len().is_multiple_of(4) {
+        return Err("invalid base64 length".into());
+    }
+    let mut out = Vec::with_capacity((vals.len() / 4) * 3);
+    for chunk in vals.chunks_exact(4) {
+        if chunk[0] == 64 || chunk[1] == 64 {
+            return Err("invalid base64 padding".into());
+        }
+        out.push((chunk[0] << 2) | (chunk[1] >> 4));
+        if chunk[2] != 64 {
+            out.push((chunk[1] << 4) | (chunk[2] >> 2));
+            if chunk[3] != 64 {
+                out.push((chunk[2] << 6) | chunk[3]);
+            }
+        }
+    }
+    Ok(out)
+}
+
 impl Drop for PeerDaemon {
     fn drop(&mut self) {
         self.core.pause();
@@ -773,12 +1306,24 @@ impl Drop for PeerDaemon {
 
 #[async_trait]
 impl DaemonIpcHandler for PeerDaemon {
+    fn subscribe_events(&self) -> Option<tokio::sync::broadcast::Receiver<DaemonIpcEvent>> {
+        Some(self.ipc_events_tx.subscribe())
+    }
+
     async fn handle(&self, req: DaemonIpcRequest) -> DaemonIpcResponse {
         match req {
-            DaemonIpcRequest::SetCollaboration { enabled } => ipc_result(
-                self.set_collaboration_enabled(enabled)
-                    .map(|_| serde_json::json!(self.status_snapshot())),
-            ),
+            DaemonIpcRequest::SetCollaboration { enabled } => {
+                let res = self
+                    .set_collaboration_enabled(enabled)
+                    .map(|_| serde_json::json!(self.status_snapshot()));
+                if res.is_ok() {
+                    self.emit_ipc_event(DaemonIpcEvent::PeersChanged);
+                }
+                ipc_result(res)
+            }
+            DaemonIpcRequest::SubscribeEvents => DaemonIpcResponse::Error {
+                message: "SubscribeEvents must be handled by the streaming IPC loop".into(),
+            },
             DaemonIpcRequest::ConnectPeer {
                 tcp_addr,
                 pairing_pin,
@@ -803,6 +1348,7 @@ impl DaemonIpcHandler for PeerDaemon {
                         message: "device policy unavailable".into(),
                     };
                 };
+                self.emit_ipc_event(DaemonIpcEvent::PairingGenerationChanged);
                 DaemonIpcResponse::Ok {
                     data: serde_json::json!({ "pin": pin, "ttl_secs": 60, "pairing_generation":generation }),
                 }
@@ -810,9 +1356,12 @@ impl DaemonIpcHandler for PeerDaemon {
             DaemonIpcRequest::UpdatePeerAcl { device_id, acl } => {
                 match ipc::parse_device_id(&device_id).and_then(|id| self.update_peer_acl(id, acl))
                 {
-                    Ok(rec) => DaemonIpcResponse::Ok {
-                        data: serde_json::to_value(rec).unwrap_or_default(),
-                    },
+                    Ok(rec) => {
+                        self.emit_ipc_event(DaemonIpcEvent::PeersChanged);
+                        DaemonIpcResponse::Ok {
+                            data: serde_json::to_value(rec).unwrap_or_default(),
+                        }
+                    }
                     Err(e) => DaemonIpcResponse::Error {
                         message: e.to_string(),
                     },
@@ -820,12 +1369,54 @@ impl DaemonIpcHandler for PeerDaemon {
             }
             DaemonIpcRequest::RevokePeer { device_id } => {
                 match ipc::parse_device_id(&device_id).and_then(|id| self.revoke_peer(id)) {
-                    Ok(rec) => DaemonIpcResponse::Ok {
-                        data: serde_json::to_value(rec).unwrap_or_default(),
-                    },
+                    Ok(rec) => {
+                        self.emit_ipc_event(DaemonIpcEvent::PeersChanged);
+                        DaemonIpcResponse::Ok {
+                            data: serde_json::to_value(rec).unwrap_or_default(),
+                        }
+                    }
                     Err(e) => DaemonIpcResponse::Error {
                         message: e.to_string(),
                     },
+                }
+            }
+            DaemonIpcRequest::RenamePeer { device_id, alias } => {
+                match ipc::parse_device_id(&device_id).and_then(|id| self.rename_peer(id, alias)) {
+                    Ok(rec) => {
+                        self.emit_ipc_event(DaemonIpcEvent::PeersChanged);
+                        DaemonIpcResponse::Ok {
+                            data: serde_json::to_value(rec).unwrap_or_default(),
+                        }
+                    }
+                    Err(e) => DaemonIpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            DaemonIpcRequest::SetLocalDeviceName { name } => match self.set_local_device_name(name)
+            {
+                Ok(saved) => {
+                    self.emit_ipc_event(DaemonIpcEvent::ConfigReloaded);
+                    DaemonIpcResponse::Ok {
+                        data: serde_json::json!({ "device_name": saved }),
+                    }
+                }
+                Err(e) => DaemonIpcResponse::Error {
+                    message: e.to_string(),
+                },
+            },
+            DaemonIpcRequest::ReloadConfig => match self.reload_config() {
+                Ok(cfg) => DaemonIpcResponse::Ok {
+                    data: serde_json::to_value(cfg).unwrap_or_default(),
+                },
+                Err(e) => DaemonIpcResponse::Error {
+                    message: e.to_string(),
+                },
+            },
+            DaemonIpcRequest::ReconnectAll => {
+                self.trigger_reconnect_all();
+                DaemonIpcResponse::Ok {
+                    data: serde_json::json!({ "triggered": true }),
                 }
             }
             DaemonIpcRequest::RingPeer {
@@ -1159,6 +1750,7 @@ mod tests {
                     device_id: id_b,
                     ed25519_pubkey_hex: hex_encode_32(&pk_b),
                     display_name: "Peer-B".into(),
+                    custom_alias: None,
                     platform_os: "android".into(),
                     paired_at_unix: 1,
                     last_seen_unix: 1,
@@ -1176,6 +1768,7 @@ mod tests {
                     device_id: id_a,
                     ed25519_pubkey_hex: hex_encode_32(&pk_a),
                     display_name: "Peer-A".into(),
+                    custom_alias: None,
                     platform_os: "linux".into(),
                     paired_at_unix: 1,
                     last_seen_unix: 1,
@@ -1808,6 +2401,362 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&dir_c);
+    }
+
+    #[tokio::test]
+    async fn rename_peer_and_local_device_name_survive_reconnect_and_reconnect_all_recovers() {
+        let dir_a = temp_dir("rename-a");
+        let dir_b = temp_dir("rename-b");
+        let cfg_a = dir_a.join("daemon.toml");
+
+        let mut opts_a = PeerDaemonOptions::for_data_dir(dir_a.clone(), "Initial-A");
+        opts_a.bind_addr = "127.0.0.1:0".parse().unwrap();
+        opts_a.config_path = Some(cfg_a.clone());
+
+        let mut opts_b = PeerDaemonOptions::for_data_dir(dir_b.clone(), "Phone-B");
+        opts_b.bind_addr = "127.0.0.1:0".parse().unwrap();
+
+        let daemon_a = PeerDaemon::start(opts_a).await.unwrap();
+        let daemon_b = PeerDaemon::start(opts_b).await.unwrap();
+
+        let pin = daemon_a.issue_pairing_pin();
+        daemon_b
+            .connect_to_peer(daemon_a.listen_addr(), None, Some(pin), false)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Set custom alias for B on A and rename local device A
+        let renamed = daemon_a
+            .rename_peer(daemon_b.device_id(), Some("My Pixel".into()))
+            .unwrap();
+        assert_eq!(renamed.custom_alias.as_deref(), Some("My Pixel"));
+        assert_eq!(renamed.effective_name(), "My Pixel");
+
+        let new_local = daemon_a
+            .set_local_device_name("Studio Linux".into())
+            .unwrap();
+        assert_eq!(new_local, "Studio Linux");
+        assert_eq!(daemon_a.status_snapshot().device_name, "Studio Linux");
+        let persisted_cfg = DaemonConfig::load_from_path(&cfg_a).unwrap();
+        assert_eq!(persisted_cfg.device_name, "Studio Linux");
+
+        // Disconnect and reconnect via trigger_reconnect_all; custom_alias must survive!
+        daemon_a
+            .connections()
+            .disconnect_peer(&daemon_b.device_id());
+        daemon_b
+            .connections()
+            .disconnect_peer(&daemon_a.device_id());
+        daemon_a.trigger_reconnect_all();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while !daemon_a.connections().is_connected(&daemon_b.device_id()) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "trigger_reconnect_all should re-establish loopback peer connection"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let rec_b = daemon_a
+            .list_paired_devices_with_status()
+            .into_iter()
+            .find(|p| p.record.device_id == daemon_b.device_id())
+            .unwrap();
+        assert_eq!(rec_b.record.custom_alias.as_deref(), Some("My Pixel"));
+        assert_eq!(rec_b.record.display_name, "Phone-B");
+        assert!(rec_b.last_dial_error.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn clipboard_master_switch_blocks_startup_and_hot_reload_without_breaking_peers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct CountSink(AtomicUsize);
+        #[async_trait::async_trait]
+        impl prismlink_plugin_core::OsClipboardApplier for CountSink {
+            async fn apply_text(&self, _: &str) -> Result<(), String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn apply_image_png(&self, _: &[u8]) -> Result<(), String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let dir_s = temp_dir("clip-master-s");
+        let dir_r = temp_dir("clip-master-r");
+        let cfg_r = dir_r.join("daemon.toml");
+        let sink = Arc::new(CountSink::default());
+
+        let mut opts_s = PeerDaemonOptions::for_data_dir(dir_s.clone(), "Sender");
+        opts_s.bind_addr = "127.0.0.1:0".parse().unwrap();
+        opts_s.clipboard_enabled = true;
+
+        let mut opts_r = PeerDaemonOptions::for_data_dir(dir_r.clone(), "Receiver");
+        opts_r.bind_addr = "127.0.0.1:0".parse().unwrap();
+        opts_r.config_path = Some(cfg_r.clone());
+        opts_r.clipboard_enabled = false;
+        opts_r.clipboard_applier = Some(sink.clone());
+
+        let sender = PeerDaemon::start(opts_s).await.unwrap();
+        let receiver = PeerDaemon::start(opts_r).await.unwrap();
+
+        let pin = receiver.issue_pairing_pin();
+        sender
+            .connect_to_peer(
+                receiver.listen_addr(),
+                Some(receiver.device_id()),
+                Some(pin),
+                false,
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // 1. Startup disabled: 0 history items, 0 OS writes, local broadcast on disabled receiver fails.
+        sender
+            .clipboard()
+            .broadcast_local_text(
+                sender.plugin_bus().context(),
+                "blocked-at-startup",
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(receiver.clipboard().history_snapshot().len(), 0);
+        assert_eq!(sink.0.load(Ordering::SeqCst), 0);
+        assert!(
+            receiver
+                .clipboard()
+                .broadcast_local_text(
+                    receiver.plugin_bus().context(),
+                    "local-denied",
+                    &Default::default()
+                )
+                .await
+                .is_err()
+        );
+
+        // 2. Hot-enable in-app-only: history records 1 item, OS writes remain 0.
+        let mut cfg = DaemonConfig {
+            clipboard_enabled: true,
+            clipboard_in_app_only: true,
+            ..DaemonConfig::default()
+        };
+        cfg.save_to_path(&cfg_r).unwrap();
+        receiver.reload_config().unwrap();
+        sender
+            .clipboard()
+            .broadcast_local_text(
+                sender.plugin_bus().context(),
+                "in-app-only-msg",
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(receiver.clipboard().history_snapshot().len(), 1);
+        assert_eq!(sink.0.load(Ordering::SeqCst), 0);
+
+        // 3. Hot-enable full OS apply: history becomes 2, OS writes becomes 1.
+        cfg.clipboard_in_app_only = false;
+        cfg.save_to_path(&cfg_r).unwrap();
+        receiver.reload_config().unwrap();
+        sender
+            .clipboard()
+            .broadcast_local_text(
+                sender.plugin_bus().context(),
+                "full-apply-msg",
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(receiver.clipboard().history_snapshot().len(), 2);
+        assert_eq!(sink.0.load(Ordering::SeqCst), 1);
+
+        // 4. Hot-disable again: no new history or OS write, and peer connection stays alive!
+        cfg.clipboard_enabled = false;
+        cfg.save_to_path(&cfg_r).unwrap();
+        receiver.reload_config().unwrap();
+        sender
+            .clipboard()
+            .broadcast_local_text(
+                sender.plugin_bus().context(),
+                "blocked-after-hot-off",
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(receiver.clipboard().history_snapshot().len(), 2);
+        assert_eq!(sink.0.load(Ordering::SeqCst), 1);
+        assert_eq!(receiver.connections().connected_count(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir_s);
+        let _ = std::fs::remove_dir_all(&dir_r);
+    }
+
+    #[tokio::test]
+    async fn paused_media_player_pushes_immediately_on_connect_without_29s_wait() {
+        struct PausedPlayer;
+        #[async_trait::async_trait]
+        impl prismlink_plugin_core::MediaPlatformBridge for PausedPlayer {
+            async fn players(
+                &self,
+            ) -> Result<Vec<prismlink_protocol::proto::MediaStateMsg>, String> {
+                Ok(vec![prismlink_protocol::proto::MediaStateMsg {
+                    player_id: "spotify".into(),
+                    track_id: "t1".into(),
+                    title: "Paused Track".into(),
+                    playback_state:
+                        prismlink_protocol::proto::MediaPlaybackStateProto::MediaPlaybackPaused
+                            as i32,
+                    can_play_pause: true,
+                    ..Default::default()
+                }])
+            }
+            async fn execute_targeted(
+                &self,
+                _: &str,
+                _: prismlink_plugin_core::MediaControlAction,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir_a = temp_dir("media-fast-a");
+        let dir_b = temp_dir("media-fast-b");
+        let mut opts_a = PeerDaemonOptions::for_data_dir(dir_a.clone(), "A");
+        opts_a.bind_addr = "127.0.0.1:0".parse().unwrap();
+        opts_a.media_bridge = Some(Arc::new(PausedPlayer));
+        let mut opts_b = PeerDaemonOptions::for_data_dir(dir_b.clone(), "B");
+        opts_b.bind_addr = "127.0.0.1:0".parse().unwrap();
+        opts_b.media_bridge = Some(Arc::new(PausedPlayer));
+
+        let a = PeerDaemon::start(opts_a).await.unwrap();
+        let b = PeerDaemon::start(opts_b).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let pin = b.issue_pairing_pin();
+        a.connect_to_peer(b.listen_addr(), Some(b.device_id()), Some(pin), false)
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while a
+            .media()
+            .visible_peer_states(a.plugin_bus().context())
+            .is_empty()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "paused media snapshot must arrive within 2s of peer connect"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn wrong_pin_and_corrupt_config_errors_preserve_contract() {
+        let dir_a = temp_dir("err-contract-a");
+        let dir_b = temp_dir("err-contract-b");
+        let cfg_a = dir_a.join("daemon.toml");
+
+        let mut opts_a = PeerDaemonOptions::for_data_dir(dir_a.clone(), "KeepMe");
+        opts_a.bind_addr = "127.0.0.1:0".parse().unwrap();
+        opts_a.config_path = Some(cfg_a.clone());
+        let mut opts_b = PeerDaemonOptions::for_data_dir(dir_b.clone(), "Client");
+        opts_b.bind_addr = "127.0.0.1:0".parse().unwrap();
+
+        let a = PeerDaemon::start(opts_a).await.unwrap();
+        let b = PeerDaemon::start(opts_b).await.unwrap();
+
+        // A04: Wrong PIN must report [ERR_PAKE_PIN_INVALID] and never contain "mismatch".
+        let pin = a.issue_pairing_pin();
+        let wrong = if pin == "000000" { "111111" } else { "000000" };
+        let err = b
+            .connect_to_peer(a.listen_addr(), None, Some(wrong.into()), false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("[ERR_PAKE_PIN_INVALID]"),
+            "unexpected err: {err}"
+        );
+        assert!(
+            !err.to_ascii_lowercase().contains("mismatch"),
+            "wrong PIN error must not trigger identity mismatch matchers: {err}"
+        );
+        assert_eq!(a.connections().connected_count(), 0);
+
+        // A08: Corrupt daemon.toml must NEVER be overwritten with defaults on rename.
+        std::fs::write(&cfg_a, "this is = [not valid toml").unwrap();
+        assert!(a.set_local_device_name("ShouldFail".into()).is_err());
+        assert_eq!(a.status_snapshot().device_name, "KeepMe");
+        assert_eq!(
+            std::fs::read_to_string(&cfg_a).unwrap(),
+            "this is = [not valid toml"
+        );
+
+        // A10: Path traversal in staged clipboard payload must be rejected.
+        assert!(read_and_unlink_staged_clipboard_payload("/etc/passwd").is_err());
+
+        // P1 #3: `push_text` with `apply_to_os = true` must record history AND apply to OS without
+        // self-suppressing via remote anti-loop lock.
+        struct CountSink(Arc<std::sync::atomic::AtomicUsize>);
+        #[async_trait::async_trait]
+        impl prismlink_plugin_core::OsClipboardApplier for CountSink {
+            async fn apply_text(&self, _text: &str) -> Result<(), String> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            async fn apply_image_png(&self, _png: &[u8]) -> Result<(), String> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let dir_c = std::env::temp_dir().join(format!("pl-push-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir_c).unwrap();
+        let sink = Arc::new(CountSink(Arc::new(std::sync::atomic::AtomicUsize::new(0))));
+        let mut opts_c = PeerDaemonOptions::for_data_dir(dir_c.clone(), "PushNode");
+        opts_c.bind_addr = "127.0.0.1:0".parse().unwrap();
+        opts_c.clipboard_applier = Some(sink.clone());
+        let c = PeerDaemon::start(opts_c).await.unwrap();
+        let resp = DaemonIpcHandler::handle(
+            c.as_ref(),
+            DaemonIpcRequest::PluginAction {
+                plugin_id: PLUGIN_ID_CLIPBOARD.into(),
+                action: "push_text".into(),
+                params: serde_json::json!({ "text": "hello-cli-push", "apply_to_os": true }),
+            },
+        )
+        .await;
+        match resp {
+            DaemonIpcResponse::Ok { data } => {
+                assert_eq!(data["applied"], serde_json::json!(true));
+                assert!(
+                    !data["status"].as_str().unwrap_or("").contains("Suppressed"),
+                    "push_text must not self-suppress: {data}"
+                );
+            }
+            other => panic!("unexpected push_text response: {other:?}"),
+        }
+        assert_eq!(c.clipboard().history_snapshot().len(), 1);
+        assert_eq!(sink.0.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);

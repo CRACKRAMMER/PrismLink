@@ -74,7 +74,7 @@ class PrismLinkBinderProvider : ContentProvider() {
     ): Int = 0
 
     companion object {
-        const val TOKEN_TTL_MS: Long = 15_000L
+        const val TOKEN_TTL_MS: Long = 120_000L
         private val clientLivenessToken = Binder()
 
         internal data class ArmedToken(
@@ -90,6 +90,12 @@ class PrismLinkBinderProvider : ContentProvider() {
             ttlMs: Long = TOKEN_TTL_MS,
         ) {
             armedToken.set(ArmedToken(token = token, expiresAtMs = nowMs + ttlMs))
+        }
+
+        fun activeTokenRemainingSecs(nowMs: Long = SystemClock.elapsedRealtime()): Int {
+            val current = armedToken.get() ?: return 0
+            val remMs = current.expiresAtMs - nowMs
+            return if (remMs <= 0L) 0 else ((remMs + 999L) / 1000L).toInt()
         }
 
         fun clearExpectedToken() {

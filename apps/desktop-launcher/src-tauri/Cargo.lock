@@ -4577,6 +4577,7 @@ version = "0.3.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "clap",
  "gio",
  "libc",
  "libloading 0.8.9",
@@ -4600,8 +4601,11 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-single-instance",
  "tokio",
+ "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
+ "windows 0.62.2",
+ "zbus",
 ]
 
 [[package]]
@@ -4667,9 +4671,11 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "toml 0.8.23",
  "tracing",
  "windows 0.62.2",
  "zbus",
@@ -4706,6 +4712,7 @@ dependencies = [
  "aes-gcm",
  "blake3",
  "bytes",
+ "curve25519-dalek",
  "ed25519-dalek",
  "prost",
  "prost-build",
@@ -4713,6 +4720,7 @@ dependencies = [
  "reed-solomon-simd",
  "serde",
  "sha2 0.10.9",
+ "subtle",
  "thiserror 2.0.21",
  "zeroize",
 ]

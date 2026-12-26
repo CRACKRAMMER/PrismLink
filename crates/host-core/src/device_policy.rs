@@ -1,6 +1,6 @@
 //! Shared, local device policy for the native remote-control path. The plugin
 //! daemon may run in another process. Never rely on a policy supplied by a peer.
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{net::IpAddr, path::Path, sync::Arc, time::Duration};
 
 use crate::{
     HostError,
@@ -26,17 +26,25 @@ pub(crate) fn limit(mut p: SessionPermissions, acl: &PerPeerAcl) -> SessionPermi
         return SessionPermissions::view_only_preset();
     }
     p.allow_gamepad &= acl.permits("remote.gamepad");
+    // Host global `allow_remote_power` gates new v4 devices, while any explicit
+    // historical `remote.power = false` rule from v3 continues to deny power actions.
     p.allow_remote_power &= acl.permits("remote.power");
     p.allow_clipboard &= acl.permits("remote.clipboard");
     p.allow_file_transfer &= acl.permits("remote.files");
     p
 }
 
-fn native_record(id: NodeId, key: &[u8; 32], name: &str) -> PairedDeviceRecord {
-    PairedDeviceRecord {
+fn native_record(
+    id: NodeId,
+    key: &[u8; 32],
+    name: &str,
+    peer_ip: Option<IpAddr>,
+) -> PairedDeviceRecord {
+    let mut rec = PairedDeviceRecord {
         device_id: id,
         ed25519_pubkey_hex: hex_encode_32(key),
         display_name: name.chars().take(64).collect(),
+        custom_alias: None,
         platform_os: String::new(),
         paired_at_unix: now_unix_secs(),
         last_seen_unix: now_unix_secs(),
@@ -45,7 +53,11 @@ fn native_record(id: NodeId, key: &[u8; 32], name: &str) -> PairedDeviceRecord {
         addresses: Vec::new(),
         tcp_port: 48990,
         acl: PerPeerAcl::default(),
+    };
+    if let Some(ip) = peer_ip {
+        rec.merge_address(ip);
     }
+    rec
 }
 
 impl HostAdminState {
@@ -96,6 +108,7 @@ impl HostAdminState {
         id: NodeId,
         key: &[u8; 32],
         name: &str,
+        peer_ip: Option<IpAddr>,
         stamp: FileChangeStamp,
     ) -> Result<bool, HostError> {
         let Some(path) = &self.device_policy_path else {
@@ -109,7 +122,10 @@ impl HostAdminState {
         if !store.get(&id).is_some_and(|r| r.revoked) {
             return Ok(false);
         }
-        store.upsert(native_record(id, key, name));
+        let prev_alias = store.get(&id).and_then(|r| r.custom_alias.clone());
+        let mut rec = native_record(id, key, name, peer_ip);
+        rec.custom_alias = prev_alias;
+        store.upsert(rec);
         store.save_to_path(path).map_err(config)?;
         Ok(true)
     }
@@ -119,6 +135,7 @@ impl HostAdminState {
         id: NodeId,
         key: &[u8; 32],
         name: &str,
+        peer_ip: Option<IpAddr>,
     ) -> Result<(), HostError> {
         let Some(path) = &self.device_policy_path else {
             return Ok(());
@@ -126,18 +143,89 @@ impl HostAdminState {
         let _lock = lock_store(path.parent().unwrap()).map_err(config)?;
         let mut store = load(path)?;
         if let Some(existing) = store.get_mut(&id) {
-            if !existing.revoked && existing.trust_source == "migrated_v02_known_host" {
-                existing.ed25519_pubkey_hex = hex_encode_32(key);
-                existing.trust_source = "native_pairing".into();
-                existing.last_seen_unix = now_unix_secs();
-                existing.tcp_port = 48990;
-                store.save_to_path(path).map_err(config)?;
+            if !existing.revoked {
+                let mut changed = false;
+                if existing.trust_source == "migrated_v02_known_host" {
+                    existing.ed25519_pubkey_hex = hex_encode_32(key);
+                    existing.trust_source = "native_pairing".into();
+                    existing.tcp_port = 48990;
+                    changed = true;
+                }
+                if let Some(ip) = peer_ip {
+                    let prev = existing.addresses.clone();
+                    existing.merge_address(ip);
+                    if existing.addresses != prev {
+                        changed = true;
+                    }
+                }
+                if !name.trim().is_empty() && existing.display_name != name {
+                    existing.display_name = name.chars().take(64).collect();
+                    changed = true;
+                }
+                if existing.tcp_port == 0 {
+                    existing.tcp_port = 48990;
+                    changed = true;
+                }
+                let now = now_unix_secs();
+                if now.saturating_sub(existing.last_seen_unix) >= 60 {
+                    existing.last_seen_unix = now;
+                    changed = true;
+                }
+                if changed {
+                    store.save_to_path(path).map_err(config)?;
+                }
             }
         } else {
-            store.upsert(native_record(id, key, name));
+            store.upsert(native_record(id, key, name, peer_ip));
             store.save_to_path(path).map_err(config)?;
         }
         Ok(())
+    }
+
+    /// Refresh known LAN/Tailscale IP and `last_seen_unix` when an already-trusted native client
+    /// reconnects so PeerDaemon can immediately dial it back without waiting for manual reconnect.
+    pub(crate) fn touch_trusted_client_endpoint(
+        &self,
+        id: &NodeId,
+        peer_ip: Option<IpAddr>,
+        name: &str,
+    ) {
+        let Some(path) = &self.device_policy_path else {
+            return;
+        };
+        let Some(dir) = path.parent() else { return };
+        let Ok(_lock) = lock_store(dir) else { return };
+        let Ok(mut store) = load(path) else { return };
+        let Some(existing) = store.get_mut(id) else {
+            return;
+        };
+        if existing.revoked || existing.trust_source == "migrated_v02_known_host" {
+            return;
+        }
+        let mut changed = false;
+        if let Some(ip) = peer_ip {
+            let prev = existing.addresses.clone();
+            existing.merge_address(ip);
+            if existing.addresses != prev {
+                changed = true;
+            }
+        }
+        if !name.trim().is_empty() && existing.display_name != name {
+            existing.display_name = name.chars().take(64).collect();
+            changed = true;
+        }
+        if existing.tcp_port == 0 {
+            existing.tcp_port = 48990;
+            changed = true;
+        }
+        let now = now_unix_secs();
+        if now.saturating_sub(existing.last_seen_unix) >= 60 {
+            existing.last_seen_unix = now;
+            changed = true;
+        }
+        if changed {
+            let _ = store.save_to_path(path);
+        }
     }
 
     pub(crate) fn forget_peer(&self, id: &NodeId) -> Result<bool, HostError> {
@@ -187,7 +275,8 @@ pub(crate) fn watch(state: &Arc<HostAdminState>) {
             let result = cached.as_ref();
             let denied = |id: &NodeId| match result {
                 Some(store) => store.get(id).is_some_and(|r| {
-                    r.revoked || r.acl.incoming_remote_control == IncomingRemotePolicy::Deny
+                    r.revoked
+                        || r.acl.effective_incoming_remote_policy() == IncomingRemotePolicy::Deny
                 }),
                 None => true,
             };
@@ -242,12 +331,13 @@ mod tests {
     fn shared_blocks_override_remote_grants_and_view_only_cannot_gain_input() {
         let mut a = PerPeerAcl::default();
         let p = SessionPermissions::default();
-        assert!(!limit(p, &a).can_clipboard());
-        for key in ["remote.clipboard", "remote.files"] {
-            a.rules.insert(key.into(), true);
-        }
-        assert!(limit(p, &a).can_file_transfer());
+        // Converged policy: keyboard/mouse, gamepad, clipboard, and files are enabled by default.
         assert!(limit(p, &a).can_clipboard());
+        assert!(limit(p, &a).can_file_transfer());
+        assert!(limit(p, &a).can_gamepad());
+        a.allow_clipboard = false;
+        assert!(!limit(p, &a).can_clipboard());
+        a.allow_clipboard = true;
         a.rules.insert("block.files".into(), true);
         assert!(!limit(p, &a).can_file_transfer());
         assert!(limit(p, &a).can_clipboard());

@@ -6,8 +6,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::ptr;
 use std::slice;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use core_graphics::display::CGDisplay;
@@ -81,14 +81,47 @@ fn virtual_mic_file(create: bool) -> io::Result<Option<File>> {
     Ok(Some(file))
 }
 
+struct StopSignal {
+    stopped: AtomicBool,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+impl StopSignal {
+    fn new() -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn signal(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let _guard = self.lock.lock().unwrap();
+        self.cv.notify_all();
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn wait(&self) {
+        let mut guard = self.lock.lock().unwrap();
+        while !self.is_stopped() {
+            guard = self.cv.wait(guard).unwrap();
+        }
+    }
+}
+
 struct MacAudioHandle {
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopSignal>,
     join: Option<JoinHandle<()>>,
 }
 
 impl MacAudioHandle {
     fn stop_inner(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.signal();
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -145,7 +178,7 @@ impl AudioBackend for MacOsSckAudioBackend {
         config: AudioCaptureConfig,
         pcm_tx: Sender<AudioPcmFrame>,
     ) -> Result<Box<dyn AudioStreamHandle>, HostError> {
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(StopSignal::new());
         let stop_bg = stop.clone();
         let (init_tx, init_rx) = crossbeam_channel::bounded::<Result<(), String>>(1);
 
@@ -157,12 +190,14 @@ impl AudioBackend for MacOsSckAudioBackend {
                     ts_48k: AtomicU32::new(0),
                 });
                 let main_id = CGDisplay::main().id;
+                // Minimal 2x2 @ 1fps audio-only ScreenCaptureKit stream (no VT encoder or Annex-B
+                // scratch buffer allocated) + Condvar stop wait (0 Hz thread wakeups).
                 let raw = unsafe {
                     pl_sck_vt_create(
                         main_id,
-                        160,
-                        90,
-                        10,
+                        2,
+                        2,
+                        1,
                         500,
                         1,
                         0,
@@ -185,9 +220,7 @@ impl AudioBackend for MacOsSckAudioBackend {
                     sample_rate = config.sample_rate_hz,
                     "macOS ScreenCaptureKit native system audio capture active"
                 );
-                while !stop_bg.load(Ordering::Acquire) {
-                    thread::sleep(std::time::Duration::from_millis(20));
-                }
+                stop_bg.wait();
                 unsafe { pl_sck_vt_destroy(raw) };
             })
             .map_err(HostError::Io)?;
@@ -222,7 +255,7 @@ impl AudioBackend for MacOsSckAudioBackend {
         let shm_file = virtual_mic_file(true)
             .map_err(HostError::Io)?
             .ok_or_else(|| HostError::Audio("CoreAudio virtual mic file unavailable".into()))?;
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(StopSignal::new());
         let stop_bg = stop.clone();
         let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
         let join = thread::Builder::new()
@@ -252,7 +285,7 @@ impl AudioBackend for MacOsSckAudioBackend {
                     rate = config.sample_rate_hz,
                     "macOS CoreAudio AudioServerPlugIn atomic mmap SHM writer active"
                 );
-                while !stop_bg.load(Ordering::Acquire) {
+                while !stop_bg.is_stopped() {
                     let pcm = match pcm_rx.recv_timeout(std::time::Duration::from_millis(20)) {
                         Ok(frame) => frame.samples,
                         Err(crossbeam_channel::RecvTimeoutError::Timeout) => Vec::new(),

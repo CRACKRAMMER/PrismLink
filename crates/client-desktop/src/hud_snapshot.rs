@@ -437,6 +437,7 @@ pub fn render_hud_visual_snapshots(out_dir: &Path) -> Result<(), Box<dyn std::er
                     timestamp_unix: 14 * 3600 + 23 * 60,
                 },
             ],
+            self_message_ids: std::collections::HashSet::from([2]),
             unread_count: 0,
         };
         let compact_hud_mode = match osd_mode {

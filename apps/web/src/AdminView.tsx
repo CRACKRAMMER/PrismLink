@@ -189,6 +189,39 @@ const AdminView: React.FC = () => {
           },
           zh,
         ),
+      listRoomChat: () =>
+        adminFetch<import("@prismlink/ui").RoomChatSnapshot>("/admin/api/chat", undefined, zh),
+      sendRoomChat: (text) =>
+        adminFetch<import("@prismlink/ui").ChatLogEntry>(
+          "/admin/api/chat",
+          {
+            method: "POST",
+            body: JSON.stringify({ text }),
+          },
+          zh,
+        ),
+      clearRoomChat: () =>
+        adminFetch<{ cleared: number }>("/admin/api/chat", { method: "DELETE" }, zh),
+      subscribeEvents: (onEvent) => {
+        if (typeof EventSource === "undefined") return () => {};
+        let closed = false;
+        const es = new EventSource("/admin/api/events");
+        const events = ["ready", "overview", "approvals", "pin_status", "room_chat"];
+        const listeners: Array<[string, EventListener]> = events.map((name) => {
+          const fn: EventListener = () => {
+            if (!closed) onEvent(name);
+          };
+          es.addEventListener(name, fn);
+          return [name, fn];
+        });
+        return () => {
+          closed = true;
+          for (const [name, fn] of listeners) {
+            es.removeEventListener(name, fn);
+          }
+          es.close();
+        };
+      },
     }),
     [zh],
   );

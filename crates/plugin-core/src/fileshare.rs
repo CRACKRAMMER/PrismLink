@@ -3,8 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -286,8 +286,8 @@ type CancellationMap = HashMap<(DeviceId, bool, u64), tokio::sync::watch::Sender
 pub struct FileSharePlugin {
     decisions: Mutex<FileDecisions>,
     cancellation: Mutex<CancellationMap>,
-    save_dir: PathBuf,
-    rate_limit_mbps: u32,
+    save_dir: RwLock<PathBuf>,
+    rate_limit_mbps: AtomicU32,
     next_transfer_id: AtomicU64,
     incoming_offers: Mutex<HashMap<(DeviceId, u64), PendingIncomingFile>>,
     outbound_accepts: Mutex<HashMap<(DeviceId, u64), oneshot::Sender<FileShareAcceptMsg>>>,
@@ -306,8 +306,8 @@ impl FileSharePlugin {
         Ok(Self {
             decisions: Mutex::new(HashMap::new()),
             cancellation: Mutex::new(HashMap::new()),
-            save_dir: canon_save_dir,
-            rate_limit_mbps,
+            save_dir: RwLock::new(canon_save_dir),
+            rate_limit_mbps: AtomicU32::new(rate_limit_mbps),
             next_transfer_id: AtomicU64::new(1),
             incoming_offers: Mutex::new(HashMap::new()),
             outbound_accepts: Mutex::new(HashMap::new()),
@@ -424,13 +424,38 @@ impl FileSharePlugin {
         allowed
     }
 
+    /// Hot-reload receive directory and rate limit from `daemon.toml`.
+    pub fn reconfigure(
+        &self,
+        save_dir: Option<PathBuf>,
+        rate_limit_mbps: u32,
+    ) -> Result<(), PluginError> {
+        if let Some(dir) = save_dir {
+            std::fs::create_dir_all(&dir)?;
+            let canon = std::fs::canonicalize(&dir)?;
+            *self.save_dir.write().unwrap() = canon;
+        }
+        self.rate_limit_mbps
+            .store(rate_limit_mbps.min(1000), Ordering::Release);
+        Ok(())
+    }
+
+    fn current_save_dir(&self) -> PathBuf {
+        self.save_dir.read().unwrap().clone()
+    }
+
+    fn current_rate_limit_mbps(&self) -> u32 {
+        self.rate_limit_mbps.load(Ordering::Acquire)
+    }
+
     /// Inspect a subdirectory under `self.save_dir` WITHOUT creating missing directories,
     /// returning `Ok(None)` if any segment does not yet exist.
     fn existing_safe_target_dir(
         &self,
         rel_dir: Option<&str>,
     ) -> Result<Option<PathBuf>, PluginError> {
-        let mut cur = self.save_dir.clone();
+        let base = self.current_save_dir();
+        let mut cur = base.clone();
         if let Some(rel) = rel_dir {
             for comp in Path::new(rel).components() {
                 let Component::Normal(seg) = comp else {
@@ -455,7 +480,7 @@ impl FileSharePlugin {
             }
         }
         let canon = std::fs::canonicalize(&cur)?;
-        if !canon.starts_with(&self.save_dir) {
+        if !canon.starts_with(&base) {
             return Err(PluginError::SecurityRejected(
                 "resolved file share directory escapes save_dir".into(),
             ));
@@ -466,7 +491,8 @@ impl FileSharePlugin {
     /// Resolve and create a subdirectory under `self.save_dir` while refusing any symlink component
     /// or canonical escape outside `self.save_dir`.
     fn ensure_safe_target_dir(&self, rel_dir: Option<&str>) -> Result<PathBuf, PluginError> {
-        let mut cur = self.save_dir.clone();
+        let base = self.current_save_dir();
+        let mut cur = base.clone();
         if let Some(rel) = rel_dir {
             for comp in Path::new(rel).components() {
                 let Component::Normal(seg) = comp else {
@@ -491,7 +517,7 @@ impl FileSharePlugin {
             }
         }
         let canon = std::fs::canonicalize(&cur)?;
-        if !canon.starts_with(&self.save_dir) {
+        if !canon.starts_with(&base) {
             return Err(PluginError::SecurityRejected(
                 "resolved file share directory escapes save_dir".into(),
             ));
@@ -615,7 +641,8 @@ impl FileSharePlugin {
         if resume_offset > 0 {
             file.seek(std::io::SeekFrom::Start(resume_offset)).await?;
         }
-        let rate_mbps = effective_rate_limit_mbps(self.rate_limit_mbps, accept.rate_limit_mbps);
+        let rate_mbps =
+            effective_rate_limit_mbps(self.current_rate_limit_mbps(), accept.rate_limit_mbps);
         let mut pacer = mbps_to_pacer(rate_mbps);
         let mut buf = vec![0u8; FILE_TRANSFER_CHUNK_BYTES];
         let mut sent = resume_offset;
@@ -913,13 +940,14 @@ impl PeerPlugin for FileSharePlugin {
                     .map(|m| m.len())
                     .unwrap_or(0);
 
+                let rate_limit = self.current_rate_limit_mbps();
                 let tok = match ctx.issue_bulk_token(
                     peer_id,
                     PLUGIN_ID_FILESHARE,
                     BulkStreamKindProto::BulkStreamKindFileUpload,
                     &offer.transfer_id.to_string(),
                     offer.total_bytes,
-                    self.rate_limit_mbps,
+                    rate_limit,
                 ) {
                     Ok(t) => t,
                     Err(e) => {
@@ -952,7 +980,7 @@ impl PeerPlugin for FileSharePlugin {
                         expected_sha256: sha,
                         resume_offset,
                         part_path,
-                        rate_limit_mbps: self.rate_limit_mbps,
+                        rate_limit_mbps: rate_limit,
                         created_at: Instant::now(),
                     },
                 );
@@ -962,7 +990,7 @@ impl PeerPlugin for FileSharePlugin {
                     accepted: true,
                     transfer_token: Bytes::copy_from_slice(&tok),
                     accepted_resume_offset: resume_offset,
-                    rate_limit_mbps: self.rate_limit_mbps,
+                    rate_limit_mbps: rate_limit,
                     reason: String::new(),
                 };
                 ctx.send_message(

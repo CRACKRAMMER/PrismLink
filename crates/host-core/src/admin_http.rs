@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -14,7 +14,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use crate::audit::{AuditLogEntry, AuditLogStore};
@@ -36,6 +36,25 @@ use crate::{HostError, WebRtcGatewayHook};
 
 pub const BOOTSTRAP_TOKEN_TTL: Duration = Duration::from_secs(30);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminSseEvent {
+    Overview,
+    Approvals,
+    PinStatus,
+    RoomChat,
+}
+
+impl AdminSseEvent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Approvals => "approvals",
+            Self::PinStatus => "pin_status",
+            Self::RoomChat => "room_chat",
+        }
+    }
+}
+
 /// Metadata tracked for each live connected client session (native UDP/TLS or WebRTC).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveSessionInfo {
@@ -51,14 +70,182 @@ pub struct ActiveSessionInfo {
     pub is_controller: bool,
 }
 
-/// Single session text chat message exchanged between Host operator and remote Client.
+pub const ROOM_CHAT_MAX_MESSAGES: usize = 200;
+pub const ROOM_CHAT_REPLAY_COUNT: usize = 50;
+pub const ROOM_CHAT_IDLE_CLEAR_SECS: u64 = 300;
+pub const ROOM_CHAT_CHANNEL_CAP: usize = 64;
+pub const ROOM_CHAT_MAX_CHARS: usize = 2048;
+pub const ROOM_CHAT_MAX_BYTES: usize = 8192;
+const ROOM_CHAT_RATE_BURST: f64 = 5.0;
+const ROOM_CHAT_RATE_PER_SEC: f64 = 2.0;
+
+/// Sanitize a room-chat message: normalize line endings, strip C0/C1 control characters
+/// (keeping `\n` and `\t`) and Unicode BiDi override/isolate characters, trim, and clamp
+/// to both `ROOM_CHAT_MAX_CHARS` characters and `ROOM_CHAT_MAX_BYTES` UTF-8 bytes.
+pub fn sanitize_room_chat_text(raw: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(raw.len().min(ROOM_CHAT_MAX_BYTES));
+    let mut prev_cr = false;
+    for ch in raw.chars() {
+        if prev_cr && ch == '\n' {
+            prev_cr = false;
+            continue;
+        }
+        prev_cr = false;
+        let mapped = if ch == '\r' {
+            prev_cr = true;
+            '\n'
+        } else {
+            ch
+        };
+        let code = mapped as u32;
+        let is_disallowed_ctrl = (code <= 0x1F && mapped != '\n' && mapped != '\t')
+            || code == 0x7F
+            || (0x80..=0x9F).contains(&code)
+            || (0x202A..=0x202E).contains(&code)
+            || (0x2066..=0x2069).contains(&code)
+            || matches!(code, 0x061C | 0x200E | 0x200F);
+        if is_disallowed_ctrl {
+            continue;
+        }
+        cleaned.push(mapped);
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(trimmed.len().min(ROOM_CHAT_MAX_BYTES));
+    for (chars, ch) in trimmed.chars().enumerate() {
+        let next_bytes = out.len() + ch.len_utf8();
+        if chars >= ROOM_CHAT_MAX_CHARS || next_bytes > ROOM_CHAT_MAX_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    let final_trimmed = out.trim();
+    if final_trimmed.is_empty() {
+        None
+    } else if final_trimmed.len() == out.len() {
+        Some(out)
+    } else {
+        Some(final_trimmed.to_owned())
+    }
+}
+
+fn sanitize_sender_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    for ch in raw.chars() {
+        let code = ch as u32;
+        if ch.is_control()
+            || (0x202A..=0x202E).contains(&code)
+            || (0x2066..=0x2069).contains(&code)
+            || matches!(code, 0x061C | 0x200E | 0x200F)
+        {
+            continue;
+        }
+        if out.chars().count() >= 64 {
+            break;
+        }
+        out.push(ch);
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "Peer".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RoomChatRateBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl RoomChatRateBucket {
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: ROOM_CHAT_RATE_BURST,
+            last_refill: now,
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        self.last_refill = now;
+        self.tokens = (self.tokens + elapsed * ROOM_CHAT_RATE_PER_SEC).min(ROOM_CHAT_RATE_BURST);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Single meeting-room text chat message exchanged between Host operator and all connected clients.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatLogEntry {
     pub message_id: u64,
     pub sender_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_session_id: Option<String>,
     pub from_host: bool,
     pub text: String,
     pub timestamp_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomChatParticipant {
+    pub session_id: String,
+    pub client_name: String,
+    pub transport: String,
+    pub is_controller: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomChatSnapshot {
+    pub messages: Vec<ChatLogEntry>,
+    pub participants: Vec<RoomChatParticipant>,
+    pub idle_clear_secs: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct RoomChatState {
+    pub messages: VecDeque<ChatLogEntry>,
+    pub all_disconnected_at: Option<Instant>,
+    /// Native peer identities that participated in the current/most-recent room.
+    /// After all peers disconnect, history is retained up to 5 minutes for `/admin` and
+    /// replayed ONLY to a peer in this set that reconnects within that 5-minute window.
+    pub participant_node_ids: HashSet<NodeId>,
+    /// Server-authoritative strictly monotonic message ID counter.
+    pub next_msg_id: u64,
+    /// Per-session token bucket for inbound peer chat messages.
+    session_rate: HashMap<u64, RoomChatRateBucket>,
+}
+
+impl RoomChatState {
+    fn alloc_msg_id(&mut self) -> u64 {
+        self.next_msg_id = self.next_msg_id.saturating_add(1);
+        self.next_msg_id
+    }
+
+    fn reset_room(&mut self) {
+        self.messages.clear();
+        self.participant_node_ids.clear();
+        self.session_rate.clear();
+        self.all_disconnected_at = None;
+    }
+
+    fn maybe_expire(&mut self, active_count: usize) {
+        if active_count == 0
+            && let Some(ts) = self.all_disconnected_at
+            && ts.elapsed() >= Duration::from_secs(ROOM_CHAT_IDLE_CLEAR_SECS)
+        {
+            self.reset_room();
+        }
+    }
 }
 
 type NativeFileSender = mpsc::UnboundedSender<(PathBuf, u64, [u8; 32])>;
@@ -72,8 +259,7 @@ pub(crate) struct ActiveNativeSessionEntry {
     pub permissions_tx: watch::Sender<SessionPermissions>,
     // Web clients initiate their own downloads through the remote browser.
     pub file_send_tx: Option<NativeFileSender>,
-    pub chat_tx: mpsc::UnboundedSender<ChatLogEntry>,
-    pub chat_history: Arc<Mutex<VecDeque<ChatLogEntry>>>,
+    pub chat_tx: mpsc::Sender<ChatLogEntry>,
 }
 
 pub type ApprovalNotifier = Arc<dyn Fn(&PendingApprovalInfo) + Send + Sync>;
@@ -361,9 +547,190 @@ pub struct HostAdminState {
     bootstrap_tokens: Mutex<HashMap<String, Instant>>,
     /// Per-host rate limit for inbound chat OS notifications (prevents notification/process floods).
     chat_notify_last: Mutex<Option<Instant>>,
+    /// Host-wide meeting-room chat history shared across Host + all Native & WebRTC sessions.
+    pub(crate) room_chat: Mutex<RoomChatState>,
+    /// Broadcast channel driving `GET /admin/api/events` SSE push notifications.
+    pub(crate) admin_events_tx: broadcast::Sender<AdminSseEvent>,
 }
 
 impl HostAdminState {
+    pub fn emit_admin_event(&self, kind: AdminSseEvent) {
+        let _ = self.admin_events_tx.send(kind);
+    }
+    /// Atomically claim exclusive ownership of the Host virtual camera for `session_id`.
+    /// Returns `true` if `session_id` now owns the virtual camera (either freshly claimed
+    /// from idle `0` or already owned by the same `session_id`).
+    pub fn try_claim_vcam(&self, session_id: u64) -> bool {
+        if session_id == 0 {
+            return false;
+        }
+        match self.vcam_owner_session_id.compare_exchange(
+            0,
+            session_id,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(current) => current == session_id,
+        }
+    }
+
+    /// Record a newly joined session with same-identity 5-minute resume privacy:
+    /// - If the room is currently active (`all_disconnected_at.is_none()`), record the peer's
+    ///   `NodeId` (when authenticated) and replay up to 50 recent messages of the active meeting.
+    /// - If all peers had disconnected:
+    ///   - After 5 minutes, history is expired and cleared.
+    ///   - Within 5 minutes, ONLY a previously participating `client_node_id` resumes the room
+    ///     and receives replay; any unrelated peer or ephemeral WebRTC guest (`None`) starts a
+    ///     fresh empty room so prior private history is never leaked.
+    pub fn on_session_joined(&self, client_node_id: Option<NodeId>) -> Vec<ChatLogEntry> {
+        let mut room = self.room_chat.lock().unwrap();
+        if let Some(ts) = room.all_disconnected_at {
+            let expired = ts.elapsed() >= Duration::from_secs(ROOM_CHAT_IDLE_CLEAR_SECS);
+            let same_participant = !expired
+                && client_node_id
+                    .map(|nid| room.participant_node_ids.contains(&nid))
+                    .unwrap_or(false);
+            if !same_participant {
+                room.reset_room();
+                if let Some(nid) = client_node_id {
+                    room.participant_node_ids.insert(nid);
+                }
+                return Vec::new();
+            }
+            room.all_disconnected_at = None;
+        } else if let Some(nid) = client_node_id {
+            room.participant_node_ids.insert(nid);
+        }
+        let skip = room.messages.len().saturating_sub(ROOM_CHAT_REPLAY_COUNT);
+        let out = room.messages.iter().skip(skip).cloned().collect();
+        drop(room);
+        self.emit_admin_event(AdminSseEvent::Overview);
+        out
+    }
+
+    /// Record that a session disconnected; prune rate-limit state for gone sessions and,
+    /// when total sessions drop to zero, start the 5-minute idle retention timer.
+    pub fn on_session_left(&self) {
+        let active_ids: HashSet<u64> = self
+            .active_sessions
+            .read()
+            .unwrap()
+            .keys()
+            .copied()
+            .collect();
+        let mut room = self.room_chat.lock().unwrap();
+        room.session_rate.retain(|sid, _| active_ids.contains(sid));
+        if active_ids.is_empty() && room.all_disconnected_at.is_none() {
+            room.all_disconnected_at = Some(Instant::now());
+        }
+        drop(room);
+        self.emit_admin_event(AdminSseEvent::Overview);
+    }
+
+    /// Validate, rate-limit, sanitize, assign server-authoritative monotonic ID & timestamp,
+    /// and broadcast an inbound peer chat message to the Host + all other active sessions.
+    pub fn submit_peer_room_chat(
+        &self,
+        session_id: u64,
+        sender_name: String,
+        raw_text: &str,
+    ) -> Result<ChatLogEntry, HostError> {
+        let Some(clean_text) = sanitize_room_chat_text(raw_text) else {
+            return Err(HostError::Config("chat message cannot be empty".into()));
+        };
+        let active_count = self.active_sessions.read().unwrap().len();
+        let entry = {
+            let mut room = self.room_chat.lock().unwrap();
+            room.maybe_expire(active_count);
+            let now = Instant::now();
+            let allowed = room
+                .session_rate
+                .entry(session_id)
+                .or_insert_with(|| RoomChatRateBucket::new(now))
+                .allow(now);
+            if !allowed {
+                return Err(HostError::Config("chat rate limit exceeded".into()));
+            }
+            if active_count > 0 {
+                room.all_disconnected_at = None;
+            }
+            let message_id = room.alloc_msg_id();
+            let entry = ChatLogEntry {
+                message_id,
+                sender_name: sanitize_sender_name(&sender_name),
+                sender_session_id: Some(session_id.to_string()),
+                from_host: false,
+                text: clean_text,
+                timestamp_unix: unix_now_secs(),
+            };
+            if room.messages.len() >= ROOM_CHAT_MAX_MESSAGES {
+                room.messages.pop_front();
+            }
+            room.messages.push_back(entry.clone());
+            entry
+        };
+        self.fanout_room_chat(entry.clone(), Some(session_id));
+        Ok(entry)
+    }
+
+    /// Append a chat entry to the shared Host meeting room and broadcast to ALL active Native
+    /// and WebRTC sessions (except `exclude_sid`, which already knows its own sent message).
+    pub fn broadcast_room_chat(&self, mut entry: ChatLogEntry, exclude_sid: Option<u64>) {
+        let active_count = self.active_sessions.read().unwrap().len();
+        {
+            let mut room = self.room_chat.lock().unwrap();
+            room.maybe_expire(active_count);
+            if active_count > 0 {
+                room.all_disconnected_at = None;
+            }
+            if entry.message_id == 0 {
+                entry.message_id = room.alloc_msg_id();
+            }
+            if room.messages.len() >= ROOM_CHAT_MAX_MESSAGES {
+                room.messages.pop_front();
+            }
+            room.messages.push_back(entry.clone());
+        }
+        self.fanout_room_chat(entry, exclude_sid);
+    }
+
+    fn fanout_room_chat(&self, entry: ChatLogEntry, exclude_sid: Option<u64>) {
+        let targets: Vec<mpsc::Sender<ChatLogEntry>> = self
+            .active_sessions
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(sid, _)| Some(**sid) != exclude_sid)
+            .map(|(_, s)| s.chat_tx.clone())
+            .collect();
+        for tx in targets {
+            let _ = tx.try_send(entry.clone());
+        }
+        self.emit_admin_event(AdminSseEvent::RoomChat);
+        if !entry.from_host {
+            self.emit_event_notification(HostEventNotification::ChatMessage {
+                sender_name: entry.sender_name,
+                text: entry.text,
+            });
+        }
+    }
+
+    pub fn list_room_chat_messages(&self) -> Vec<ChatLogEntry> {
+        let active_count = self.active_sessions.read().unwrap().len();
+        let mut room = self.room_chat.lock().unwrap();
+        room.maybe_expire(active_count);
+        room.messages.iter().cloned().collect()
+    }
+
+    pub fn clear_room_chat(&self) -> usize {
+        let mut room = self.room_chat.lock().unwrap();
+        let removed = room.messages.len();
+        room.reset_room();
+        drop(room);
+        self.emit_admin_event(AdminSseEvent::RoomChat);
+        removed
+    }
     /// Emit a Host OS notification if enabled in `PersistedHostSettings` and a platform notifier is attached.
     pub fn emit_event_notification(&self, event: HostEventNotification) {
         let (allowed, ui_lang) = {
@@ -763,6 +1130,8 @@ impl HostAdminHandle {
                 requested_at_unix: unix_now_secs(),
             },
         ));
+        drop(attempts);
+        self.state.emit_admin_event(AdminSseEvent::Approvals);
     }
     pub fn pairing_attempts(&self) -> Vec<PairingAttempt> {
         self.state
@@ -821,6 +1190,7 @@ impl HostAdminHandle {
         if let Some(notifier) = self.state.approval_notifier.read().unwrap().clone() {
             notifier(&info);
         }
+        self.state.emit_admin_event(AdminSseEvent::Approvals);
         (req_id, rx)
     }
 
@@ -830,6 +1200,7 @@ impl HostAdminHandle {
             .lock()
             .unwrap()
             .remove(request_id);
+        self.state.emit_admin_event(AdminSseEvent::Approvals);
     }
 
     pub fn list_pending_approvals(&self) -> Vec<PendingApprovalInfo> {
@@ -856,6 +1227,8 @@ impl HostAdminHandle {
         let Some(entry) = entry else {
             return false;
         };
+        self.state.emit_admin_event(AdminSseEvent::Approvals);
+        self.state.emit_admin_event(AdminSseEvent::Overview);
         let detail = match &decision {
             ApprovalDecision::Accept(p) if p.view_only => "approved (view_only)".to_owned(),
             ApprovalDecision::Accept(_) => "approved (full_control)".to_owned(),
@@ -907,6 +1280,7 @@ impl HostAdminHandle {
         self.state
             .control_arbiter
             .update_base_permissions(id, perms, auto_promote, allow_handoff);
+        self.state.emit_admin_event(AdminSseEvent::Overview);
         true
     }
 
@@ -959,15 +1333,76 @@ impl HostAdminHandle {
         self.state
             .control_arbiter
             .update_base_permissions(id, perms, auto_promote, allow_handoff);
+        self.state.emit_admin_event(AdminSseEvent::Overview);
         Some(perms)
+    }
+
+    pub fn list_room_chat(&self) -> RoomChatSnapshot {
+        let messages = self.state.list_room_chat_messages();
+        let mut participants: Vec<RoomChatParticipant> = self
+            .state
+            .active_sessions
+            .read()
+            .unwrap()
+            .values()
+            .map(|entry| {
+                let sid = entry.info.session_id.parse::<u64>().unwrap_or(0);
+                RoomChatParticipant {
+                    session_id: entry.info.session_id.clone(),
+                    client_name: entry.info.client_name.clone(),
+                    transport: entry.info.transport.clone(),
+                    is_controller: self.state.control_arbiter.is_controller(sid),
+                }
+            })
+            .collect();
+        participants.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        RoomChatSnapshot {
+            messages,
+            participants,
+            idle_clear_secs: ROOM_CHAT_IDLE_CLEAR_SECS,
+        }
+    }
+
+    pub fn send_room_chat(&self, text: &str) -> Result<ChatLogEntry, HostError> {
+        let Some(cleaned) = sanitize_room_chat_text(text) else {
+            return Err(HostError::Config("chat message cannot be empty".into()));
+        };
+        let host_name = sanitize_sender_name(&self.state.settings.read().unwrap().host_name);
+        let now_unix = unix_now_secs();
+        let active_count = self.state.active_sessions.read().unwrap().len();
+        let entry_msg = {
+            let mut room = self.state.room_chat.lock().unwrap();
+            room.maybe_expire(active_count);
+            if active_count > 0 {
+                room.all_disconnected_at = None;
+            }
+            let message_id = room.alloc_msg_id();
+            let entry = ChatLogEntry {
+                message_id,
+                sender_name: host_name,
+                sender_session_id: None,
+                from_host: true,
+                text: cleaned,
+                timestamp_unix: now_unix,
+            };
+            if room.messages.len() >= ROOM_CHAT_MAX_MESSAGES {
+                room.messages.pop_front();
+            }
+            room.messages.push_back(entry.clone());
+            entry
+        };
+        self.state.fanout_room_chat(entry_msg.clone(), None);
+        Ok(entry_msg)
+    }
+
+    pub fn clear_room_chat(&self) -> usize {
+        self.state.clear_room_chat()
     }
 
     pub fn list_session_chat(&self, session_id_str: &str) -> Option<Vec<ChatLogEntry>> {
         let id = session_id_str.parse::<u64>().ok()?;
-        let sessions = self.state.active_sessions.read().unwrap();
-        let entry = sessions.get(&id)?;
-        let hist = entry.chat_history.lock().unwrap();
-        Some(hist.iter().cloned().collect())
+        let exists = self.state.active_sessions.read().unwrap().contains_key(&id);
+        exists.then(|| self.state.list_room_chat_messages())
     }
 
     pub fn send_session_chat(
@@ -975,37 +1410,14 @@ impl HostAdminHandle {
         session_id_str: &str,
         text: &str,
     ) -> Result<ChatLogEntry, HostError> {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return Err(HostError::Config("chat message cannot be empty".into()));
-        }
-        let clipped: String = trimmed.chars().take(2048).collect();
         let id = session_id_str
             .parse::<u64>()
             .map_err(|_| HostError::Config("invalid session_id".into()))?;
-        let host_name = self.state.settings.read().unwrap().host_name.clone();
-        let now_unix = unix_now_secs();
-        let msg_id = (now_unix << 16) ^ (rand::random::<u16>() as u64);
-        let entry_msg = ChatLogEntry {
-            message_id: msg_id,
-            sender_name: host_name,
-            from_host: true,
-            text: clipped,
-            timestamp_unix: now_unix,
-        };
-        let sessions = self.state.active_sessions.read().unwrap();
-        let Some(sess) = sessions.get(&id) else {
+        let exists = self.state.active_sessions.read().unwrap().contains_key(&id);
+        if !exists {
             return Err(HostError::Config("session not found".into()));
-        };
-        {
-            let mut hist = sess.chat_history.lock().unwrap();
-            if hist.len() >= 100 {
-                hist.pop_front();
-            }
-            hist.push_back(entry_msg.clone());
         }
-        let _ = sess.chat_tx.send(entry_msg.clone());
-        Ok(entry_msg)
+        self.send_room_chat(text)
     }
 
     pub fn list_devices(&self) -> Vec<AuthorizedClient> {
@@ -1040,6 +1452,7 @@ impl HostAdminHandle {
             updated
         };
         if let Some(ref dev) = updated {
+            self.state.emit_admin_event(AdminSseEvent::Overview);
             self.state.audit_log.record(
                 "device_policy_updated",
                 dev.client_name.clone(),
@@ -1089,6 +1502,9 @@ impl HostAdminHandle {
             .collect();
         for tx in kick_txs {
             let _ = tx.send(true);
+        }
+        if removed || revoked_peer {
+            self.state.emit_admin_event(AdminSseEvent::Overview);
         }
         Ok(removed || revoked_peer)
     }
@@ -1143,7 +1559,9 @@ impl HostAdminHandle {
             }
         };
         let mut addrs = collect_local_ipv4_addrs();
-        if let Ok(ts) = self.state.tailscale_api.status().await {
+        if settings.enable_tailscale_discovery
+            && let Ok(ts) = self.state.tailscale_api.status().await
+        {
             for ip in ts.self_ips {
                 if !addrs.contains(&ip) {
                     addrs.push(ip);
@@ -1171,7 +1589,11 @@ impl HostAdminHandle {
         };
 
         let mut local_ips = collect_local_ipv4_addrs();
-        let ts_status: Option<TailscaleStatus> = self.state.tailscale_api.status().await.ok();
+        let ts_status: Option<TailscaleStatus> = if settings.enable_tailscale_discovery {
+            self.state.tailscale_api.status().await.ok()
+        } else {
+            None
+        };
         let (tailscale_ip, tailscale_state, tailscale_derp_region) = match ts_status {
             Some(ts) => {
                 let ts_v4 = ts
@@ -1197,7 +1619,15 @@ impl HostAdminHandle {
                 };
                 (ts_v4.map(|ip| ip.to_string()), state_str, derp)
             }
-            None => (None, "Unavailable".to_owned(), None),
+            None => (
+                None,
+                if settings.enable_tailscale_discovery {
+                    "Unavailable".to_owned()
+                } else {
+                    "Disabled".to_owned()
+                },
+                None,
+            ),
         };
 
         let prioritized = PairUriPayload::prioritize_addrs(&local_ips);
@@ -1950,6 +2380,7 @@ impl HostAdminHandle {
         }
 
         let mut ov = self.overview().await;
+        self.state.emit_admin_event(AdminSseEvent::Overview);
         let pending_admin = if admin_port_changed {
             let next_url = self.build_bootstrap_url_for_port(settings.admin_port, Some("settings"));
             ov.rebound_admin_port = Some(settings.admin_port);
@@ -2649,793 +3080,1102 @@ pub async fn start_admin_http_server(
 }
 
 async fn handle_admin_connection(mut stream: TcpStream, bound_port: u16, handle: HostAdminHandle) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    const MAX_KEEPALIVE_REQS: usize = 64;
     let mut raw = Vec::with_capacity(4096);
     let mut chunk = [0u8; 2048];
-    let header_end = loop {
-        let Ok(n) = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
-            .await
-            .unwrap_or(Ok(0))
-        else {
+    for req_idx in 0..MAX_KEEPALIVE_REQS {
+        let idle_timeout = if req_idx == 0 {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(15)
+        };
+        let deadline = tokio::time::Instant::now() + idle_timeout;
+        let header_end = loop {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            if raw.len() > 32 * 1024 {
+                let _ =
+                    write_response(&mut stream, 431, "text/plain", b"Headers Too Large", &[]).await;
+                return;
+            }
+            let Ok(n) = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
+                .await
+                .unwrap_or(Ok(0))
+            else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        };
+
+        let head_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+        let mut lines = head_str.lines();
+        let Some(req_line) = lines.next() else {
             return;
         };
-        if n == 0 {
-            return;
-        }
-        raw.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-        if raw.len() > 32 * 1024 {
-            let _ = write_response(&mut stream, 431, "text/plain", b"Headers Too Large", &[]).await;
-            return;
-        }
-    };
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_owned();
+        let raw_target = parts.next().unwrap_or("/").to_owned();
 
-    let head_str = String::from_utf8_lossy(&raw[..header_end]);
-    let mut lines = head_str.lines();
-    let Some(req_line) = lines.next() else {
-        return;
-    };
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_owned();
-    let raw_target = parts.next().unwrap_or("/").to_owned();
-
-    let mut headers: HashMap<String, String> = HashMap::new();
-    let mut content_length: usize = 0;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_owned();
-            // Reject Transfer-Encoding and duplicate security-sensitive headers (fixes M-3 smuggling).
-            if key == "transfer-encoding" {
-                let _ = write_response(
-                    &mut stream,
-                    400,
-                    "application/json",
-                    br#"{"error":"transfer_encoding_unsupported"}"#,
-                    &[],
-                )
-                .await;
-                return;
-            }
-            if matches!(
-                key.as_str(),
-                "host" | "origin" | "content-length" | "sec-fetch-site"
-            ) && headers.contains_key(&key)
-            {
-                let _ = write_response(
-                    &mut stream,
-                    400,
-                    "application/json",
-                    br#"{"error":"duplicate_sensitive_header"}"#,
-                    &[],
-                )
-                .await;
-                return;
-            }
-            if key == "content-length" {
-                let Ok(parsed_len) = val.parse::<usize>() else {
+        let mut headers: HashMap<String, String> = HashMap::new();
+        let mut content_length: usize = 0;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim().to_owned();
+                // Reject Transfer-Encoding and duplicate security-sensitive headers (fixes M-3 smuggling).
+                if key == "transfer-encoding" {
                     let _ = write_response(
                         &mut stream,
                         400,
                         "application/json",
-                        br#"{"error":"invalid_content_length"}"#,
+                        br#"{"error":"transfer_encoding_unsupported"}"#,
                         &[],
                     )
                     .await;
                     return;
-                };
-                content_length = parsed_len;
-            }
-            headers.insert(key, val);
-        }
-    }
-
-    // 1. Mandatory Host header guard on ALL routes (defeats DNS Rebinding).
-    let host_header = headers.get("host").map(String::as_str).unwrap_or("");
-    if !is_valid_loopback_host(host_header, bound_port) {
-        let _ = write_response(
-            &mut stream,
-            403,
-            "application/json",
-            br#"{"error":"forbidden_host_header"}"#,
-            &[],
-        )
-        .await;
-        return;
-    }
-
-    if content_length > 128 * 1024 {
-        let _ = write_response(&mut stream, 413, "text/plain", b"Payload Too Large", &[]).await;
-        return;
-    }
-
-    let body_start = header_end + 4;
-    while raw.len() < body_start + content_length {
-        let Ok(n) = tokio::time::timeout_at(deadline, stream.read(&mut chunk))
-            .await
-            .unwrap_or(Ok(0))
-        else {
-            return;
-        };
-        if n == 0 {
-            break;
-        }
-        raw.extend_from_slice(&chunk[..n]);
-    }
-    let body = &raw[body_start..raw.len().min(body_start + content_length)];
-
-    let (path, query) = match raw_target.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (raw_target.as_str(), None),
-    };
-
-    // 2. Non-API entry & Vite static assets: ONLY Host-header checked (NO Cookie required,
-    //    preventing Path=/admin from causing 401 white screens on /assets/* chunks!).
-    if method == "GET" && (path == "/" || path == "/admin" || path == "/admin/") {
-        if let Some(q) = query
-            && let Some(token) = extract_query_param(q, "token")
-        {
-            if handle.consume_bootstrap_token(&token) {
-                let next_frag = extract_query_param(q, "next")
-                    .as_deref()
-                    .and_then(sanitize_next_section)
-                    .map(|s| format!("#{s}"))
-                    .unwrap_or_default();
-                let location = format!("Location: /admin{next_frag}");
-                let cookie = format!(
-                    "Set-Cookie: pl_admin={}; HttpOnly; SameSite=Strict; Path=/admin",
-                    handle.state.cookie_token
-                );
-                let _ = write_response(&mut stream, 302, "text/plain", b"", &[&location, &cookie])
+                }
+                if matches!(
+                    key.as_str(),
+                    "host" | "origin" | "content-length" | "sec-fetch-site"
+                ) && headers.contains_key(&key)
+                {
+                    let _ = write_response(
+                        &mut stream,
+                        400,
+                        "application/json",
+                        br#"{"error":"duplicate_sensitive_header"}"#,
+                        &[],
+                    )
                     .await;
-                return;
-            } else {
-                let _ = write_response(
-                    &mut stream,
-                    401,
-                    "application/json",
-                    br#"{"error":"invalid_or_expired_bootstrap_token"}"#,
-                    &[],
-                )
-                .await;
-                return;
-            }
-        }
-        if path == "/" {
-            let _ =
-                write_response(&mut stream, 302, "text/plain", b"", &["Location: /admin"]).await;
-            return;
-        }
-        if let Some((asset, mime)) = load_embedded_asset("index.html") {
-            let _ = write_response(&mut stream, 200, mime, &asset, &[]).await;
-        } else {
-            let _ = write_response(&mut stream, 404, "text/plain", b"Not Found", &[]).await;
-        }
-        return;
-    }
-
-    if method == "GET" && !path.starts_with("/admin/api/") {
-        if let Some((asset, mime)) = load_embedded_asset(path) {
-            let _ = write_response(&mut stream, 200, mime, &asset, &[]).await;
-            return;
-        }
-        let _ = write_response(&mut stream, 404, "text/plain", b"Not Found", &[]).await;
-        return;
-    }
-
-    // 3. All `/admin/api/*` endpoints require Bearer OR HttpOnly Cookie authentication.
-    let auth_kind = authenticate_api_request(&headers, &handle.state);
-    let Some(auth_kind) = auth_kind else {
-        let _ = write_response(
-            &mut stream,
-            401,
-            "application/json",
-            br#"{"error":"admin_auth_required"}"#,
-            &[],
-        )
-        .await;
-        return;
-    };
-
-    // 4. Write-method CSRF defense (Origin + Sec-Fetch-Site) for Cookie-authenticated requests.
-    let is_write = matches!(method.as_str(), "POST" | "PATCH" | "DELETE" | "PUT");
-    if is_write && !verify_write_csrf(&headers, bound_port, auth_kind) {
-        let _ = write_response(
-            &mut stream,
-            403,
-            "application/json",
-            br#"{"error":"csrf_origin_rejected"}"#,
-            &[],
-        )
-        .await;
-        return;
-    }
-
-    // 5. Route `/admin/api/*`
-    match (method.as_str(), path) {
-        ("GET", "/admin/api/access") => {
-            let json = serde_json::to_vec(&serde_json::json!({
-                "pending_approvals": handle.list_pending_approvals(),
-                "active_sessions": handle.active_sessions(),
-                "pairing_attempts": handle.pairing_attempts(),
-            }))
-            .unwrap_or_default();
-            let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
-        }
-        ("GET", "/admin/api/overview") => {
-            let overview = handle.overview().await;
-            let json = serde_json::to_vec(&overview).unwrap_or_default();
-            let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
-        }
-        ("GET", "/admin/api/pin") => {
-            let status = handle.pin_status().await;
-            let json = serde_json::to_vec(&status).unwrap_or_default();
-            let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
-        }
-        ("POST", "/admin/api/pin") => {
-            let status = handle.issue_pin().await;
-            let json = serde_json::to_vec(&status).unwrap_or_default();
-            let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
-        }
-        ("GET", "/admin/api/devices") => {
-            let devices = handle.list_devices();
-            let json = serde_json::to_vec(&devices).unwrap_or_default();
-            let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
-        }
-        ("PATCH", p) if p.starts_with("/admin/api/devices/") => {
-            let id = p.trim_start_matches("/admin/api/devices/");
-            match serde_json::from_slice::<AuthorizedClientPolicyPatch>(body) {
-                Err(e) => {
-                    let json =
-                        serde_json::json!({ "error": format!("invalid device patch json: {e}") })
-                            .to_string();
-                    let _ =
-                        write_response(&mut stream, 400, "application/json", json.as_bytes(), &[])
-                            .await;
+                    return;
                 }
-                Ok(patch) => match handle.update_device_policy(id, patch) {
-                    Ok(Some(dev)) => {
-                        let json = serde_json::to_vec(&dev).unwrap_or_default();
-                        let _ =
-                            write_response(&mut stream, 200, "application/json", &json, &[]).await;
-                    }
-                    Ok(None) => {
-                        let json = serde_json::json!({ "error": "device not found" }).to_string();
-                        let _ = write_response(
-                            &mut stream,
-                            404,
-                            "application/json",
-                            json.as_bytes(),
-                            &[],
-                        )
-                        .await;
-                    }
-                    Err(e) => {
-                        let json = serde_json::json!({ "error": e.to_string() }).to_string();
+                if key == "content-length" {
+                    let Ok(parsed_len) = val.parse::<usize>() else {
                         let _ = write_response(
                             &mut stream,
                             400,
                             "application/json",
-                            json.as_bytes(),
+                            br#"{"error":"invalid_content_length"}"#,
                             &[],
                         )
                         .await;
-                    }
-                },
+                        return;
+                    };
+                    content_length = parsed_len;
+                }
+                headers.insert(key, val);
             }
         }
-        ("DELETE", p) if p.starts_with("/admin/api/devices/") => {
-            let id = p.trim_start_matches("/admin/api/devices/");
-            match handle.revoke_device(id) {
-                Ok(removed) => {
-                    let json = serde_json::json!({ "removed": removed }).to_string();
-                    let _ =
-                        write_response(&mut stream, 200, "application/json", json.as_bytes(), &[])
-                            .await;
-                }
-                Err(e) => {
-                    let json = serde_json::json!({ "error": e.to_string() }).to_string();
-                    let _ =
-                        write_response(&mut stream, 400, "application/json", json.as_bytes(), &[])
-                            .await;
-                }
-            }
-        }
-        ("POST", "/admin/api/password") => {
-            // Strict schema validation: malformed JSON, missing `"password"`, or wrong value types
-            // MUST return 400 rather than silently clearing the configured unattended password (L-1).
-            let parsed_pw: Result<Option<String>, &'static str> =
-                match serde_json::from_slice::<serde_json::Value>(body) {
-                    Ok(serde_json::Value::Object(map)) => {
-                        if map.len() != 1 || !map.contains_key("password") {
-                            Err("request body must be {\"password\": string | null}")
-                        } else {
-                            match map.get("password") {
-                                Some(serde_json::Value::Null) => Ok(None),
-                                Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
-                                _ => Err("password field must be a string or null"),
-                            }
-                        }
-                    }
-                    _ => Err("malformed JSON body for /admin/api/password"),
-                };
-            match parsed_pw {
-                Err(msg) => {
-                    let json = serde_json::json!({ "error": msg }).to_string();
-                    let _ =
-                        write_response(&mut stream, 400, "application/json", json.as_bytes(), &[])
-                            .await;
-                }
-                Ok(pw) => match handle.set_unattended_password(pw).await {
-                    Ok(ov) => {
-                        let json = serde_json::to_vec(&ov).unwrap_or_default();
-                        let _ =
-                            write_response(&mut stream, 200, "application/json", &json, &[]).await;
-                    }
-                    Err(e) => {
-                        let json = serde_json::json!({ "error": e.to_string() }).to_string();
-                        let _ = write_response(
-                            &mut stream,
-                            400,
-                            "application/json",
-                            json.as_bytes(),
-                            &[],
-                        )
-                        .await;
-                    }
-                },
-            }
-        }
-        ("GET", "/admin/api/approvals") => {
-            let list = handle.list_pending_approvals();
-            let json = serde_json::to_vec(&list).unwrap_or_default();
-            let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
-        }
-        ("POST", p) if p.starts_with("/admin/api/approvals/") && p.ends_with("/decide") => {
-            let req_id = p
-                .trim_start_matches("/admin/api/approvals/")
-                .trim_end_matches("/decide");
-            let parsed = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
-            let action = if let Some(dec) = parsed.get("decision").and_then(|v| v.as_str()) {
-                dec
-            } else if parsed.get("accepted").and_then(|v| v.as_bool()) == Some(true) {
-                if parsed.get("view_only").and_then(|v| v.as_bool()) == Some(true) {
-                    "view_only"
-                } else {
-                    "accept"
-                }
-            } else {
-                "reject"
-            };
-            let decision = match action {
-                "accept" => {
-                    let perms = parsed
-                        .get("permissions")
-                        .and_then(|v| serde_json::from_value::<SessionPermissions>(v.clone()).ok())
-                        .unwrap_or_default();
-                    ApprovalDecision::Accept(perms)
-                }
-                "view_only" => ApprovalDecision::Accept(SessionPermissions::view_only_preset()),
-                _ => {
-                    let reason = parsed
-                        .get("reason")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("denied by host operator")
-                        .to_owned();
-                    ApprovalDecision::Reject(reason)
-                }
-            };
-            let decided = handle.decide_pending_approval(req_id, decision);
-            let status = if decided { 200 } else { 404 };
-            let json = serde_json::json!({ "decided": decided }).to_string();
+
+        // 1. Mandatory Host header guard on ALL routes (defeats DNS Rebinding).
+        let host_header = headers.get("host").map(String::as_str).unwrap_or("");
+        if !is_valid_loopback_host(host_header, bound_port) {
             let _ = write_response(
                 &mut stream,
-                status,
+                403,
                 "application/json",
-                json.as_bytes(),
+                br#"{"error":"forbidden_host_header"}"#,
                 &[],
             )
             .await;
+            return;
         }
-        ("GET", "/admin/api/update-check") => {
-            let include_prerelease = query
-                .and_then(|q| extract_query_param(q, "include_prerelease"))
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-            let mode = query
-                .and_then(|q| extract_query_param(q, "mode"))
-                .unwrap_or_else(|| "manual".to_owned());
-            let res = prismlink_net::check_github_app_update(
-                env!("CARGO_PKG_VERSION"),
-                &mode,
-                include_prerelease,
-            )
-            .await;
-            let json = serde_json::to_vec(&res).unwrap_or_default();
-            let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
+
+        if content_length > 128 * 1024 {
+            let _ = write_response(&mut stream, 413, "text/plain", b"Payload Too Large", &[]).await;
+            return;
         }
-        ("POST", p) if p.starts_with("/admin/api/sessions/") && p.ends_with("/grant-control") => {
-            let sid = p
-                .trim_start_matches("/admin/api/sessions/")
-                .trim_end_matches("/grant-control");
-            match handle.grant_control_to_session(sid) {
-                Ok(()) => {
-                    let json =
-                        serde_json::json!({ "granted": true, "session_id": sid }).to_string();
-                    let _ =
-                        write_response(&mut stream, 200, "application/json", json.as_bytes(), &[])
-                            .await;
-                }
-                Err(e) => {
-                    let json = serde_json::json!({ "error": e }).to_string();
-                    let _ =
-                        write_response(&mut stream, 404, "application/json", json.as_bytes(), &[])
-                            .await;
+
+        let body_start = header_end + 4;
+        let body_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while raw.len() < body_start + content_length {
+            let Ok(n) = tokio::time::timeout_at(body_deadline, stream.read(&mut chunk))
+                .await
+                .unwrap_or(Ok(0))
+            else {
+                return;
+            };
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+        if raw.len() < body_start + content_length {
+            return;
+        }
+        let body = raw[body_start..body_start + content_length].to_vec();
+        raw.drain(..body_start + content_length);
+
+        let keep_alive = req_idx + 1 < MAX_KEEPALIVE_REQS
+            && headers
+                .get("connection")
+                .map(|v| v.to_ascii_lowercase())
+                .is_some_and(|v| v.contains("keep-alive") && !v.contains("close"));
+
+        let (path, query) = match raw_target.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (raw_target.as_str(), None),
+        };
+
+        // 2. Non-API entry & Vite static assets: ONLY Host-header checked (NO Cookie required,
+        //    preventing Path=/admin from causing 401 white screens on /assets/* chunks!).
+        if method == "GET" && (path == "/" || path == "/admin" || path == "/admin/") {
+            if let Some(q) = query
+                && let Some(token) = extract_query_param(q, "token")
+            {
+                if handle.consume_bootstrap_token(&token) {
+                    let next_frag = extract_query_param(q, "next")
+                        .as_deref()
+                        .and_then(sanitize_next_section)
+                        .map(|s| format!("#{s}"))
+                        .unwrap_or_default();
+                    let location = format!("Location: /admin{next_frag}");
+                    let cookie = format!(
+                        "Set-Cookie: pl_admin={}; HttpOnly; SameSite=Strict; Path=/admin",
+                        handle.state.cookie_token
+                    );
+                    if write_response_conn(
+                        &mut stream,
+                        302,
+                        "text/plain",
+                        b"",
+                        &[&location, &cookie],
+                        keep_alive,
+                    )
+                    .await
+                    .is_err()
+                        || !keep_alive
+                    {
+                        return;
+                    }
+                    continue;
+                } else {
+                    let _ = write_response(
+                        &mut stream,
+                        401,
+                        "application/json",
+                        br#"{"error":"invalid_or_expired_bootstrap_token"}"#,
+                        &[],
+                    )
+                    .await;
+                    return;
                 }
             }
+            if path == "/" {
+                if write_response_conn(
+                    &mut stream,
+                    302,
+                    "text/plain",
+                    b"",
+                    &["Location: /admin"],
+                    keep_alive,
+                )
+                .await
+                .is_err()
+                    || !keep_alive
+                {
+                    return;
+                }
+                continue;
+            }
+            let res = if let Some((asset, mime)) = load_embedded_asset("index.html") {
+                write_response_conn(&mut stream, 200, mime, &asset, &[], keep_alive).await
+            } else {
+                write_response_conn(
+                    &mut stream,
+                    404,
+                    "text/plain",
+                    b"Not Found",
+                    &[],
+                    keep_alive,
+                )
+                .await
+            };
+            if res.is_err() || !keep_alive {
+                return;
+            }
+            continue;
         }
-        ("PATCH", p) if p.starts_with("/admin/api/sessions/") && p.ends_with("/permissions") => {
-            let sid = p
-                .trim_start_matches("/admin/api/sessions/")
-                .trim_end_matches("/permissions");
-            match serde_json::from_slice::<serde_json::Value>(body) {
-                Ok(patch) if patch.is_object() => {
-                    match handle.patch_session_permissions(sid, &patch) {
-                        Some(perms) => {
-                            let json = serde_json::json!({ "updated": true, "permissions": perms })
-                                .to_string();
-                            let _ = write_response(
+
+        if method == "GET" && !path.starts_with("/admin/api/") {
+            let res = if let Some((asset, mime)) = load_embedded_asset(path) {
+                write_response_conn(&mut stream, 200, mime, &asset, &[], keep_alive).await
+            } else {
+                write_response_conn(
+                    &mut stream,
+                    404,
+                    "text/plain",
+                    b"Not Found",
+                    &[],
+                    keep_alive,
+                )
+                .await
+            };
+            if res.is_err() || !keep_alive {
+                return;
+            }
+            continue;
+        }
+
+        // 3. All `/admin/api/*` endpoints require Bearer OR HttpOnly Cookie authentication.
+        let auth_kind = authenticate_api_request(&headers, &handle.state);
+        let Some(auth_kind) = auth_kind else {
+            let _ = write_response(
+                &mut stream,
+                401,
+                "application/json",
+                br#"{"error":"admin_auth_required"}"#,
+                &[],
+            )
+            .await;
+            return;
+        };
+
+        // 4. Write-method CSRF defense (Origin + Sec-Fetch-Site) for Cookie-authenticated requests.
+        let is_write = matches!(method.as_str(), "POST" | "PATCH" | "DELETE" | "PUT");
+        if is_write && !verify_write_csrf(&headers, bound_port, auth_kind) {
+            let _ = write_response(
+                &mut stream,
+                403,
+                "application/json",
+                br#"{"error":"csrf_origin_rejected"}"#,
+                &[],
+            )
+            .await;
+            return;
+        }
+
+        // 5. Route `/admin/api/*`
+        let body = body.as_slice();
+        let mut force_close = false;
+        let write_res = match (method.as_str(), path) {
+            ("GET", "/admin/api/events") => {
+                serve_admin_sse_stream(stream, handle).await;
+                return;
+            }
+            ("GET", "/admin/api/access") => {
+                let json = serde_json::to_vec(&serde_json::json!({
+                    "pending_approvals": handle.list_pending_approvals(),
+                    "active_sessions": handle.active_sessions(),
+                    "pairing_attempts": handle.pairing_attempts(),
+                }))
+                .unwrap_or_default();
+                write_response_conn(&mut stream, 200, "application/json", &json, &[], keep_alive)
+                    .await
+            }
+            ("GET", "/admin/api/overview") => {
+                let overview = handle.overview().await;
+                let json = serde_json::to_vec(&overview).unwrap_or_default();
+                write_response_conn(&mut stream, 200, "application/json", &json, &[], keep_alive)
+                    .await
+            }
+            ("GET", "/admin/api/pin") => {
+                let status = handle.pin_status().await;
+                let json = serde_json::to_vec(&status).unwrap_or_default();
+                write_response_conn(&mut stream, 200, "application/json", &json, &[], keep_alive)
+                    .await
+            }
+            ("POST", "/admin/api/pin") => {
+                let status = handle.issue_pin().await;
+                handle.state.emit_admin_event(AdminSseEvent::PinStatus);
+                let json = serde_json::to_vec(&status).unwrap_or_default();
+                write_response_conn(&mut stream, 200, "application/json", &json, &[], keep_alive)
+                    .await
+            }
+            ("GET", "/admin/api/devices") => {
+                let devices = handle.list_devices();
+                let json = serde_json::to_vec(&devices).unwrap_or_default();
+                write_response_conn(&mut stream, 200, "application/json", &json, &[], keep_alive)
+                    .await
+            }
+            ("PATCH", p) if p.starts_with("/admin/api/devices/") => {
+                let id = p.trim_start_matches("/admin/api/devices/");
+                match serde_json::from_slice::<AuthorizedClientPolicyPatch>(body) {
+                    Err(e) => {
+                        let json = serde_json::json!({ "error": format!("invalid device patch json: {e}") })
+                            .to_string();
+                        write_response_conn(
+                            &mut stream,
+                            400,
+                            "application/json",
+                            json.as_bytes(),
+                            &[],
+                            keep_alive,
+                        )
+                        .await
+                    }
+                    Ok(patch) => match handle.update_device_policy(id, patch) {
+                        Ok(Some(dev)) => {
+                            let json = serde_json::to_vec(&dev).unwrap_or_default();
+                            write_response_conn(
                                 &mut stream,
                                 200,
                                 "application/json",
-                                json.as_bytes(),
+                                &json,
                                 &[],
+                                keep_alive,
                             )
-                            .await;
+                            .await
                         }
-                        None => {
-                            let json = serde_json::json!({ "updated": false }).to_string();
-                            let _ = write_response(
+                        Ok(None) => {
+                            let json =
+                                serde_json::json!({ "error": "device not found" }).to_string();
+                            write_response_conn(
                                 &mut stream,
                                 404,
                                 "application/json",
                                 json.as_bytes(),
                                 &[],
+                                keep_alive,
                             )
-                            .await;
+                            .await
                         }
-                    }
-                }
-                Ok(_) => {
-                    let _ = write_response(
-                        &mut stream,
-                        400,
-                        "application/json",
-                        br#"{"error":"expected_json_object"}"#,
-                        &[],
-                    )
-                    .await;
-                }
-                Err(e) => {
-                    let json = serde_json::json!({ "error": format!("bad_json: {e}") }).to_string();
-                    let _ =
-                        write_response(&mut stream, 400, "application/json", json.as_bytes(), &[])
-                            .await;
+                        Err(e) => {
+                            let json = serde_json::json!({ "error": e.to_string() }).to_string();
+                            write_response_conn(
+                                &mut stream,
+                                400,
+                                "application/json",
+                                json.as_bytes(),
+                                &[],
+                                keep_alive,
+                            )
+                            .await
+                        }
+                    },
                 }
             }
-        }
-        ("POST", p) if p.starts_with("/admin/api/sessions/") && p.ends_with("/disconnect") => {
-            let sid = p
-                .trim_start_matches("/admin/api/sessions/")
-                .trim_end_matches("/disconnect");
-            let disconnected = if sid == "all" {
-                handle.disconnect_all_sessions() > 0
-            } else {
-                handle.disconnect_session(sid)
-            };
-            let json = serde_json::json!({ "disconnected": disconnected }).to_string();
-            let _ =
-                write_response(&mut stream, 200, "application/json", json.as_bytes(), &[]).await;
-        }
-        ("GET", p) if p.starts_with("/admin/api/sessions/") && p.ends_with("/chat") => {
-            let sid = p
-                .trim_start_matches("/admin/api/sessions/")
-                .trim_end_matches("/chat");
-            match handle.list_session_chat(sid) {
-                Some(messages) => {
-                    let json = serde_json::to_vec(&messages).unwrap_or_default();
-                    let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
-                }
-                None => {
-                    let _ = write_response(
-                        &mut stream,
-                        404,
-                        "application/json",
-                        br#"{"error":"session_not_found"}"#,
-                        &[],
-                    )
-                    .await;
-                }
-            }
-        }
-        ("POST", p) if p.starts_with("/admin/api/sessions/") && p.ends_with("/chat") => {
-            let sid = p
-                .trim_start_matches("/admin/api/sessions/")
-                .trim_end_matches("/chat");
-            let text = serde_json::from_slice::<serde_json::Value>(body)
-                .ok()
-                .and_then(|v| v.get("text").and_then(|s| s.as_str()).map(str::to_owned))
-                .unwrap_or_default();
-            match handle.send_session_chat(sid, &text) {
-                Ok(entry) => {
-                    let json = serde_json::to_vec(&entry).unwrap_or_default();
-                    let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
-                }
-                Err(e) => {
-                    let status = if e.to_string().contains("not found") {
-                        404
-                    } else {
-                        400
-                    };
-                    let json = serde_json::json!({ "error": e.to_string() }).to_string();
-                    let _ = write_response(
-                        &mut stream,
-                        status,
-                        "application/json",
-                        json.as_bytes(),
-                        &[],
-                    )
-                    .await;
-                }
-            }
-        }
-        ("GET", "/admin/api/health") => {
-            let report = handle.health_report().await;
-            let json = serde_json::to_vec(&report).unwrap_or_default();
-            let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
-        }
-        ("GET", "/admin/api/audit") => {
-            let logs = handle.list_audit_log(100);
-            let json = serde_json::to_vec(&logs).unwrap_or_default();
-            let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
-        }
-        ("GET", "/admin/api/displays") => {
-            let displays = handle
-                .state
-                .video_factory
-                .probe_displays()
-                .unwrap_or_default();
-            let json = serde_json::to_vec(&displays).unwrap_or_default();
-            let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
-        }
-        ("GET", "/admin/api/audio-devices") => {
-            let json = serde_json::json!({
-                "outputs": handle.state.audio.list_output_devices(),
-                "inputs": handle.state.audio.list_input_devices(),
-            })
-            .to_string();
-            let _ =
-                write_response(&mut stream, 200, "application/json", json.as_bytes(), &[]).await;
-        }
-        ("GET", "/admin/api/config/export") => match handle.export_settings_json() {
-            Ok(json) => {
-                let _ = write_response(&mut stream, 200, "application/json", json.as_bytes(), &[])
-                    .await;
-            }
-            Err(e) => {
-                let json = serde_json::json!({ "error": e.to_string() }).to_string();
-                let _ = write_response(&mut stream, 500, "application/json", json.as_bytes(), &[])
-                    .await;
-            }
-        },
-        ("POST", "/admin/api/config/import") => {
-            let raw_str = String::from_utf8_lossy(body);
-            let allow_priv = query
-                .and_then(|q| extract_query_param(q, "allow_privileged_commands"))
-                .is_some_and(|v| v == "true" || v == "1");
-            match handle
-                .import_settings_json_with_rebind(&raw_str, allow_priv)
-                .await
-            {
-                Ok((ov, pending_admin)) => {
-                    let json = serde_json::to_vec(&ov).unwrap_or_default();
-                    let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
-                    let _ = stream.shutdown().await;
-                    if let Some(pending) = pending_admin {
-                        let h = handle.clone();
-                        tokio::spawn(async move {
-                            h.execute_pending_admin_rebind(pending).await;
-                        });
-                    }
-                }
-                Err(e) => {
-                    let status = if e.to_string().contains("port") {
-                        409
-                    } else {
-                        400
-                    };
-                    let json = serde_json::json!({ "error": e.to_string() }).to_string();
-                    let _ = write_response(
-                        &mut stream,
-                        status,
-                        "application/json",
-                        json.as_bytes(),
-                        &[],
-                    )
-                    .await;
-                }
-            }
-        }
-        ("POST", "/admin/api/config/reset") => {
-            match handle.reset_settings_default_with_rebind().await {
-                Ok((ov, pending_admin)) => {
-                    let json = serde_json::to_vec(&ov).unwrap_or_default();
-                    let _ = write_response(&mut stream, 200, "application/json", &json, &[]).await;
-                    let _ = stream.shutdown().await;
-                    if let Some(pending) = pending_admin {
-                        let h = handle.clone();
-                        tokio::spawn(async move {
-                            h.execute_pending_admin_rebind(pending).await;
-                        });
-                    }
-                }
-                Err(e) => {
-                    let json = serde_json::json!({ "error": e.to_string() }).to_string();
-                    let _ =
-                        write_response(&mut stream, 409, "application/json", json.as_bytes(), &[])
-                            .await;
-                }
-            }
-        }
-        ("POST", "/admin/api/files/send") => {
-            let parsed = serde_json::from_slice::<serde_json::Value>(body).ok();
-            let path_opt = parsed
-                .as_ref()
-                .and_then(|v| v.get("path").and_then(|s| s.as_str()))
-                .map(PathBuf::from);
-            let session_opt = parsed
-                .as_ref()
-                .and_then(|v| v.get("session_id").and_then(|s| s.as_str()));
-            match path_opt {
-                Some(path) => match handle.send_file_to_active_session(path, session_opt).await {
-                    Ok((sid, sha256)) => {
-                        let json = serde_json::json!({
-                            "transfer_started": true,
-                            "session_id": sid,
-                            "sha256": sha256,
-                        })
-                        .to_string();
-                        let _ = write_response(
+            ("DELETE", p) if p.starts_with("/admin/api/devices/") => {
+                let id = p.trim_start_matches("/admin/api/devices/");
+                match handle.revoke_device(id) {
+                    Ok(removed) => {
+                        let json = serde_json::json!({ "removed": removed }).to_string();
+                        write_response_conn(
                             &mut stream,
                             200,
                             "application/json",
                             json.as_bytes(),
                             &[],
+                            keep_alive,
                         )
-                        .await;
+                        .await
                     }
                     Err(e) => {
                         let json = serde_json::json!({ "error": e.to_string() }).to_string();
-                        let _ = write_response(
+                        write_response_conn(
                             &mut stream,
                             400,
                             "application/json",
                             json.as_bytes(),
                             &[],
+                            keep_alive,
                         )
-                        .await;
+                        .await
                     }
-                },
-                None => {
-                    let _ = write_response(
-                        &mut stream,
-                        400,
-                        "application/json",
-                        br#"{"error":"missing path"}"#,
-                        &[],
-                    )
-                    .await;
                 }
             }
-        }
-        ("PATCH", "/admin/api/settings") => {
-            match serde_json::from_slice::<AdminSettingsPatch>(body) {
-                Ok(patch) => match handle.update_settings_with_rebind(patch).await {
-                    Ok((overview, pending_admin)) => {
-                        let json = serde_json::to_vec(&overview).unwrap_or_default();
-                        let _ =
+            ("POST", "/admin/api/password") => {
+                // Strict schema validation: malformed JSON, missing `"password"`, or wrong value types
+                // MUST return 400 rather than silently clearing the configured unattended password (L-1).
+                let parsed_pw: Result<Option<String>, &'static str> =
+                    match serde_json::from_slice::<serde_json::Value>(body) {
+                        Ok(serde_json::Value::Object(map)) => {
+                            if map.len() != 1 || !map.contains_key("password") {
+                                Err("request body must be {\"password\": string | null}")
+                            } else {
+                                match map.get("password") {
+                                    Some(serde_json::Value::Null) => Ok(None),
+                                    Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+                                    _ => Err("password field must be a string or null"),
+                                }
+                            }
+                        }
+                        _ => Err("malformed JSON body for /admin/api/password"),
+                    };
+                match parsed_pw {
+                    Err(msg) => {
+                        let json = serde_json::json!({ "error": msg }).to_string();
+                        write_response_conn(
+                            &mut stream,
+                            400,
+                            "application/json",
+                            json.as_bytes(),
+                            &[],
+                            keep_alive,
+                        )
+                        .await
+                    }
+                    Ok(pw) => match handle.set_unattended_password(pw).await {
+                        Ok(ov) => {
+                            handle.state.emit_admin_event(AdminSseEvent::Overview);
+                            let json = serde_json::to_vec(&ov).unwrap_or_default();
+                            write_response_conn(
+                                &mut stream,
+                                200,
+                                "application/json",
+                                &json,
+                                &[],
+                                keep_alive,
+                            )
+                            .await
+                        }
+                        Err(e) => {
+                            let json = serde_json::json!({ "error": e.to_string() }).to_string();
+                            write_response_conn(
+                                &mut stream,
+                                400,
+                                "application/json",
+                                json.as_bytes(),
+                                &[],
+                                keep_alive,
+                            )
+                            .await
+                        }
+                    },
+                }
+            }
+            ("GET", "/admin/api/approvals") => {
+                let list = handle.list_pending_approvals();
+                let json = serde_json::to_vec(&list).unwrap_or_default();
+                write_response_conn(&mut stream, 200, "application/json", &json, &[], keep_alive)
+                    .await
+            }
+            ("POST", p) if p.starts_with("/admin/api/approvals/") && p.ends_with("/decide") => {
+                let req_id = p
+                    .trim_start_matches("/admin/api/approvals/")
+                    .trim_end_matches("/decide");
+                let parsed = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+                let action = if let Some(dec) = parsed.get("decision").and_then(|v| v.as_str()) {
+                    dec
+                } else if parsed.get("accepted").and_then(|v| v.as_bool()) == Some(true) {
+                    if parsed.get("view_only").and_then(|v| v.as_bool()) == Some(true) {
+                        "view_only"
+                    } else {
+                        "accept"
+                    }
+                } else {
+                    "reject"
+                };
+                let decision = match action {
+                    "accept" => {
+                        let perms = parsed
+                            .get("permissions")
+                            .and_then(|v| {
+                                serde_json::from_value::<SessionPermissions>(v.clone()).ok()
+                            })
+                            .unwrap_or_default();
+                        ApprovalDecision::Accept(perms)
+                    }
+                    "view_only" => ApprovalDecision::Accept(SessionPermissions::view_only_preset()),
+                    _ => {
+                        let reason = parsed
+                            .get("reason")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("denied by host operator")
+                            .to_owned();
+                        ApprovalDecision::Reject(reason)
+                    }
+                };
+                let decided = handle.decide_pending_approval(req_id, decision);
+                let status = if decided { 200 } else { 404 };
+                let json = serde_json::json!({ "decided": decided }).to_string();
+                write_response_conn(
+                    &mut stream,
+                    status,
+                    "application/json",
+                    json.as_bytes(),
+                    &[],
+                    keep_alive,
+                )
+                .await
+            }
+            ("GET", "/admin/api/update-check") => {
+                let include_prerelease = query
+                    .and_then(|q| extract_query_param(q, "include_prerelease"))
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                let mode = query
+                    .and_then(|q| extract_query_param(q, "mode"))
+                    .unwrap_or_else(|| "manual".to_owned());
+                let res = prismlink_net::check_github_app_update(
+                    env!("CARGO_PKG_VERSION"),
+                    &mode,
+                    include_prerelease,
+                )
+                .await;
+                let json = serde_json::to_vec(&res).unwrap_or_default();
+                write_response_conn(&mut stream, 200, "application/json", &json, &[], keep_alive)
+                    .await
+            }
+            ("POST", p)
+                if p.starts_with("/admin/api/sessions/") && p.ends_with("/grant-control") =>
+            {
+                let sid = p
+                    .trim_start_matches("/admin/api/sessions/")
+                    .trim_end_matches("/grant-control");
+                match handle.grant_control_to_session(sid) {
+                    Ok(()) => {
+                        handle.state.emit_admin_event(AdminSseEvent::Overview);
+                        let json =
+                            serde_json::json!({ "granted": true, "session_id": sid }).to_string();
+                        write_response_conn(
+                            &mut stream,
+                            200,
+                            "application/json",
+                            json.as_bytes(),
+                            &[],
+                            keep_alive,
+                        )
+                        .await
+                    }
+                    Err(e) => {
+                        let json = serde_json::json!({ "error": e }).to_string();
+                        write_response_conn(
+                            &mut stream,
+                            404,
+                            "application/json",
+                            json.as_bytes(),
+                            &[],
+                            keep_alive,
+                        )
+                        .await
+                    }
+                }
+            }
+            ("PATCH", p)
+                if p.starts_with("/admin/api/sessions/") && p.ends_with("/permissions") =>
+            {
+                let sid = p
+                    .trim_start_matches("/admin/api/sessions/")
+                    .trim_end_matches("/permissions");
+                match serde_json::from_slice::<serde_json::Value>(body) {
+                    Ok(patch) if patch.is_object() => {
+                        match handle.patch_session_permissions(sid, &patch) {
+                            Some(perms) => {
+                                let json =
+                                    serde_json::json!({ "updated": true, "permissions": perms })
+                                        .to_string();
+                                write_response_conn(
+                                    &mut stream,
+                                    200,
+                                    "application/json",
+                                    json.as_bytes(),
+                                    &[],
+                                    keep_alive,
+                                )
+                                .await
+                            }
+                            None => {
+                                let json = serde_json::json!({ "updated": false }).to_string();
+                                write_response_conn(
+                                    &mut stream,
+                                    404,
+                                    "application/json",
+                                    json.as_bytes(),
+                                    &[],
+                                    keep_alive,
+                                )
+                                .await
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        write_response_conn(
+                            &mut stream,
+                            400,
+                            "application/json",
+                            br#"{"error":"expected_json_object"}"#,
+                            &[],
+                            keep_alive,
+                        )
+                        .await
+                    }
+                    Err(e) => {
+                        let json =
+                            serde_json::json!({ "error": format!("bad_json: {e}") }).to_string();
+                        write_response_conn(
+                            &mut stream,
+                            400,
+                            "application/json",
+                            json.as_bytes(),
+                            &[],
+                            keep_alive,
+                        )
+                        .await
+                    }
+                }
+            }
+            ("POST", p) if p.starts_with("/admin/api/sessions/") && p.ends_with("/disconnect") => {
+                let sid = p
+                    .trim_start_matches("/admin/api/sessions/")
+                    .trim_end_matches("/disconnect");
+                let disconnected = if sid == "all" {
+                    handle.disconnect_all_sessions() > 0
+                } else {
+                    handle.disconnect_session(sid)
+                };
+                if disconnected {
+                    handle.state.emit_admin_event(AdminSseEvent::Overview);
+                }
+                let json = serde_json::json!({ "disconnected": disconnected }).to_string();
+                write_response_conn(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    json.as_bytes(),
+                    &[],
+                    keep_alive,
+                )
+                .await
+            }
+            ("GET", "/admin/api/chat") => {
+                let snap = handle.list_room_chat();
+                let json = serde_json::to_vec(&snap).unwrap_or_default();
+                write_response_conn(&mut stream, 200, "application/json", &json, &[], keep_alive)
+                    .await
+            }
+            ("POST", "/admin/api/chat") => {
+                let text = serde_json::from_slice::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|v| v.get("text").and_then(|s| s.as_str()).map(str::to_owned))
+                    .unwrap_or_default();
+                match handle.send_room_chat(&text) {
+                    Ok(entry) => {
+                        let json = serde_json::to_vec(&entry).unwrap_or_default();
+                        write_response_conn(
+                            &mut stream,
+                            200,
+                            "application/json",
+                            &json,
+                            &[],
+                            keep_alive,
+                        )
+                        .await
+                    }
+                    Err(e) => {
+                        let json = serde_json::json!({ "error": e.to_string() }).to_string();
+                        write_response_conn(
+                            &mut stream,
+                            400,
+                            "application/json",
+                            json.as_bytes(),
+                            &[],
+                            keep_alive,
+                        )
+                        .await
+                    }
+                }
+            }
+            ("DELETE", "/admin/api/chat") => {
+                let cleared = handle.clear_room_chat();
+                let json = serde_json::json!({ "cleared": cleared }).to_string();
+                write_response_conn(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    json.as_bytes(),
+                    &[],
+                    keep_alive,
+                )
+                .await
+            }
+            ("GET", p) if p.starts_with("/admin/api/sessions/") && p.ends_with("/chat") => {
+                let sid = p
+                    .trim_start_matches("/admin/api/sessions/")
+                    .trim_end_matches("/chat");
+                match handle.list_session_chat(sid) {
+                    Some(messages) => {
+                        let json = serde_json::to_vec(&messages).unwrap_or_default();
+                        write_response_conn(
+                            &mut stream,
+                            200,
+                            "application/json",
+                            &json,
+                            &[],
+                            keep_alive,
+                        )
+                        .await
+                    }
+                    None => {
+                        write_response_conn(
+                            &mut stream,
+                            404,
+                            "application/json",
+                            br#"{"error":"session_not_found"}"#,
+                            &[],
+                            keep_alive,
+                        )
+                        .await
+                    }
+                }
+            }
+            ("POST", p) if p.starts_with("/admin/api/sessions/") && p.ends_with("/chat") => {
+                let sid = p
+                    .trim_start_matches("/admin/api/sessions/")
+                    .trim_end_matches("/chat");
+                let text = serde_json::from_slice::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|v| v.get("text").and_then(|s| s.as_str()).map(str::to_owned))
+                    .unwrap_or_default();
+                match handle.send_session_chat(sid, &text) {
+                    Ok(entry) => {
+                        let json = serde_json::to_vec(&entry).unwrap_or_default();
+                        write_response_conn(
+                            &mut stream,
+                            200,
+                            "application/json",
+                            &json,
+                            &[],
+                            keep_alive,
+                        )
+                        .await
+                    }
+                    Err(e) => {
+                        let status = if e.to_string().contains("not found") {
+                            404
+                        } else {
+                            400
+                        };
+                        let json = serde_json::json!({ "error": e.to_string() }).to_string();
+                        write_response_conn(
+                            &mut stream,
+                            status,
+                            "application/json",
+                            json.as_bytes(),
+                            &[],
+                            keep_alive,
+                        )
+                        .await
+                    }
+                }
+            }
+            ("GET", "/admin/api/health") => {
+                let report = handle.health_report().await;
+                let json = serde_json::to_vec(&report).unwrap_or_default();
+                write_response_conn(&mut stream, 200, "application/json", &json, &[], keep_alive)
+                    .await
+            }
+            ("GET", "/admin/api/audit") => {
+                let logs = handle.list_audit_log(100);
+                let json = serde_json::to_vec(&logs).unwrap_or_default();
+                write_response_conn(&mut stream, 200, "application/json", &json, &[], keep_alive)
+                    .await
+            }
+            ("GET", "/admin/api/displays") => {
+                let displays = handle
+                    .state
+                    .video_factory
+                    .probe_displays()
+                    .unwrap_or_default();
+                let json = serde_json::to_vec(&displays).unwrap_or_default();
+                write_response_conn(&mut stream, 200, "application/json", &json, &[], keep_alive)
+                    .await
+            }
+            ("GET", "/admin/api/audio-devices") => {
+                let json = serde_json::json!({
+                    "outputs": handle.state.audio.list_output_devices(),
+                    "inputs": handle.state.audio.list_input_devices(),
+                })
+                .to_string();
+                write_response_conn(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    json.as_bytes(),
+                    &[],
+                    keep_alive,
+                )
+                .await
+            }
+            ("GET", "/admin/api/config/export") => match handle.export_settings_json() {
+                Ok(json) => {
+                    write_response_conn(
+                        &mut stream,
+                        200,
+                        "application/json",
+                        json.as_bytes(),
+                        &[],
+                        keep_alive,
+                    )
+                    .await
+                }
+                Err(e) => {
+                    let json = serde_json::json!({ "error": e.to_string() }).to_string();
+                    write_response_conn(
+                        &mut stream,
+                        500,
+                        "application/json",
+                        json.as_bytes(),
+                        &[],
+                        keep_alive,
+                    )
+                    .await
+                }
+            },
+            ("POST", "/admin/api/config/import") => {
+                let raw_str = String::from_utf8_lossy(body);
+                let allow_priv = query
+                    .and_then(|q| extract_query_param(q, "allow_privileged_commands"))
+                    .is_some_and(|v| v == "true" || v == "1");
+                match handle
+                    .import_settings_json_with_rebind(&raw_str, allow_priv)
+                    .await
+                {
+                    Ok((ov, pending_admin)) => {
+                        let json = serde_json::to_vec(&ov).unwrap_or_default();
+                        let r =
                             write_response(&mut stream, 200, "application/json", &json, &[]).await;
-                        // Guardrail #1: Flush and half-close socket cleanly BEFORE rebinding 127.0.0.1:<admin_port>
                         let _ = stream.shutdown().await;
+                        force_close = true;
                         if let Some(pending) = pending_admin {
                             let h = handle.clone();
                             tokio::spawn(async move {
                                 h.execute_pending_admin_rebind(pending).await;
                             });
                         }
+                        r
                     }
                     Err(e) => {
-                        let msg = e.to_string();
-                        let status = if msg.contains("port")
-                            || msg.contains("in use")
-                            || msg.contains("conflict")
-                        {
+                        let status = if e.to_string().contains("port") {
                             409
                         } else {
                             400
                         };
-                        let json = serde_json::json!({ "error": msg }).to_string();
-                        let _ = write_response(
+                        let json = serde_json::json!({ "error": e.to_string() }).to_string();
+                        write_response_conn(
                             &mut stream,
                             status,
                             "application/json",
                             json.as_bytes(),
                             &[],
+                            keep_alive,
                         )
-                        .await;
+                        .await
                     }
-                },
-                Err(e) => {
-                    let json = serde_json::json!({ "error": format!("bad_json: {e}") }).to_string();
-                    let _ =
-                        write_response(&mut stream, 400, "application/json", json.as_bytes(), &[])
-                            .await;
                 }
             }
-        }
-        ("POST", "/admin/api/web-tls/generate-self-signed") => {
-            match handle.generate_self_signed_web_tls().await {
-                Ok((cert_path, key_path, overview)) => {
-                    let json = serde_json::json!({
-                        "ok": true,
-                        "cert_path": cert_path,
-                        "key_path": key_path,
-                        "web_is_https": overview.web_is_https,
-                        "overview": overview,
-                    })
-                    .to_string();
-                    let _ =
-                        write_response(&mut stream, 200, "application/json", json.as_bytes(), &[])
-                            .await;
-                }
-                Err(e) => {
-                    let json = serde_json::json!({ "error": e.to_string() }).to_string();
-                    let _ =
-                        write_response(&mut stream, 400, "application/json", json.as_bytes(), &[])
-                            .await;
+            ("POST", "/admin/api/config/reset") => {
+                match handle.reset_settings_default_with_rebind().await {
+                    Ok((ov, pending_admin)) => {
+                        let json = serde_json::to_vec(&ov).unwrap_or_default();
+                        let r =
+                            write_response(&mut stream, 200, "application/json", &json, &[]).await;
+                        let _ = stream.shutdown().await;
+                        force_close = true;
+                        if let Some(pending) = pending_admin {
+                            let h = handle.clone();
+                            tokio::spawn(async move {
+                                h.execute_pending_admin_rebind(pending).await;
+                            });
+                        }
+                        r
+                    }
+                    Err(e) => {
+                        let json = serde_json::json!({ "error": e.to_string() }).to_string();
+                        write_response_conn(
+                            &mut stream,
+                            409,
+                            "application/json",
+                            json.as_bytes(),
+                            &[],
+                            keep_alive,
+                        )
+                        .await
+                    }
                 }
             }
-        }
-        ("POST", "/admin/api/bootstrap") if matches!(auth_kind, ApiAuthKind::Bearer) => {
-            let next_sec = serde_json::from_slice::<serde_json::Value>(body)
-                .ok()
-                .and_then(|v| v.get("next").and_then(|s| s.as_str()).map(str::to_owned));
-            let url = handle.build_tray_admin_url(next_sec.as_deref());
-            let json = serde_json::json!({ "url": url }).to_string();
-            let _ =
-                write_response(&mut stream, 200, "application/json", json.as_bytes(), &[]).await;
-        }
-        ("POST", "/admin/api/shutdown") => {
-            let _ = write_response(
-                &mut stream,
-                200,
-                "application/json",
-                br#"{"shutting_down":true}"#,
-                &[],
-            )
-            .await;
-            handle.request_shutdown();
-        }
-        _ => {
-            let _ = write_response(
-                &mut stream,
-                404,
-                "application/json",
-                br#"{"error":"not_found"}"#,
-                &[],
-            )
-            .await;
+            ("POST", "/admin/api/files/send") => {
+                let parsed = serde_json::from_slice::<serde_json::Value>(body).ok();
+                let path_opt = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("path").and_then(|s| s.as_str()))
+                    .map(PathBuf::from);
+                let session_opt = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("session_id").and_then(|s| s.as_str()));
+                match path_opt {
+                    Some(path) => match handle.send_file_to_active_session(path, session_opt).await
+                    {
+                        Ok((sid, sha256)) => {
+                            let json = serde_json::json!({
+                                "transfer_started": true,
+                                "session_id": sid,
+                                "sha256": sha256,
+                            })
+                            .to_string();
+                            write_response_conn(
+                                &mut stream,
+                                200,
+                                "application/json",
+                                json.as_bytes(),
+                                &[],
+                                keep_alive,
+                            )
+                            .await
+                        }
+                        Err(e) => {
+                            let json = serde_json::json!({ "error": e.to_string() }).to_string();
+                            write_response_conn(
+                                &mut stream,
+                                400,
+                                "application/json",
+                                json.as_bytes(),
+                                &[],
+                                keep_alive,
+                            )
+                            .await
+                        }
+                    },
+                    None => {
+                        write_response_conn(
+                            &mut stream,
+                            400,
+                            "application/json",
+                            br#"{"error":"missing path"}"#,
+                            &[],
+                            keep_alive,
+                        )
+                        .await
+                    }
+                }
+            }
+            ("PATCH", "/admin/api/settings") => {
+                match serde_json::from_slice::<AdminSettingsPatch>(body) {
+                    Ok(patch) => match handle.update_settings_with_rebind(patch).await {
+                        Ok((overview, pending_admin)) => {
+                            let json = serde_json::to_vec(&overview).unwrap_or_default();
+                            let r =
+                                write_response(&mut stream, 200, "application/json", &json, &[])
+                                    .await;
+                            // Guardrail #1: Flush and half-close socket cleanly BEFORE rebinding 127.0.0.1:<admin_port>
+                            let _ = stream.shutdown().await;
+                            force_close = true;
+                            if let Some(pending) = pending_admin {
+                                let h = handle.clone();
+                                tokio::spawn(async move {
+                                    h.execute_pending_admin_rebind(pending).await;
+                                });
+                            }
+                            r
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let status = if msg.contains("port")
+                                || msg.contains("in use")
+                                || msg.contains("conflict")
+                            {
+                                409
+                            } else {
+                                400
+                            };
+                            let json = serde_json::json!({ "error": msg }).to_string();
+                            write_response_conn(
+                                &mut stream,
+                                status,
+                                "application/json",
+                                json.as_bytes(),
+                                &[],
+                                keep_alive,
+                            )
+                            .await
+                        }
+                    },
+                    Err(e) => {
+                        let json =
+                            serde_json::json!({ "error": format!("bad_json: {e}") }).to_string();
+                        write_response_conn(
+                            &mut stream,
+                            400,
+                            "application/json",
+                            json.as_bytes(),
+                            &[],
+                            keep_alive,
+                        )
+                        .await
+                    }
+                }
+            }
+            ("POST", "/admin/api/web-tls/generate-self-signed") => {
+                match handle.generate_self_signed_web_tls().await {
+                    Ok((cert_path, key_path, overview)) => {
+                        let json = serde_json::json!({
+                            "ok": true,
+                            "cert_path": cert_path,
+                            "key_path": key_path,
+                            "web_is_https": overview.web_is_https,
+                            "overview": overview,
+                        })
+                        .to_string();
+                        write_response_conn(
+                            &mut stream,
+                            200,
+                            "application/json",
+                            json.as_bytes(),
+                            &[],
+                            keep_alive,
+                        )
+                        .await
+                    }
+                    Err(e) => {
+                        let json = serde_json::json!({ "error": e.to_string() }).to_string();
+                        write_response_conn(
+                            &mut stream,
+                            400,
+                            "application/json",
+                            json.as_bytes(),
+                            &[],
+                            keep_alive,
+                        )
+                        .await
+                    }
+                }
+            }
+            ("POST", "/admin/api/bootstrap") if matches!(auth_kind, ApiAuthKind::Bearer) => {
+                let next_sec = serde_json::from_slice::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|v| v.get("next").and_then(|s| s.as_str()).map(str::to_owned));
+                let url = handle.build_tray_admin_url(next_sec.as_deref());
+                let json = serde_json::json!({ "url": url }).to_string();
+                write_response_conn(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    json.as_bytes(),
+                    &[],
+                    keep_alive,
+                )
+                .await
+            }
+            ("POST", "/admin/api/shutdown") => {
+                force_close = true;
+                let r = write_response(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    br#"{"shutting_down":true}"#,
+                    &[],
+                )
+                .await;
+                handle.request_shutdown();
+                r
+            }
+            _ => {
+                write_response_conn(
+                    &mut stream,
+                    404,
+                    "application/json",
+                    br#"{"error":"not_found"}"#,
+                    &[],
+                    keep_alive,
+                )
+                .await
+            }
+        };
+        if write_res.is_err() || force_close || !keep_alive {
+            break;
         }
     }
 }
@@ -3660,12 +4400,76 @@ pub(crate) fn collect_local_ipv4_addrs() -> Vec<IpAddr> {
     addrs
 }
 
+async fn write_sse_chunk<W: AsyncWrite + Unpin>(stream: &mut W, bytes: &[u8]) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), stream.write_all(bytes)).await,
+        Ok(Ok(()))
+    ) && matches!(
+        tokio::time::timeout(Duration::from_secs(5), stream.flush()).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn serve_admin_sse_stream(mut stream: TcpStream, handle: HostAdminHandle) {
+    let head = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream; charset=utf-8\r\n",
+        "Cache-Control: no-cache, no-store\r\n",
+        "Connection: keep-alive\r\n",
+        "X-Accel-Buffering: no\r\n",
+        "X-Content-Type-Options: nosniff\r\n",
+        "X-Frame-Options: DENY\r\n\r\n",
+        "event: ready\ndata: {\"ok\":true}\n\n"
+    );
+    if !write_sse_chunk(&mut stream, head.as_bytes()).await {
+        return;
+    }
+    let mut rx = handle.state.admin_events_tx.subscribe();
+    let mut shutdown_rx = handle.state.shutdown_tx.subscribe();
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            res = tokio::time::timeout(Duration::from_secs(25), rx.recv()) => {
+                let frame = match res {
+                    Ok(Ok(ev)) => {
+                        let name = ev.as_str();
+                        format!("event: {name}\ndata: {{\"kind\":\"{name}\"}}\n\n")
+                    }
+                    Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                        "event: overview\ndata: {\"kind\":\"overview\"}\n\n".to_owned()
+                    }
+                    Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                    Err(_) => ": keepalive\n\n".to_owned(),
+                };
+                if !write_sse_chunk(&mut stream, frame.as_bytes()).await {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 async fn write_response<S: AsyncWrite + Unpin>(
     stream: &mut S,
     status: u16,
     content_type: &str,
     body: &[u8],
     extra_headers: &[&str],
+) -> std::io::Result<()> {
+    write_response_conn(stream, status, content_type, body, extra_headers, false).await
+}
+
+async fn write_response_conn<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    extra_headers: &[&str],
+    keep_alive: bool,
 ) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
@@ -3679,6 +4483,11 @@ async fn write_response<S: AsyncWrite + Unpin>(
         431 => "Request Header Fields Too Large",
         _ => "Internal Server Error",
     };
+    let conn_hdr = if keep_alive {
+        "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=64\r\n"
+    } else {
+        "Connection: close\r\n"
+    };
     let mut head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
@@ -3688,7 +4497,7 @@ async fn write_response<S: AsyncWrite + Unpin>(
          X-Frame-Options: DENY\r\n\
          Referrer-Policy: no-referrer\r\n\
          Content-Security-Policy: default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'\r\n\
-         Connection: close\r\n",
+         {conn_hdr}",
         body.len()
     );
     for h in extra_headers {
@@ -3897,6 +4706,8 @@ pub(crate) fn build_admin_state(
         cookie_token,
         bootstrap_tokens: Mutex::new(HashMap::new()),
         chat_notify_last: Mutex::new(None),
+        room_chat: Mutex::new(RoomChatState::default()),
+        admin_events_tx: broadcast::channel(64).0,
     })
 }
 
@@ -4486,8 +5297,8 @@ mod tests {
         let (perm_tx2, _) = watch::channel(SessionPermissions::default());
         let (f_tx1, _) = mpsc::unbounded_channel();
         let (f_tx2, _) = mpsc::unbounded_channel();
-        let (c_tx1, _) = mpsc::unbounded_channel();
-        let (c_tx2, _) = mpsc::unbounded_channel();
+        let (c_tx1, _) = mpsc::channel(ROOM_CHAT_CHANNEL_CAP);
+        let (c_tx2, _) = mpsc::channel(ROOM_CHAT_CHANNEL_CAP);
         {
             let mut active = handle.state.active_sessions.write().unwrap();
             active.insert(
@@ -4509,7 +5320,6 @@ mod tests {
                     permissions_tx: perm_tx1,
                     file_send_tx: Some(f_tx1),
                     chat_tx: c_tx1,
-                    chat_history: Arc::new(Mutex::new(VecDeque::new())),
                 },
             );
             active.insert(
@@ -4531,7 +5341,6 @@ mod tests {
                     permissions_tx: perm_tx2,
                     file_send_tx: Some(f_tx2),
                     chat_tx: c_tx2,
-                    chat_history: Arc::new(Mutex::new(VecDeque::new())),
                 },
             );
         }
@@ -4725,5 +5534,236 @@ mod tests {
         assert!(patched_multi.auto_promote_observer_on_disconnect);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn room_chat_broadcasts_replays_last_50_and_clears() {
+        let dir = std::env::temp_dir().join(format!(
+            "prismlink-room-chat-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let identity = prismlink_protocol::IdentityKeypair::generate();
+        let pairing = Arc::new(Mutex::new(PairingManager::new(
+            identity.node_id(),
+            false,
+            crate::pairing::TrustStore::default(),
+        )));
+        let (shutdown_tx, _) = watch::channel(false);
+        let state = build_admin_state(
+            identity.node_id(),
+            "linux",
+            49241,
+            49242,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            dir.join("authorized_clients.toml"),
+            dir.join("host_settings.toml"),
+            dir.join("admin_session.json"),
+            PersistedHostSettings {
+                host_name: "MeetingHost".into(),
+                tcp_port: 49241,
+                udp_port: 49242,
+                bind_ip: "127.0.0.1".into(),
+                ..Default::default()
+            },
+            pairing,
+            Arc::new(TestPatternPipelineFactory::default()),
+            Arc::new(DummyInput),
+            Arc::new(DummyAudio),
+            false,
+            None,
+            Arc::new(DummyVd),
+            Arc::new(NoopVirtualCameraBackend),
+            vec![],
+            None,
+            None,
+            Arc::new(DynamicWebRtcProxy::new(None)),
+            shutdown_tx,
+        );
+        let handle = HostAdminHandle::new(state.clone());
+
+        let (k1, _) = watch::channel(false);
+        let (p1, _) = watch::channel(SessionPermissions::default());
+        let (c1_tx, mut c1_rx) = tokio::sync::mpsc::channel(ROOM_CHAT_CHANNEL_CAP);
+        let (k2, _) = watch::channel(false);
+        let (p2, _) = watch::channel(SessionPermissions::default());
+        let (c2_tx, mut c2_rx) = tokio::sync::mpsc::channel(ROOM_CHAT_CHANNEL_CAP);
+        let alice_id = IdentityKeypair::generate().node_id();
+        let bob_id = IdentityKeypair::generate().node_id();
+        let carol_id = IdentityKeypair::generate().node_id();
+
+        {
+            let mut active = state.active_sessions.write().unwrap();
+            active.insert(
+                101,
+                ActiveNativeSessionEntry {
+                    info: ActiveSessionInfo {
+                        session_id: "101".into(),
+                        client_name: "Alice-Desktop".into(),
+                        peer_addr: "127.0.0.1:50001".into(),
+                        link_profile: "LanDirect".into(),
+                        transport: "native-udp".into(),
+                        connected_since_unix: 1,
+                        permissions: SessionPermissions::default(),
+                        is_controller: true,
+                    },
+                    client_node_id: alice_id,
+                    auth_source: crate::pairing::TrustSource::PairingPin,
+                    kick_tx: k1,
+                    permissions_tx: p1,
+                    file_send_tx: None,
+                    chat_tx: c1_tx,
+                },
+            );
+            active.insert(
+                102,
+                ActiveNativeSessionEntry {
+                    info: ActiveSessionInfo {
+                        session_id: "102".into(),
+                        client_name: "Bob-Web".into(),
+                        peer_addr: "127.0.0.1:50002".into(),
+                        link_profile: "LanDirect".into(),
+                        transport: "webrtc-str0m".into(),
+                        connected_since_unix: 2,
+                        permissions: SessionPermissions::default(),
+                        is_controller: false,
+                    },
+                    client_node_id: bob_id,
+                    auth_source: crate::pairing::TrustSource::PairingPin,
+                    kick_tx: k2,
+                    permissions_tx: p2,
+                    file_send_tx: None,
+                    chat_tx: c2_tx,
+                },
+            );
+        }
+        assert!(state.on_session_joined(Some(alice_id)).is_empty());
+        assert!(state.on_session_joined(None).is_empty());
+
+        // Host broadcasts to both sessions.
+        let host_msg = handle
+            .send_room_chat("Welcome\x1b[31m\u{202E} everyone")
+            .unwrap();
+        assert!(host_msg.from_host);
+        assert_eq!(host_msg.text, "Welcome[31m everyone");
+        assert_eq!(c1_rx.try_recv().unwrap().text, "Welcome[31m everyone");
+        assert_eq!(c2_rx.try_recv().unwrap().text, "Welcome[31m everyone");
+
+        // Peer 101 submits via rate-limited server-authoritative path: Peer 102 receives it, Peer 101 is excluded.
+        let peer_msg = state
+            .submit_peer_room_chat(101, "Alice-Desktop".into(), "Hi Bob")
+            .unwrap();
+        assert!(peer_msg.message_id > host_msg.message_id);
+        assert!(c1_rx.try_recv().is_err());
+        let bob_rx = c2_rx.try_recv().unwrap();
+        assert_eq!(bob_rx.sender_name, "Alice-Desktop");
+        assert_eq!(bob_rx.text, "Hi Bob");
+
+        // Token bucket allows burst of 5 (1 already used above -> 4 more succeed, 6th rejected).
+        for idx in 0..4 {
+            assert!(
+                state
+                    .submit_peer_room_chat(101, "Alice-Desktop".into(), &format!("burst-{idx}"))
+                    .is_ok()
+            );
+        }
+        assert!(
+            state
+                .submit_peer_room_chat(101, "Alice-Desktop".into(), "burst-overflow")
+                .is_err()
+        );
+        // Drain c2_rx so bounded channel doesn't saturate during bulk test.
+        while c2_rx.try_recv().is_ok() {}
+
+        // Push 60 more Host messages and verify active-room join gets strictly last 50.
+        for idx in 0..60u64 {
+            handle.send_room_chat(&format!("msg-{idx}")).unwrap();
+        }
+        let replay = state.on_session_joined(Some(alice_id));
+        assert_eq!(replay.len(), ROOM_CHAT_REPLAY_COUNT);
+        assert_eq!(replay.first().unwrap().text, "msg-10");
+        assert_eq!(replay.last().unwrap().text, "msg-59");
+
+        let snap = handle.list_room_chat();
+        assert_eq!(snap.participants.len(), 2);
+        assert_eq!(snap.messages.len(), 66);
+
+        // Everyone disconnects -> history stays visible to Host `/admin` within 5 minutes.
+        state.active_sessions.write().unwrap().clear();
+        state.on_session_left();
+        assert_eq!(handle.list_room_chat().messages.len(), 66);
+
+        // Same-identity reconnect (Alice) within 5 minutes resumes and receives last 50 messages!
+        let alice_resume = state.on_session_joined(Some(alice_id));
+        assert_eq!(alice_resume.len(), ROOM_CHAT_REPLAY_COUNT);
+
+        // Disconnect again, then an unrelated peer (Carol) connects within 5 minutes -> empty room!
+        state.on_session_left();
+        let carol_replay = state.on_session_joined(Some(carol_id));
+        assert!(
+            carol_replay.is_empty(),
+            "unrelated peer must not inherit prior room history"
+        );
+        assert!(handle.list_room_chat().messages.is_empty());
+
+        // Add a fresh message for Carol, disconnect, then an ephemeral WebRTC guest joins -> empty room!
+        handle.send_room_chat("Carol private note").unwrap();
+        state.on_session_left();
+        let web_guest_replay = state.on_session_joined(None);
+        assert!(
+            web_guest_replay.is_empty(),
+            "ephemeral WebRTC guest must start with empty room"
+        );
+
+        // Virtual camera CAS claim test.
+        assert!(!state.try_claim_vcam(0));
+        assert!(state.try_claim_vcam(101));
+        assert!(state.try_claim_vcam(101));
+        assert!(!state.try_claim_vcam(102));
+
+        let cleared = handle.clear_room_chat();
+        assert_eq!(cleared, 0);
+        assert!(handle.list_room_chat().messages.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn write_sse_chunk_fails_when_write_errors_even_if_flush_succeeds() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct FailWriteOkFlush;
+        impl AsyncWrite for FailWriteOkFlush {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated peer disconnect",
+                )))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut sink = FailWriteOkFlush;
+        assert!(
+            !write_sse_chunk(&mut sink, b"event: overview\ndata: {}\n\n").await,
+            "write_sse_chunk must return false on Ok(Err(io_error)) even if flush succeeds"
+        );
     }
 }

@@ -1,17 +1,23 @@
 //! MPRIS addresses are unique D-Bus owners, not mutable well-known names.
 //! A disappeared player cannot cause an operation to fall back to another.
-use super::{MediaControlAction as Action, MediaStateMsg, thumbnail};
+use super::{
+    MediaControlAction as Action, MediaStateMsg, cached_cover_lookup, cached_cover_thumbnail,
+    fnv1a_64, notify_media_changed,
+};
 use base64::Engine;
 use prismlink_protocol::proto::MediaPlaybackStateProto as Playback;
 use std::{
     collections::HashMap,
+    pin::Pin,
     sync::{Mutex, OnceLock},
     time::Duration,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use zbus::{
-    Connection, Proxy,
+    Connection, MatchRule, MessageStream, Proxy,
+    export::futures_core::Stream,
     fdo::DBusProxy,
+    message::Type as MessageType,
     zvariant::{ObjectPath, OwnedObjectPath, OwnedValue},
 };
 const PATH: &str = "/org/mpris/MediaPlayer2";
@@ -156,13 +162,86 @@ async fn read_player(bus: &Connection, id: &str, name: &str) -> Result<MediaStat
         && url.len() <= 3 * 1024 * 1024
         && url.starts_with("data:image/")
         && let Some((_, data)) = url.split_once(";base64,")
-        && let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(data)
-        && let Ok(Some(cover)) = tokio::task::spawn_blocking(move || thumbnail(&raw)).await
     {
-        msg.cover_thumbnail = cover.into();
-        msg.cover_mime = "image/jpeg".into();
+        let cache_key = format!(
+            "linux|{}|{}|{:016x}|{}",
+            id,
+            msg.track_id,
+            fnv1a_64(data.as_bytes()),
+            data.len()
+        );
+        if let Some(cover) = cached_cover_lookup(&cache_key) {
+            msg.cover_thumbnail = cover.into();
+            msg.cover_mime = "image/jpeg".into();
+        } else if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(data)
+            && let Ok(Some(cover)) =
+                tokio::task::spawn_blocking(move || cached_cover_thumbnail(&cache_key, &raw)).await
+        {
+            msg.cover_thumbnail = cover.into();
+            msg.cover_mime = "image/jpeg".into();
+        }
     }
     Ok(msg)
+}
+
+async fn next_stream_msg(stream: &mut MessageStream) -> Option<zbus::Result<zbus::Message>> {
+    std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
+}
+
+pub fn start_event_watcher() {
+    tokio::spawn(async move {
+        loop {
+            let Ok(conn) = Connection::session().await else {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                continue;
+            };
+            let props_rule = match MatchRule::builder()
+                .msg_type(MessageType::Signal)
+                .path(PATH)
+                .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
+                .and_then(|b| b.member("PropertiesChanged"))
+            {
+                Ok(b) => b.build(),
+                Err(_) => return,
+            };
+            let owner_rule = match MatchRule::builder()
+                .msg_type(MessageType::Signal)
+                .sender("org.freedesktop.DBus")
+                .and_then(|b| b.interface("org.freedesktop.DBus"))
+                .and_then(|b| b.member("NameOwnerChanged"))
+                .and_then(|b| b.arg0ns("org.mpris.MediaPlayer2"))
+            {
+                Ok(b) => b.build(),
+                Err(_) => return,
+            };
+            let (Ok(mut props_stream), Ok(mut owner_stream)) = (
+                MessageStream::for_match_rule(props_rule, &conn, Some(16)).await,
+                MessageStream::for_match_rule(owner_rule, &conn, Some(16)).await,
+            ) else {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                continue;
+            };
+            notify_media_changed();
+            loop {
+                tokio::select! {
+                    msg = next_stream_msg(&mut props_stream) => {
+                        match msg {
+                            Some(Ok(_)) => notify_media_changed(),
+                            _ => break,
+                        }
+                    }
+                    msg = next_stream_msg(&mut owner_stream) => {
+                        match msg {
+                            Some(Ok(_)) => notify_media_changed(),
+                            _ => break,
+                        }
+                    }
+                }
+            }
+            invalidate_bus().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
 }
 
 pub async fn players() -> Result<Vec<MediaStateMsg>, String> {

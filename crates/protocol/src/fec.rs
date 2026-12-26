@@ -9,6 +9,10 @@ use crate::{ChannelId, LinkProfile, ProtocolError};
 pub const MAX_DATA_SHARDS_PER_BLOCK: usize = 48;
 /// Prefix inside each FEC sub-block plaintext storing exact unpadded sub-block length.
 const BLOCK_LEN_PREFIX_BYTES: usize = 4;
+/// Maximum number of flat RX sub-block slabs kept in the decoder reuse pool.
+const MAX_POOLED_RX_SLABS: usize = 16;
+/// Maximum retained capacity per pooled slab (caps steady-state memory after an abnormally huge IDR).
+const MAX_POOLED_SLAB_CAP_BYTES: usize = 2 * 1024 * 1024;
 
 /// A single plaintext video FEC shard ready for independent per-packet AEAD encryption
 /// (strict FEC-then-Encrypt pipeline).
@@ -316,25 +320,97 @@ struct SubBlockState {
     k: usize,
     m: usize,
     shard_size: usize,
-    original: Vec<Option<Vec<u8>>>,
-    recovery: Vec<Option<Vec<u8>>>,
+    /// Flat contiguous slab of `(k + m) * shard_size` bytes:
+    /// `[0..k*shard_size)` holds original shards; `[k*shard_size..(k+m)*shard_size)` holds parity.
+    /// Zero per-shard heap allocations!
+    slab: Vec<u8>,
+    /// Inline 512-bit presence bitmap (covers all possible `u8 + u8` shard indices up to 510).
+    present: [u64; 8],
     received_original: usize,
     received_recovery: usize,
-    completed: Option<(Vec<u8>, usize)>,
+    completed: bool,
+    unpadded_len: usize,
+    recovered_count: usize,
 }
 
 impl SubBlockState {
-    fn new(k: usize, m: usize, shard_size: usize) -> Self {
-        Self {
+    fn new(
+        k: usize,
+        m: usize,
+        shard_size: usize,
+        pool: &mut Vec<Vec<u8>>,
+    ) -> Result<Self, ProtocolError> {
+        let total_shards = k
+            .checked_add(m)
+            .ok_or_else(|| ProtocolError::FecError("sub-block shard count overflow".into()))?;
+        if total_shards > 512 {
+            return Err(ProtocolError::FecError(format!(
+                "sub-block total shards {total_shards} exceeds 512"
+            )));
+        }
+        let slab_bytes = total_shards
+            .checked_mul(shard_size)
+            .ok_or_else(|| ProtocolError::FecError("sub-block slab size overflow".into()))?;
+        let mut slab = pool.pop().unwrap_or_default();
+        if slab.len() < slab_bytes {
+            slab.resize(slab_bytes, 0);
+        } else {
+            slab.truncate(slab_bytes);
+        }
+        Ok(Self {
             k,
             m,
             shard_size,
-            original: vec![None; k],
-            recovery: vec![None; m],
+            slab,
+            present: [0u64; 8],
             received_original: 0,
             received_recovery: 0,
-            completed: None,
+            completed: false,
+            unpadded_len: 0,
+            recovered_count: 0,
+        })
+    }
+
+    #[inline]
+    fn has_shard(&self, idx: usize) -> bool {
+        (self.present[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline]
+    fn set_shard(&mut self, idx: usize) {
+        self.present[idx >> 6] |= 1u64 << (idx & 63);
+    }
+
+    #[inline]
+    fn shard_slice(&self, idx: usize) -> &[u8] {
+        let off = idx * self.shard_size;
+        &self.slab[off..off + self.shard_size]
+    }
+
+    #[inline]
+    fn shard_slice_mut(&mut self, idx: usize) -> &mut [u8] {
+        let off = idx * self.shard_size;
+        &mut self.slab[off..off + self.shard_size]
+    }
+
+    fn validate_unpadded_len(&self) -> Result<usize, ProtocolError> {
+        let total_cap = self
+            .k
+            .checked_mul(self.shard_size)
+            .ok_or_else(|| ProtocolError::FecError("sub-block size overflow".into()))?;
+        if total_cap < BLOCK_LEN_PREFIX_BYTES || self.shard_size < BLOCK_LEN_PREFIX_BYTES {
+            return Err(ProtocolError::FecError(
+                "sub-block shorter than 4B length prefix".into(),
+            ));
         }
+        let unpadded_len = u32::from_be_bytes(self.slab[0..4].try_into().unwrap()) as usize;
+        let max_avail = total_cap - BLOCK_LEN_PREFIX_BYTES;
+        if unpadded_len > max_avail {
+            return Err(ProtocolError::FecError(format!(
+                "corrupted sub-block length prefix {unpadded_len} > available {max_avail}"
+            )));
+        }
+        Ok(unpadded_len)
     }
 
     fn insert(
@@ -343,7 +419,7 @@ impl SubBlockState {
         data: &[u8],
         rs_decoder_slot: &mut Option<ReedSolomonDecoder>,
     ) -> Result<bool, ProtocolError> {
-        if self.completed.is_some() {
+        if self.completed {
             return Ok(true);
         }
         if data.len() != self.shard_size {
@@ -355,8 +431,9 @@ impl SubBlockState {
         }
 
         if shard_idx < self.k {
-            if self.original[shard_idx].is_none() {
-                self.original[shard_idx] = Some(data.to_vec());
+            if !self.has_shard(shard_idx) {
+                self.shard_slice_mut(shard_idx).copy_from_slice(data);
+                self.set_shard(shard_idx);
                 self.received_original += 1;
             }
         } else {
@@ -367,15 +444,17 @@ impl SubBlockState {
                     self.m
                 )));
             }
-            if self.recovery[p_idx].is_none() {
-                self.recovery[p_idx] = Some(data.to_vec());
+            if !self.has_shard(shard_idx) {
+                self.shard_slice_mut(shard_idx).copy_from_slice(data);
+                self.set_shard(shard_idx);
                 self.received_recovery += 1;
             }
         }
 
         if self.received_original == self.k {
-            let raw = self.extract_unpadded(&self.original)?;
-            self.completed = Some((raw, 0));
+            self.unpadded_len = self.validate_unpadded_len()?;
+            self.recovered_count = 0;
+            self.completed = true;
             return Ok(true);
         }
 
@@ -392,17 +471,18 @@ impl SubBlockState {
                         .map_err(|e| ProtocolError::FecError(e.to_string()))?,
                 ),
             };
-            for (idx, shard) in self.original.iter().enumerate() {
-                if let Some(bytes) = shard {
+            for idx in 0..self.k {
+                if self.has_shard(idx) {
                     decoder
-                        .add_original_shard(idx, bytes)
+                        .add_original_shard(idx, self.shard_slice(idx))
                         .map_err(|e| ProtocolError::FecError(e.to_string()))?;
                 }
             }
-            for (p_idx, shard) in self.recovery.iter().enumerate() {
-                if let Some(bytes) = shard {
+            for p_idx in 0..self.m {
+                let abs_idx = self.k + p_idx;
+                if self.has_shard(abs_idx) {
                     decoder
-                        .add_recovery_shard(p_idx, bytes)
+                        .add_recovery_shard(p_idx, self.shard_slice(abs_idx))
                         .map_err(|e| ProtocolError::FecError(e.to_string()))?;
                 }
             }
@@ -412,71 +492,24 @@ impl SubBlockState {
 
             let mut recovered_count = 0usize;
             for (idx, restored) in result.restored_original_iter() {
-                if self.original[idx].is_none() {
-                    self.original[idx] = Some(restored.to_vec());
+                if idx < self.k && !self.has_shard(idx) {
+                    self.shard_slice_mut(idx).copy_from_slice(restored);
+                    self.set_shard(idx);
                     recovered_count += 1;
                 }
             }
-            let raw = self.extract_unpadded(&self.original)?;
-            self.completed = Some((raw, recovered_count));
+            self.unpadded_len = self.validate_unpadded_len()?;
+            self.recovered_count = recovered_count;
+            self.completed = true;
             return Ok(true);
         }
 
         Ok(false)
     }
 
-    fn extract_unpadded(&self, shards: &[Option<Vec<u8>>]) -> Result<Vec<u8>, ProtocolError> {
-        let total_cap = self
-            .k
-            .checked_mul(self.shard_size)
-            .ok_or_else(|| ProtocolError::FecError("sub-block size overflow".into()))?;
-        if total_cap < BLOCK_LEN_PREFIX_BYTES {
-            return Err(ProtocolError::FecError(
-                "sub-block shorter than 4B length prefix".into(),
-            ));
-        }
-
-        let first = shards[0]
-            .as_ref()
-            .ok_or_else(|| ProtocolError::FecError("missing shard 0 after recovery".into()))?;
-        if first.len() < BLOCK_LEN_PREFIX_BYTES {
-            return Err(ProtocolError::FecError(
-                "shard 0 shorter than 4B length prefix".into(),
-            ));
-        }
-        let unpadded_len = u32::from_be_bytes(first[0..4].try_into().unwrap()) as usize;
-        let max_avail = total_cap - BLOCK_LEN_PREFIX_BYTES;
-        // Overflow-safe check on both 32-bit and 64-bit targets (fixes M-5).
-        if unpadded_len > max_avail {
-            return Err(ProtocolError::FecError(format!(
-                "corrupted sub-block length prefix {unpadded_len} > available {max_avail}"
-            )));
-        }
-
-        let mut out = Vec::with_capacity(unpadded_len);
-        let mut remaining = unpadded_len;
-        for (idx, shard) in shards.iter().enumerate() {
-            if remaining == 0 {
-                break;
-            }
-            let bytes = shard
-                .as_ref()
-                .ok_or_else(|| ProtocolError::FecError("missing shard after recovery".into()))?;
-            let slice = if idx == 0 {
-                &bytes[BLOCK_LEN_PREFIX_BYTES..]
-            } else {
-                &bytes[..]
-            };
-            let take = remaining.min(slice.len());
-            out.extend_from_slice(&slice[..take]);
-            remaining -= take;
-        }
-        if remaining != 0 {
-            return Err(ProtocolError::FecError(
-                "truncated sub-block shard data".into(),
-            ));
-        }
-        Ok(out)
+    #[inline]
+    fn unpadded_payload(&self) -> &[u8] {
+        &self.slab[BLOCK_LEN_PREFIX_BYTES..BLOCK_LEN_PREFIX_BYTES + self.unpadded_len]
     }
 }
 
@@ -490,7 +523,8 @@ struct FrameAssemblyState {
     completed_blocks: usize,
 }
 
-/// Stateful per-stream video RS-FEC reassembler with reusable SIMD `ReedSolomonDecoder`.
+/// Stateful per-stream video RS-FEC reassembler with reusable SIMD `ReedSolomonDecoder`
+/// and pooled contiguous flat sub-block slabs (zero per-shard heap allocations, single frame copy).
 ///
 /// Caller MUST only feed shards that have already passed anti-replay + AES-128-GCM verification.
 pub struct VideoFrameFecDecoder {
@@ -498,6 +532,7 @@ pub struct VideoFrameFecDecoder {
     last_completed_frame_id: Option<u32>,
     active_frames: BTreeMap<u32, FrameAssemblyState>,
     rs_decoder: Option<ReedSolomonDecoder>,
+    slab_pool: Vec<Vec<u8>>,
     dropped_incomplete_frames: u64,
 }
 
@@ -508,7 +543,18 @@ impl VideoFrameFecDecoder {
             last_completed_frame_id: None,
             active_frames: BTreeMap::new(),
             rs_decoder: None,
+            slab_pool: Vec::with_capacity(MAX_POOLED_RX_SLABS),
             dropped_incomplete_frames: 0,
+        }
+    }
+
+    fn recycle_frame_slabs(pool: &mut Vec<Vec<u8>>, state: FrameAssemblyState) {
+        for block in state.blocks.into_iter().flatten() {
+            let mut slab = block.slab;
+            if pool.len() < MAX_POOLED_RX_SLABS && slab.capacity() <= MAX_POOLED_SLAB_CAP_BYTES {
+                slab.clear();
+                pool.push(slab);
+            }
         }
     }
 
@@ -578,8 +624,11 @@ impl VideoFrameFecDecoder {
         }
 
         let slot = &mut entry.blocks[block_idx];
-        let was_done = slot.as_ref().is_some_and(|b| b.completed.is_some());
-        let block = slot.get_or_insert_with(|| SubBlockState::new(k, m, shard_size));
+        let was_done = slot.as_ref().is_some_and(|b| b.completed);
+        if slot.is_none() {
+            *slot = Some(SubBlockState::new(k, m, shard_size, &mut self.slab_pool)?);
+        }
+        let block = slot.as_mut().unwrap();
         if block.k != k || block.m != m || block.shard_size != shard_size {
             return Err(ProtocolError::FecError(
                 "inconsistent sub-block geometry".into(),
@@ -596,29 +645,48 @@ impl VideoFrameFecDecoder {
             let total_bytes: usize = state
                 .blocks
                 .iter()
-                .filter_map(|b| b.as_ref()?.completed.as_ref().map(|(bytes, _)| bytes.len()))
+                .filter_map(|b| {
+                    b.as_ref()
+                        .filter(|sb| sb.completed)
+                        .map(|sb| sb.unpadded_len)
+                })
                 .sum();
             let mut full_payload = Vec::with_capacity(total_bytes);
             let mut recovered_total = 0usize;
-            for b in state.blocks {
-                let (bytes, rec) = b.and_then(|sb| sb.completed).ok_or_else(|| {
+            for b in &state.blocks {
+                let sb = b.as_ref().filter(|sb| sb.completed).ok_or_else(|| {
                     ProtocolError::FecError("incomplete sub-block on finish".into())
                 })?;
-                full_payload.extend_from_slice(&bytes);
-                recovered_total += rec;
+                full_payload.extend_from_slice(sb.unpadded_payload());
+                recovered_total += sb.recovered_count;
             }
+            let timestamp_us = state.timestamp_us;
+            let stream_id = state.stream_id;
+            let is_idr = state.is_idr;
+            let has_codec_config = state.has_codec_config;
+            Self::recycle_frame_slabs(&mut self.slab_pool, state);
+
             self.last_completed_frame_id = Some(h.frame_id);
             // Evict any older incomplete frames — never stall on expired video frames!
-            let before = self.active_frames.len();
-            self.active_frames.retain(|&id, _| id > h.frame_id);
-            self.dropped_incomplete_frames += (before - self.active_frames.len()) as u64;
+            let expired_ids: Vec<u32> = self
+                .active_frames
+                .keys()
+                .copied()
+                .take_while(|&id| id <= h.frame_id)
+                .collect();
+            for id in expired_ids {
+                if let Some(evicted) = self.active_frames.remove(&id) {
+                    Self::recycle_frame_slabs(&mut self.slab_pool, evicted);
+                    self.dropped_incomplete_frames += 1;
+                }
+            }
 
             return Ok(Some(ReassembledVideoFrame {
                 frame_id: h.frame_id,
-                timestamp_us: state.timestamp_us,
-                stream_id: state.stream_id,
-                is_idr: state.is_idr,
-                has_codec_config: state.has_codec_config,
+                timestamp_us,
+                stream_id,
+                is_idr,
+                has_codec_config,
                 payload: full_payload,
                 fec_recovered_shards: recovered_total,
             }));
@@ -626,12 +694,78 @@ impl VideoFrameFecDecoder {
 
         // Bound active frame queue so old incomplete frames are evicted promptly.
         while self.active_frames.len() > self.max_active_frames {
-            if let Some(&oldest_id) = self.active_frames.keys().next() {
-                self.active_frames.remove(&oldest_id);
+            if let Some(&oldest_id) = self.active_frames.keys().next()
+                && let Some(evicted) = self.active_frames.remove(&oldest_id)
+            {
+                Self::recycle_frame_slabs(&mut self.slab_pool, evicted);
                 self.dropped_incomplete_frames += 1;
             }
         }
 
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod flat_slab_tests {
+    use super::*;
+
+    #[test]
+    fn flat_slab_decoder_recovers_out_of_order_loss_and_reuses_slabs() {
+        let profile = LinkProfile::tailscale_p2p();
+        let mut encoder = StatefulFecEncoder::new();
+        let mut decoder = VideoFrameFecDecoder::new(4);
+
+        // Multi-block payload (~120 KB) so we exercise >1 FEC sub-block and flat slab reuse.
+        let payload_len = 120_000usize;
+        for frame_id in 1u32..=6u32 {
+            let expected: Vec<u8> = (0..payload_len)
+                .map(|i| ((i.wrapping_mul(31) ^ (frame_id as usize * 17)) & 0xFF) as u8)
+                .collect();
+
+            let mut shards: Vec<(VideoInnerHeader, Vec<u8>)> = Vec::new();
+            encoder
+                .encode_frame_with_sink(
+                    frame_id,
+                    u64::from(frame_id) * 16_666,
+                    0,
+                    frame_id == 1,
+                    frame_id == 1,
+                    &expected,
+                    &profile,
+                    200, // 20% parity
+                    |h, slice| {
+                        shards.push((h, slice.to_vec()));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(shards.len() > 20);
+
+            // Drop the first 2 original shards of each sub-block and reverse delivery order + inject duplicates.
+            let mut delivered: Vec<(VideoInnerHeader, Vec<u8>)> = shards
+                .into_iter()
+                .filter(|(h, _)| h.shard_idx >= 2)
+                .collect();
+            delivered.reverse();
+            if let Some(dup) = delivered.first().cloned() {
+                delivered.push(dup);
+            }
+
+            let mut out = None;
+            for (h, bytes) in delivered {
+                if let Some(frame) = decoder.ingest_verified_parts(h, &bytes).unwrap() {
+                    out = Some(frame);
+                }
+            }
+            let frame = out.expect("RS-FEC must recover dropped original shards");
+            assert_eq!(frame.frame_id, frame_id);
+            assert_eq!(frame.payload, expected);
+            assert!(frame.fec_recovered_shards >= 2);
+        }
+
+        // Verify slabs were recycled into the pool instead of allocating unboundedly.
+        assert!(!decoder.slab_pool.is_empty());
+        assert!(decoder.slab_pool.len() <= MAX_POOLED_RX_SLABS);
     }
 }

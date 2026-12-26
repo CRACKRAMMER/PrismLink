@@ -1,11 +1,15 @@
 //! Public automation dictionaries for running Music and Spotify instances.
 //! No private MediaRemote API, synthetic system keys or default-volume fallback.
-use super::{MediaControlAction as Action, MediaStateMsg, subproc_semaphore, thumbnail};
+use super::{
+    MediaControlAction as Action, MediaStateMsg, cached_cover_lookup, cached_cover_thumbnail,
+    notify_media_changed, subproc_semaphore,
+};
 use base64::Engine;
 use prismlink_protocol::proto::MediaPlaybackStateProto as Playback;
 use serde::Deserialize;
 use std::{
     collections::HashMap,
+    ffi::{CString, c_void},
     process::Stdio,
     sync::{Mutex, OnceLock},
     time::Duration,
@@ -19,6 +23,8 @@ const SCRIPT: &str = r#"
 ObjC.import("AppKit")
 function run(args) {
     const target=args[0], command=args[1], value=Number(args[2])
+    let cachedTracks={}
+    try{ if(args[3]) cachedTracks=JSON.parse(args[3]) }catch(_){}
     const running=$.NSWorkspace.sharedWorkspace.runningApplications
     const rows=[]
     let error="player_unavailable"
@@ -53,8 +59,9 @@ function run(args) {
             if(status!=="playing" && status!=="paused")continue
             const track=app.currentTrack()
             const music=bundle==="com.apple.Music"
+            const trackId=String(music?track.persistentID():track.id())
             let art=""
-            if(music){
+            if(music && cachedTracks[id]!==trackId){
                 try{
                     const script=$.NSAppleScript.alloc.initWithSource('tell application "Music" to get raw data of artwork 1 of current track')
                     const data=script.executeAndReturnError(null).data
@@ -66,7 +73,7 @@ function run(args) {
             const rawVol=Number(app.soundVolume())
             rows.push({id,player:music?"Music":"Spotify",title:String(track.name()||""),
                 artist:String(track.artist()||""), album:String(track.album()||""),
-                track:String(music?track.persistentID():track.id()),playing:status==="playing",
+                track:trackId,playing:status==="playing",
                 position:Number.isFinite(rawPos)?Math.max(0,Math.round(rawPos*1000)):0,
                 duration:Number.isFinite(rawDur)?Math.max(0,Math.round(rawDur*(music?1000:1))):0,
                 volume:Number.isFinite(rawVol)?Math.min(100,Math.max(0,Math.round(rawVol))):0,art})
@@ -99,7 +106,12 @@ struct ResultRows {
     rows: Vec<Row>,
 }
 
-async fn run(id: &str, command: &str, value: u64) -> Result<Vec<Row>, String> {
+fn cached_tracks() -> &'static Mutex<HashMap<String, String>> {
+    static TRACKS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    TRACKS.get_or_init(Default::default)
+}
+
+async fn run(id: &str, command: &str, value: u64, skip_art_json: &str) -> Result<Vec<Row>, String> {
     let _permit = subproc_semaphore()
         .try_acquire_owned()
         .map_err(|_| "busy")?;
@@ -113,6 +125,7 @@ async fn run(id: &str, command: &str, value: u64) -> Result<Vec<Row>, String> {
             id,
             command,
             &value.to_string(),
+            skip_art_json,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -156,15 +169,110 @@ fn levels() -> &'static Mutex<HashMap<String, u32>> {
     LEVELS.get_or_init(Default::default)
 }
 
+pub fn start_event_watcher() {
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFNotificationCenterGetDistributedCenter() -> *mut c_void;
+        fn CFNotificationCenterAddObserver(
+            center: *mut c_void,
+            observer: *const c_void,
+            callback: extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *const c_void,
+                *const c_void,
+                *const c_void,
+            ),
+            name: *const c_void,
+            object: *const c_void,
+            suspension_behavior: isize,
+        );
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const std::ffi::c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+        fn CFRunLoopRun();
+    }
+
+    extern "C" fn on_media_notification(
+        _center: *mut c_void,
+        _observer: *mut c_void,
+        _name: *const c_void,
+        _object: *const c_void,
+        _user_info: *const c_void,
+    ) {
+        notify_media_changed();
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("macos-media-notify".into())
+        .spawn(|| {
+            const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+            const DELIVER_IMMEDIATELY: isize = 4;
+            // SAFETY: Registers process-wide read-only observers on macOS's distributed
+            // notification center for Apple Music and Spotify state broadcasts.
+            unsafe {
+                let center = CFNotificationCenterGetDistributedCenter();
+                if center.is_null() {
+                    return;
+                }
+                for name in [
+                    "com.apple.Music.playerInfo",
+                    "com.spotify.client.PlaybackStateChanged",
+                ] {
+                    if let Ok(cname) = CString::new(name) {
+                        let cf_name = CFStringCreateWithCString(
+                            std::ptr::null(),
+                            cname.as_ptr(),
+                            K_CF_STRING_ENCODING_UTF8,
+                        );
+                        if !cf_name.is_null() {
+                            CFNotificationCenterAddObserver(
+                                center,
+                                std::ptr::null(),
+                                on_media_notification,
+                                cf_name,
+                                std::ptr::null(),
+                                DELIVER_IMMEDIATELY,
+                            );
+                            CFRelease(cf_name);
+                        }
+                    }
+                }
+                CFRunLoopRun();
+            }
+        });
+}
+
 pub async fn players() -> Result<Vec<MediaStateMsg>, String> {
-    let rows = run("", "list", 0).await?;
+    let skip_art_json = {
+        let map = cached_tracks().lock().unwrap();
+        let active: HashMap<&String, &String> = map
+            .iter()
+            .filter(|(id, tr)| cached_cover_lookup(&format!("mac|{id}|{tr}")).is_some())
+            .collect();
+        serde_json::to_string(&active).unwrap_or_else(|_| "{}".into())
+    };
+    let rows = run("", "list", 0, &skip_art_json).await?;
     levels()
         .lock()
         .unwrap()
         .retain(|id, _| rows.iter().any(|row| row.id == *id));
+    {
+        let mut map = cached_tracks().lock().unwrap();
+        map.retain(|id, _| rows.iter().any(|row| row.id == *id));
+        for row in &rows {
+            if !row.track.is_empty() {
+                map.insert(row.id.clone(), row.track.clone());
+            }
+        }
+    }
     tokio::task::spawn_blocking(move || {
         rows.into_iter()
             .map(|p| {
+                let cover_key = format!("mac|{}|{}", p.id, p.track);
                 let mut row = MediaStateMsg {
                     player_id: p.id,
                     player_name: p.player,
@@ -189,8 +297,12 @@ pub async fn players() -> Result<Vec<MediaStateMsg>, String> {
                     can_previous: true,
                     ..Default::default()
                 };
-                if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(p.art)
-                    && let Some(img) = thumbnail(&raw)
+                if let Some(hit) = cached_cover_lookup(&cover_key) {
+                    row.cover_thumbnail = hit.into();
+                    row.cover_mime = "image/jpeg".into();
+                } else if !p.art.is_empty()
+                    && let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(p.art)
+                    && let Some(img) = cached_cover_thumbnail(&cover_key, &raw)
                 {
                     row.cover_thumbnail = img.into();
                     row.cover_mime = "image/jpeg".into();
@@ -213,7 +325,7 @@ pub async fn execute(id: &str, action: Action) -> Result<(), String> {
         Action::Seek(t) => ("seek", t),
         Action::SetVolume(v) => ("volume", u64::from(v.min(100))),
         Action::Mute | Action::Unmute | Action::ToggleMute => {
-            let state = run("", "list", 0)
+            let state = run("", "list", 0, "{}")
                 .await?
                 .into_iter()
                 .find(|s| s.id == id)
@@ -231,5 +343,5 @@ pub async fn execute(id: &str, action: Action) -> Result<(), String> {
             ("volume", u64::from(level))
         }
     };
-    run(id, name, value).await.map(|_| ())
+    run(id, name, value, "{}").await.map(|_| ())
 }

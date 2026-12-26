@@ -8,6 +8,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import com.crackrammer.prismlink.R
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -20,8 +21,11 @@ import android.media.MediaFormat
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.wifi.WifiManager
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
@@ -74,7 +78,8 @@ data class AndroidHostRuntimePrefs(
     val independentVirtualDisplay: Boolean = false,
     val turnOffPhysicalScreen: Boolean = false,
     val enableAudioCapture: Boolean = true,
-    val collaborationEnabled: Boolean = false,
+    val collaborationEnabled: Boolean = true,
+    val localDeviceName: String = "",
     val maxResolutionEdge: Int = 1920,
     val maxFps: Int = 60,
     val preferredCodec: String = "auto",
@@ -97,6 +102,7 @@ data class AndroidHostServiceSnapshot(
     val hostId: String = "",
     val shortFingerprint: String = "",
     val peerDeviceId: String = "",
+    val peerDeviceName: String = "",
     val hostTcpPort: Int = 48989,
     val hostUdpPort: Int = 48989,
     val peerTcpPort: Int = 48990,
@@ -166,7 +172,108 @@ class PrismLinkPeerService : Service() {
     }
 
     @Volatile
-    private var multicastLock: WifiManager.MulticastLock? = null
+    private var nsdManager: NsdManager? = null
+
+    @Volatile
+    private var nsdRegistrationListener: NsdManager.RegistrationListener? = null
+
+    @Volatile
+    private var cachedBatteryPct: Int = -1
+
+    @Volatile
+    private var cachedCharging: Boolean = false
+
+    @Volatile
+    private var cachedScreenLocked: Boolean = false
+
+    @Volatile
+    private var cachedNetworkType: String = "unknown"
+
+    @Volatile
+    private var cachedLanIpv4: String = ""
+
+    private var systemStateReceiverRegistered = false
+    private var networkCallbackRegistered = false
+
+    private val systemStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (destroyed.get() || intent == null) return
+            when (intent.action) {
+                Intent.ACTION_BATTERY_CHANGED -> {
+                    val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                    val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                    val pct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
+                    val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                    val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                        status == BatteryManager.BATTERY_STATUS_FULL
+                    if (pct != cachedBatteryPct || charging != cachedCharging) {
+                        cachedBatteryPct = pct
+                        cachedCharging = charging
+                        postToScheduler { publishTelemetrySnapshot() }
+                    }
+                }
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_SCREEN_OFF, Intent.ACTION_USER_PRESENT -> {
+                    val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                    val locked = km?.isDeviceLocked == true
+                    if (locked != cachedScreenLocked) {
+                        cachedScreenLocked = locked
+                        postToScheduler { publishTelemetrySnapshot() }
+                    }
+                }
+            }
+        }
+    }
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            refreshCachedNetworkState(network)
+        }
+
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            val nextType = networkTypeFromCaps(caps)
+            if (nextType != cachedNetworkType) {
+                cachedNetworkType = nextType
+                postToScheduler { publishTelemetrySnapshot() }
+            }
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            refreshCachedNetworkState(network)
+        }
+
+        override fun onLost(network: Network) {
+            cachedLanIpv4 = ""
+            cachedNetworkType = "unknown"
+            postToScheduler {
+                cachedLanIpv4 = resolveLanIpv4()
+                publishTelemetrySnapshot()
+                if (snapshotListeners.isNotEmpty()) publishServiceSnapshot()
+            }
+        }
+    }
+
+    private fun networkTypeFromCaps(caps: NetworkCapabilities?): String = when {
+        caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "wifi"
+        caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "cellular"
+        caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "ethernet"
+        else -> "unknown"
+    }
+
+    private fun refreshCachedNetworkState(network: Network? = null) {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val target = network ?: cm?.activeNetwork
+        val nextType = networkTypeFromCaps(cm?.getNetworkCapabilities(target))
+        postToScheduler {
+            val nextIp = resolveLanIpv4()
+            val changed = nextType != cachedNetworkType || nextIp != cachedLanIpv4
+            cachedNetworkType = nextType
+            cachedLanIpv4 = nextIp
+            if (changed) {
+                publishTelemetrySnapshot()
+                if (snapshotListeners.isNotEmpty()) publishServiceSnapshot()
+            }
+        }
+    }
 
     @Volatile
     private var activeRingtone: Ringtone? = null
@@ -259,6 +366,7 @@ class PrismLinkPeerService : Service() {
         val text = clip.getItemAt(0)?.text?.toString().orEmpty()
         if (text.isEmpty()) return
         if (isSuppressedClipboardText(text)) return
+        if (runCatching { activeDaemon?.isPairingCodeActive(text) == true }.getOrDefault(false)) return
         postToScheduler {
             if (latestSnapshot.canSend("clipboard.send.text")) {
                 runCatching { activeDaemon?.pushLocalClipboardText(text, false) }
@@ -300,7 +408,44 @@ class PrismLinkPeerService : Service() {
             Thread(r, "prismlink-host-input").apply { isDaemon = true }
         }
 
+        // Seed initial battery / lock / network state and register event-driven OS receivers
+        // instead of polling sticky broadcasts and enumerating NetworkInterfaces every 2s.
+        runCatching {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_BATTERY_CHANGED)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            val sticky = ContextCompat.registerReceiver(
+                this,
+                systemStateReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            systemStateReceiverRegistered = true
+            if (sticky != null) {
+                val level = sticky.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = sticky.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                cachedBatteryPct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
+                val st = sticky.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                cachedCharging = st == BatteryManager.BATTERY_STATUS_CHARGING ||
+                    st == BatteryManager.BATTERY_STATUS_FULL
+            }
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            cachedScreenLocked = km?.isDeviceLocked == true
+        }
+        runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                cachedNetworkType = networkTypeFromCaps(cm.getNetworkCapabilities(cm.activeNetwork))
+                cm.registerDefaultNetworkCallback(networkCallback)
+                networkCallbackRegistered = true
+            }
+        }
+
         postToScheduler {
+            cachedLanIpv4 = resolveLanIpv4()
             ensurePeerDaemonStarted()
             if (loadPrefs(applicationContext).hostEnabled && PrivilegeManager.status().active) {
                 ensureHostServerStarted()
@@ -310,9 +455,15 @@ class PrismLinkPeerService : Service() {
         }
         exec.scheduleWithFixedDelay({
             if (destroyed.get()) return@scheduleWithFixedDelay
-            drainDaemonUiEvents()
-            publishTelemetrySnapshot()
-            publishServiceSnapshot()
+            val hadEvents = drainDaemonUiEvents()
+            if (snapshotListeners.isNotEmpty() || (lockscreenInitialized && lockscreen.target != null)) {
+                publishServiceSnapshot()
+            } else {
+                // Lightweight background maintenance when UI is not attached: keep approval alerts,
+                // incoming file offer notifications, and PIN expiry clean without copying 50
+                // clipboard thumbnails across UniFFI.
+                publishBackgroundAlertsOnly(hadEvents)
+            }
         }, 1, 2, TimeUnit.SECONDS)
 
         PrivilegeManager.addStatusListener(privListener)
@@ -326,13 +477,14 @@ class PrismLinkPeerService : Service() {
         runCatching { pendingTeardownLatch?.await(2, TimeUnit.SECONDS) }
         if (destroyed.get() || activeDaemon != null) return
         val storageDir = filesDir.absolutePath
-        val deviceName = Build.MODEL ?: "PrismLink Android"
+        val prefs = loadPrefs(applicationContext)
+        val deviceName = prefs.localDeviceName.trim().ifEmpty { Build.MODEL ?: "PrismLink Android" }
         val daemon = runCatching {
             PrismLinkPeerDaemon.start(
                 storageDir = storageDir,
                 deviceName = deviceName,
                 tcpPort = 48990u,
-                collaborationEnabled = loadPrefs(applicationContext).collaborationEnabled,
+                collaborationEnabled = prefs.collaborationEnabled,
                 callbacks = AndroidCollaborationBridge,
             )
         }.onSuccess {
@@ -464,6 +616,17 @@ class PrismLinkPeerService : Service() {
         runCatching { notifyAccess(null) }
         runCatching { notifyIncomingFileOffer(null, emptyList()) }
         PrivilegeManager.removeStatusListener(privListener)
+        if (systemStateReceiverRegistered) {
+            systemStateReceiverRegistered = false
+            runCatching { unregisterReceiver(systemStateReceiver) }
+        }
+        if (networkCallbackRegistered) {
+            networkCallbackRegistered = false
+            runCatching {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.unregisterNetworkCallback(networkCallback)
+            }
+        }
         stopFindDeviceRing()
         clipboardManager?.removePrimaryClipChangedListener(clipboardListener)
         serviceRunningFlag.set(false)
@@ -533,28 +696,45 @@ class PrismLinkPeerService : Service() {
         }
     }
 
-    private fun acquireHostMulticastLock() {
-        if (multicastLock?.isHeld == true) return
+    private fun registerHostNsdService(hostId: String, hostName: String, tcpPort: Int, udpPort: Int) {
+        unregisterHostNsdService()
+        if (tcpPort <= 0) return
         runCatching {
-            val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            val lock = wifi?.createMulticastLock("prismlink-host-mdns")
-            lock?.setReferenceCounted(false)
-            lock?.acquire()
-            multicastLock = lock
+            val mgr = applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
+            val info = NsdServiceInfo().apply {
+                serviceName = hostName.take(48).ifBlank { "PrismLink Android" }
+                serviceType = "_prismlink._tcp."
+                port = tcpPort
+                setAttribute("host_id", hostId)
+                setAttribute("os", "android")
+                setAttribute("udp_port", udpPort.toString())
+                setAttribute("peer_port", "48990")
+                setAttribute("ver", "1")
+            }
+            val listener = object : NsdManager.RegistrationListener {
+                override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {}
+                override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
+                override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {}
+                override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
+            }
+            nsdManager = mgr
+            nsdRegistrationListener = listener
+            mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
         }
     }
 
-    private fun releaseHostMulticastLock() {
-        val lock = multicastLock
-        multicastLock = null
-        runCatching {
-            if (lock?.isHeld == true) {
-                lock.release()
-            }
+    private fun unregisterHostNsdService() {
+        val mgr = nsdManager
+        val listener = nsdRegistrationListener
+        nsdManager = null
+        nsdRegistrationListener = null
+        if (mgr != null && listener != null) {
+            runCatching { mgr.unregisterService(listener) }
         }
     }
 
     private fun ensureHostServerStarted() {
+        runCatching { pendingTeardownLatch?.await(2, TimeUnit.SECONDS) }
         synchronized(lifecycleLock) {
             if (destroyed.get() || activeHostServer != null) return
         }
@@ -563,8 +743,8 @@ class PrismLinkPeerService : Service() {
             return
         }
         detectPhysicalDisplayMetrics()
-        acquireHostMulticastLock()
-        val hostName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "PrismLink Android"
+        val hostName = loadPrefs(applicationContext).localDeviceName.trim()
+            .ifEmpty { Build.MODEL?.takeIf { it.isNotBlank() } ?: "PrismLink Android" }
         val controlCb = object : AndroidHostControlCallback {
             override fun onStartCapture(
                 width: UInt,
@@ -621,6 +801,14 @@ class PrismLinkPeerService : Service() {
             }
         }
 
+        val pendingPointerMove = java.util.concurrent.atomic.AtomicReference<Triple<Float, Float, Int>?>(null)
+        val pointerMoveScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val flushPendingPointerMove: () -> Unit = {
+            val move = pendingPointerMove.getAndSet(null)
+            if (move != null) {
+                handleRemotePointerMove(move.first, move.second, move.third)
+            }
+        }
         val inputCb = object : AndroidHostInputCallback {
             override fun onKeyEvent(hidUsage: UShort, pressed: Boolean, displayId: UInt) {
                 inputExecutor?.execute {
@@ -629,19 +817,25 @@ class PrismLinkPeerService : Service() {
             }
 
             override fun onPointerMove(normX: Float, normY: Float, displayId: UInt) {
-                inputExecutor?.execute {
-                    handleRemotePointerMove(normX, normY, displayId.toInt())
+                pendingPointerMove.set(Triple(normX, normY, displayId.toInt()))
+                if (pointerMoveScheduled.compareAndSet(false, true)) {
+                    inputExecutor?.execute {
+                        pointerMoveScheduled.set(false)
+                        flushPendingPointerMove()
+                    }
                 }
             }
 
             override fun onPointerButton(button: String, pressed: Boolean, displayId: UInt) {
                 inputExecutor?.execute {
+                    flushPendingPointerMove()
                     handleRemotePointerButton(button, pressed, displayId.toInt())
                 }
             }
 
             override fun onScroll(dx: Float, dy: Float, displayId: UInt) {
                 inputExecutor?.execute {
+                    flushPendingPointerMove()
                     handleRemoteScroll(dx, dy, displayId.toInt())
                 }
             }
@@ -653,7 +847,9 @@ class PrismLinkPeerService : Service() {
             }
 
             override fun onReleaseAllInputs(displayId: UInt) {
+                pendingPointerMove.set(null)
                 inputExecutor?.execute {
+                    pendingPointerMove.set(null)
                     releaseAllHeldInputsLocked(displayId.toInt())
                 }
             }
@@ -692,20 +888,24 @@ class PrismLinkPeerService : Service() {
             if (!accepted) {
                 runCatching { srv.stop() }
                 runCatching { srv.close() }
-                releaseHostMulticastLock()
                 return
             }
             lastHostError = null
+            runCatching {
+                val st = srv.status()
+                registerHostNsdService(st.hostId, hostName, st.tcpPort.toInt(), st.udpPort.toInt())
+            }
             // Security (P0-1): NEVER auto-mint a PIN on startup; operator mints on demand in UI.
-            updateForegroundNotification(localized("本机被控已启用", "Host active") + " (${resolveLanIpv4()}:48989)")
+            val lan = cachedLanIpv4.ifEmpty { resolveLanIpv4().also { cachedLanIpv4 = it } }
+            updateForegroundNotification(localized("本机被控已启用", "Host active") + " ($lan:48989)")
         } else {
-            releaseHostMulticastLock()
             lastHostError = "Host start failed: ${started.exceptionOrNull()?.message}"
         }
     }
 
     private fun stopHostServerInternal(inputExecOverride: ExecutorService? = null) {
         stopCaptureInternal(inputExecOverride = inputExecOverride)
+        unregisterHostNsdService()
         val srv = synchronized(lifecycleLock) {
             val s = activeHostServer
             activeHostServer = null
@@ -718,7 +918,6 @@ class PrismLinkPeerService : Service() {
             runCatching { srv.stop() }
             runCatching { srv.close() }
         }
-        releaseHostMulticastLock()
         if (!destroyed.get()) {
             updateForegroundNotification(localized("后台服务运行中", "Background service active"))
         }
@@ -1059,10 +1258,12 @@ class PrismLinkPeerService : Service() {
         }
     }
 
-    private fun drainDaemonUiEvents() {
-        val daemon = activeDaemon ?: return
+    private fun drainDaemonUiEvents(): Boolean {
+        val daemon = activeDaemon ?: return false
+        var any = false
         for (i in 0 until 16) {
             val ev = runCatching { daemon.pollUiEvent() }.getOrNull() ?: break
+            any = true
             runCatching {
                 val obj = JSONObject(ev.eventJson)
                 when {
@@ -1091,27 +1292,12 @@ class PrismLinkPeerService : Service() {
                 }
             }
         }
+        return any
     }
 
     private fun publishTelemetrySnapshot() {
         val daemon = activeDaemon ?: return
-        val batteryStatus = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val level = batteryStatus?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-        val scale = batteryStatus?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-        val pct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
-        val status = batteryStatus?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-            status == BatteryManager.BATTERY_STATUS_FULL
-
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
-        val networkType = when {
-            caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true -> "wifi"
-            caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true -> "cellular"
-            caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true -> "ethernet"
-            else -> "unknown"
-        }
-        val pctByte = if (pct in 0..100) pct.toUByte() else 255u.toUByte()
+        val pctByte = if (cachedBatteryPct in 0..100) cachedBatteryPct.toUByte() else 255u.toUByte()
         val privStatus = PrivilegeManager.status()
         val tierWire = when (privStatus.tier) {
             PrivilegeTier.TIER2_ROOT -> "root"
@@ -1119,18 +1305,59 @@ class PrismLinkPeerService : Service() {
             PrivilegeTier.TIER1_WIRELESS_ADB -> "shell_adb"
             PrivilegeTier.NONE -> "none"
         }
-        val km = getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
-        val locked = km?.isDeviceLocked == true
         val hostReady = activeHostServer?.status()?.running == true
         runCatching {
             daemon.updateLocalTelemetry(
                 batteryPercent = pctByte,
-                isCharging = charging,
-                networkType = networkType,
+                isCharging = cachedCharging,
+                networkType = cachedNetworkType,
                 remoteHostReady = hostReady,
                 androidHostTier = tierWire,
-                screenLocked = locked,
+                screenLocked = cachedScreenLocked,
             )
+        }
+    }
+
+    private fun publishBackgroundAlertsOnly(hadEvents: Boolean) {
+        val srv = activeHostServer
+        val daemon = activeDaemon
+        val nowUnix = System.currentTimeMillis() / 1000L
+        if (srv == null || (currentPinExpiresUnixSecs in 1L..nowUnix)) {
+            currentPin = ""
+            currentPinExpiresUnixSecs = 0L
+            currentPairingUri = ""
+        }
+        if (srv != null) {
+            val approvals = runCatching { srv.listPendingApprovals() }.getOrNull().orEmpty()
+            val attempts = runCatching { srv.listPairingAttempts() }.getOrNull().orEmpty()
+            val prev = latestSnapshot
+            val probeState = prev.copy(
+                hostServerRunning = true,
+                pendingApprovals = approvals,
+            )
+            val alert = accessAlert(accessAlerts, probeState, attempts)
+            if (prev.accessAlert?.key != alert?.key) {
+                latestSnapshot = probeState.copy(accessAlert = alert)
+                mainHandler.post { if (!destroyed.get() && instance === this) runCatching { notifyAccess(alert) } }
+            }
+        }
+        if (daemon != null && (hadEvents || lastNotifiedFileOfferKey != null)) {
+            val pendingFiles = runCatching { daemon.pendingFiles() }.getOrNull().orEmpty()
+            val firstOffer = pendingFiles.firstOrNull()
+            val offerKey = firstOffer?.let { "${it.deviceId}:${it.transferId}:${pendingFiles.size}" }
+            if (offerKey != lastNotifiedFileOfferKey) {
+                lastNotifiedFileOfferKey = offerKey
+                val peers = if (firstOffer != null) {
+                    runCatching { daemon.listPairedDevices() }.getOrNull().orEmpty()
+                } else {
+                    emptyList()
+                }
+                mainHandler.post {
+                    if (!destroyed.get() && instance === this) {
+                        runCatching { notifyIncomingFileOffer(firstOffer, peers) }
+                    }
+                }
+            }
         }
     }
 
@@ -1174,10 +1401,11 @@ class PrismLinkPeerService : Service() {
             hostId = srvStatus?.hostId.orEmpty(),
             shortFingerprint = srvStatus?.shortFingerprint.orEmpty(),
             peerDeviceId = daemonStatus?.deviceId.orEmpty(),
+            peerDeviceName = daemonStatus?.deviceName.orEmpty().ifBlank { Build.MODEL ?: "PrismLink Android" },
             hostTcpPort = srvStatus?.tcpPort?.toInt() ?: 48989,
             hostUdpPort = srvStatus?.udpPort?.toInt() ?: 48989,
             peerTcpPort = daemonStatus?.listenPort?.toInt() ?: 48990,
-            lanIp = resolveLanIpv4(),
+            lanIp = cachedLanIpv4.ifEmpty { resolveLanIpv4().also { cachedLanIpv4 = it } },
             pin = currentPin,
             pinExpiresUnixSecs = currentPinExpiresUnixSecs,
             pairingUri = currentPairingUri,
@@ -1489,8 +1717,12 @@ class PrismLinkPeerService : Service() {
         )
 
         fun addSnapshotListener(listener: (AndroidHostServiceSnapshot) -> Unit) {
+            val wasEmpty = snapshotListeners.isEmpty()
             snapshotListeners.add(listener)
             listener(currentSnapshot())
+            if (wasEmpty) {
+                refreshSnapshot()
+            }
         }
 
         fun removeSnapshotListener(listener: (AndroidHostServiceSnapshot) -> Unit) {
@@ -1504,7 +1736,8 @@ class PrismLinkPeerService : Service() {
                 independentVirtualDisplay = sp.getBoolean("independent_virtual_display", false),
                 turnOffPhysicalScreen = sp.getBoolean("turn_off_physical_screen", false),
                 enableAudioCapture = sp.getBoolean("enable_audio_capture", true),
-                collaborationEnabled = sp.getBoolean("collaboration_enabled", false),
+                collaborationEnabled = sp.getBoolean("collaboration_enabled", true),
+                localDeviceName = sp.getString("local_device_name", "") ?: "",
                 maxResolutionEdge = sp.getInt("max_resolution_edge", 1920),
                 maxFps = sp.getInt("max_fps", 60),
                 preferredCodec = sp.getString("preferred_codec", "auto") ?: "auto",
@@ -1553,6 +1786,44 @@ class PrismLinkPeerService : Service() {
                 .edit().putBoolean("collaboration_enabled", enabled).apply()
             if (!enabled) clearSyncedClipboardCache(context.applicationContext)
             syncService(context)
+        }
+
+        fun setLocalDeviceName(context: Context, name: String, done: (Boolean) -> Unit = {}) {
+            val clean = name.trim().filterNot { it.isISOControl() }.take(64)
+            if (clean.isEmpty()) return done(false)
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putString("local_device_name", clean).apply()
+            val svc = instance
+            if (svc == null) {
+                done(true)
+                return
+            }
+            val scheduled = svc.postToScheduler {
+                val ok = runCatching { activeDaemon?.setLocalDeviceName(clean) }.isSuccess
+                svc.publishServiceSnapshot()
+                svc.mainHandler.post { done(ok) }
+            }
+            if (!scheduled) svc.mainHandler.post { done(false) }
+        }
+
+        fun renamePeer(deviceId: String, alias: String?, done: (Boolean) -> Unit = {}) {
+            val svc = instance ?: return done(false)
+            val scheduled = svc.postToScheduler {
+                val ok = runCatching {
+                    activeDaemon?.renamePeer(deviceId, alias?.trim()?.ifEmpty { null })
+                }.isSuccess
+                svc.publishServiceSnapshot()
+                svc.mainHandler.post { done(ok) }
+            }
+            if (!scheduled) svc.mainHandler.post { done(false) }
+        }
+
+        fun reconnectAllPeers() {
+            val svc = instance ?: return
+            svc.postToScheduler {
+                runCatching { activeDaemon?.reconnectAll() }
+                svc.publishServiceSnapshot()
+            }
         }
 
         fun syncService(context: Context) {
@@ -1657,48 +1928,58 @@ class PrismLinkPeerService : Service() {
             }
             svc.mainHandler.post {
                 if (svc.destroyed.get()) return@post
-                val launched = PrismLinkNotificationListener.instance
+                // Only launch active notifications via their verified PendingIntent; do not blindly
+                // cold-launch arbitrary packages after a notification has already been dismissed.
+                PrismLinkNotificationListener.instance
                     ?.launchNotificationOnVirtualDisplay(notifKey, targetDisplayId)
-                if (launched == NotificationLaunchResult.LAUNCHED ||
-                    launched == NotificationLaunchResult.LOCKED_NEEDS_PHYSICAL_UNLOCK
-                ) {
-                    return@post
-                }
-                // Fallback when the notification PendingIntent was already consumed/dismissed:
-                // launch the package's main activity if device is unlocked.
-                val km = svc.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-                if (km?.isDeviceLocked == true || packageName.isBlank()) return@post
-                val launchIntent = runCatching {
-                    svc.packageManager.getLaunchIntentForPackage(packageName)
-                }.getOrNull() ?: return@post
-                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                runCatching {
-                    if (targetDisplayId > 0) {
-                        val opts = ActivityOptions.makeBasic()
-                            .setLaunchDisplayId(targetDisplayId)
-                            .toBundle()
-                        svc.startActivity(launchIntent, opts)
-                    } else {
-                        svc.startActivity(launchIntent)
-                    }
-                }
             }
         }
 
         fun resolveLanIpv4(): String {
             runCatching {
                 val ifaces = NetworkInterface.getNetworkInterfaces() ?: return ""
+                val candidates = mutableListOf<Pair<Int, String>>()
                 while (ifaces.hasMoreElements()) {
                     val nif = ifaces.nextElement()
                     if (!nif.isUp || nif.isLoopback) continue
+                    val name = nif.name.orEmpty().lowercase()
+                    val isTunnelOrCell = name.startsWith("tun") ||
+                        name.startsWith("tap") ||
+                        name.startsWith("wg") ||
+                        name.startsWith("rmnet") ||
+                        name.startsWith("ccmni") ||
+                        name.startsWith("pdp") ||
+                        name.startsWith("dummy")
+                    val isWifiOrEth = name.startsWith("wlan") ||
+                        name.startsWith("wifi") ||
+                        name.startsWith("eth") ||
+                        name.startsWith("en")
                     val addrs = nif.inetAddresses
                     while (addrs.hasMoreElements()) {
                         val a = addrs.nextElement()
                         if (a is Inet4Address && !a.isLoopbackAddress && !a.isLinkLocalAddress) {
-                            return a.hostAddress.orEmpty()
+                            val ip = a.hostAddress.orEmpty()
+                            if (ip.isEmpty()) continue
+                            val bytes = a.address
+                            val b0 = bytes[0].toInt() and 0xff
+                            val b1 = bytes[1].toInt() and 0xff
+                            val ipTier = when {
+                                b0 == 192 && b1 == 168 -> 0
+                                b0 == 10 -> 1
+                                b0 == 172 && b1 in 16..31 -> 2
+                                b0 == 100 && b1 in 64..127 -> 3
+                                else -> 4
+                            }
+                            val ifaceTier = when {
+                                isWifiOrEth && !isTunnelOrCell -> 0
+                                !isTunnelOrCell -> 10
+                                else -> 20
+                            }
+                            candidates.add((ifaceTier + ipTier) to ip)
                         }
                     }
                 }
+                return candidates.minByOrNull { it.first }?.second.orEmpty()
             }
             return ""
         }

@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -67,7 +68,7 @@ fn default_lan_auto_fetch_mb() -> u32 {
 pub struct PerPeerAcl {
     #[serde(default = "default_true")]
     pub allow_telemetry: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub allow_clipboard: bool,
     /// When true, incoming clipboard entries stay in PrismLink's in-app history stream
     /// without overwriting the OS system clipboard (useful for Android / Do-Not-Disturb).
@@ -105,7 +106,7 @@ impl Default for PerPeerAcl {
     fn default() -> Self {
         Self {
             allow_telemetry: true,
-            allow_clipboard: false,
+            allow_clipboard: true,
             clipboard_in_app_only: false,
             clipboard_auto_fetch_lan_mb: default_lan_auto_fetch_mb(),
             allow_file_share: true,
@@ -122,6 +123,28 @@ impl Default for PerPeerAcl {
 }
 
 impl PerPeerAcl {
+    /// Fail-closed deny-all policy used when tearing down or blocking a peer's access.
+    pub fn deny_all() -> Self {
+        let mut rules = BTreeMap::new();
+        for feature in ["clipboard", "files", "notifications", "media", "remote"] {
+            rules.insert(format!("block.{feature}"), true);
+        }
+        Self {
+            allow_telemetry: false,
+            allow_clipboard: false,
+            clipboard_in_app_only: true,
+            clipboard_auto_fetch_lan_mb: 0,
+            allow_file_share: false,
+            allow_notifications: false,
+            allow_media_control: false,
+            allow_touchpad: false,
+            allow_remote_fs: false,
+            allow_remote_commands: false,
+            incoming_remote_control: IncomingRemotePolicy::Deny,
+            rules,
+            migration_review: false,
+        }
+    }
     pub fn to_proto(&self) -> PerPeerAclProto {
         PerPeerAclProto {
             rules: self.rules.clone().into_iter().collect(),
@@ -160,26 +183,53 @@ impl PerPeerAcl {
         }
     }
 
+    /// Canonical incoming remote-control policy after enforcing cross-scene `block.remote`.
+    pub fn effective_incoming_remote_policy(&self) -> IncomingRemotePolicy {
+        if self.blocked("remote") {
+            IncomingRemotePolicy::Deny
+        } else {
+            self.incoming_remote_control
+        }
+    }
+
+    /// Whether remote-session clipboard is permitted (ignoring incoming remote policy, for outgoing sessions).
+    pub fn allows_outgoing_remote_clipboard(&self) -> bool {
+        self.allows_plugin("core.clipboard")
+            && self.rules.get("remote.clipboard").copied().unwrap_or(true)
+            && self.permits("clipboard.send.text")
+            && self.permits("clipboard.receive.text")
+            && self.permits("clipboard.send.image")
+            && self.permits("clipboard.receive.image")
+    }
+
+    /// Whether remote-session file transfer is permitted (ignoring incoming remote policy, for outgoing sessions).
+    pub fn allows_outgoing_remote_files(&self) -> bool {
+        self.allows_plugin("core.fileshare")
+            && self.rules.get("remote.files").copied().unwrap_or(true)
+            && self.permits("files.send.file")
+            && self.permits("files.receive.file")
+    }
+
     pub fn permits(&self, key: &str) -> bool {
         let scope = key.split('.').next().unwrap_or_default();
         let allowed = match scope {
             "remote" => {
-                if self.incoming_remote_control == IncomingRemotePolicy::Deny
-                    || self.blocked("remote")
-                {
+                if self.effective_incoming_remote_policy() == IncomingRemotePolicy::Deny {
+                    return false;
+                }
+                if self.rules.get(key) == Some(&false) {
                     return false;
                 }
                 match key {
-                    "remote.clipboard" if self.blocked("clipboard") => return false,
-                    "remote.files" if self.blocked("files") => return false,
-                    "remote.input" | "remote.clipboard" | "remote.files" | "remote.gamepad"
-                    | "remote.power" => {
-                        return self
-                            .rules
-                            .get(key)
-                            .copied()
-                            .unwrap_or(key == "remote.input");
+                    // Keyboard/mouse and gamepad are enabled by default during remote control
+                    // unless explicitly denied by a persisted or migrated rule.
+                    "remote.input" | "remote.gamepad" | "remote.power" => {
+                        return self.rules.get(key).copied().unwrap_or(true);
                     }
+                    // Clipboard and file transfer follow the unified collaboration ACL while
+                    // still honoring any explicit historical `remote.* = false` or directional denial.
+                    "remote.clipboard" => return self.allows_outgoing_remote_clipboard(),
+                    "remote.files" => return self.allows_outgoing_remote_files(),
                     _ => return false,
                 }
             }
@@ -217,6 +267,7 @@ impl PerPeerAcl {
 
     fn legacy() -> Self {
         Self {
+            allow_clipboard: false,
             migration_review: true,
             ..Self::default()
         }
@@ -244,6 +295,9 @@ pub struct PairedDeviceRecord {
     #[serde(default)]
     pub ed25519_pubkey_hex: String,
     pub display_name: String,
+    /// User-defined local alias that is never overwritten by remote handshakes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_alias: Option<String>,
     #[serde(default)]
     pub platform_os: String,
     #[serde(default)]
@@ -260,6 +314,40 @@ pub struct PairedDeviceRecord {
     pub tcp_port: u16,
     #[serde(default)]
     pub acl: PerPeerAcl,
+}
+
+impl PairedDeviceRecord {
+    /// Preferred UI display name: local `custom_alias` when set, otherwise remote `display_name`.
+    pub fn effective_name(&self) -> &str {
+        self.custom_alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.display_name)
+    }
+
+    /// Update or clear the user-defined local alias (sanitized, capped at 64 chars).
+    pub fn set_custom_alias(&mut self, alias: Option<String>) {
+        self.custom_alias = alias.and_then(|raw| {
+            let cleaned: String = raw
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(64)
+                .collect();
+            (!cleaned.is_empty()).then_some(cleaned)
+        });
+    }
+
+    /// Promote `ip` to the front of `addresses` while keeping up to 8 deduplicated fallback IPs.
+    pub fn merge_address(&mut self, ip: IpAddr) {
+        let canonical = ip.to_canonical().to_string();
+        self.addresses.retain(|existing| existing != &canonical);
+        self.addresses.insert(0, canonical);
+        self.addresses.truncate(8);
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -297,27 +385,78 @@ impl DeviceTrustStore {
     }
 
     pub fn from_toml_str(raw: &str) -> Result<Self, PluginError> {
+        let raw_val: toml::Value = toml::from_str(raw)
+            .map_err(|e| PluginError::Config(format!("invalid paired_devices.toml: {e}")))?;
         let parsed: PairedDevicesFile = toml::from_str(raw)
             .map_err(|e| PluginError::Config(format!("invalid paired_devices.toml: {e}")))?;
         let mut devices = BTreeMap::new();
-        if parsed.schema_version > 3 {
+        if parsed.schema_version > 4 {
             return Err(PluginError::Config(
                 "unsupported paired device schema".into(),
             ));
         }
-        for mut rec in parsed.devices {
+        let raw_devices = raw_val.get("devices").and_then(|v| v.as_array());
+        for (idx, mut rec) in parsed.devices.into_iter().enumerate() {
+            let has_allow_clipboard = raw_devices
+                .and_then(|arr| arr.get(idx))
+                .and_then(|d| d.get("acl"))
+                .and_then(|a| a.as_table())
+                .is_some_and(|t| t.contains_key("allow_clipboard"));
+            if !has_allow_clipboard {
+                // Omitted `allow_clipboard` in v2/v3 meant `false` (`#[serde(default)]`);
+                // in partial/hand-edited v4 records, also fail closed rather than widening.
+                rec.acl.allow_clipboard = false;
+                if !rec.revoked && !rec.acl.blocked("clipboard") {
+                    rec.acl.migration_review = true;
+                }
+            }
             if parsed.schema_version < 3 {
-                // v2 auto-enabled clipboard and notifications, and copied skip_approval
-                // even for PIN pairing. Neither value proves explicit user consent.
+                // v2 auto-enabled notifications and copied skip_approval even for PIN pairing.
+                // Neither proves explicit user consent; fail closed across clipboard and remote sub-caps.
                 rec.acl.allow_clipboard = false;
                 rec.acl.allow_notifications = false;
                 rec.acl.rules.clear();
+                for legacy_key in [
+                    "remote.clipboard",
+                    "remote.files",
+                    "remote.power",
+                    "remote.gamepad",
+                ] {
+                    rec.acl.rules.insert(legacy_key.to_owned(), false);
+                }
                 if rec.acl.incoming_remote_control == IncomingRemotePolicy::Unattended
                     && rec.trust_source == "migrated_v02_authorized_client"
                 {
                     rec.acl.incoming_remote_control = IncomingRemotePolicy::Ask;
                 }
                 rec.acl.migration_review = !rec.revoked;
+            } else if parsed.schema_version == 3 {
+                // v3 -> v4: NEVER widen prior denials or ungranted v3 default-off capabilities.
+                // New pairings get v4 defaults via `PerPeerAcl::default()`, while existing v3 peers
+                // keep `allow_clipboard = false` disabled (entering `migration_review` if not blocked)
+                // and materialize absent/false `remote.*` rules as explicit `false`.
+                if rec.acl.blocked("clipboard") {
+                    rec.acl.allow_clipboard = false;
+                } else if !rec.revoked && !rec.acl.allow_clipboard {
+                    rec.acl.migration_review = true;
+                }
+                for legacy_key in [
+                    "remote.clipboard",
+                    "remote.files",
+                    "remote.power",
+                    "remote.gamepad",
+                ] {
+                    if rec.acl.rules.get(legacy_key) == Some(&true) {
+                        // Explicitly granted in v3 -> prune redundant `true` under v4 default-on.
+                        rec.acl.rules.remove(legacy_key);
+                    } else {
+                        // Absent or `false` in v3 meant denied -> preserve denial explicitly in v4.
+                        rec.acl.rules.insert(legacy_key.to_owned(), false);
+                    }
+                }
+            }
+            if rec.tcp_port == 0 {
+                rec.tcp_port = 48990;
             }
             devices.insert(rec.device_id, rec);
         }
@@ -330,7 +469,7 @@ impl DeviceTrustStore {
     pub fn to_toml_string(&self) -> Result<String, PluginError> {
         let file = PairedDevicesFile {
             revocation_generation: self.revocation_generation,
-            schema_version: 3,
+            schema_version: 4,
             devices: self.devices.values().cloned().collect(),
         };
         toml::to_string_pretty(&file).map_err(|e| {
@@ -340,6 +479,8 @@ impl DeviceTrustStore {
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), PluginError> {
         let data = self.to_toml_string()?;
+        // Verify serialized output parses back cleanly before replacing the on-disk trust store.
+        Self::from_toml_str(&data)?;
         atomic_write_secret_file(path, data.as_bytes())
     }
 
@@ -405,6 +546,16 @@ impl DeviceTrustStore {
     ) -> Option<PairedDeviceRecord> {
         let rec = self.devices.get_mut(device_id)?;
         rec.acl = acl;
+        Some(rec.clone())
+    }
+
+    pub fn set_custom_alias(
+        &mut self,
+        device_id: &DeviceId,
+        alias: Option<String>,
+    ) -> Option<PairedDeviceRecord> {
+        let rec = self.devices.get_mut(device_id)?;
+        rec.set_custom_alias(alias);
         Some(rec.clone())
     }
 
@@ -560,12 +711,21 @@ pub fn migrate_v02_config_dir(
         atomic_create_secret_file_if_absent(&legacy_host_key_path, seed.as_slice())?;
     }
     let is_initial_migration = !paired_path.try_exists()?;
-    let mut store = DeviceTrustStore::load_from_path(&paired_path)?;
+    let existing_raw = if !is_initial_migration {
+        Some(fs::read_to_string(&paired_path)?)
+    } else {
+        None
+    };
+    let old_schema_version = existing_raw
+        .as_deref()
+        .and_then(|s| toml::from_str::<PairedDevicesFile>(s).ok())
+        .map(|v| v.schema_version);
+    let mut store = match existing_raw.as_deref() {
+        Some(raw) => DeviceTrustStore::from_toml_str(raw)?,
+        None => DeviceTrustStore::new(),
+    };
     let now_unix = now_unix_secs();
-    let mut dirty = is_initial_migration
-        || fs::read_to_string(&paired_path).ok().is_some_and(|s| {
-            toml::from_str::<PairedDevicesFile>(&s).is_ok_and(|v| v.schema_version < 3)
-        });
+    let mut dirty = is_initial_migration || old_schema_version.is_some_and(|v| v < 4);
 
     // Only import legacy v0.2 trust stores once during initial v0.2 -> 2.0 migration.
     // Prevents later HostServer `authorized_clients.toml` changes from silently upgrading
@@ -589,6 +749,7 @@ pub fn migrate_v02_config_dir(
                 } else {
                     client.client_name
                 },
+                custom_alias: None,
                 platform_os: String::new(),
                 paired_at_unix: now_unix,
                 last_seen_unix: 0,
@@ -635,6 +796,7 @@ pub fn migrate_v02_config_dir(
                 } else {
                     host.display_name
                 },
+                custom_alias: None,
                 platform_os: host.platform_os,
                 paired_at_unix: now_unix,
                 last_seen_unix: 0,
@@ -654,7 +816,15 @@ pub fn migrate_v02_config_dir(
     }
 
     if dirty {
+        if let (Some(raw), Some(old_ver)) = (existing_raw.as_deref(), old_schema_version)
+            && old_ver < 4
+        {
+            let backup_path = data_dir.join(format!("paired_devices.toml.v{old_ver}.bak"));
+            atomic_create_secret_file_if_absent(&backup_path, raw.as_bytes())?;
+        }
         store.save_to_path(&paired_path)?;
+        // Verify persisted store reloads cleanly from disk.
+        let _ = DeviceTrustStore::load_from_path(&paired_path)?;
     }
 
     Ok((identity, store, report))
@@ -733,16 +903,20 @@ pub fn purge_legacy_authorized_client(
 }
 
 /// Serialize read-modify-write operations across the native Host and the peer daemon.
-pub fn lock_store(dir: &Path) -> Result<fs::File, PluginError> {
+pub fn lock_named_file(dir: &Path, lock_name: &str) -> Result<fs::File, PluginError> {
     fs::create_dir_all(dir)?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join(".paired_devices.lock"))?;
+        .open(dir.join(lock_name))?;
     fs2::FileExt::lock_exclusive(&file)?;
     Ok(file)
+}
+
+pub fn lock_store(dir: &Path) -> Result<fs::File, PluginError> {
+    lock_named_file(dir, ".paired_devices.lock")
 }
 
 /// Seed missing roles from one identity, never replace independent keys already pinned by peers.
@@ -835,6 +1009,7 @@ pub fn import_desktop_dir(old: &Path, host: &Path, client: &Path) -> Result<(), 
                 store.upsert(PairedDeviceRecord {
                     device_id: h.host_id,
                     display_name: h.display_name,
+                    custom_alias: None,
                     platform_os: h.platform_os,
                     ed25519_pubkey_hex: String::new(),
                     addresses: h.addresses,

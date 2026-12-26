@@ -1,16 +1,22 @@
 //! Bind commands to one SMTC session. WASAPI volume is advertised only if a
 //! single audio session can be matched, never by changing the default output.
-use super::{MediaControlAction as Action, MediaStateMsg, thumbnail};
+use super::{
+    MediaControlAction as Action, MediaStateMsg, cached_cover_lookup, cached_cover_thumbnail,
+    notify_media_changed,
+};
 use prismlink_protocol::proto::MediaPlaybackStateProto as Playback;
+use std::collections::HashMap;
 use std::sync::{OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use windows::{
+    Foundation::TypedEventHandler,
     Media::Control::{
         GlobalSystemMediaTransportControlsSession as Session,
         GlobalSystemMediaTransportControlsSessionManager as Manager,
         GlobalSystemMediaTransportControlsSessionMediaProperties as Props,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
+        MediaPropertiesChangedEventArgs, PlaybackInfoChangedEventArgs, SessionsChangedEventArgs,
     },
     Storage::Streams::DataReader,
     Win32::{
@@ -29,10 +35,11 @@ use windows::{
             WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
         },
     },
-    core::{Interface, PWSTR},
+    core::{Interface, PWSTR, Ref},
 };
 
 type Response = Result<Vec<MediaStateMsg>, String>;
+type PidIdentityCache = HashMap<u32, (Instant, Option<String>)>;
 struct Request {
     operation: Option<(String, Action)>,
     reply: oneshot::Sender<Response>,
@@ -73,28 +80,30 @@ pub async fn execute(id: &str, action: Action) -> Result<(), String> {
     request(Some((id.into(), action))).await.map(|_| ())
 }
 
+pub fn start_event_watcher() {
+    tokio::spawn(async move {
+        let _ = request(None).await;
+    });
+}
+
 fn worker(rx: mpsc::Receiver<Request>) {
     // SAFETY: a dedicated thread, balanced initialization after all session
     // objects are released.
     if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
         return;
     }
-    let mut current = None;
+    let mut current: Option<Registry> = None;
     loop {
-        match rx.recv_timeout(Duration::from_secs(15)) {
+        match rx.recv_timeout(Duration::from_secs(60)) {
             Ok(req) => {
                 if req.reply.is_closed() {
                     continue;
                 }
                 if current.is_none() {
-                    current =
-                        Manager::RequestAsync()
-                            .and_then(|op| op.join())
-                            .ok()
-                            .map(|manager| Registry {
-                                manager,
-                                entries: Vec::new(),
-                            });
+                    current = Manager::RequestAsync()
+                        .and_then(|op| op.join())
+                        .ok()
+                        .map(Registry::new);
                 }
                 let result = current
                     .as_mut()
@@ -102,7 +111,11 @@ fn worker(rx: mpsc::Receiver<Request>) {
                     .and_then(|registry| registry.handle(&req));
                 let _ = req.reply.send(result);
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => current = None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(reg) = current.as_mut() {
+                    reg.prune_pid_cache();
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -116,14 +129,64 @@ struct Entry {
     session: Session,
     id: String,
     app: String,
+    playback_token: Option<i64>,
+    media_token: Option<i64>,
 }
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        if let Some(tok) = self.playback_token.take() {
+            let _ = self.session.RemovePlaybackInfoChanged(tok);
+        }
+        if let Some(tok) = self.media_token.take() {
+            let _ = self.session.RemoveMediaPropertiesChanged(tok);
+        }
+    }
+}
+
 struct Registry {
     manager: Manager,
+    sessions_token: Option<i64>,
     entries: Vec<Entry>,
+    pid_cache: PidIdentityCache,
 }
+
+impl Drop for Registry {
+    fn drop(&mut self) {
+        self.entries.clear();
+        if let Some(tok) = self.sessions_token.take() {
+            let _ = self.manager.RemoveSessionsChanged(tok);
+        }
+    }
+}
+
 impl Registry {
+    fn new(manager: Manager) -> Self {
+        let handler = TypedEventHandler::new(
+            |_sender: Ref<Manager>, _args: Ref<SessionsChangedEventArgs>| {
+                notify_media_changed();
+                Ok(())
+            },
+        );
+        let sessions_token = manager.SessionsChanged(&handler).ok();
+        Self {
+            manager,
+            sessions_token,
+            entries: Vec::new(),
+            pid_cache: HashMap::new(),
+        }
+    }
+
+    fn prune_pid_cache(&mut self) {
+        let now = Instant::now();
+        self.pid_cache
+            .retain(|_, (ts, _)| now.saturating_duration_since(*ts) < Duration::from_secs(30));
+    }
+
     fn handle(&mut self, req: &Request) -> Response {
+        self.prune_pid_cache();
         let sessions = self.manager.GetSessions().map_err(failed)?;
+        let mut old_entries = std::mem::take(&mut self.entries);
         let mut entries = vec![];
         for i in 0..sessions.Size().map_err(failed)?.min(16) {
             let Ok(session) = sessions.GetAt(i) else {
@@ -133,79 +196,136 @@ impl Registry {
                 continue;
             };
             let app = name.to_string();
-            let id = self
-                .entries
+            if let Some(pos) = old_entries
                 .iter()
-                .find(|s| s.session == session && s.app == app)
-                .map(|s| s.id.clone())
-                .unwrap_or_else(|| format!("smtc-{:032x}", rand::random::<u128>()));
-            entries.push(Entry { session, id, app });
-        }
-        self.entries = entries;
-        let volume = |s: &Entry| {
-            if self.entries.iter().filter(|p| p.app == s.app).count() != 1 {
-                return None;
+                .position(|s| s.session == session && s.app == app)
+            {
+                entries.push(old_entries.swap_remove(pos));
+            } else {
+                let id = format!("smtc-{:032x}", rand::random::<u128>());
+                let playback_token = session
+                    .PlaybackInfoChanged(&TypedEventHandler::new(
+                        |_s: Ref<Session>, _a: Ref<PlaybackInfoChangedEventArgs>| {
+                            notify_media_changed();
+                            Ok(())
+                        },
+                    ))
+                    .ok();
+                let media_token = session
+                    .MediaPropertiesChanged(&TypedEventHandler::new(
+                        |_s: Ref<Session>, _a: Ref<MediaPropertiesChangedEventArgs>| {
+                            notify_media_changed();
+                            Ok(())
+                        },
+                    ))
+                    .ok();
+                entries.push(Entry {
+                    session,
+                    id,
+                    app,
+                    playback_token,
+                    media_token,
+                });
             }
-            audio_session(&s.app)
-        };
+        }
+        drop(old_entries);
+        self.entries = entries;
         if let Some((id, action)) = &req.operation {
-            let entry = self
+            let idx = self
                 .entries
                 .iter()
-                .find(|p| p.id == *id)
+                .position(|p| p.id == *id)
                 .ok_or("player_unavailable")?;
-            let level = volume(entry);
+            let app = self.entries[idx].app.clone();
+            let unique = self.entries.iter().filter(|p| p.app == app).count() == 1;
+            let level = if unique {
+                audio_session(&app, &mut self.pid_cache)
+            } else {
+                None
+            };
             if req.reply.is_closed() {
                 return Err("timeout".into());
             }
-            command(&entry.session, level, *action)?;
+            command(&self.entries[idx].session, level, *action)?;
             return Ok(vec![]);
         }
-        Ok(self
-            .entries
-            .iter()
-            .filter_map(|entry| snapshot(entry, volume(entry)).ok())
-            .collect())
+        let mut out = Vec::with_capacity(self.entries.len());
+        for idx in 0..self.entries.len() {
+            let app = self.entries[idx].app.clone();
+            let unique = self.entries.iter().filter(|p| p.app == app).count() == 1;
+            let level = if unique {
+                audio_session(&app, &mut self.pid_cache)
+            } else {
+                None
+            };
+            if let Ok(row) = snapshot(&self.entries[idx], level) {
+                out.push(row);
+            }
+        }
+        Ok(out)
     }
 }
 
-fn matches_app(pid: u32, app: &str) -> bool {
-    if pid == 0 || app.is_empty() {
-        return false;
+fn resolve_pid_identity(pid: u32, cache: &mut PidIdentityCache) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let now = Instant::now();
+    if let Some((ts, cached)) = cache.get(&pid)
+        && now.saturating_duration_since(*ts) < Duration::from_secs(30)
+    {
+        return cached.clone();
     }
     // SAFETY: PROCESS_QUERY_LIMITED_INFORMATION is read-only. The UTF-16
     // buffers live through the calls and this function owns the handle.
-    unsafe {
-        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
-        };
-        let mut buf = [0_u16; 1024];
-        let mut len = buf.len() as u32;
-        let matched = if GetApplicationUserModelId(process, &mut len, Some(PWSTR(buf.as_mut_ptr())))
-            .is_ok()
-        {
-            String::from_utf16_lossy(&buf[..len.saturating_sub(1) as usize])
-                .eq_ignore_ascii_case(app)
-        } else {
-            len = buf.len() as u32;
-            QueryFullProcessImageNameW(
-                process,
-                PROCESS_NAME_WIN32,
-                PWSTR(buf.as_mut_ptr()),
-                &mut len,
-            )
-            .is_ok()
-                && String::from_utf16_lossy(&buf[..len as usize])
-                    .rsplit('\\')
-                    .next()
-                    .is_some_and(|exe| exe.eq_ignore_ascii_case(app))
-        };
-        let _ = CloseHandle(process);
-        matched
+    let resolved = unsafe {
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            .ok()
+            .and_then(|process| {
+                let mut buf = [0_u16; 1024];
+                let mut len = buf.len() as u32;
+                let ident =
+                    if GetApplicationUserModelId(process, &mut len, Some(PWSTR(buf.as_mut_ptr())))
+                        .is_ok()
+                    {
+                        Some(String::from_utf16_lossy(
+                            &buf[..len.saturating_sub(1) as usize],
+                        ))
+                    } else {
+                        len = buf.len() as u32;
+                        QueryFullProcessImageNameW(
+                            process,
+                            PROCESS_NAME_WIN32,
+                            PWSTR(buf.as_mut_ptr()),
+                            &mut len,
+                        )
+                        .ok()
+                        .and_then(|_| {
+                            String::from_utf16_lossy(&buf[..len as usize])
+                                .rsplit('\\')
+                                .next()
+                                .map(str::to_owned)
+                        })
+                    };
+                let _ = CloseHandle(process);
+                ident
+            })
+    };
+    if cache.len() >= 128 {
+        cache.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < Duration::from_secs(30));
     }
+    cache.insert(pid, (now, resolved.clone()));
+    resolved
 }
 
-fn audio_session(app: &str) -> Option<ISimpleAudioVolume> {
+fn matches_app(pid: u32, app: &str, cache: &mut PidIdentityCache) -> bool {
+    if pid == 0 || app.is_empty() {
+        return false;
+    }
+    resolve_pid_identity(pid, cache).is_some_and(|ident| ident.eq_ignore_ascii_case(app))
+}
+
+fn audio_session(app: &str, pid_cache: &mut PidIdentityCache) -> Option<ISimpleAudioVolume> {
     // SAFETY: queried on the MTA worker, interfaces remain on that thread.
     unsafe {
         let devices: IMMDeviceEnumerator =
@@ -230,7 +350,7 @@ fn audio_session(app: &str) -> Option<ISimpleAudioVolume> {
             let Ok(pid) = info.GetProcessId() else {
                 continue;
             };
-            if matches_app(pid, app) {
+            if matches_app(pid, app, pid_cache) {
                 if result.is_some() {
                     return None;
                 }
@@ -241,7 +361,10 @@ fn audio_session(app: &str) -> Option<ISimpleAudioVolume> {
     }
 }
 
-fn art(props: &Props) -> Option<Vec<u8>> {
+fn art(cache_key: &str, props: &Props) -> Option<Vec<u8>> {
+    if let Some(hit) = cached_cover_lookup(cache_key) {
+        return Some(hit);
+    }
     let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.join().ok()?;
     let len = u32::try_from(stream.Size().ok()?).ok()?;
     if len == 0 || len > 2 * 1024 * 1024 {
@@ -253,7 +376,7 @@ fn art(props: &Props) -> Option<Vec<u8>> {
     }
     let mut bytes = vec![0; len as usize];
     reader.ReadBytes(&mut bytes).ok()?;
-    thumbnail(&bytes)
+    cached_cover_thumbnail(cache_key, &bytes)
 }
 
 fn snapshot(
@@ -303,7 +426,8 @@ fn snapshot(
         .chars()
         .take(200)
         .collect();
-    if let Some(bytes) = art(&metadata) {
+    let cover_key = format!("win|{}|{}|{}", entry.app, row.album, row.track_id);
+    if let Some(bytes) = art(&cover_key, &metadata) {
         row.cover_mime = "image/jpeg".into();
         row.cover_thumbnail = bytes.into();
     }

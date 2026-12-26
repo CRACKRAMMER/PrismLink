@@ -60,6 +60,10 @@ struct HostCli {
     #[arg(long, default_value_t = false)]
     require_pin_always: bool,
 
+    /// Optional path to `host.toml` configuration file (overrides default platform location).
+    #[arg(long)]
+    config: Option<PathBuf>,
+
     /// Persistent directory for Ed25519 identity & trusted clients (defaults to platform user data dir).
     #[arg(long)]
     data_dir: Option<PathBuf>,
@@ -128,7 +132,7 @@ where
         )
         .try_init();
 
-    let settings_path = default_host_settings_path();
+    let settings_path = cli.config.unwrap_or_else(default_host_settings_path);
     let persisted_opt = PersistedHostSettings::load_or_default(&settings_path)
         .ok()
         .flatten();

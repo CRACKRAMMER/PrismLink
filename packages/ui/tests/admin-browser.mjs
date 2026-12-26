@@ -61,13 +61,34 @@ async function check(browser, locale) {
       files.push(request);
       return route.fulfill({ json: { session_id: request.session_id, transfer_started: true, sha256: "abcd" } });
     }
-    if (pathname.endsWith("/chat")) {
-      if (route.request().method() === "GET") return route.fulfill({ json: history });
+    if (pathname === "/admin/api/chat" || pathname.endsWith("/chat")) {
+      if (route.request().method() === "GET") {
+        if (pathname === "/admin/api/chat") {
+          return route.fulfill({
+            json: {
+              messages: history,
+              participants: overview.active_sessions.map((s) => ({
+                session_id: s.session_id,
+                client_name: s.client_name,
+                transport: s.transport,
+                is_controller: true,
+              })),
+              idle_clear_secs: 300,
+            },
+          });
+        }
+        return route.fulfill({ json: history });
+      }
+      if (route.request().method() === "DELETE") {
+        const cleared = history.length;
+        history.length = 0;
+        return route.fulfill({ json: { cleared } });
+      }
       const { text } = route.request().postDataJSON();
       sent.push({ pathname, text });
       if (sent.length === 1) return route.fulfill(failure);
-      history.push({ message_id: 1, sender_name: "Host", text, from_host: true });
-      return route.fulfill({ json: history[0] });
+      history.push({ message_id: history.length + 1, sender_name: "Host", text, from_host: true, timestamp_unix: 1800000001 });
+      return route.fulfill({ json: history.at(-1) });
     }
     if (pathname === "/admin/api/audit") return route.fulfill(await audit);
     if (pathname === "/admin/api/config/export") return route.fulfill(failure);
@@ -137,8 +158,9 @@ async function check(browser, locale) {
   await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
   await tabs.locator('[aria-selected="true"]').focus();
   for (const [key, id] of [
-    ["Home", "pair"], ["ArrowLeft", "health"], ["ArrowRight", "pair"], ["ArrowRight", "network"],
-    ["ArrowRight", "capture"], ["ArrowRight", "peripherals"], ["ArrowRight", "ops"], ["End", "health"],
+    ["Home", "pair"], ["ArrowLeft", "health"], ["ArrowRight", "pair"], ["ArrowRight", "chat"],
+    ["ArrowRight", "network"], ["ArrowRight", "capture"], ["ArrowRight", "peripherals"],
+    ["ArrowRight", "ops"], ["End", "health"],
   ]) {
     await page.keyboard.press(key);
     await tabs.locator(`#admin-tab-${id}[aria-selected=true]:focus`).waitFor();
@@ -171,29 +193,23 @@ async function check(browser, locale) {
   await updatePanel.getByText(/错误详情|Error details/).click();
   await updatePanel.getByText(/Test offline/).waitFor();
   await noOverflow();
-  await page.locator("#admin-tab-pair").click();
-  const buttons = page.getByRole("button", { name: /^(Chat|聊天)$/ });
-  const reply = page.getByRole("textbox", { name: /Reply to client|回复客户端消息/ });
-  await buttons.first().click();
+  await page.locator("#admin-tab-chat").click();
+  const reply = page.getByRole("textbox", { name: /Send message to room|向会议室发送消息/ });
   await reply.fill("草稿");
   await reply.dispatchEvent("keydown", { key: "Enter", isComposing: true });
   await reply.dispatchEvent("keydown", { key: "Enter", repeat: true });
   await page.locator("#admin-tab-health").click();
-  await page.locator("#admin-tab-pair").click();
-  assert.equal(await reply.inputValue(), "草稿");
-  await buttons.last().click();
-  assert.equal(await reply.inputValue(), "");
-  await buttons.first().click();
+  await page.locator("#admin-tab-chat").click();
   assert.equal(await reply.inputValue(), "草稿");
   assert.equal(sent.length, 0);
-  const failedSend = page.waitForResponse(res => res.url().endsWith("/chat") && res.status() === 503);
+  const failedSend = page.waitForResponse(res => res.url().endsWith("/admin/api/chat") && res.status() === 503);
   await reply.press("Enter");
   await failedSend;
   assert.equal(await reply.inputValue(), "草稿");
   await page.getByRole("button", { name: /^(Send|发送)$/ }).click();
   await page.getByRole("log").getByText(/草稿/).waitFor();
   assert.equal(await reply.inputValue(), "");
-  assert.deepEqual(sent, Array(2).fill({ pathname: "/admin/api/sessions/1/chat", text: "草稿" }));
+  assert.deepEqual(sent, Array(2).fill({ pathname: "/admin/api/chat", text: "草稿" }));
   await noOverflow();
   await tabs.locator("#admin-tab-peripherals").click();
   const pathInput = page.getByLabel(zh ? "本机文件路径" : "Local file path", { exact: true });

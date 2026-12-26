@@ -111,7 +111,7 @@ internal object AndroidCollaborationBridge : AndroidCollaborationCallback {
         return runCatching {
             val active = players(listener)
             val player = active[playerId] ?: return "player_unavailable"
-            if (command == "set_volume" || command == "mute" || command == "unmute") {
+            if (command == "set_volume" || command == "mute" || command == "unmute" || command == "toggle_mute") {
                 val info = player.playbackInfo
                 if (!canAdjust(info, active.values)) return "unsupported"
                 if (command != "set_volume" && info?.playbackType != MediaController.PlaybackInfo.PLAYBACK_TYPE_LOCAL) {
@@ -122,6 +122,13 @@ internal object AndroidCollaborationBridge : AndroidCollaborationCallback {
             when (command) {
                 "play" -> controls.play()
                 "pause" -> controls.pause()
+                "play_pause" -> {
+                    if (player.playbackState?.state == PlaybackState.STATE_PLAYING) {
+                        controls.pause()
+                    } else {
+                        controls.play()
+                    }
+                }
                 "next" -> controls.skipToNext()
                 "previous" -> controls.skipToPrevious()
                 "seek" -> controls.seekTo(value.toLong().coerceAtLeast(0L))
@@ -131,6 +138,7 @@ internal object AndroidCollaborationBridge : AndroidCollaborationCallback {
                 }
                 "mute" -> player.adjustVolume(AudioManager.ADJUST_MUTE, 0)
                 "unmute" -> player.adjustVolume(AudioManager.ADJUST_UNMUTE, 0)
+                "toggle_mute" -> player.adjustVolume(AudioManager.ADJUST_TOGGLE_MUTE, 0)
                 else -> return "unsupported"
             }
             ""

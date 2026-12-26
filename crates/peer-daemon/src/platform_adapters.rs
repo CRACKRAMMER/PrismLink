@@ -5,10 +5,14 @@
 //! - Safe validated `http(s)` URL open via system default browser (`xdg-open` / `open` / `cmd /C start`)
 
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+use std::collections::VecDeque;
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 use std::path::PathBuf;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 use std::process::Stdio;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::Duration;
@@ -20,7 +24,10 @@ use prismlink_plugin_core::{
 };
 use prismlink_protocol::DeviceId;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+use prismlink_protocol::proto::MediaPlaybackStateProto;
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 use tokio::process::Command;
+use tokio::sync::Notify;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 use tokio::sync::Semaphore;
 use tracing::debug;
@@ -260,18 +267,53 @@ mod player;
 
 pub struct DesktopMediaBridge;
 
+static LOCAL_MEDIA_PLAYING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn media_change_notify() -> Arc<Notify> {
+    static NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
+    Arc::clone(NOTIFY.get_or_init(|| Arc::new(Notify::new())))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) fn notify_media_changed() {
+    media_change_notify().notify_one();
+}
+
+pub(crate) fn is_local_media_playing() -> bool {
+    LOCAL_MEDIA_PLAYING.load(Ordering::Acquire)
+}
+
+pub(crate) fn start_media_event_watcher() {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        static STARTED: OnceLock<()> = OnceLock::new();
+        STARTED.get_or_init(|| {
+            player::start_event_watcher();
+        });
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[async_trait]
 impl MediaPlatformBridge for DesktopMediaBridge {
     async fn players(&self) -> Result<Vec<MediaStateMsg>, String> {
-        player::players().await
+        let rows = player::players().await?;
+        let any_playing = rows
+            .iter()
+            .any(|r| r.playback_state == MediaPlaybackStateProto::MediaPlaybackPlaying as i32);
+        LOCAL_MEDIA_PLAYING.store(any_playing, Ordering::Release);
+        Ok(rows)
     }
     async fn execute_targeted(
         &self,
         player_id: &str,
         action: MediaControlAction,
     ) -> Result<(), String> {
-        player::execute(player_id, action).await
+        let res = player::execute(player_id, action).await;
+        if res.is_ok() {
+            notify_media_changed();
+        }
+        res
     }
 }
 
@@ -284,6 +326,59 @@ impl MediaPlatformBridge for DesktopMediaBridge {
     async fn execute_targeted(&self, _: &str, _: MediaControlAction) -> Result<(), String> {
         Err("unsupported".into())
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+const COVER_CACHE_CAPACITY: usize = 32;
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+type CoverCache = Mutex<VecDeque<(String, Vec<u8>)>>;
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn cover_cache() -> &'static CoverCache {
+    static CACHE: OnceLock<CoverCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(COVER_CACHE_CAPACITY)))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[allow(dead_code)]
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) fn cached_cover_lookup(key: &str) -> Option<Vec<u8>> {
+    let mut cache = cover_cache().lock().unwrap();
+    if let Some(pos) = cache.iter().position(|(k, _)| k == key)
+        && let Some((k, v)) = cache.remove(pos)
+    {
+        let out = v.clone();
+        cache.push_front((k, v));
+        return Some(out);
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+pub(crate) fn cached_cover_thumbnail(key: &str, raw: &[u8]) -> Option<Vec<u8>> {
+    if let Some(hit) = cached_cover_lookup(key) {
+        return Some(hit);
+    }
+    let encoded = thumbnail(raw)?;
+    let mut cache = cover_cache().lock().unwrap();
+    if let Some(pos) = cache.iter().position(|(k, _)| k == key) {
+        cache.remove(pos);
+    }
+    while cache.len() >= COVER_CACHE_CAPACITY {
+        cache.pop_back();
+    }
+    cache.push_front((key.to_owned(), encoded.clone()));
+    Some(encoded)
 }
 
 /// Decode only bounded, in-memory bytes from the local player. No remote

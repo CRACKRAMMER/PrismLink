@@ -59,6 +59,9 @@ pub fn is_sensitive_clipboard_metadata(meta: &ClipboardOsMetadata) -> bool {
             lower.as_str(),
             // Linux KDE / Wayland / KeePassXC / CopyQ / freedesktop password manager markers
             "x-kde-passwordmanagerhint"
+                | "application/x-kde-passwordmanagerhint"
+                | "org.freedesktop.portal.clipboard.sensitive"
+                | "x-password-manager-hint"
                 | "application/x-password-manager"
                 | "application/x-keepass-secret"
                 | "application/x-keepassxc-secret"
@@ -98,9 +101,31 @@ pub fn is_sensitive_prismlink_payload(text: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("prismlink://pair?")
-        || ((lower.starts_with("http://") || lower.starts_with("https://"))
-            && lower.contains("/#pin="))
+    lower.contains("prismlink://pair?")
+        || ((lower.contains("http://") || lower.contains("https://")) && lower.contains("/#pin="))
+}
+
+/// Strict allowlist + magic-byte validation for remote clipboard thumbnails (`<= 15 KiB`).
+/// Rejects SVGs, HTML, malformed MIME parameters, or mismatched headers.
+pub fn validate_clipboard_thumbnail(bytes: &[u8], mime: &str) -> Option<(Vec<u8>, String)> {
+    if bytes.is_empty() || bytes.len() > CLIPBOARD_THUMBNAIL_MAX_BYTES {
+        return None;
+    }
+    let norm_mime = mime.trim().to_ascii_lowercase();
+    match norm_mime.as_str() {
+        "image/png" if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") => {
+            Some((bytes.to_vec(), "image/png".to_owned()))
+        }
+        "image/jpeg" if bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) => {
+            Some((bytes.to_vec(), "image/jpeg".to_owned()))
+        }
+        "image/webp"
+            if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" =>
+        {
+            Some((bytes.to_vec(), "image/webp".to_owned()))
+        }
+        _ => None,
+    }
 }
 
 /// Validate inbound clipboard PNG payload magic header and bounded dimensions without full pixel decode.
@@ -294,6 +319,108 @@ fn encode_bounded_thumbnail(img: &image::DynamicImage) -> Result<(Vec<u8>, Strin
     Err("unable to compress clipboard thumbnail under 15 KiB".into())
 }
 
+/// Compact Base64 serde helper for thumbnail/cover `Vec<u8>` fields across JSON IPC boundaries.
+/// Serializes as a standard Base64 string (eliminating ~3.6x JSON decimal-array bloat) while
+/// deserializing BOTH Base64 strings and legacy `[u8]` sequences for backward compatibility.
+pub mod serde_bytes_b64 {
+    use serde::{Deserializer, Serializer, de};
+
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    pub fn encode(input: &[u8]) -> String {
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((triple >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(triple & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    pub fn decode(input: &str) -> Result<Vec<u8>, String> {
+        let mut vals = Vec::with_capacity(input.len());
+        for b in input.bytes() {
+            if b.is_ascii_whitespace() {
+                continue;
+            }
+            if b == b'=' {
+                vals.push(64u8);
+                continue;
+            }
+            let v = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return Err("invalid base64 character".into()),
+            };
+            vals.push(v);
+        }
+        if !vals.len().is_multiple_of(4) {
+            return Err("invalid base64 length".into());
+        }
+        let mut out = Vec::with_capacity((vals.len() / 4) * 3);
+        for chunk in vals.chunks_exact(4) {
+            if chunk[0] == 64 || chunk[1] == 64 {
+                return Err("invalid base64 padding".into());
+            }
+            out.push((chunk[0] << 2) | (chunk[1] >> 4));
+            if chunk[2] != 64 {
+                out.push((chunk[1] << 4) | (chunk[2] >> 2));
+                if chunk[3] != 64 {
+                    out.push((chunk[2] << 6) | chunk[3]);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct BytesOrB64Visitor;
+        impl<'de> de::Visitor<'de> for BytesOrB64Visitor {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a base64 string or byte sequence")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v.is_empty() {
+                    return Ok(Vec::new());
+                }
+                decode(v).map_err(E::custom)
+            }
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(65_536));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_any(BytesOrB64Visitor)
+    }
+}
+
 /// Single entry in the bounded 50-item cross-device Clipboard V2 history stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardHistoryItem {
@@ -308,12 +435,19 @@ pub struct ClipboardHistoryItem {
     /// Present directly when `< 64 KiB` plain text; `None` for images and `>= 64 KiB` text until fetched.
     pub inline_text: Option<String>,
     pub preview_text: String,
+    #[serde(with = "serde_bytes_b64", default)]
     pub thumbnail_bytes: Vec<u8>,
     pub thumbnail_mime: String,
     pub image_width: u32,
     pub image_height: u32,
     pub blob_id: Option<String>,
     pub local_blob_ready: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    /// `true` ONLY when this item originated on the local OS clipboard or was explicitly applied
+    /// to the local OS clipboard (prevents `clipboard_in_app_only` peer items leaking to Host V1/WebRTC guests).
+    #[serde(default)]
+    pub applied_to_os: bool,
 }
 
 /// Decision for how a newly received remote Clipboard V2 item should be applied locally.
@@ -433,6 +567,42 @@ impl ClipboardV2History {
         }
     }
 
+    pub fn delete_item(&mut self, item_id: &str) -> bool {
+        let before = self.items.len();
+        self.items.retain(|i| i.item_id != item_id);
+        self.items.len() != before
+    }
+
+    pub fn clear_history(&mut self, include_pinned: bool) -> usize {
+        let before = self.items.len();
+        if include_pinned {
+            self.items.clear();
+        } else {
+            self.items.retain(|i| i.pinned);
+        }
+        before.saturating_sub(self.items.len())
+    }
+
+    pub fn toggle_pin(&mut self, item_id: &str) -> Option<bool> {
+        let item = self.items.iter_mut().find(|i| i.item_id == item_id)?;
+        item.pinned = !item.pinned;
+        Some(item.pinned)
+    }
+
+    pub fn latest(&self) -> Option<ClipboardHistoryItem> {
+        self.items.front().cloned()
+    }
+
+    pub fn latest_os_applied(&self) -> Option<ClipboardHistoryItem> {
+        self.items.iter().find(|i| i.applied_to_os).cloned()
+    }
+
+    pub fn mark_applied_to_os(&mut self, item_id: &str) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.item_id == item_id) {
+            item.applied_to_os = true;
+        }
+    }
+
     /// Arm the 500ms BLAKE3 write-back anti-loop guard right before writing remote content to OS clipboard.
     pub fn arm_remote_anti_loop(&mut self, now: Instant, blake3_hash: [u8; 32]) {
         self.last_remote_hash = Some(blake3_hash);
@@ -520,12 +690,23 @@ impl ClipboardV2History {
         action
     }
 
-    fn push_bounded(&mut self, item: ClipboardHistoryItem) {
-        // Deduplicate identical hash already in queue by moving to front
+    fn push_bounded(&mut self, mut item: ClipboardHistoryItem) {
+        // Deduplicate identical hash already in queue while preserving pinned status
+        let was_pinned = self
+            .items
+            .iter()
+            .any(|existing| existing.blake3_hash == item.blake3_hash && existing.pinned);
+        if was_pinned {
+            item.pinned = true;
+        }
         self.items
             .retain(|existing| existing.blake3_hash != item.blake3_hash);
         while self.items.len() >= self.max_items {
-            self.items.pop_back();
+            if let Some(pos) = self.items.iter().rposition(|existing| !existing.pinned) {
+                self.items.remove(pos);
+            } else {
+                self.items.pop_back();
+            }
         }
         self.items.push_front(item);
     }
@@ -781,6 +962,8 @@ mod tests {
             image_height: 0,
             blob_id: None,
             local_blob_ready: true,
+            pinned: false,
+            applied_to_os: true,
         }
     }
 
@@ -1003,6 +1186,8 @@ mod tests {
             image_height: 0,
             blob_id: None,
             local_blob_ready: true,
+            pinned: false,
+            applied_to_os: true,
         };
         assert_eq!(
             hist.ingest_local(
@@ -1021,5 +1206,38 @@ mod tests {
             .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
             .unwrap();
         assert_eq!(validate_clipboard_png_bytes(&png).unwrap(), (4, 4));
+    }
+
+    #[test]
+    fn clipboard_history_pin_delete_and_clear_preserve_pinned_items() {
+        let mut hist = ClipboardV2History::with_capacity(3, Duration::from_millis(500));
+        let t0 = Instant::now();
+        for i in 0..3 {
+            hist.ingest_local(
+                t0,
+                &ClipboardOsMetadata::default(),
+                make_text_item(&format!("i-{i}"), &format!("text-{i}")),
+            );
+        }
+        // Pin the oldest item ("i-0"), then push two more -> pinned item MUST survive FIFO eviction!
+        assert_eq!(hist.toggle_pin("i-0"), Some(true));
+        hist.ingest_local(
+            t0,
+            &ClipboardOsMetadata::default(),
+            make_text_item("i-3", "text-3"),
+        );
+        hist.ingest_local(
+            t0,
+            &ClipboardOsMetadata::default(),
+            make_text_item("i-4", "text-4"),
+        );
+        assert!(hist.find_by_item_id("i-0").is_some());
+        assert!(hist.find_by_item_id("i-1").is_none());
+
+        // Clear unpinned keeps i-0; delete_item removes it
+        assert_eq!(hist.clear_history(false), 2);
+        assert_eq!(hist.len(), 1);
+        assert!(hist.delete_item("i-0"));
+        assert!(hist.is_empty());
     }
 }

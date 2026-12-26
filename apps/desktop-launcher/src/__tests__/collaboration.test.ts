@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { normalizeDaemonEvent } from "../tauriBridge";
 import {
   joinTarget,
   pairingTarget,
@@ -155,5 +156,34 @@ describe("collaboration connection and trust recovery", () => {
       collaborationFailure("background PrismLink user-session daemon is not reachable", false).message,
     ).toContain("daemon");
     expect(collaborationFailure("bad input 123456", true).message).not.toContain("123456");
+    expect(
+      collaborationFailure(
+        "[ERR_PAKE_PIN_INVALID] Pairing code verification failed (wrong or expired PIN)",
+        false,
+      ).pairAgain,
+    ).toBe(true);
+    expect(
+      collaborationFailure(
+        "[ERR_PROTOCOL_UPGRADE_REQUIRED] plaintext PIN pairing is disabled; please upgrade both devices to PAKE pairing",
+        false,
+      ).message,
+    ).toContain("Update PrismLink");
+    expect(
+      collaborationFailure(
+        "[ERR_IDENTITY_MISMATCH] peer NodeId mismatch: expected a, got b",
+        false,
+      ).pairAgain,
+    ).toBe(false);
+  });
+
+  it("normalizes Rust DaemonIpcEvent snake_case wire payloads and drops heartbeats", () => {
+    expect(normalizeDaemonEvent({ event: "clipboard_changed" })).toEqual({ event: "clipboard_changed" });
+    expect(normalizeDaemonEvent({ event: "pairing_generation_changed" })).toEqual({
+      event: "pairing_generation_changed",
+    });
+    expect(normalizeDaemonEvent({ event: "peers_changed" })).toEqual({ event: "peers_changed" });
+    expect(normalizeDaemonEvent({ event: "config_reloaded" })).toEqual({ event: "config_reloaded" });
+    expect(normalizeDaemonEvent({ event: "heartbeat" })).toBeNull();
+    expect(normalizeDaemonEvent({ event: "unknown_event" })).toBeNull();
   });
 });

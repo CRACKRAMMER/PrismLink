@@ -411,9 +411,9 @@ void *pl_sck_vt_create(
         del.audioCb = audio_cb;
         del.audioUserdata = audio_userdata;
         del.constantFps = (constant_fps != 0 && video_cb != NULL) ? 1 : 0;
-        uint32_t clampedFps = (fps >= 15 && fps <= 240) ? fps : 60;
+        uint32_t clampedFps = (fps >= 1 && fps <= 240) ? fps : 60;
         del.frameIntervalNs = (uint64_t)(NSEC_PER_SEC / clampedFps);
-        del.scratchAnnexB = [NSMutableData dataWithCapacity:256 * 1024];
+        del.scratchAnnexB = video_cb ? [NSMutableData dataWithCapacity:256 * 1024] : nil;
 
         VTCompressionSessionRef vt = NULL;
         if (video_cb) {

@@ -1,6 +1,7 @@
 [Unit]
 Description=PrismLink Low-Latency Remote Desktop Host
 After=graphical-session.target pipewire.service
+Wants=prismlink-daemon.service
 PartOf=graphical-session.target
 
 [Service]

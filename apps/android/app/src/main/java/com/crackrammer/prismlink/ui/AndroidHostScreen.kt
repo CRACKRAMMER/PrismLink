@@ -126,8 +126,11 @@ fun AndroidHostScreen(
     var adbConnectPort by remember { mutableStateOf("") }
     var showManualAdb by remember { mutableStateOf(false) }
     var showQualityPrefs by remember { mutableStateOf(false) }
+    var binderToken by remember { mutableStateOf<String?>(null) }
+    var binderTokenExpiresUnixSecs by remember { mutableLongStateOf(0L) }
     var pairingWatchSecs by remember { mutableIntStateOf(0) }
     var pairingWatchJob by remember { mutableStateOf<Job?>(null) }
+    var pendingEnableNotice by remember { mutableStateOf<String?>(null) }
 
     DisposableEffect(Unit) {
         onDispose { pairingWatchJob?.cancel() }
@@ -140,9 +143,24 @@ fun AndroidHostScreen(
 
     val notifPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
-    ) { _ ->
+    ) { granted ->
         PrismLinkPeerService.startAndSyncHost(context, enableHost = true)
         prefs = PrismLinkPeerService.loadPrefs(context)
+        val deferred = pendingEnableNotice
+        pendingEnableNotice = null
+        if (!granted) {
+            onShowNotice(
+                if (zh) "已开启被控服务，但通知权限被拒绝：后台常驻与入站审批提醒将无法弹出，建议在系统设置中允许通知。"
+                else "Host started, but notification permission was denied: background status and incoming approval alerts will not appear.",
+            )
+        } else if (deferred != null) {
+            onShowNotice(deferred)
+        } else if (!snapshot.privilegeStatus.active) {
+            onShowNotice(
+                if (zh) "已启动后台服务，请在下方完成 Root 或无线 ADB 提权激活"
+                else "Service started. Activate Root or Wireless ADB below to accept streams.",
+            )
+        }
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -172,7 +190,8 @@ fun AndroidHostScreen(
     }
 
     val needsCountdownTick = (snapshot.pin.isNotBlank() && snapshot.pinExpiresUnixSecs > 0L) ||
-        snapshot.pendingApprovals.isNotEmpty()
+        snapshot.pendingApprovals.isNotEmpty() ||
+        (binderToken != null && binderTokenExpiresUnixSecs > nowUnixSecs)
     LaunchedEffect(needsCountdownTick) {
         if (!needsCountdownTick) return@LaunchedEffect
         while (true) {
@@ -203,22 +222,26 @@ fun AndroidHostScreen(
         onShowNotice(toast)
     }
 
-    fun triggerEnableHost() {
+    fun triggerEnableHost(onImmediateSuccessNotice: String? = null): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) {
+            pendingEnableNotice = onImmediateSuccessNotice
             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            return
+            return false
         }
         PrismLinkPeerService.startAndSyncHost(context, enableHost = true)
         prefs = PrismLinkPeerService.loadPrefs(context)
-        if (!snapshot.privilegeStatus.active) {
+        if (onImmediateSuccessNotice != null) {
+            onShowNotice(onImmediateSuccessNotice)
+        } else if (!snapshot.privilegeStatus.active) {
             onShowNotice(
                 if (zh) "已启动后台服务，请在下方完成 Root 或无线 ADB 提权激活"
                 else "Service started. Activate Root or Wireless ADB below to accept streams.",
             )
         }
+        return true
     }
 
     val preferRoot = snapshot.privilegeStatus.preferRoot(rootAvailable == true)
@@ -269,13 +292,13 @@ fun AndroidHostScreen(
         scope.launch {
             try {
                 val res = withContext(Dispatchers.IO) { PrivilegeManager.autoActivateBestAvailable(context) }
-                triggerEnableHost()
-                if (res.active) {
-                    onShowNotice(
-                        if (zh) "已自动激活并开启被控 (${res.tier.name}, UID ${res.uid})"
-                        else "Auto-activated & started Host (${res.tier.name}, UID ${res.uid})",
-                    )
+                val notice = if (res.active) {
+                    if (zh) "已自动激活并开启被控 (${res.tier.name}, UID ${res.uid})"
+                    else "Auto-activated & started Host (${res.tier.name}, UID ${res.uid})"
+                } else {
+                    null
                 }
+                triggerEnableHost(onImmediateSuccessNotice = notice)
             } finally {
                 busyAction = null
             }
@@ -559,7 +582,12 @@ fun AndroidHostScreen(
                         IconButton(onClick = {
                             copyToClipboard("PrismLink Android Host", addrText, if (zh) "已复制地址：$addrText" else "Copied: $addrText")
                         }) {
-                            Icon(PrismIcons.Copy, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(18.dp))
+                            Icon(
+                                PrismIcons.Copy,
+                                contentDescription = if (zh) "复制本机被控地址" else "Copy host address",
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(18.dp),
+                            )
                         }
                     }
 
@@ -604,13 +632,23 @@ fun AndroidHostScreen(
                                             sensitive = true,
                                         )
                                     }) {
-                                        Icon(PrismIcons.Copy, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(18.dp))
+                                        Icon(
+                                            PrismIcons.Copy,
+                                            contentDescription = if (zh) "复制 6 位配对 PIN" else "Copy 6-digit PIN",
+                                            tint = colors.textSecondary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
                                     }
                                     IconButton(onClick = {
                                         PrismLinkPeerService.refreshPairingPin()
                                         onShowNotice(if (zh) "已重新生成 60s 一次性配对 PIN" else "Issued fresh 60s PIN")
                                     }) {
-                                        Icon(PrismIcons.Refresh, contentDescription = null, tint = colors.accentPrimary, modifier = Modifier.size(18.dp))
+                                        Icon(
+                                            PrismIcons.Refresh,
+                                            contentDescription = if (zh) "刷新 6 位配对 PIN" else "Refresh 6-digit PIN",
+                                            tint = colors.accentPrimary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
                                     }
                                 }
                             }
@@ -1063,10 +1101,13 @@ fun AndroidHostScreen(
                         OutlinedButton(
                             onClick = {
                                 val token = PrivilegeManager.issueBinderToken()
+                                binderToken = token
+                                binderTokenExpiresUnixSecs = System.currentTimeMillis() / 1000L + 120L
+                                nowUnixSecs = System.currentTimeMillis() / 1000L
                                 copyToClipboard(
                                     "PrismLink Binder Token",
                                     token,
-                                    if (zh) "已安全复制电脑激活令牌（60 秒有效，不会同步）" else "Activation token copied (60s TTL, sensitive)",
+                                    if (zh) "已生成并安全复制电脑 CLI 激活令牌（120 秒有效，不会同步）" else "Activation token copied (120s TTL, sensitive)",
                                     sensitive = true,
                                 )
                             },
@@ -1075,7 +1116,62 @@ fun AndroidHostScreen(
                         ) {
                             Icon(PrismIcons.Key, contentDescription = null, modifier = Modifier.size(15.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (zh) "生成并复制电脑激活令牌 (Binder Token)" else "Copy Desktop Activation Token", fontSize = 12.sp)
+                            Text(if (zh) "生成电脑 CLI 激活令牌 (Binder Token)" else "Generate Desktop CLI Activation Token", fontSize = 12.sp)
+                        }
+                        val tokenRemain = (binderTokenExpiresUnixSecs - nowUnixSecs).coerceAtLeast(0L)
+                        val activeToken = binderToken?.takeIf { tokenRemain > 0L }
+                        if (activeToken != null) {
+                            val cliHint = "prismlink adb activate --host ${snapshot.lanIp.ifBlank { "<PHONE_IP>" }} --port ${adbConnectPort.ifBlank { "<PORT>" }} --token $activeToken"
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .border(1.dp, colors.accentPrimary.copy(alpha = 0.35f), RoundedCornerShape(10.dp)),
+                                color = colors.elevatedSurface,
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = if (zh) "一次性激活令牌（剩余 ${tokenRemain}s）" else "One-Time Token (${tokenRemain}s left)",
+                                            color = colors.accentPrimary,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        TextButton(
+                                            onClick = {
+                                                copyToClipboard(
+                                                    "PrismLink Binder Token",
+                                                    activeToken,
+                                                    if (zh) "已复制激活令牌（不会同步）" else "Token copied (sensitive)",
+                                                    sensitive = true,
+                                                )
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                        ) {
+                                            Text(if (zh) "复制令牌" else "Copy Token", fontSize = 11.5.sp)
+                                        }
+                                    }
+                                    Text(
+                                        text = activeToken,
+                                        color = colors.textPrimary,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                    Text(
+                                        text = if (zh) "电脑端命令：$cliHint" else "Desktop CLI: $cliHint",
+                                        color = colors.textMuted,
+                                        fontSize = 10.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1184,6 +1280,11 @@ fun AndroidHostScreen(
                     )
                 }
                 if (showQualityPrefs) {
+                    val notifyReconnectIfCapturing = {
+                        if (snapshot.capturing) {
+                            onShowNotice(if (zh) "画质/编码偏好已保存，重新连接后生效" else "Quality/codec preference saved; takes effect on reconnect")
+                        }
+                    }
                     Text(if (zh) "最大分辨率长边上限" else "Max Resolution Long Edge", color = colors.textSecondary, fontSize = 12.sp)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf(0 to (if (zh) "原生" else "Native"), 1920 to "1080p", 1280 to "720p").forEach { (edge, lbl) ->
@@ -1193,6 +1294,7 @@ fun AndroidHostScreen(
                                     val next = prefs.copy(maxResolutionEdge = edge)
                                     prefs = next
                                     PrismLinkPeerService.savePrefs(context, next)
+                                    notifyReconnectIfCapturing()
                                 },
                                 label = { Text(lbl, fontSize = 12.sp) },
                             )
@@ -1207,6 +1309,7 @@ fun AndroidHostScreen(
                                     val next = prefs.copy(maxFps = fpsCap)
                                     prefs = next
                                     PrismLinkPeerService.savePrefs(context, next)
+                                    notifyReconnectIfCapturing()
                                 },
                                 label = { Text("${fpsCap}fps", fontSize = 12.sp) },
                             )
@@ -1221,6 +1324,7 @@ fun AndroidHostScreen(
                                     val next = prefs.copy(preferredCodec = c)
                                     prefs = next
                                     PrismLinkPeerService.savePrefs(context, next)
+                                    notifyReconnectIfCapturing()
                                 },
                                 label = { Text(lbl, fontSize = 12.sp) },
                             )
@@ -1271,7 +1375,12 @@ fun AndroidHostScreen(
                             IconButton(onClick = {
                                 revokeId = dev.clientId
                             }) {
-                                Icon(PrismIcons.Trash, contentDescription = null, tint = colors.statusDanger, modifier = Modifier.size(17.dp))
+                                Icon(
+                                    PrismIcons.Trash,
+                                    contentDescription = if (zh) "解除设备配对" else "Remove paired device",
+                                    tint = colors.statusDanger,
+                                    modifier = Modifier.size(17.dp),
+                                )
                             }
                         }
                     }

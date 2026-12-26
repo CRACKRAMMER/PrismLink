@@ -98,6 +98,7 @@ export const PinSixBox: React.FC<PinSixBoxProps> = ({
             disabled={disabled}
             aria-label={zh ? `配对码第 ${i + 1} 位` : `PIN digit ${i + 1}`}
             aria-invalid={error || undefined}
+            onFocus={(ev) => ev.currentTarget.select()}
             onChange={(ev) => {
               const nextVal = ev.target.value;
               if (nextVal === "") {
@@ -106,7 +107,20 @@ export const PinSixBox: React.FC<PinSixBoxProps> = ({
                 onChange(arr.join(""));
                 return;
               }
-              applyDigits(nextVal, i);
+              if (nextVal.trim().startsWith("prismlink://pair?")) {
+                applyDigits(nextVal, i);
+                return;
+              }
+              const nextClean = nextVal.replace(/\D/g, "");
+              if (!nextClean) return;
+              // If user typed a single new digit into an already-occupied box, overwrite cleanly
+              // instead of concatenating old+new and spilling into the next cell.
+              if (ch && nextClean.length === 2) {
+                const typed = nextClean[0] === ch ? nextClean[1] : nextClean[0];
+                applyDigits(typed, i);
+                return;
+              }
+              applyDigits(nextClean, i);
             }}
             onKeyDown={(ev) => {
               if (ev.key === "Backspace" && !ch && i > 0) {

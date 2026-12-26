@@ -1,12 +1,25 @@
-import { useState } from "react";
-import { Bell, ChevronDown, Clipboard, FileUp, Laptop, Link2, Monitor, MonitorSmartphone, Smartphone } from "lucide-react";
+import { useEffect, useState } from "react";
+import {
+  Bell,
+  ChevronDown,
+  ChevronRight,
+  Clipboard,
+  ExternalLink,
+  FileUp,
+  Laptop,
+  Link2,
+  Monitor,
+  MonitorSmartphone,
+  Smartphone,
+} from "lucide-react";
 import { Button, Input, Select } from "../controls";
 import { CollaborationMedia } from "./CollaborationMedia";
-import { PeerPermissions } from "./PeerPermissions";
-import type { CollaborationHubProps } from "./collaborationTypes";
+import { DeviceDetailView } from "./DeviceDetailView";
+import { effectivePeerName, type CollaborationHubProps } from "./collaborationTypes";
 import { permits, shareableUrl } from "./collaborationPolicy";
 
 export * from "./collaborationTypes";
+export { DeviceDetailView } from "./DeviceDetailView";
 export { mediaAllowed, mediaFailure, selectPlayer } from "./collaborationPolicy";
 
 function PeerPlatformIcon({ os }: { os: string }) {
@@ -23,14 +36,19 @@ function PeerPlatformIcon({ os }: { os: string }) {
 export function CollaborationHub(props: CollaborationHubProps) {
   const {
     zh = true,
+    localDeviceId,
     busy,
     enabled = true,
     peers,
     notifications,
     clipboardItems,
     onUpdatePeerAcl,
+    onRenamePeer,
     onRingPeer,
     onSelectClipboardItem,
+    onOpenClipboardPopup,
+    onOpenRemotePeer,
+    onClearFocusDevice,
     onReplyNotification,
     onDismissNotification,
     onOpenNotificationRemote,
@@ -42,6 +60,14 @@ export function CollaborationHub(props: CollaborationHubProps) {
     onPairAgain,
     sendingTo,
   } = props;
+
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(props.focusDeviceId ?? null);
+  useEffect(() => {
+    if (props.focusDeviceId) {
+      setSelectedDeviceId(props.focusDeviceId);
+    }
+  }, [props.focusDeviceId]);
+
   // Pin a draft to a device so a reconnect can never redirect it to another peer.
   const [shareUrl, setShareUrl] = useState("");
   const [shareType, setShareType] = useState<"url" | "text">("url");
@@ -49,6 +75,41 @@ export function CollaborationHub(props: CollaborationHubProps) {
   const [reply, setReply] = useState<Record<string, string>>({});
   const revoked = onPairAgain ? peers.filter((p) => p.revoked) : [];
   const paired = peers.filter((p) => !p.revoked);
+  const selectedPeer = selectedDeviceId ? paired.find((p) => p.device_id === selectedDeviceId) : undefined;
+
+  if (selectedPeer) {
+    return (
+      <div data-testid="collaboration-hub">
+        <DeviceDetailView
+          zh={zh}
+          peer={selectedPeer}
+          enabled={enabled}
+          busy={busy}
+          mediaBusy={props.mediaBusy}
+          sendingTo={sendingTo}
+          mediaStates={props.mediaStates}
+          target={props.target}
+          onTargetChange={props.onTargetChange}
+          onBack={() => {
+            setSelectedDeviceId(null);
+            onClearFocusDevice?.();
+          }}
+          onRenamePeer={onRenamePeer}
+          onUpdatePeerAcl={onUpdatePeerAcl}
+          onRevokePeer={onRevokePeer}
+          onRingPeer={onRingPeer}
+          onReconnect={onReconnect}
+          onPairAgain={onPairAgain}
+          onOpenRemotePeer={onOpenRemotePeer}
+          onShareFile={onShareFile}
+          onShareUrl={onShareUrl}
+          onShareText={onShareText}
+          onMediaControl={props.onMediaControl}
+        />
+      </div>
+    );
+  }
+
   const online = enabled ? paired.filter((p) => p.connected) : [];
   const allowed = online.filter(
     (p) =>
@@ -75,12 +136,15 @@ export function CollaborationHub(props: CollaborationHubProps) {
         !p.acl.rules?.["notifications.block." + n.package_name],
     ),
   );
-  const clips = clipboardItems.filter((item) =>
-    paired.some(
-      (p) =>
-        p.device_id === item.origin_device_id &&
-        permits(p.acl, "clipboard", "receive", item.kind === "image" ? "image" : "text"),
-    ),
+  const clips = clipboardItems.filter(
+    (item) =>
+      item.origin_device_id === "local" ||
+      (Boolean(localDeviceId) && item.origin_device_id === localDeviceId) ||
+      paired.some(
+        (p) =>
+          p.device_id === item.origin_device_id &&
+          permits(p.acl, "clipboard", "receive", item.kind === "image" ? "image" : "text"),
+      ),
   );
 
   return (
@@ -128,7 +192,7 @@ export function CollaborationHub(props: CollaborationHubProps) {
             {revoked.map((p) => (
               <div key={p.device_id} className="pl-co-row">
                 <div className="pl-co-grow">
-                  <bdi>{p.display_name}</bdi>
+                  <bdi>{effectivePeerName(p)}</bdi>
                   <small>
                     <bdi>{p.device_id}</bdi>
                   </small>
@@ -140,70 +204,115 @@ export function CollaborationHub(props: CollaborationHubProps) {
             ))}
           </details>
         )}
-        {paired.map((p) => (
-          <details
-            key={p.device_id}
-            open={props.focusDeviceId === p.device_id || undefined}
-            data-testid={`peer-acl-card-${p.device_id}`}
-            className="pl-co-device"
-          >
-            <summary>
-              <span className="pl-section-icon">
-                <PeerPlatformIcon os={p.platform_os} />
-              </span>
-              <span className="pl-co-grow">
-                <b>{p.display_name || p.device_id}</b>
-                <small>
-                  {p.platform_os} ·{" "}
-                  {p.connected && enabled
-                    ? p.via_relay
-                      ? zh
-                        ? "中继"
-                        : "Relay"
-                      : zh
-                        ? "在线"
-                        : "Online"
-                    : !enabled
-                      ? zh
-                        ? "已暂停"
-                        : "Paused"
-                      : zh
-                        ? "离线 · 展开后重新连接"
-                        : "Offline · Expand to reconnect"}
-                  {p.connected && enabled && p.telemetry && p.acl.allow_telemetry && (
-                    <>
-                      {p.telemetry.battery_percent <= 100 && " · " + p.telemetry.battery_percent + "%"}
-                      {p.telemetry.is_charging && (zh ? " 充电中" : " Charging")}
-                      {p.telemetry.android_host_tier !== "none" && " · " + p.telemetry.android_host_tier}
-                    </>
+        {paired.map((p) => {
+          const title = effectivePeerName(p);
+          const hasAlias = Boolean(p.custom_alias?.trim() && p.display_name && p.custom_alias.trim() !== p.display_name);
+          const isMigratedLegacy = p.trust_source === "migrated_v02_known_host";
+          return (
+            <div
+              key={p.device_id}
+              data-testid={`peer-acl-card-${p.device_id}`}
+              className="pl-co-device"
+              style={{
+                padding: "12px 14px",
+                display: "grid",
+                gap: "8px",
+              }}
+            >
+              <div className="pl-row-between">
+                <button
+                  type="button"
+                  className="pl-peer-card-trigger"
+                  onClick={() => setSelectedDeviceId(p.device_id)}
+                >
+                  <span className="pl-section-icon">
+                    <PeerPlatformIcon os={p.platform_os} />
+                  </span>
+                  <div className="pl-co-grow" style={{ minInlineSize: 0 }}>
+                    <div className="pl-row" style={{ gap: "6px" }}>
+                      <b style={{ fontSize: "13.5px" }}>{title}</b>
+                      {hasAlias && (
+                        <small className="pl-text-muted">({p.display_name})</small>
+                      )}
+                      {p.acl.migration_review && (
+                        <small className="pl-co-review">{zh ? "升级后待检查" : "Review after upgrade"}</small>
+                      )}
+                    </div>
+                    <small style={{ display: "block" }} className="pl-text-secondary">
+                      {p.platform_os} ·{" "}
+                      {p.connected && enabled
+                        ? p.via_relay
+                          ? zh
+                            ? "中继"
+                            : "Relay"
+                          : zh
+                            ? "在线"
+                            : "Online"
+                        : !enabled
+                          ? zh
+                            ? "已暂停"
+                            : "Paused"
+                          : isMigratedLegacy
+                            ? zh
+                              ? "离线 · 需重新配对"
+                              : "Offline · Pair again required"
+                            : zh
+                              ? "离线"
+                              : "Offline"}
+                      {p.connected && enabled && p.telemetry && p.acl.allow_telemetry && (
+                        <>
+                          {p.telemetry.battery_percent <= 100 && " · " + p.telemetry.battery_percent + "%"}
+                          {p.telemetry.is_charging && (zh ? " 充电中" : " Charging")}
+                          {p.telemetry.android_host_tier !== "none" && " · " + p.telemetry.android_host_tier}
+                        </>
+                      )}
+                      {!p.connected && enabled && !isMigratedLegacy && p.last_dial_error && (
+                        <> · {p.last_dial_error}</>
+                      )}
+                    </small>
+                  </div>
+                </button>
+                <div className="pl-co-row" style={{ gap: "6px" }}>
+                  {enabled && p.connected && p.acl.allow_telemetry && (
+                    <Button
+                      className="pl-btn"
+                      disabled={busy}
+                      onClick={() => onRingPeer(p.device_id)}
+                    >
+                      {zh ? "响铃找设备" : "Ring device"}
+                    </Button>
                   )}
-                </small>
-                {p.acl.migration_review && (
-                  <small className="pl-co-review">{zh ? "升级后待检查" : "Review after upgrade"}</small>
-                )}
-              </span>
-              <ChevronDown size={16} />
-            </summary>
-            <div className="pl-co-row">
-              {enabled && p.connected && p.acl.allow_telemetry && (
-                <Button className="pl-btn" disabled={busy} onClick={() => onRingPeer(p.device_id)}>
-                  {zh ? "响铃找设备" : "Ring device"}
-                </Button>
-              )}
-              {enabled && !p.connected && onReconnect && (
-                <Button className="pl-btn" disabled={busy} onClick={() => onReconnect(p)}>
-                  {zh ? "重新连接" : "Reconnect"}
-                </Button>
-              )}
-              {enabled && !p.connected && onPairAgain && (
-                <Button className="pl-btn pl-btn-ghost" disabled={busy} onClick={() => onPairAgain(p)}>
-                  {zh ? "重新配对" : "Pair again"}
-                </Button>
-              )}
+                  {enabled && !p.connected && !isMigratedLegacy && onReconnect && (
+                    <Button
+                      className="pl-btn"
+                      disabled={busy}
+                      onClick={() => onReconnect(p)}
+                    >
+                      {zh ? "重新连接" : "Reconnect"}
+                    </Button>
+                  )}
+                  {enabled && !p.connected && onPairAgain && (
+                    <Button
+                      className="pl-btn pl-btn-ghost"
+                      disabled={busy}
+                      onClick={() => onPairAgain(p)}
+                    >
+                      {zh ? "重新配对" : "Pair again"}
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    className="pl-btn"
+                    onClick={() => setSelectedDeviceId(p.device_id)}
+                  >
+                    <span>{zh ? "管理" : "Manage"}</span>
+                    <ChevronRight size={14} aria-hidden="true" />
+                  </Button>
+                </div>
+              </div>
             </div>
-            <PeerPermissions peer={p} zh={zh} busy={!!busy} update={onUpdatePeerAcl} revoke={onRevokePeer} />
-          </details>
-        ))}
+          );
+        })}
       </section>
       {enabled && (
         <div className="pl-co-workspace">
@@ -234,7 +343,7 @@ export function CollaborationHub(props: CollaborationHubProps) {
                     )}
                     {allowed.map((p) => (
                       <option value={p.device_id} key={p.device_id}>
-                        {p.display_name}
+                        {effectivePeerName(p)}
                       </option>
                     ))}
                   </Select>
@@ -306,12 +415,23 @@ export function CollaborationHub(props: CollaborationHubProps) {
               </span>
               <h3 className="pl-section-title">{zh ? "剪贴板历史" : "Clipboard history"}</h3>
               <small>{clips.length} / 50</small>
+              {onOpenClipboardPopup && (
+                <Button
+                  type="button"
+                  className="pl-btn pl-btn-ghost"
+                  style={{ marginInlineStart: "auto", padding: "3px 8px", minBlockSize: "26px", fontSize: "12px" }}
+                  onClick={onOpenClipboardPopup}
+                >
+                  <ExternalLink size={13} aria-hidden="true" />
+                  <span>{zh ? "独立浮窗" : "Pop out"}</span>
+                </Button>
+              )}
             </div>
             {!clips.length && (
               <small>
                 {zh
-                  ? "可在设备权限中开启剪贴板同步。敏感内容会自动过滤。"
-                  : "Enable clipboard sync in device permissions. Sensitive content is filtered."}
+                  ? "剪贴板默认全局开启，本地与已授权设备复制的文本/图片会实时记录于此，敏感内容自动过滤。"
+                  : "Clipboard sync is enabled by default. Text and images copied locally or on trusted peers appear here; sensitive secrets are filtered."}
               </small>
             )}
             <div className="pl-co-scroll">
@@ -353,7 +473,7 @@ export function CollaborationHub(props: CollaborationHubProps) {
               return (
                 <div className="pl-co-inbox" key={key} data-testid={`notif-item-${n.notif_key}`}>
                   <small>
-                    {p.display_name} · {n.app_name}
+                    {effectivePeerName(p)} · {n.app_name}
                   </small>
                   <b>{n.title}</b>
                   <p>

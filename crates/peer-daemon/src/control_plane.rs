@@ -1,7 +1,7 @@
 //! Single-port TLS 1.3 ALPN Control Plane server & outbound dialer (`prismlink-ctrl/2` & `prismlink-bulk/2`).
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -10,9 +10,10 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use prismlink_net::{
     AlpnRoute, BulkTokenRegistry, PeerCollisionDecision, PeerTrustPolicy, TcpMuxReader,
-    build_v2_control_client_config, build_v2_server_config, extract_peer_ed25519_identity,
-    negotiated_alpn_route, read_bulk_proto_msg, read_tcp_mux_frame_limited,
-    resolve_inbound_collision, write_bulk_proto_msg, write_tcp_mux_frame,
+    build_v2_control_client_config, build_v2_server_config, export_pake_channel_binding,
+    extract_peer_ed25519_identity, negotiated_alpn_route, read_bulk_proto_msg,
+    read_tcp_mux_frame_limited, resolve_inbound_collision, write_bulk_proto_msg,
+    write_tcp_mux_frame,
 };
 use prismlink_plugin_core::{
     AndroidHostTier, BulkStreamMeta, ConnectedPeerInfo, ControlPlaneSender, DeviceTrustStore,
@@ -21,12 +22,12 @@ use prismlink_plugin_core::{
 use prismlink_protocol::proto::{
     AndroidHostTierProto, BulkStreamAck, BulkStreamHeader, BulkStreamKindProto, ClientAuthClaim,
     ControlEnvelope, KeepalivePing, KeepalivePong, LinkProfileKind, OpenMediaSessionRequest,
-    OpenMediaSessionResponse, PeerHello, PeerWelcome, PeerWelcomeStatus, PlatformOs,
+    OpenMediaSessionResponse, PakeConfirm, PeerHello, PeerWelcome, PeerWelcomeStatus, PlatformOs,
     PluginEnvelope, client_auth_claim, control_envelope,
 };
 use prismlink_protocol::{
     CONTROL_FRAME_MAX_POST_AUTH, CONTROL_FRAME_MAX_PRE_AUTH, ChannelId, DeviceId, IdentityKeypair,
-    PROTOCOL_VERSION, TcpMuxFrame, prefers_outbound_over_inbound,
+    PROTOCOL_VERSION, PrismPakeSession, TcpMuxFrame, prefers_outbound_over_inbound,
 };
 use prost::Message;
 use rand::{Rng, RngCore};
@@ -73,10 +74,9 @@ pub enum ConnectPeerOutcome {
     DuplicateHandledByReverse,
 }
 
-/// Thread-safe registry of active control-plane connections and in-flight dials.
+/// Thread-safe registry of active control-plane connections and in-flight media requests.
 pub struct PeerConnectionTable {
     active: RwLock<HashMap<DeviceId, ActivePeerConn>>,
-    pending_outbound: Mutex<HashMap<DeviceId, usize>>,
     pending_media_responses:
         Mutex<HashMap<(DeviceId, u64), oneshot::Sender<OpenMediaSessionResponse>>>,
     next_request_id: AtomicU64,
@@ -102,24 +102,6 @@ struct ActivatedControlLoop<S> {
     write_task: tokio::task::JoinHandle<()>,
 }
 
-struct PendingOutboundGuard<'a> {
-    map: &'a Mutex<HashMap<DeviceId, usize>>,
-    peer_id: DeviceId,
-}
-
-impl Drop for PendingOutboundGuard<'_> {
-    fn drop(&mut self) {
-        let mut guard = self.map.lock().unwrap();
-        if let Some(cnt) = guard.get_mut(&self.peer_id) {
-            if *cnt <= 1 {
-                guard.remove(&self.peer_id);
-            } else {
-                *cnt -= 1;
-            }
-        }
-    }
-}
-
 struct PendingMediaResponseGuard<'a> {
     map: &'a Mutex<HashMap<(DeviceId, u64), oneshot::Sender<OpenMediaSessionResponse>>>,
     key: (DeviceId, u64),
@@ -141,7 +123,6 @@ impl PeerConnectionTable {
     pub fn new() -> Self {
         Self {
             active: RwLock::new(HashMap::new()),
-            pending_outbound: Mutex::new(HashMap::new()),
             pending_media_responses: Mutex::new(HashMap::new()),
             next_request_id: AtomicU64::new(1),
         }
@@ -168,27 +149,15 @@ impl PeerConnectionTable {
             .collect()
     }
 
-    fn has_pending_or_recent_outbound(&self, peer_id: &DeviceId) -> bool {
-        if self.pending_outbound.lock().unwrap().contains_key(peer_id) {
-            return true;
-        }
-        self.active.read().unwrap().get(peer_id).is_some_and(|c| {
-            c.direction == ConnDirection::Outbound
-                && c.established_at.elapsed() < SIMULTANEOUS_COLLISION_WINDOW
-        })
-    }
-
-    fn acquire_pending_outbound(&self, peer_id: DeviceId) -> PendingOutboundGuard<'_> {
-        *self
-            .pending_outbound
-            .lock()
+    /// Only consider an ALREADY established outbound connection when deciding whether to
+    /// reject an inbound handshake with `DuplicateKeepReverse`. Never reject a working inbound
+    /// link merely because an outbound dial is pending (it may be hanging on a stale IP).
+    fn has_active_outbound(&self, peer_id: &DeviceId) -> bool {
+        self.active
+            .read()
             .unwrap()
-            .entry(peer_id)
-            .or_insert(0) += 1;
-        PendingOutboundGuard {
-            map: &self.pending_outbound,
-            peer_id,
-        }
+            .get(peer_id)
+            .is_some_and(|c| c.direction == ConnDirection::Outbound)
     }
 
     /// Install a newly authenticated connection using deterministic bidirectional tie-breaking.
@@ -368,6 +337,7 @@ pub struct ControlPlaneConfig {
 pub struct ControlPlaneCore {
     pub identity: IdentityKeypair,
     pub config: ControlPlaneConfig,
+    device_name: RwLock<String>,
     pub trust_store: Arc<RwLock<DeviceTrustStore>>,
     pub connections: Arc<PeerConnectionTable>,
     pub plugin_bus: Arc<PluginBus>,
@@ -379,6 +349,11 @@ pub struct ControlPlaneCore {
     pin_ip_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     pre_auth_sem: Arc<Semaphore>,
     inbound_bulk_sems: Mutex<HashMap<(DeviceId, bool), Weak<Semaphore>>>,
+    last_dial_errors: Mutex<HashMap<DeviceId, String>>,
+    discovery_addrs: RwLock<HashMap<DeviceId, (u16, Vec<IpAddr>)>>,
+    pub(crate) reconnect_notify: Arc<tokio::sync::Notify>,
+    pub(crate) name_change_notify: Arc<tokio::sync::Notify>,
+    pub(crate) media_sync_notify: Arc<tokio::sync::Notify>,
 }
 
 impl ControlPlaneCore {
@@ -400,9 +375,11 @@ impl ControlPlaneCore {
         bulk_tokens: Arc<BulkTokenRegistry>,
         media_broker: Arc<MediaSessionBroker>,
     ) -> Self {
+        let initial_name = config.device_name.clone();
         Self {
             identity,
             config,
+            device_name: RwLock::new(initial_name),
             trust_store,
             connections,
             plugin_bus,
@@ -414,7 +391,58 @@ impl ControlPlaneCore {
             pin_ip_failures: Mutex::new(HashMap::new()),
             pre_auth_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PRE_AUTH)),
             inbound_bulk_sems: Mutex::new(HashMap::new()),
+            last_dial_errors: Mutex::new(HashMap::new()),
+            discovery_addrs: RwLock::new(HashMap::new()),
+            reconnect_notify: Arc::new(tokio::sync::Notify::new()),
+            name_change_notify: Arc::new(tokio::sync::Notify::new()),
+            media_sync_notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    pub fn device_name(&self) -> String {
+        self.device_name.read().unwrap().clone()
+    }
+
+    pub fn set_device_name(&self, name: String) {
+        *self.device_name.write().unwrap() = name.clone();
+        self.plugin_bus.context().set_local_device_name(name);
+        self.name_change_notify.notify_waiters();
+    }
+
+    pub fn set_dial_error(&self, peer_id: DeviceId, err: Option<String>) {
+        let mut guard = self.last_dial_errors.lock().unwrap();
+        match err {
+            Some(msg) if !msg.trim().is_empty() => {
+                guard.insert(peer_id, msg.chars().take(240).collect());
+            }
+            _ => {
+                guard.remove(&peer_id);
+            }
+        }
+    }
+
+    pub fn last_dial_error(&self, peer_id: &DeviceId) -> Option<String> {
+        self.last_dial_errors.lock().unwrap().get(peer_id).cloned()
+    }
+
+    pub fn clear_all_dial_errors(&self) {
+        self.last_dial_errors.lock().unwrap().clear();
+    }
+
+    pub fn set_discovered_peer_addrs(&self, peer_id: DeviceId, port: u16, addrs: Vec<IpAddr>) {
+        self.discovery_addrs
+            .write()
+            .unwrap()
+            .insert(peer_id, (port, addrs));
+    }
+
+    pub fn discovered_peer_addrs(&self, peer_id: &DeviceId) -> Option<(u16, Vec<IpAddr>)> {
+        self.discovery_addrs.read().unwrap().get(peer_id).cloned()
+    }
+
+    pub fn trigger_reconnect_all(&self) {
+        self.clear_all_dial_errors();
+        self.reconnect_notify.notify_waiters();
     }
 
     pub(crate) fn lock_policy(
@@ -492,11 +520,10 @@ impl ControlPlaneCore {
         Some((pin, invitation_id))
     }
 
-    fn verify_and_consume_pin(
+    fn peek_active_pin_for_pake(
         &self,
         peer_ip: IpAddr,
-        submitted: &str,
-    ) -> Result<u64, PeerWelcomeStatus> {
+    ) -> Result<(String, u64), PeerWelcomeStatus> {
         let now = Instant::now();
         {
             let mut ip_map = self.pin_ip_failures.lock().unwrap();
@@ -512,19 +539,43 @@ impl ControlPlaneCore {
         }
 
         let mut guard = self.active_pin.lock().unwrap();
-        let Some(active) = guard.as_mut() else {
+        let Some(active) = guard.as_ref() else {
             return Err(PeerWelcomeStatus::PinRequired);
         };
         if now > active.expires_at || self.current_generation() != Some(active.generation) {
             *guard = None;
             return Err(PeerWelcomeStatus::PinRequired);
         }
-        if constant_time_eq_str(submitted.trim(), &active.pin) {
-            let generation = active.generation;
-            *guard = None;
-            self.pin_ip_failures.lock().unwrap().remove(&peer_ip);
-            Ok(generation)
-        } else {
+        Ok((active.pin.clone(), active.generation))
+    }
+
+    fn consume_pin_after_pake_success(
+        &self,
+        peer_ip: IpAddr,
+        expected_pin: &str,
+        expected_generation: u64,
+    ) -> Result<u64, PeerWelcomeStatus> {
+        let now = Instant::now();
+        let mut guard = self.active_pin.lock().unwrap();
+        let Some(active) = guard.as_ref() else {
+            return Err(PeerWelcomeStatus::PinInvalid);
+        };
+        if now > active.expires_at
+            || self.current_generation() != Some(active.generation)
+            || active.generation != expected_generation
+            || !constant_time_eq_str(expected_pin, &active.pin)
+        {
+            return Err(PeerWelcomeStatus::PinInvalid);
+        }
+        let generation = active.generation;
+        *guard = None;
+        self.pin_ip_failures.lock().unwrap().remove(&peer_ip);
+        Ok(generation)
+    }
+
+    fn record_pin_failure_for_pake(&self, peer_ip: IpAddr) {
+        let now = Instant::now();
+        {
             let mut ip_map = self.pin_ip_failures.lock().unwrap();
             let entry = ip_map.entry(peer_ip).or_insert((0, now));
             if now.duration_since(entry.1) > PIN_RATE_LIMIT_WINDOW {
@@ -532,11 +583,13 @@ impl ControlPlaneCore {
             } else {
                 entry.0 = entry.0.saturating_add(1);
             }
+        }
+        let mut guard = self.active_pin.lock().unwrap();
+        if let Some(active) = guard.as_mut() {
             active.failed_attempts += 1;
             if active.failed_attempts >= MAX_PIN_FAILURES_GLOBAL {
                 *guard = None;
             }
-            Err(PeerWelcomeStatus::PinInvalid)
         }
     }
 
@@ -557,7 +610,7 @@ impl ControlPlaneCore {
         self: &Arc<Self>,
         bind_addr: SocketAddr,
     ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), DaemonError> {
-        let listener = TcpListener::bind(bind_addr).await?;
+        let listener = bind_dual_stack_or_single(bind_addr).await?;
         let local_addr = listener.local_addr()?;
         self.listen_port.store(local_addr.port(), Ordering::Release);
         let server_cfg = build_v2_server_config(&self.identity, PeerTrustPolicy::TofuOrAppAuth)?;
@@ -567,7 +620,7 @@ impl ControlPlaneCore {
         let handle = tokio::spawn(async move {
             info!(%local_addr, "PrismLink 2.0 single-port ALPN server listening");
             loop {
-                let (tcp, peer_addr) = match listener.accept().await {
+                let (tcp, raw_peer_addr) = match listener.accept().await {
                     Ok(v) => v,
                     Err(err) => {
                         warn!(%err, "control plane accept error");
@@ -575,6 +628,8 @@ impl ControlPlaneCore {
                         continue;
                     }
                 };
+                let peer_addr =
+                    SocketAddr::new(normalize_peer_ip(raw_peer_addr.ip()), raw_peer_addr.port());
                 if !core.enabled() {
                     continue;
                 }
@@ -588,7 +643,7 @@ impl ControlPlaneCore {
                 let core_conn = Arc::clone(&core);
                 tokio::spawn(async move {
                     if let Err(err) = core_conn
-                        .handle_inbound_tcp(acc, tcp, peer_addr, pre_auth_permit)
+                        .handle_inbound_tcp(acc, tcp, peer_addr, false, pre_auth_permit)
                         .await
                     {
                         debug!(%peer_addr, %err, "inbound ALPN connection ended");
@@ -604,6 +659,7 @@ impl ControlPlaneCore {
         acceptor: TlsAcceptor,
         tcp: TcpStream,
         peer_addr: SocketAddr,
+        transport_via_relay: bool,
         pre_auth_permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<(), DaemonError> {
         let tls = tokio::time::timeout(PRE_AUTH_TIMEOUT, acceptor.accept(tcp))
@@ -619,6 +675,7 @@ impl ControlPlaneCore {
                 DaemonError::Auth("peer presented no Ed25519 client certificate".into())
             })?;
         let (peer_pubkey, peer_id) = extract_peer_ed25519_identity(peer_cert)?;
+        let tls_ekm = export_pake_channel_binding(conn)?;
 
         match route {
             AlpnRoute::ControlV2 => {
@@ -627,6 +684,8 @@ impl ControlPlaneCore {
                     peer_addr,
                     peer_id,
                     peer_pubkey,
+                    *tls_ekm,
+                    transport_via_relay,
                     pre_auth_permit,
                 )
                 .await
@@ -787,12 +846,15 @@ impl ControlPlaneCore {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_inbound_control_v2<S>(
         self: Arc<Self>,
         mut tls: S,
         peer_addr: SocketAddr,
         peer_id: DeviceId,
         peer_pubkey: [u8; 32],
+        tls_ekm: [u8; 32],
+        transport_via_relay: bool,
         pre_auth_permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<(), DaemonError>
     where
@@ -815,7 +877,7 @@ impl ControlPlaneCore {
         let claimed_id = DeviceId::try_from_slice(&hello.device_id)?;
         if claimed_id != peer_id || hello.ed25519_pubkey.as_ref() != peer_pubkey.as_slice() {
             return Err(DaemonError::Auth(
-                "PeerHello identity does not match TLS 1.3 Ed25519 certificate".into(),
+                "[ERR_IDENTITY_MISMATCH] PeerHello identity does not match TLS 1.3 Ed25519 certificate".into(),
             ));
         }
 
@@ -825,28 +887,51 @@ impl ControlPlaneCore {
             .unwrap_or(DEFAULT_PEER_TCP_PORT);
         let peer_dial_addr = SocketAddr::new(peer_addr.ip(), peer_listen_port);
 
-        // Authenticate peer atomically under a single write lock (eliminates read->write TOCTOU)
-        let via_relay = matches!(
-            LinkProfileKind::try_from(hello.detected_link_profile),
-            Ok(LinkProfileKind::RelayTunnel | LinkProfileKind::TailscaleDerp)
-        );
+        // Hard-cut PAKE enforcement: reject legacy plaintext PairingPin immediately.
+        if matches!(
+            hello.auth.as_ref().and_then(|a| a.method.as_ref()),
+            Some(client_auth_claim::Method::PairingPin(_))
+        ) {
+            self.send_welcome_status(
+                &mut tls,
+                PeerWelcomeStatus::PinInvalid,
+                "[ERR_PROTOCOL_UPGRADE_REQUIRED] plaintext PIN pairing is disabled; please upgrade both devices to PAKE pairing",
+                None,
+            )
+            .await?;
+            return Err(DaemonError::Auth(
+                "[ERR_PROTOCOL_UPGRADE_REQUIRED] rejected legacy plaintext PIN pairing claim"
+                    .into(),
+            ));
+        }
+
+        // Server-authoritative relay classification (never let client downgrade a relayed transport).
+        let via_relay = transport_via_relay
+            || matches!(
+                LinkProfileKind::try_from(hello.detected_link_profile),
+                Ok(LinkProfileKind::RelayTunnel | LinkProfileKind::TailscaleDerp)
+            );
+        let pake_client_msg = hello.auth.as_ref().and_then(|a| match &a.method {
+            Some(client_auth_claim::Method::PakeClientMsg(msg)) => Some(msg.clone()),
+            _ => None,
+        });
+        let explicit_pake_pairing = pake_client_msg.is_some();
+
+        // Authenticate already-trusted peer atomically under a single write lock.
         let trusted_acl = {
             let mut store = self.trust_store.write().unwrap();
             let _lock = self.lock_policy(&mut store)?;
             if !self.enabled() {
                 return Err(DaemonError::Auth("collaboration is paused".into()));
             }
-            let pin_supplied = matches!(
-                hello.auth.as_ref().and_then(|a| a.method.as_ref()),
-                Some(client_auth_claim::Method::PairingPin(_))
-            );
-            if !pin_supplied && store.is_trusted_for_collaboration(&peer_id, &peer_pubkey) {
+            if !explicit_pake_pairing && store.is_trusted_for_collaboration(&peer_id, &peer_pubkey)
+            {
                 let acl = if let Some(rec) = store.get_mut(&peer_id) {
                     rec.ed25519_pubkey_hex = hex_encode_32(&peer_pubkey);
                     rec.last_seen_unix = now_unix_secs();
                     if !via_relay {
                         rec.tcp_port = peer_listen_port;
-                        rec.addresses = vec![peer_addr.ip().to_string()];
+                        rec.merge_address(peer_addr.ip());
                     }
                     if !hello.device_name.trim().is_empty() {
                         rec.display_name = hello.device_name.chars().take(64).collect();
@@ -864,86 +949,184 @@ impl ControlPlaneCore {
 
         let effective_acl = if let Some(acl) = trusted_acl {
             acl
-        } else {
-            let pin_claim = hello.auth.as_ref().and_then(|a| match &a.method {
-                Some(client_auth_claim::Method::PairingPin(pin)) => Some(pin.as_str()),
-                _ => None,
-            });
-            match pin_claim {
-                Some(pin) => match self.verify_and_consume_pin(peer_addr.ip(), pin) {
-                    Ok(generation) => {
-                        let now = now_unix_secs();
-                        let mut store = self.trust_store.write().unwrap();
-                        let _lock = self.lock_policy(&mut store)?;
-                        if !self.enabled() {
-                            return Err(DaemonError::Auth("collaboration is paused".into()));
-                        }
-                        if store.revocation_generation() != generation {
-                            return Err(DaemonError::Auth(
-                                "pairing PIN expired during revocation".into(),
-                            ));
-                        }
-                        if store.get(&peer_id).is_some_and(|r| r.revoked) {
-                            self.clear_legacy_grants(&peer_id)?;
-                        }
-                        let acl = store
-                            .get(&peer_id)
-                            .filter(|r| !r.revoked)
-                            .map(|r| r.acl.clone())
-                            .unwrap_or_default();
-                        store.upsert(PairedDeviceRecord {
-                            device_id: peer_id,
-                            ed25519_pubkey_hex: hex_encode_32(&peer_pubkey),
-                            display_name: if hello.device_name.trim().is_empty() {
-                                peer_id.short_fingerprint()
-                            } else {
-                                hello.device_name.chars().take(64).collect()
-                            },
-                            platform_os: platform_os_name(hello.platform).to_owned(),
-                            paired_at_unix: now,
-                            last_seen_unix: now,
-                            revoked: false,
-                            trust_source: "pairing_pin".into(),
-                            addresses: if via_relay {
-                                Vec::new()
-                            } else {
-                                vec![peer_addr.ip().to_string()]
-                            },
-                            tcp_port: peer_listen_port,
-                            acl: acl.clone(),
-                        });
-                        store.save_to_path(&self.config.paired_devices_path)?;
-                        acl
-                    }
-                    Err(status) => {
-                        self.send_welcome_status(&mut tls, status, "invalid or missing PIN", None)
-                            .await?;
-                        return Err(DaemonError::Auth("PIN verification failed".into()));
-                    }
-                },
-                None => {
+        } else if let Some(client_msg) = pake_client_msg {
+            let (active_pin, expected_gen) = match self.peek_active_pin_for_pake(peer_addr.ip()) {
+                Ok(v) => v,
+                Err(status) => {
+                    let msg = if status == PeerWelcomeStatus::RateLimited {
+                        "[ERR_RATE_LIMITED] too many pairing attempts; wait before generating a new code"
+                    } else {
+                        "[ERR_PAKE_PIN_INVALID] invalid or missing PIN"
+                    };
+                    self.send_welcome_status(&mut tls, status, msg, None)
+                        .await?;
+                    return Err(DaemonError::Auth(msg.into()));
+                }
+            };
+            let challenge = match PrismPakeSession::respond_server(
+                &active_pin,
+                &tls_ekm,
+                &client_msg,
+                &peer_pubkey,
+                &self.identity.public_key_bytes(),
+            ) {
+                Ok(c) => c,
+                Err(_) => {
+                    self.record_pin_failure_for_pake(peer_addr.ip());
                     self.send_welcome_status(
                         &mut tls,
-                        PeerWelcomeStatus::PinRequired,
-                        "device not paired; 6-digit pairing PIN required",
+                        PeerWelcomeStatus::PinInvalid,
+                        "[ERR_PAKE_PIN_INVALID] invalid PAKE message",
                         None,
                     )
                     .await?;
-                    return Err(DaemonError::Auth("peer requires PIN pairing".into()));
+                    return Err(DaemonError::Auth(
+                        "[ERR_PAKE_PIN_INVALID] invalid PAKE client message".into(),
+                    ));
                 }
+            };
+
+            self.send_welcome_pake_challenge(
+                &mut tls,
+                &challenge.server_msg,
+                &challenge.server_confirm,
+            )
+            .await?;
+
+            let confirm_frame = match tokio::time::timeout(
+                PRE_AUTH_TIMEOUT,
+                read_tcp_mux_frame_limited(&mut tls, CONTROL_FRAME_MAX_PRE_AUTH),
+            )
+            .await
+            {
+                Ok(Ok(frame)) if frame.channel == ChannelId::ControlSignaling => frame,
+                _ => {
+                    self.record_pin_failure_for_pake(peer_addr.ip());
+                    return Err(DaemonError::Auth(
+                        "PAKE confirm read failed or timed out".into(),
+                    ));
+                }
+            };
+            let confirm = match PakeConfirm::decode(confirm_frame.payload.as_ref()) {
+                Ok(c) => c,
+                Err(_) => {
+                    self.record_pin_failure_for_pake(peer_addr.ip());
+                    let _ = self
+                        .send_welcome_status(
+                            &mut tls,
+                            PeerWelcomeStatus::PinInvalid,
+                            "invalid PAKE confirmation",
+                            None,
+                        )
+                        .await;
+                    return Err(DaemonError::Auth("invalid PakeConfirm frame".into()));
+                }
+            };
+            if challenge
+                .verify_client_confirm(&confirm.client_confirm)
+                .is_err()
+            {
+                self.record_pin_failure_for_pake(peer_addr.ip());
+                let _ = self
+                    .send_welcome_status(
+                        &mut tls,
+                        PeerWelcomeStatus::PinInvalid,
+                        "[ERR_PAKE_PIN_INVALID] invalid or expired PIN",
+                        None,
+                    )
+                    .await;
+                return Err(DaemonError::Auth(
+                    "[ERR_PAKE_PIN_INVALID] PAKE confirmation failed".into(),
+                ));
             }
+
+            let generation = match self.consume_pin_after_pake_success(
+                peer_addr.ip(),
+                &active_pin,
+                expected_gen,
+            ) {
+                Ok(g) => g,
+                Err(status) => {
+                    let msg = if status == PeerWelcomeStatus::RateLimited {
+                        "[ERR_RATE_LIMITED] too many pairing attempts; wait before generating a new code"
+                    } else {
+                        "[ERR_PAKE_PIN_INVALID] invalid or expired PIN"
+                    };
+                    self.send_welcome_status(&mut tls, status, msg, None)
+                        .await?;
+                    return Err(DaemonError::Auth(msg.into()));
+                }
+            };
+
+            let now = now_unix_secs();
+            let mut store = self.trust_store.write().unwrap();
+            let _lock = self.lock_policy(&mut store)?;
+            if !self.enabled() {
+                return Err(DaemonError::Auth("collaboration is paused".into()));
+            }
+            if store.revocation_generation() != generation {
+                return Err(DaemonError::Auth(
+                    "pairing PIN expired during revocation".into(),
+                ));
+            }
+            if store.get(&peer_id).is_some_and(|r| r.revoked) {
+                self.clear_legacy_grants(&peer_id)?;
+            }
+            let existing = store.get(&peer_id).cloned();
+            let acl = existing
+                .as_ref()
+                .filter(|r| !r.revoked)
+                .map(|r| r.acl.clone())
+                .unwrap_or_default();
+            let preserved_alias = existing.as_ref().and_then(|r| r.custom_alias.clone());
+            let mut record = PairedDeviceRecord {
+                device_id: peer_id,
+                ed25519_pubkey_hex: hex_encode_32(&peer_pubkey),
+                display_name: if hello.device_name.trim().is_empty() {
+                    peer_id.short_fingerprint()
+                } else {
+                    hello.device_name.chars().take(64).collect()
+                },
+                custom_alias: preserved_alias,
+                platform_os: platform_os_name(hello.platform).to_owned(),
+                paired_at_unix: existing
+                    .as_ref()
+                    .filter(|r| !r.revoked && r.paired_at_unix > 0)
+                    .map(|r| r.paired_at_unix)
+                    .unwrap_or(now),
+                last_seen_unix: now,
+                revoked: false,
+                trust_source: "pairing_pin".into(),
+                addresses: existing.map(|r| r.addresses).unwrap_or_default(),
+                tcp_port: peer_listen_port,
+                acl: acl.clone(),
+            };
+            if !via_relay {
+                record.merge_address(peer_addr.ip());
+            }
+            store.upsert(record);
+            store.save_to_path(&self.config.paired_devices_path)?;
+            acl
+        } else {
+            self.send_welcome_status(
+                &mut tls,
+                PeerWelcomeStatus::PinRequired,
+                "device not paired; 6-digit pairing PIN required",
+                None,
+            )
+            .await?;
+            return Err(DaemonError::Auth("peer requires PIN pairing".into()));
         };
 
-        // Deterministic simultaneous bidirectional dial tie-breaker
-        let has_outbound = self.connections.has_pending_or_recent_outbound(&peer_id);
+        // Deterministic simultaneous bidirectional dial tie-breaker:
+        // Only reject with DuplicateKeepReverse when an outbound link is ALREADY active.
+        let has_outbound = self.connections.has_active_outbound(&peer_id);
         // Explicit pairing must deliver Accepted so the initiator can persist
         // trust even when an automatic reverse dial is in flight. Socket
         // arbitration still happens during try_insert_active on both ends.
-        if !matches!(
-            hello.auth.as_ref().and_then(|a| a.method.as_ref()),
-            Some(client_auth_claim::Method::PairingPin(_))
-        ) && resolve_inbound_collision(self.identity.node_id(), peer_id, has_outbound)
-            == PeerCollisionDecision::RejectDuplicateKeepReverse
+        if !explicit_pake_pairing
+            && resolve_inbound_collision(self.identity.node_id(), peer_id, has_outbound)
+                == PeerCollisionDecision::RejectDuplicateKeepReverse
         {
             self.send_welcome_status(
                 &mut tls,
@@ -968,7 +1151,7 @@ impl ControlPlaneCore {
         let welcome = PeerWelcome {
             protocol_version: u32::from(PROTOCOL_VERSION),
             device_id: Bytes::copy_from_slice(self.identity.node_id().as_bytes()),
-            device_name: self.config.device_name.clone(),
+            device_name: self.device_name(),
             platform: self.config.platform as i32,
             ed25519_pubkey: Bytes::copy_from_slice(&self.identity.public_key_bytes()),
             status: PeerWelcomeStatus::Accepted as i32,
@@ -981,6 +1164,8 @@ impl ControlPlaneCore {
             resume_token: Bytes::copy_from_slice(&resume_token),
             max_parallel_bulk_streams: max_bulk,
             listen_tcp_port: u32::from(self.listen_port.load(Ordering::Acquire)),
+            pake_server_msg: Bytes::new(),
+            pake_server_confirm: Bytes::new(),
         };
         tokio::time::timeout(
             PRE_AUTH_TIMEOUT,
@@ -1033,7 +1218,7 @@ impl ControlPlaneCore {
         let welcome = PeerWelcome {
             protocol_version: u32::from(PROTOCOL_VERSION),
             device_id: Bytes::copy_from_slice(self.identity.node_id().as_bytes()),
-            device_name: self.config.device_name.clone(),
+            device_name: self.device_name(),
             platform: self.config.platform as i32,
             ed25519_pubkey: Bytes::copy_from_slice(&self.identity.public_key_bytes()),
             status: status as i32,
@@ -1046,6 +1231,8 @@ impl ControlPlaneCore {
             resume_token: Bytes::new(),
             max_parallel_bulk_streams: 0,
             listen_tcp_port: u32::from(self.listen_port.load(Ordering::Acquire)),
+            pake_server_msg: Bytes::new(),
+            pake_server_confirm: Bytes::new(),
         };
         tokio::time::timeout(
             PRE_AUTH_TIMEOUT,
@@ -1062,6 +1249,46 @@ impl ControlPlaneCore {
         Ok(())
     }
 
+    async fn send_welcome_pake_challenge<S: AsyncWrite + Unpin>(
+        &self,
+        tls: &mut S,
+        server_msg: &[u8; 32],
+        server_confirm: &[u8; 32],
+    ) -> Result<(), DaemonError> {
+        let welcome = PeerWelcome {
+            protocol_version: u32::from(PROTOCOL_VERSION),
+            device_id: Bytes::copy_from_slice(self.identity.node_id().as_bytes()),
+            device_name: self.device_name(),
+            platform: self.config.platform as i32,
+            ed25519_pubkey: Bytes::copy_from_slice(&self.identity.public_key_bytes()),
+            status: PeerWelcomeStatus::PakeChallenge as i32,
+            message: String::new(),
+            negotiated_plugins: Vec::new(),
+            effective_acl: None,
+            supports_bulk_streams: true,
+            supports_remote_host: self.config.supports_remote_host,
+            android_host_tier: AndroidHostTierProto::from(self.config.android_host_tier) as i32,
+            resume_token: Bytes::new(),
+            max_parallel_bulk_streams: 0,
+            listen_tcp_port: u32::from(self.listen_port.load(Ordering::Acquire)),
+            pake_server_msg: Bytes::copy_from_slice(server_msg),
+            pake_server_confirm: Bytes::copy_from_slice(server_confirm),
+        };
+        tokio::time::timeout(
+            PRE_AUTH_TIMEOUT,
+            write_tcp_mux_frame(
+                tls,
+                &TcpMuxFrame::new(
+                    ChannelId::ControlSignaling,
+                    Bytes::from(welcome.encode_to_vec()),
+                ),
+            ),
+        )
+        .await
+        .map_err(|_| DaemonError::Auth("PeerWelcome PAKE challenge write timed out".into()))??;
+        Ok(())
+    }
+
     /// Dial a peer over `ALPN: "prismlink-ctrl/2"` and join the symmetric persistent control plane.
     pub async fn connect_to_peer(
         self: &Arc<Self>,
@@ -1073,8 +1300,6 @@ impl ControlPlaneCore {
         if !self.enabled() {
             return Err(DaemonError::Auth("collaboration is paused".into()));
         }
-        let _pending_guard =
-            expected_peer_id.map(|pid| self.connections.acquire_pending_outbound(pid));
         self.dial_control_v2_inner(peer_addr, expected_peer_id, pairing_pin, via_relay)
             .await
     }
@@ -1116,11 +1341,7 @@ impl ControlPlaneCore {
             .and_then(|c| c.first())
             .ok_or_else(|| DaemonError::Auth("peer presented no certificate".into()))?;
         let (peer_pubkey, peer_id) = extract_peer_ed25519_identity(peer_cert)?;
-        let _discovered_pending_guard = if expected_peer_id.is_none() {
-            Some(self.connections.acquire_pending_outbound(peer_id))
-        } else {
-            None
-        };
+        let tls_ekm = export_pake_channel_binding(conn)?;
 
         let explicit_pin_pairing = pairing_pin.is_some();
         if !explicit_pin_pairing
@@ -1136,18 +1357,29 @@ impl ControlPlaneCore {
             ));
         }
 
-        let auth = match pairing_pin {
-            Some(pin) => ClientAuthClaim {
-                method: Some(client_auth_claim::Method::PairingPin(pin)),
-            },
-            None => ClientAuthClaim {
-                method: Some(client_auth_claim::Method::AlreadyPaired(true)),
-            },
+        let (mut pake_session, auth) = match pairing_pin {
+            Some(pin) => {
+                let (sess, client_msg) = PrismPakeSession::start_client(&pin, &tls_ekm);
+                (
+                    Some(sess),
+                    ClientAuthClaim {
+                        method: Some(client_auth_claim::Method::PakeClientMsg(
+                            Bytes::copy_from_slice(&client_msg),
+                        )),
+                    },
+                )
+            }
+            None => (
+                None,
+                ClientAuthClaim {
+                    method: Some(client_auth_claim::Method::AlreadyPaired(true)),
+                },
+            ),
         };
         let hello = PeerHello {
             protocol_version: u32::from(PROTOCOL_VERSION),
             device_id: Bytes::copy_from_slice(self.identity.node_id().as_bytes()),
-            device_name: self.config.device_name.clone(),
+            device_name: self.device_name(),
             platform: self.config.platform as i32,
             ed25519_pubkey: Bytes::copy_from_slice(&self.identity.public_key_bytes()),
             auth: Some(auth),
@@ -1176,26 +1408,73 @@ impl ControlPlaneCore {
         .await
         .map_err(|_| DaemonError::Auth("PeerHello write timed out".into()))??;
 
-        let welcome_frame = tokio::time::timeout(
-            PRE_AUTH_TIMEOUT,
-            read_tcp_mux_frame_limited(&mut tls, CONTROL_FRAME_MAX_PRE_AUTH),
-        )
-        .await
-        .map_err(|_| DaemonError::Auth("PeerWelcome read timed out".into()))??;
-        if welcome_frame.channel != ChannelId::ControlSignaling {
-            return Err(DaemonError::Auth(
-                "expected PeerWelcome on ControlSignaling".into(),
-            ));
-        }
-        let welcome = PeerWelcome::decode(welcome_frame.payload.as_ref())
-            .map_err(|e| DaemonError::Auth(format!("invalid PeerWelcome: {e}")))?;
+        let mut pake_verified = false;
+        let welcome = loop {
+            let welcome_frame = tokio::time::timeout(
+                PRE_AUTH_TIMEOUT,
+                read_tcp_mux_frame_limited(&mut tls, CONTROL_FRAME_MAX_PRE_AUTH),
+            )
+            .await
+            .map_err(|_| DaemonError::Auth("PeerWelcome read timed out".into()))??;
+            if welcome_frame.channel != ChannelId::ControlSignaling {
+                return Err(DaemonError::Auth(
+                    "expected PeerWelcome on ControlSignaling".into(),
+                ));
+            }
+            let w = PeerWelcome::decode(welcome_frame.payload.as_ref())
+                .map_err(|e| DaemonError::Auth(format!("invalid PeerWelcome: {e}")))?;
 
-        let welcome_id = DeviceId::try_from_slice(&welcome.device_id)?;
-        if welcome_id != peer_id || welcome.ed25519_pubkey.as_ref() != peer_pubkey.as_slice() {
-            return Err(DaemonError::Auth(
-                "PeerWelcome identity does not match TLS 1.3 Ed25519 certificate".into(),
-            ));
-        }
+            let welcome_id = DeviceId::try_from_slice(&w.device_id)?;
+            if welcome_id != peer_id || w.ed25519_pubkey.as_ref() != peer_pubkey.as_slice() {
+                return Err(DaemonError::Auth(
+                    "[ERR_IDENTITY_MISMATCH] PeerWelcome identity does not match TLS 1.3 Ed25519 certificate".into(),
+                ));
+            }
+
+            let st = PeerWelcomeStatus::try_from(w.status).unwrap_or(PeerWelcomeStatus::Rejected);
+            if st == PeerWelcomeStatus::PakeChallenge {
+                let Some(sess) = pake_session.as_mut() else {
+                    return Err(DaemonError::Auth(
+                        "unexpected PAKE challenge when not performing PIN pairing".into(),
+                    ));
+                };
+                if pake_verified {
+                    return Err(DaemonError::Auth(
+                        "duplicate PAKE challenge from peer".into(),
+                    ));
+                }
+                let client_confirm = sess
+                    .finish_client(
+                        &w.pake_server_msg,
+                        &w.pake_server_confirm,
+                        &self.identity.public_key_bytes(),
+                        &peer_pubkey,
+                    )
+                    .map_err(|_| {
+                        DaemonError::Auth(
+                            "[ERR_PAKE_PIN_INVALID] Pairing code verification failed (wrong or expired PIN)".into(),
+                        )
+                    })?;
+                let confirm_msg = PakeConfirm {
+                    client_confirm: Bytes::copy_from_slice(&client_confirm),
+                };
+                tokio::time::timeout(
+                    PRE_AUTH_TIMEOUT,
+                    write_tcp_mux_frame(
+                        &mut tls,
+                        &TcpMuxFrame::new(
+                            ChannelId::ControlSignaling,
+                            Bytes::from(confirm_msg.encode_to_vec()),
+                        ),
+                    ),
+                )
+                .await
+                .map_err(|_| DaemonError::Auth("PakeConfirm write timed out".into()))??;
+                pake_verified = true;
+                continue;
+            }
+            break w;
+        };
 
         let peer_listen_port = u16::try_from(welcome.listen_tcp_port)
             .ok()
@@ -1205,6 +1484,11 @@ impl ControlPlaneCore {
 
         let status =
             PeerWelcomeStatus::try_from(welcome.status).unwrap_or(PeerWelcomeStatus::Rejected);
+        if explicit_pin_pairing && status == PeerWelcomeStatus::Accepted && !pake_verified {
+            return Err(DaemonError::Auth(
+                "[ERR_PROTOCOL_UPGRADE_REQUIRED] peer skipped PAKE challenge during PIN pairing; please upgrade both devices".into(),
+            ));
+        }
         match status {
             PeerWelcomeStatus::Accepted => {
                 // Persist/refresh peer in our trust store (NEVER auto-trust or un-revoke without explicit PIN!)
@@ -1229,14 +1513,14 @@ impl ControlPlaneCore {
                             existing.trust_source = "pairing_pin".into();
                             existing.tcp_port = peer_listen_port;
                             if !via_relay {
-                                existing.addresses = vec![peer_addr.ip().to_string()];
+                                existing.merge_address(normalize_peer_ip(peer_addr.ip()));
                             }
                             if !welcome.device_name.trim().is_empty() {
                                 existing.display_name =
                                     welcome.device_name.chars().take(64).collect();
                             }
                         } else {
-                            store.upsert(PairedDeviceRecord {
+                            let mut record = PairedDeviceRecord {
                                 device_id: peer_id,
                                 ed25519_pubkey_hex: hex_encode_32(&peer_pubkey),
                                 display_name: if welcome.device_name.trim().is_empty() {
@@ -1244,19 +1528,20 @@ impl ControlPlaneCore {
                                 } else {
                                     welcome.device_name.chars().take(64).collect()
                                 },
+                                custom_alias: None,
                                 platform_os: platform_os_name(welcome.platform).to_owned(),
                                 paired_at_unix: now,
                                 last_seen_unix: now,
                                 revoked: false,
                                 trust_source: "pairing_pin".into(),
-                                addresses: if via_relay {
-                                    Vec::new()
-                                } else {
-                                    vec![peer_addr.ip().to_string()]
-                                },
+                                addresses: Vec::new(),
                                 tcp_port: peer_listen_port,
                                 acl: PerPeerAcl::default(),
-                            });
+                            };
+                            if !via_relay {
+                                record.merge_address(normalize_peer_ip(peer_addr.ip()));
+                            }
+                            store.upsert(record);
                         }
                     } else if store.is_trusted_for_collaboration(&peer_id, &peer_pubkey) {
                         if let Some(existing) = store.get_mut(&peer_id) {
@@ -1264,7 +1549,7 @@ impl ControlPlaneCore {
                             existing.last_seen_unix = now;
                             existing.tcp_port = peer_listen_port;
                             if !via_relay {
-                                existing.addresses = vec![peer_addr.ip().to_string()];
+                                existing.merge_address(normalize_peer_ip(peer_addr.ip()));
                             }
                             if !welcome.device_name.trim().is_empty() {
                                 existing.display_name =
@@ -1314,7 +1599,18 @@ impl ControlPlaneCore {
                 Ok((peer_id, ConnectPeerOutcome::Connected))
             }
             PeerWelcomeStatus::DuplicateKeepReverse => {
-                Ok((peer_id, ConnectPeerOutcome::DuplicateHandledByReverse))
+                // Verify the reverse link is actually live locally instead of reporting false success.
+                for _ in 0..30 {
+                    if self.connections.is_connected(&peer_id) {
+                        self.set_dial_error(peer_id, None);
+                        return Ok((peer_id, ConnectPeerOutcome::DuplicateHandledByReverse));
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(DaemonError::Auth(
+                    "peer reported duplicate reverse connection, but reverse link did not arrive"
+                        .into(),
+                ))
             }
             other => Err(DaemonError::Auth(format!(
                 "peer rejected control plane handshake ({other:?}): {}",
@@ -1361,6 +1657,7 @@ impl ControlPlaneCore {
             self.connections.disconnect_peer(&peer_id);
             return None;
         }
+        self.set_dial_error(peer_id, None);
         let (reader, mut writer) = tokio::io::split(tls);
         let write_shutdown_tx = shutdown_tx.clone();
         let write_task = tokio::spawn(async move {
@@ -1406,6 +1703,7 @@ impl ControlPlaneCore {
             self.plugin_bus
                 .dispatch_peer_connected_hooks(peer_info.clone())
                 .await;
+            self.media_sync_notify.notify_one();
         }
 
         let plugin_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PLUGIN_DISPATCH_PER_PEER));
@@ -1574,6 +1872,41 @@ impl ControlPlaneCore {
             _ => {}
         }
     }
+}
+
+fn normalize_peer_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+async fn bind_dual_stack_or_single(bind_addr: SocketAddr) -> std::io::Result<TcpListener> {
+    if bind_addr.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+        let v6_addr = SocketAddr::from((Ipv6Addr::UNSPECIFIED, bind_addr.port()));
+        let attempt = (|| -> std::io::Result<std::net::TcpListener> {
+            let sock = socket2::Socket::new(
+                socket2::Domain::IPV6,
+                socket2::Type::STREAM,
+                Some(socket2::Protocol::TCP),
+            )?;
+            sock.set_only_v6(false)?;
+            sock.set_reuse_address(true)?;
+            sock.bind(&v6_addr.into())?;
+            sock.listen(128)?;
+            sock.set_nonblocking(true)?;
+            Ok(sock.into())
+        })();
+        if let Ok(std_listener) = attempt
+            && let Ok(tokio_listener) = TcpListener::from_std(std_listener)
+        {
+            return Ok(tokio_listener);
+        }
+    }
+    TcpListener::bind(bind_addr).await
 }
 
 fn platform_os_name(proto_os: i32) -> &'static str {

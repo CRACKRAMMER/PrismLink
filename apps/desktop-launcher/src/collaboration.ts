@@ -14,7 +14,7 @@ interface RawClipboardHistoryItem {
   byte_len?: number;
   preview_text?: string;
   inline_text?: string | null;
-  thumbnail_bytes?: number[];
+  thumbnail_bytes?: string | number[];
   thumbnail_mime?: string;
   local_blob_ready?: boolean;
 }
@@ -39,13 +39,24 @@ interface RawSyncedNotification {
 }
 
 const ALLOWED_THUMBNAIL_MIMES = new Set(["image/webp", "image/png", "image/jpeg"]);
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
-function bytesToSafeDataUrl(bytes?: number[], mime?: string): string | null {
-  if (!Array.isArray(bytes) || bytes.length === 0 || bytes.length > 65_536) {
-    return null;
-  }
+export function bytesToSafeDataUrl(bytes?: string | number[], mime?: string): string | null {
   const safeMime = mime && ALLOWED_THUMBNAIL_MIMES.has(mime.toLowerCase()) ? mime.toLowerCase() : null;
   if (!safeMime) {
+    return null;
+  }
+  if (typeof bytes === "string") {
+    const trimmed = bytes.trim();
+    if (trimmed.length === 0 || trimmed.length > 88_000 || trimmed.length % 4 !== 0) {
+      return null;
+    }
+    if (!BASE64_PATTERN.test(trimmed)) {
+      return null;
+    }
+    return `data:${safeMime};base64,${trimmed}`;
+  }
+  if (!Array.isArray(bytes) || bytes.length === 0 || bytes.length > 65_536) {
     return null;
   }
   let binary = "";
@@ -107,7 +118,12 @@ export function mapNotifications(raw: unknown): SyncedNotificationDto[] {
 
 export function mapMediaStates(raw: unknown): PeerMediaStateDto[] {
   if (!Array.isArray(raw)) return [];
-  return (raw as (Partial<PeerMediaStateDto> & { cover_thumbnail?: number[]; cover_mime?: string })[]).map(
+  return (
+    raw as (Partial<PeerMediaStateDto> & {
+      cover_thumbnail?: string | number[];
+      cover_mime?: string;
+    })[]
+  ).map(
     (m) => ({
       device_id: m.device_id ?? "",
       player_name: m.player_name ?? "",
@@ -196,6 +212,8 @@ export type JoinTarget = {
   name: string;
   host: string;
   port: string;
+  pin?: string;
+  expectedId?: string;
 };
 
 type PeerEndpoint = Pick<
@@ -258,35 +276,43 @@ export function pairingRequest(target: JoinTarget, host: string, port: string, p
 export function collaborationFailure(error: unknown, zh: boolean) {
   const raw = String(error).toLowerCase();
   const message = (cn: string, en: string, pairAgain = false) => ({ message: zh ? cn : en, pairAgain });
-  if (/rate[ _-]?limit|too many attempts/.test(raw))
+  if (
+    /\[err_protocol_upgrade_required\]|plaintext pin|upgrade both devices|skipped pake|older.*daemon|旧版协同|unknown variant|unknown command/.test(
+      raw,
+    )
+  )
+    return message(
+      "配对协议已升级。请将两端 PrismLink 更新至最新版本并重启后台后重新配对。",
+      "Pairing protocol upgraded. Update PrismLink on both devices, restart the daemon, and pair again.",
+    );
+  if (/\[err_rate_limited\]|rate[ _-]?limit|too many attempts/.test(raw))
     return message(
       "尝试次数过多。稍后在对方协同页生成新码再试。",
       "Too many attempts. Wait, then generate a fresh PIN in Collaboration on the other device.",
     );
-  if (/certificate|identity|different device|pinned|device.?id mismatch|peer.?id mismatch/.test(raw))
+  if (
+    /\[err_identity_mismatch\]|certificate|different device|pinned|peer nodeid mismatch|device.?id mismatch|peer.?id mismatch|identity does not match/.test(
+      raw,
+    )
+  )
     return message(
       "设备身份校验失败。请停止连接，核对对方的设备 ID 和地址。",
       "Device verification failed. Stop and verify the peer’s device ID and address.",
     );
   if (
-    /pin[ _-]?(invalid|required|expired)|invalid pin|requires pin|pin verification|revoked|unpaired|not trusted|pin pairing/.test(
+    /\[err_pake_pin_invalid\]|pake verification failed|pake confirmation|wrong or expired pin|wrong pin|pin[ _-]?(invalid|required|expired)|invalid pin|invalid or (missing|expired) pin|requires pin|pin verification|revoked|unpaired|not trusted|pin pairing/.test(
       raw,
     )
   )
     return message(
-      "请核对设备身份，在对方协同页生成新的 6 位配对码并重新配对。",
-      "Verify the device and pair again with a fresh 6-digit PIN from its Collaboration page.",
+      "协同验证未通过，请在对方协同页生成新协同码并在 60 秒内重试。若仍失败，请检查两端版本。",
+      "Pairing verification failed. Generate a fresh 6-digit Sync code on the other device and enter it within 60 seconds.",
       true,
     );
   if (/paused|collaboration (is )?disabled|协同已暂停/.test(raw))
     return message(
       "协同已暂停。请确认两端的「启用协同」均已打开。",
       "Collaboration is paused. Enable it on both devices.",
-    );
-  if (/older.*daemon|旧版协同|unknown variant|unknown command/.test(raw))
-    return message(
-      "协同后台版本不兼容。请更新并重启 PrismLink 后台。",
-      "Incompatible collaboration service. Update and restart the PrismLink daemon.",
     );
   if (/protected credential|local regular file/.test(raw))
     return message(

@@ -1,4 +1,4 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::Command;
 
 use prismlink_client_core::{ClientSettings, default_client_settings_path};
@@ -419,13 +419,20 @@ fn match_refresh_rate_hz(
 }
 
 pub fn enumerate_local_monitors(app: &tauri::AppHandle) -> Vec<LocalMonitorDto> {
+    let probed_rates = probe_os_monitor_refresh_rates();
+    enumerate_local_monitors_with_rates(app, &probed_rates)
+}
+
+fn enumerate_local_monitors_with_rates(
+    app: &tauri::AppHandle,
+    probed_rates: &[ProbedDisplayRate],
+) -> Vec<LocalMonitorDto> {
     let Some(win) = app.get_webview_window("main") else {
         return Vec::new();
     };
     let Ok(monitors) = win.available_monitors() else {
         return Vec::new();
     };
-    let probed_rates = probe_os_monitor_refresh_rates();
     let primary_key = win
         .primary_monitor()
         .ok()
@@ -452,7 +459,7 @@ pub fn enumerate_local_monitors(app: &tauri::AppHandle) -> Vec<LocalMonitorDto> 
             let is_primary = primary_key.as_ref() == Some(&key);
             let is_current = current_key.as_ref() == Some(&key);
             let refresh_rate_hz =
-                match_refresh_rate_hz(&probed_rates, index, &raw_name, size.width, size.height);
+                match_refresh_rate_hz(probed_rates, index, &raw_name, size.width, size.height);
             LocalMonitorDto {
                 id: format!("display:{index}:{raw_name}"),
                 index,
@@ -520,8 +527,392 @@ pub fn reset_client_settings(app: tauri::AppHandle) -> Result<ClientSettings, St
     Ok(def)
 }
 
-#[tauri::command]
-pub fn list_local_audio_devices() -> LocalAudioDevicesDto {
+#[cfg(target_os = "windows")]
+fn enumerate_windows_audio_devices() -> (Vec<String>, Vec<String>) {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::Media::Audio::{
+        DEVICE_STATE_ACTIVE, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eRender,
+    };
+    use windows::Win32::System::Com::StructuredStorage::{
+        PROPVARIANT, PropVariantClear, PropVariantToStringAlloc,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        CoUninitialize, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    use windows::core::GUID;
+
+    const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+        pid: 14,
+    };
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    unsafe fn friendly_name(dev: &IMMDevice) -> Option<String> {
+        let store: IPropertyStore = unsafe { dev.OpenPropertyStore(STGM_READ) }.ok()?;
+        let mut pv: PROPVARIANT = unsafe { store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) }.ok()?;
+        let name = unsafe { PropVariantToStringAlloc(&pv) }
+            .ok()
+            .and_then(|pwstr| {
+                let s = unsafe { pwstr.to_string() }.ok();
+                unsafe { CoTaskMemFree(Some(pwstr.0.cast())) };
+                s
+            });
+        let _ = unsafe { PropVariantClear(&mut pv) };
+        name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    }
+
+    let mut outputs = Vec::new();
+    let mut inputs = Vec::new();
+    unsafe {
+        let _com = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
+        if let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        {
+            for (flow, target) in [(eRender, &mut outputs), (eCapture, &mut inputs)] {
+                if let Ok(col) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) {
+                    let count = col.GetCount().unwrap_or(0);
+                    for idx in 0..count {
+                        if let Ok(dev) = col.Item(idx)
+                            && let Some(label) = friendly_name(&dev)
+                            && !target.contains(&label)
+                        {
+                            target.push(label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (outputs, inputs)
+}
+
+#[cfg(target_os = "macos")]
+fn enumerate_macos_audio_devices() -> (Vec<String>, Vec<String>) {
+    use std::ffi::{CStr, c_char, c_void};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AudioObjectPropertyAddress {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+
+    const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+    const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = u32::from_be_bytes(*b"glob");
+    const K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT: u32 = u32::from_be_bytes(*b"inpt");
+    const K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT: u32 = u32::from_be_bytes(*b"outp");
+    const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+    const K_AUDIO_HARDWARE_PROPERTY_DEVICES: u32 = u32::from_be_bytes(*b"dev#");
+    const K_AUDIO_DEVICE_PROPERTY_STREAMS: u32 = u32::from_be_bytes(*b"stm#");
+    const K_AUDIO_OBJECT_PROPERTY_NAME: u32 = u32::from_be_bytes(*b"lnam");
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    unsafe extern "C" {
+        fn AudioObjectGetPropertyDataSize(
+            object_id: u32,
+            address: *const AudioObjectPropertyAddress,
+            qualifier_data_size: u32,
+            qualifier_data: *const c_void,
+            out_data_size: *mut u32,
+        ) -> i32;
+        fn AudioObjectGetPropertyData(
+            object_id: u32,
+            address: *const AudioObjectPropertyAddress,
+            qualifier_data_size: u32,
+            qualifier_data: *const c_void,
+            io_data_size: *mut u32,
+            out_data: *mut c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    let mut outputs = Vec::new();
+    let mut inputs = Vec::new();
+
+    let list_addr = AudioObjectPropertyAddress {
+        selector: K_AUDIO_HARDWARE_PROPERTY_DEVICES,
+        scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    };
+    let mut byte_size = 0u32;
+    if unsafe {
+        AudioObjectGetPropertyDataSize(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &list_addr,
+            0,
+            std::ptr::null(),
+            &mut byte_size,
+        )
+    } != 0
+        || byte_size == 0
+    {
+        return (outputs, inputs);
+    }
+    let count = (byte_size as usize) / std::mem::size_of::<u32>();
+    let mut dev_ids = vec![0u32; count];
+    if unsafe {
+        AudioObjectGetPropertyData(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &list_addr,
+            0,
+            std::ptr::null(),
+            &mut byte_size,
+            dev_ids.as_mut_ptr().cast(),
+        )
+    } != 0
+    {
+        return (outputs, inputs);
+    }
+
+    for dev_id in dev_ids {
+        let name_addr = AudioObjectPropertyAddress {
+            selector: K_AUDIO_OBJECT_PROPERTY_NAME,
+            scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let mut cf_name: *const c_void = std::ptr::null();
+        let mut name_size = std::mem::size_of::<*const c_void>() as u32;
+        if unsafe {
+            AudioObjectGetPropertyData(
+                dev_id,
+                &name_addr,
+                0,
+                std::ptr::null(),
+                &mut name_size,
+                (&mut cf_name as *mut *const c_void).cast(),
+            )
+        } != 0
+            || cf_name.is_null()
+        {
+            continue;
+        }
+        let mut buf = [0 as c_char; 512];
+        let ok = unsafe {
+            CFStringGetCString(
+                cf_name,
+                buf.as_mut_ptr(),
+                buf.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        } != 0;
+        unsafe { CFRelease(cf_name) };
+        if !ok {
+            continue;
+        }
+        let label = unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .trim()
+            .to_owned();
+        if label.is_empty() {
+            continue;
+        }
+
+        for (scope, target) in [
+            (K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT, &mut outputs),
+            (K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT, &mut inputs),
+        ] {
+            let stream_addr = AudioObjectPropertyAddress {
+                selector: K_AUDIO_DEVICE_PROPERTY_STREAMS,
+                scope,
+                element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+            };
+            let mut stream_bytes = 0u32;
+            if unsafe {
+                AudioObjectGetPropertyDataSize(
+                    dev_id,
+                    &stream_addr,
+                    0,
+                    std::ptr::null(),
+                    &mut stream_bytes,
+                )
+            } == 0
+                && stream_bytes > 0
+                && !target.contains(&label)
+            {
+                target.push(label.clone());
+            }
+        }
+    }
+    (outputs, inputs)
+}
+
+#[cfg(target_os = "windows")]
+fn enumerate_windows_cameras() -> Vec<LocalCameraDto> {
+    use windows::Win32::Media::MediaFoundation::{
+        IMFActivate, IMFAttributes, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_VERSION, MFCreateAttributes,
+        MFEnumDeviceSources, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
+    };
+    use windows::Win32::System::Com::{
+        COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows::core::PWSTR;
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct MfGuard(bool);
+    impl Drop for MfGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                let _ = unsafe { MFShutdown() };
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    unsafe {
+        let _com = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
+        if MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_err() {
+            return out;
+        }
+        let _mf = MfGuard(true);
+        let mut attrs: Option<IMFAttributes> = None;
+        if MFCreateAttributes(&mut attrs, 1).is_err() {
+            return out;
+        }
+        let Some(attrs) = attrs else {
+            return out;
+        };
+        if attrs
+            .SetGUID(
+                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+            )
+            .is_err()
+        {
+            return out;
+        }
+        let mut sources_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count = 0u32;
+        if MFEnumDeviceSources(&attrs, &mut sources_ptr, &mut count).is_err()
+            || sources_ptr.is_null()
+        {
+            return out;
+        }
+        let slice = std::slice::from_raw_parts_mut(sources_ptr, count as usize);
+        for (idx, slot) in slice.iter_mut().enumerate() {
+            if let Some(dev) = slot.take() {
+                let mut name_ptr = PWSTR::null();
+                let mut name_len = 0u32;
+                let friendly = if dev
+                    .GetAllocatedString(
+                        &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+                        &mut name_ptr,
+                        &mut name_len,
+                    )
+                    .is_ok()
+                    && !name_ptr.is_null()
+                {
+                    let s = name_ptr.to_string().unwrap_or_default().trim().to_owned();
+                    CoTaskMemFree(Some(name_ptr.0.cast()));
+                    s
+                } else {
+                    format!("Camera {}", idx + 1)
+                };
+
+                let mut link_ptr = PWSTR::null();
+                let mut link_len = 0u32;
+                let id = if dev
+                    .GetAllocatedString(
+                        &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                        &mut link_ptr,
+                        &mut link_len,
+                    )
+                    .is_ok()
+                    && !link_ptr.is_null()
+                {
+                    let s = link_ptr.to_string().unwrap_or_default().trim().to_owned();
+                    CoTaskMemFree(Some(link_ptr.0.cast()));
+                    s
+                } else {
+                    format!("mf:video:{idx}")
+                };
+
+                if !friendly.is_empty() {
+                    out.push(LocalCameraDto {
+                        id,
+                        name: friendly,
+                        synthetic: false,
+                    });
+                }
+            }
+        }
+        CoTaskMemFree(Some(sources_ptr.cast()));
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn enumerate_macos_cameras() -> Vec<LocalCameraDto> {
+    let mut out = Vec::new();
+    let profiler = if std::path::Path::new("/usr/sbin/system_profiler").exists() {
+        "/usr/sbin/system_profiler"
+    } else {
+        "system_profiler"
+    };
+    if let Ok(output) = Command::new(profiler)
+        .args(["SPCameraDataType", "-json"])
+        .output()
+        && output.status.success()
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+        && let Some(items) = val.get("SPCameraDataType").and_then(|v| v.as_array())
+    {
+        for (idx, item) in items.iter().enumerate() {
+            let name = item
+                .get("_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("macOS Camera");
+            let id = item
+                .get("spcamera_unique-id")
+                .or_else(|| item.get("_spcamera_unique-id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("avf:camera:{idx}"));
+            out.push(LocalCameraDto {
+                id,
+                name: name.to_owned(),
+                synthetic: false,
+            });
+        }
+    }
+    out
+}
+
+fn list_local_audio_devices_sync() -> LocalAudioDevicesDto {
     let mut outputs = Vec::new();
     let mut inputs = Vec::new();
     #[cfg(target_os = "linux")]
@@ -559,11 +950,32 @@ pub fn list_local_audio_devices() -> LocalAudioDevicesDto {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        let (win_out, win_in) = enumerate_windows_audio_devices();
+        outputs.extend(win_out);
+        inputs.extend(win_in);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (mac_out, mac_in) = enumerate_macos_audio_devices();
+        outputs.extend(mac_out);
+        inputs.extend(mac_in);
+    }
     LocalAudioDevicesDto { outputs, inputs }
 }
 
 #[tauri::command]
-pub fn list_local_cameras() -> Vec<LocalCameraDto> {
+pub async fn list_local_audio_devices() -> LocalAudioDevicesDto {
+    tokio::task::spawn_blocking(list_local_audio_devices_sync)
+        .await
+        .unwrap_or(LocalAudioDevicesDto {
+            outputs: Vec::new(),
+            inputs: Vec::new(),
+        })
+}
+
+fn list_local_cameras_sync() -> Vec<LocalCameraDto> {
     let mut list = Vec::new();
     #[cfg(target_os = "linux")]
     {
@@ -592,6 +1004,14 @@ pub fn list_local_cameras() -> Vec<LocalCameraDto> {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        list.extend(enumerate_windows_cameras());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        list.extend(enumerate_macos_cameras());
+    }
     list.push(LocalCameraDto {
         id: "synthetic_test".to_owned(),
         name: "Synthetic Color-Bar Test Source (720p30 SMPTE)".to_owned(),
@@ -601,8 +1021,18 @@ pub fn list_local_cameras() -> Vec<LocalCameraDto> {
 }
 
 #[tauri::command]
-pub fn list_local_monitors(app: tauri::AppHandle) -> Vec<LocalMonitorDto> {
-    enumerate_local_monitors(&app)
+pub async fn list_local_cameras() -> Vec<LocalCameraDto> {
+    tokio::task::spawn_blocking(list_local_cameras_sync)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn list_local_monitors(app: tauri::AppHandle) -> Vec<LocalMonitorDto> {
+    let probed_rates = tokio::task::spawn_blocking(probe_os_monitor_refresh_rates)
+        .await
+        .unwrap_or_default();
+    enumerate_local_monitors_with_rates(&app, &probed_rates)
 }
 
 #[tauri::command]

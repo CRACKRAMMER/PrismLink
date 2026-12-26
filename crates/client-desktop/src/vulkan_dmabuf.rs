@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::sync::Arc;
 
@@ -7,6 +8,7 @@ use tracing::{debug, info, warn};
 use crate::decoder::{DecodedVideoFrame, PixelLayout, PlDecodedDmaBufInfo};
 
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+const DMABUF_IMPORT_LRU_CAP: usize = 24;
 
 /// Required Vulkan device extensions for zero-copy Linux DMA-BUF texture import.
 const REQUIRED_DMABUF_EXTENSIONS: &[&CStr] = &[
@@ -136,6 +138,32 @@ struct ExtractedPlane {
     bo_size: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DmaBufInodeKey {
+    shape: ProbeKey,
+    dev_y: u64,
+    ino_y: u64,
+    off_y: u32,
+    pitch_y: u32,
+    dev_uv: u64,
+    ino_uv: u64,
+    off_uv: u32,
+    pitch_uv: u32,
+}
+
+fn fstat_dmabuf_id(fd: i32) -> Option<(u64, u64)> {
+    if fd < 0 {
+        return None;
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fstat` reads kernel inode metadata on the valid open DMA-BUF fd.
+    if unsafe { libc::fstat(fd, &mut st) } == 0 && st.st_ino != 0 {
+        Some((st.st_dev as u64, st.st_ino as u64))
+    } else {
+        None
+    }
+}
+
 /// Pinned ownership bundle for one imported zero-copy DMA-BUF frame.
 ///
 /// MUST be kept alive until `queue.on_submitted_work_done` fires so the backing `AVFrame`,
@@ -144,16 +172,27 @@ struct ExtractedPlane {
 pub struct ImportedZeroCopyPlanes {
     pub tex_y: Arc<wgpu::Texture>,
     pub tex_uv: Arc<wgpu::Texture>,
+    pub bind_group: Arc<wgpu::BindGroup>,
     pub _frame_pin: Arc<DecodedVideoFrame>,
 }
 
-/// Single-probe + latched-fallback Linux `DRM_PRIME` -> Vulkan zero-copy importer.
+struct CachedDmaBufImport {
+    key: DmaBufInodeKey,
+    tex_y: Arc<wgpu::Texture>,
+    tex_uv: Arc<wgpu::Texture>,
+    bind_group: Arc<wgpu::BindGroup>,
+}
+
+/// Single-probe + latched-fallback Linux `DRM_PRIME` -> Vulkan zero-copy importer with a
+/// 24-slot DRM GEM inode LRU cache reusing `VkImage`, `VkDeviceMemory`, and `wgpu::BindGroup`
+/// across VA-API surface pool recycling.
 pub struct VulkanDmaBufImporter {
     enabled: bool,
     latched_probe: Option<(ProbeKey, bool)>,
     active_zero_copy: bool,
     cached_ext_fd: Option<ash::khr::external_memory_fd::Device>,
     cached_mem_props: Option<vk::PhysicalDeviceMemoryProperties>,
+    import_lru: VecDeque<CachedDmaBufImport>,
 }
 
 impl VulkanDmaBufImporter {
@@ -164,6 +203,7 @@ impl VulkanDmaBufImporter {
             active_zero_copy: false,
             cached_ext_fd: None,
             cached_mem_props: None,
+            import_lru: VecDeque::with_capacity(DMABUF_IMPORT_LRU_CAP),
         }
     }
 
@@ -179,24 +219,35 @@ impl VulkanDmaBufImporter {
         self.active_zero_copy
     }
 
+    pub fn clear_cache(&mut self) {
+        self.import_lru.clear();
+    }
+
     pub fn mark_fallback_active(&mut self) {
         self.active_zero_copy = false;
+        self.import_lru.clear();
     }
 
     /// Attempt zero-copy DMA-BUF import for `frame`.
     ///
     /// - Queries `VkDrmFormatModifierPropertiesListEXT` ONCE per `(width, height, layout, fourcc, modifier)`
     ///   and latches the result so incompatible tiled/compressed modifiers NEVER cause per-frame retries or log spam.
-    /// - Caches `VK_KHR_external_memory_fd` device dispatch table and `VkPhysicalDeviceMemoryProperties`.
+    /// - Caches `VK_KHR_external_memory_fd` device dispatch table, `VkPhysicalDeviceMemoryProperties`,
+    ///   and up to 24 imported `(VkImage, VkDeviceMemory, wgpu::BindGroup)` entries keyed by Linux
+    ///   `dma_buf` anonymous GEM inode (`fstat(fd).st_dev/st_ino`) + geometry/modifier.
     /// - Strictly `dup()`s each DMA-BUF `fd` before handing ownership to `VkImportMemoryFdInfoKHR`.
     /// - Returns `Some(ImportedZeroCopyPlanes)` on zero-copy hit, or `None` when the caller
     ///   should use the latched Multi-Plane Upload fallback.
-    pub fn try_import(
+    pub fn try_import<F>(
         &mut self,
         device: &wgpu::Device,
         frame: &Arc<DecodedVideoFrame>,
         supports_16bit_norm: bool,
-    ) -> Option<ImportedZeroCopyPlanes> {
+        make_bind_group: F,
+    ) -> Option<ImportedZeroCopyPlanes>
+    where
+        F: FnOnce(&wgpu::Texture, &wgpu::Texture) -> wgpu::BindGroup,
+    {
         if !self.enabled {
             self.active_zero_copy = false;
             return None;
@@ -250,6 +301,7 @@ impl VulkanDmaBufImporter {
                 }
             } else {
                 self.latched_probe = None;
+                self.import_lru.clear();
             }
         }
 
@@ -272,6 +324,7 @@ impl VulkanDmaBufImporter {
                     "DRM_PRIME modifier requires multi-plane/incompatible tiling for Vulkan zero-copy; latching Multi-Plane Upload fallback"
                 );
                 self.active_zero_copy = false;
+                self.import_lru.clear();
                 return None;
             }
             info!(
@@ -282,6 +335,36 @@ impl VulkanDmaBufImporter {
                 mod_uv = format_args!("0x{:016x}", key.mod_uv),
                 "Verified Vulkan DRM_PRIME modifier support; activating Zero-Copy DMA-BUF path"
             );
+        }
+
+        // Fast-path LRU hit by Linux `dma_buf` anonymous GEM inode (zero vkCreateImage/vkAllocateMemory!)
+        let inode_key = match (fstat_dmabuf_id(plane_y.fd), fstat_dmabuf_id(plane_uv.fd)) {
+            (Some((dev_y, ino_y)), Some((dev_uv, ino_uv))) => Some(DmaBufInodeKey {
+                shape: key,
+                dev_y,
+                ino_y,
+                off_y: plane_y.offset,
+                pitch_y: plane_y.pitch,
+                dev_uv,
+                ino_uv,
+                off_uv: plane_uv.offset,
+                pitch_uv: plane_uv.pitch,
+            }),
+            _ => None,
+        };
+        if let Some(ref ikey) = inode_key
+            && let Some(pos) = self.import_lru.iter().position(|e| e.key == *ikey)
+            && let Some(hit) = self.import_lru.remove(pos)
+        {
+            let planes = ImportedZeroCopyPlanes {
+                tex_y: Arc::clone(&hit.tex_y),
+                tex_uv: Arc::clone(&hit.tex_uv),
+                bind_group: Arc::clone(&hit.bind_group),
+                _frame_pin: Arc::clone(frame),
+            };
+            self.import_lru.push_front(hit);
+            self.active_zero_copy = true;
+            return Some(planes);
         }
 
         // Populate per-device cached Vulkan dispatch table & memory properties once
@@ -331,11 +414,28 @@ impl VulkanDmaBufImporter {
                 "dmabuf-uv-plane",
             ),
         ) {
-            (Ok(tex_y), Ok(tex_uv)) => Some(ImportedZeroCopyPlanes {
-                tex_y: Arc::new(tex_y),
-                tex_uv: Arc::new(tex_uv),
-                _frame_pin: Arc::clone(frame),
-            }),
+            (Ok(tex_y), Ok(tex_uv)) => {
+                let bg = Arc::new(make_bind_group(&tex_y, &tex_uv));
+                let tex_y = Arc::new(tex_y);
+                let tex_uv = Arc::new(tex_uv);
+                if let Some(ikey) = inode_key {
+                    while self.import_lru.len() >= DMABUF_IMPORT_LRU_CAP {
+                        self.import_lru.pop_back();
+                    }
+                    self.import_lru.push_front(CachedDmaBufImport {
+                        key: ikey,
+                        tex_y: Arc::clone(&tex_y),
+                        tex_uv: Arc::clone(&tex_uv),
+                        bind_group: Arc::clone(&bg),
+                    });
+                }
+                Some(ImportedZeroCopyPlanes {
+                    tex_y,
+                    tex_uv,
+                    bind_group: bg,
+                    _frame_pin: Arc::clone(frame),
+                })
+            }
             (Err(err), _) | (_, Err(err)) => {
                 // Any runtime import failure latches fallback cleanly (no per-frame retry storm).
                 warn!(
@@ -344,6 +444,7 @@ impl VulkanDmaBufImporter {
                     "Vulkan DMA-BUF plane import failed; latching Multi-Plane Upload fallback"
                 );
                 self.latched_probe = Some((key, false));
+                self.import_lru.clear();
                 None
             }
         };

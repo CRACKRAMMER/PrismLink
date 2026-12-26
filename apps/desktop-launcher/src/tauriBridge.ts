@@ -6,7 +6,9 @@ import {
   type AppUpdateCheckResult,
   type AuditLogEntry,
   type AuthorizedClient,
+  type ChatLogEntry,
   type ClientSettings,
+  type ClipboardHotkeyStatus,
   type HostAdminAdapter,
   type HudDisplayMode,
   type LocalAudioDevicesDto,
@@ -16,6 +18,7 @@ import {
   type PendingApprovalInfo,
   type PersistedHostSettings,
   type PinStatusSnapshot,
+  type RoomChatSnapshot,
   type ScenePresetId,
   type SessionPermissionsDto,
   type UnifiedHostCardDto,
@@ -121,21 +124,52 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
   return invoke<T>(cmd, args);
 }
 
+function hasTauriEventBridge(): boolean {
+  if (typeof window === "undefined") return false;
+  const win = window as unknown as {
+    __TAURI_INTERNALS__?: { transformCallback?: unknown; invoke?: unknown };
+    __TAURI_EVENT_PLUGIN_INTERNALS__?: { unregisterListener?: unknown };
+  };
+  return (
+    typeof win.__TAURI_INTERNALS__?.transformCallback === "function" &&
+    typeof win.__TAURI_INTERNALS__?.invoke === "function" &&
+    typeof win.__TAURI_EVENT_PLUGIN_INTERNALS__?.unregisterListener === "function"
+  );
+}
+
+async function safeTauriListen<T>(
+  eventName: string,
+  handler: (payload: T) => void,
+): Promise<() => void> {
+  if (!hasTauriEventBridge()) {
+    return () => {};
+  }
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    const unlisten = await listen<T>(eventName, (event) => {
+      handler(event.payload);
+    });
+    return () => {
+      if (!hasTauriEventBridge()) return;
+      try {
+        unlisten();
+      } catch {
+        // Ignore teardown races if the host runtime or test fixture cleared Tauri internals.
+      }
+    };
+  } catch {
+    return () => {};
+  }
+}
+
 export async function listenSessionEvents(
   handler: (ev: SessionIpcEvent) => void,
 ): Promise<() => void> {
-  if (!isTauriRuntime()) {
-    return () => {};
-  }
-  const { listen } = await import("@tauri-apps/api/event");
-  const unlisten = await listen<SessionIpcEvent>("prismlink://session-event", (event) => {
-    handler(event.payload);
-  });
-  return unlisten;
+  return safeTauriListen<SessionIpcEvent>("prismlink://session-event", handler);
 }
 
 export async function setTrayLocale(locale: "zh-CN" | "en"): Promise<void> {
-  if (!isTauriRuntime()) return;
+  if (!hasTauriEventBridge()) return;
   const { emit } = await import("@tauri-apps/api/event");
   await emit("prismlink-tray-locale", locale);
 }
@@ -153,24 +187,17 @@ export interface HostAccessNotice {
 export async function listenHostAccess(
   handler: (notice: HostAccessNotice) => void,
 ): Promise<() => void> {
-  if (!isTauriRuntime()) return () => {};
-  const { listen } = await import("@tauri-apps/api/event");
-  return listen<HostAccessNotice>("prismlink://host-access", ({ payload }) => handler(payload));
+  return safeTauriListen<HostAccessNotice>("prismlink://host-access", handler);
 }
 
 export async function listenTrayActions(
   handler: (action: TrayAction) => void,
 ): Promise<() => void> {
-  if (!isTauriRuntime()) {
-    return () => {};
-  }
-  const { listen } = await import("@tauri-apps/api/event");
-  const unlisten = await listen<string>("prismlink-tray-action", (event) => {
-    if (trayActions.some((a) => a === event.payload)) {
-      handler(event.payload as TrayAction);
+  return safeTauriListen<string>("prismlink-tray-action", (payload) => {
+    if (trayActions.some((a) => a === payload)) {
+      handler(payload as TrayAction);
     }
   });
-  return unlisten;
 }
 
 const PREVIEW_HOSTS: UnifiedHostCardDto[] = [
@@ -706,6 +733,17 @@ export function createLocalHostAdminAdapter(): HostAdminAdapter {
         skip_approval: true,
       },
     ];
+    let mockRoomChat: ChatLogEntry[] = [
+      {
+        message_id: 1,
+        sender_name: "Studio-MacBookPro",
+        sender_session_id: "90418273",
+        from_host: false,
+        text: "Connected — testing broadcast room chat",
+        timestamp_unix: Math.floor(Date.now() / 1000) - 60,
+      },
+    ];
+    let mockNextMsgId = 2;
     return {
       getOverview: async () => mockOverview(),
       getPinStatus: async (): Promise<PinStatusSnapshot> => ({
@@ -826,6 +864,46 @@ export function createLocalHostAdminAdapter(): HostAdminAdapter {
       }),
       grantControl: async () => true,
       checkAppUpdate: async (includePre) => checkAppUpdate(Boolean(includePre), "host"),
+      listSessionChat: async () => mockRoomChat.map((m) => ({ ...m })),
+      sendSessionChat: async (_sid, text) => {
+        const entry: ChatLogEntry = {
+          message_id: mockNextMsgId++,
+          sender_name: settings.host_name,
+          sender_session_id: null,
+          from_host: true,
+          text,
+          timestamp_unix: Math.floor(Date.now() / 1000),
+        };
+        mockRoomChat = [...mockRoomChat, entry];
+        return entry;
+      },
+      listRoomChat: async (): Promise<RoomChatSnapshot> => ({
+        messages: mockRoomChat.map((m) => ({ ...m })),
+        participants: mockOverview().active_sessions.map((s) => ({
+          session_id: s.session_id,
+          client_name: s.client_name,
+          transport: s.transport,
+          is_controller: s.is_controller ?? true,
+        })),
+        idle_clear_secs: 300,
+      }),
+      sendRoomChat: async (text) => {
+        const entry: ChatLogEntry = {
+          message_id: mockNextMsgId++,
+          sender_name: settings.host_name,
+          sender_session_id: null,
+          from_host: true,
+          text,
+          timestamp_unix: Math.floor(Date.now() / 1000),
+        };
+        mockRoomChat = [...mockRoomChat, entry];
+        return entry;
+      },
+      clearRoomChat: async () => {
+        const cleared = mockRoomChat.length;
+        mockRoomChat = [];
+        return { cleared };
+      },
     };
   }
 
@@ -906,17 +984,107 @@ export function createLocalHostAdminAdapter(): HostAdminAdapter {
         `/admin/api/update-check?mode=host&include_prerelease=${includePrerelease ? "1" : "0"}`,
       ),
     listSessionChat: (sessionId) =>
-      proxy<import("@prismlink/ui").ChatLogEntry[]>(
+      proxy<ChatLogEntry[]>(
         "GET",
         `/admin/api/sessions/${encodeURIComponent(sessionId)}/chat`,
       ),
     sendSessionChat: (sessionId, text) =>
-      proxy<import("@prismlink/ui").ChatLogEntry>(
+      proxy<ChatLogEntry>(
         "POST",
         `/admin/api/sessions/${encodeURIComponent(sessionId)}/chat`,
         { text },
       ),
+    listRoomChat: () => proxy<RoomChatSnapshot>("GET", "/admin/api/chat"),
+    sendRoomChat: (text) => proxy<ChatLogEntry>("POST", "/admin/api/chat", { text }),
+    clearRoomChat: () => proxy<{ cleared: number }>("DELETE", "/admin/api/chat"),
+    subscribeEvents: (onEvent) => {
+      let stopped = false;
+      let unlisten: (() => void) | null = null;
+      void listenHostEvents((kind) => {
+        if (!stopped) onEvent(kind);
+      }).then((fn) => {
+        if (stopped) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      });
+      return () => {
+        stopped = true;
+        unlisten?.();
+      };
+    },
   };
+}
+
+export async function listenHostEvents(handler: (kind: string) => void): Promise<() => void> {
+  return safeTauriListen<{ kind?: string }>("prismlink://host-event", (payload) => {
+    handler(payload?.kind ?? "overview");
+  });
+}
+
+export type DaemonEventKind =
+  | "peers_changed"
+  | "clipboard_changed"
+  | "inbox_changed"
+  | "media_changed"
+  | "notification_changed"
+  | "pairing_generation_changed"
+  | "config_reloaded"
+  | "host_availability_changed";
+
+export interface DaemonEventPayload {
+  event: DaemonEventKind;
+}
+
+const VALID_DAEMON_EVENTS = new Set<DaemonEventKind>([
+  "peers_changed",
+  "clipboard_changed",
+  "inbox_changed",
+  "media_changed",
+  "notification_changed",
+  "pairing_generation_changed",
+  "config_reloaded",
+  "host_availability_changed",
+]);
+
+const LEGACY_DAEMON_EVENT_MAP: Record<string, DaemonEventKind> = {
+  PeersChanged: "peers_changed",
+  ClipboardChanged: "clipboard_changed",
+  InboxChanged: "inbox_changed",
+  MediaChanged: "media_changed",
+  NotificationChanged: "notification_changed",
+  PairingGenerationChanged: "pairing_generation_changed",
+  ConfigReloaded: "config_reloaded",
+  HostAvailabilityChanged: "host_availability_changed",
+};
+
+/**
+ * Normalize Rust `DaemonIpcEvent` wire payloads (`{"event":"clipboard_changed"}`) into a
+ * single canonical event shape, ignoring heartbeats and unrecognized frames.
+ */
+export function normalizeDaemonEvent(payload: unknown): DaemonEventPayload | null {
+  if (!payload || typeof payload !== "object") return null;
+  const record = payload as { event?: unknown; type?: unknown };
+  if (typeof record.event === "string") {
+    if (VALID_DAEMON_EVENTS.has(record.event as DaemonEventKind)) {
+      return { event: record.event as DaemonEventKind };
+    }
+    return null;
+  }
+  if (typeof record.type === "string" && record.type in LEGACY_DAEMON_EVENT_MAP) {
+    return { event: LEGACY_DAEMON_EVENT_MAP[record.type] };
+  }
+  return null;
+}
+
+export async function listenDaemonEvents(handler: (event: DaemonEventPayload) => void): Promise<() => void> {
+  return safeTauriListen<unknown>("prismlink:daemon-event", (payload) => {
+    const normalized = normalizeDaemonEvent(payload);
+    if (normalized) {
+      handler(normalized);
+    }
+  });
 }
 
 // ---- PrismLink 2.0 Persistent User-Session Peer Daemon IPC Bridge ----
@@ -991,20 +1159,124 @@ export async function daemonListPairedDevices(): Promise<
     record: {
       device_id: string;
       display_name: string;
+      custom_alias?: string | null;
       platform_os: string;
       trust_source?: string;
       revoked: boolean;
       acl: import("@prismlink/ui").PerPeerAclDto;
       addresses?: string[];
       tcp_port?: number;
+      last_seen_unix?: number;
     };
     connected: boolean;
     via_relay: boolean;
+    last_dial_error?: string | null;
     telemetry?: import("@prismlink/ui").PeerDeviceTelemetryDto | null;
   }>
 > {
   if (!isTauriRuntime()) return [];
   return tauriInvoke("daemon_list_paired_devices");
+}
+
+export async function daemonRenamePeer(deviceId: string, alias: string | null): Promise<unknown> {
+  if (!isTauriRuntime()) return null;
+  return tauriInvoke("daemon_rename_peer", { deviceId, alias });
+}
+
+export async function daemonSetLocalDeviceName(name: string): Promise<unknown> {
+  if (!isTauriRuntime()) return null;
+  return tauriInvoke("daemon_set_local_device_name", { name });
+}
+
+export async function daemonReconnectAll(): Promise<unknown> {
+  if (!isTauriRuntime()) return null;
+  return tauriInvoke("daemon_reconnect_all");
+}
+
+export interface DaemonConfigDto {
+  listen_port: number;
+  device_name: string;
+  collaboration_enabled: boolean;
+  clipboard_enabled: boolean;
+  clipboard_hotkey: string;
+  clipboard_cache_max_mb: number;
+  clipboard_lan_auto_fetch_mb: number;
+  clipboard_in_app_only: boolean;
+  file_save_dir: string;
+  file_rate_limit_mbps: number;
+  discovery_mdns: boolean;
+  discovery_tailscale: boolean;
+}
+
+export async function daemonGetConfig(): Promise<DaemonConfigDto> {
+  if (!isTauriRuntime()) {
+    return {
+      listen_port: 48990,
+      device_name: "",
+      collaboration_enabled: true,
+      clipboard_enabled: true,
+      clipboard_hotkey: "Ctrl+Alt+V",
+      clipboard_cache_max_mb: 150,
+      clipboard_lan_auto_fetch_mb: 4,
+      clipboard_in_app_only: false,
+      file_save_dir: "",
+      file_rate_limit_mbps: 50,
+      discovery_mdns: true,
+      discovery_tailscale: true,
+    };
+  }
+  return tauriInvoke("daemon_get_config");
+}
+
+export type DaemonConfigPatchDto = Partial<DaemonConfigDto>;
+
+export interface DaemonConfigPatchResultDto {
+  config: DaemonConfigDto;
+  daemon_reloaded: boolean;
+  daemon_reload_error: string | null;
+  hotkey_status: ClipboardHotkeyStatus | null;
+}
+
+export async function daemonPatchConfig(patch: DaemonConfigPatchDto): Promise<DaemonConfigPatchResultDto> {
+  if (!isTauriRuntime()) {
+    const current = await daemonGetConfig();
+    return {
+      config: { ...current, ...patch },
+      daemon_reloaded: true,
+      daemon_reload_error: null,
+      hotkey_status: patch.clipboard_hotkey
+        ? { spec: patch.clipboard_hotkey, registered: true, backend: "preview", detail: null }
+        : null,
+    };
+  }
+  return tauriInvoke<DaemonConfigPatchResultDto>("daemon_patch_config", { patch });
+}
+
+export async function daemonUpdateConfig(config: DaemonConfigDto): Promise<DaemonConfigDto> {
+  if (!isTauriRuntime()) return config;
+  return tauriInvoke("daemon_update_config", { config });
+}
+
+export async function toggleClipboardPopup(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke("toggle_clipboard_popup");
+}
+
+export async function setClipboardPopupPinned(pinned: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke("set_clipboard_popup_pinned", { pinned });
+}
+
+export async function getClipboardHotkeyStatus(): Promise<ClipboardHotkeyStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      spec: "Ctrl+Alt+V",
+      registered: true,
+      backend: "preview",
+      detail: null,
+    };
+  }
+  return tauriInvoke<ClipboardHotkeyStatus>("get_clipboard_hotkey_status");
 }
 
 export async function daemonUpdatePeerAcl(
@@ -1036,43 +1308,4 @@ export async function daemonSuppressClipboardText(text: string): Promise<void> {
   } catch {
     // Best-effort suppression if daemon is stopped; clipboard monitor only runs while daemon is active.
   }
-}
-
-export async function adbDiscoverWireless(timeoutMs = 1500): Promise<{
-  pairing: Array<{ service_type: string; instance_name: string; addrs: string[] }>;
-  connect: Array<{ service_type: string; instance_name: string; addrs: string[] }>;
-}> {
-  if (!isTauriRuntime()) return { pairing: [], connect: [] };
-  return tauriInvoke("adb_discover_wireless", { timeoutMs });
-}
-
-export async function adbPairWireless(
-  host: string,
-  port: number,
-  pairingCode: string,
-): Promise<{ peer_device_guid: string }> {
-  if (!isTauriRuntime()) return { peer_device_guid: "preview-guid" };
-  return tauriInvoke("adb_pair_wireless", { host, port, pairingCode });
-}
-
-export async function adbActivateAndroidHost(
-  host: string,
-  port: number,
-  binderToken: string,
-  apkPath?: string | null,
-  packageName = "com.crackrammer.prismlink",
-): Promise<{ output: string }> {
-  if (!isTauriRuntime()) return { output: "" };
-  return tauriInvoke("adb_activate_android_host", {
-    host,
-    port,
-    apkPath: apkPath ?? null,
-    packageName,
-    binderToken,
-  });
-}
-
-export async function adbDetectUsbDevices(): Promise<string[]> {
-  if (!isTauriRuntime()) return [];
-  return tauriInvoke("adb_detect_usb_devices");
 }

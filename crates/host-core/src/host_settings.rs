@@ -149,7 +149,8 @@ pub struct PersistedHostSettings {
     pub file_rate_limit_mbps: u32,
     /// Enable RustDesk-grade remote file browser over `ChannelId::FileTransfer` (default: true).
     pub file_browser_enabled: bool,
-    /// Root directory confining all remote file browser operations (default: `$HOME` when `None`).
+    /// Root directory confining all remote file browser operations
+    /// (defaults to the scoped share directory `~/Downloads/PrismLink-Received` when `None`).
     pub file_browser_root: Option<String>,
     /// Explicit Host opt-in for remote file deletion via the file browser (safe default: false).
     pub allow_file_browser_delete: bool,
@@ -327,6 +328,141 @@ impl PersistedHostSettings {
             parsed.apps.push(HostAppConfig::default());
         }
         Ok(parsed)
+    }
+
+    /// Validate semantic ranges, enum values, network ports, and sensitive-field formats
+    /// shared by both CLI (`prismlink config set/validate`) and live Admin settings updates.
+    pub fn validate(&self) -> Result<(), String> {
+        let name = self.host_name.trim();
+        if name.is_empty() || name.chars().count() > 64 || name.chars().any(|c| c.is_control()) {
+            return Err(
+                "host_name must be 1..=64 printable characters without control characters".into(),
+            );
+        }
+        if !matches!(self.ui_language.as_str(), "system" | "zh-CN" | "en") {
+            return Err(format!(
+                "invalid ui_language '{}': expected system, zh-CN, or en",
+                self.ui_language
+            ));
+        }
+        if !matches!(
+            self.log_level.as_str(),
+            "error" | "warn" | "info" | "debug" | "trace"
+        ) {
+            return Err(format!(
+                "invalid log_level '{}': expected error, warn, info, debug, or trace",
+                self.log_level
+            ));
+        }
+        if self.bind_ip.trim().parse::<std::net::IpAddr>().is_err() {
+            return Err(format!("invalid bind_ip '{}'", self.bind_ip));
+        }
+        if self.tcp_port == 0 || self.udp_port == 0 || self.web_port == 0 || self.admin_port == 0 {
+            return Err("tcp_port, udp_port, web_port, and admin_port must be 1..=65535".into());
+        }
+        if self.tcp_port == self.admin_port {
+            return Err("tcp_port and admin_port cannot be identical".into());
+        }
+        if self.enable_webrtc_gateway
+            && (self.web_port == self.tcp_port || self.web_port == self.admin_port)
+        {
+            return Err("web_port cannot collide with tcp_port or admin_port".into());
+        }
+        if let Some(ref hash) = self.unattended_password_hash {
+            let trimmed = hash.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("$argon2id$") {
+                return Err(
+                    "unattended_password_hash must be a valid Argon2id PHC string ($argon2id$...)"
+                        .into(),
+                );
+            }
+        }
+        if !(500..=200_000).contains(&self.max_bitrate_kbps) {
+            return Err("max_bitrate_kbps must be between 500 and 200000".into());
+        }
+        if !matches!(self.fec_mode.as_str(), "auto" | "manual") {
+            return Err(format!(
+                "invalid fec_mode '{}': expected auto or manual",
+                self.fec_mode
+            ));
+        }
+        if self.fec_min_parity_percent > 50 {
+            return Err("fec_min_parity_percent must be between 0 and 50".into());
+        }
+        if !matches!(
+            self.link_profile_override.as_str(),
+            "auto" | "lan" | "tailscale_p2p" | "tailscale_derp"
+        ) {
+            return Err(format!(
+                "invalid link_profile_override '{}'",
+                self.link_profile_override
+            ));
+        }
+        if let Some(mtu) = self.mtu_override
+            && !(576..=1500).contains(&mtu)
+        {
+            return Err("mtu_override must be between 576 and 1500".into());
+        }
+        if !matches!(
+            self.wayland_backend.as_str(),
+            "auto" | "kde" | "gnome" | "wlroots" | "portal"
+        ) {
+            return Err(format!(
+                "invalid wayland_backend '{}'",
+                self.wayland_backend
+            ));
+        }
+        if !(320..=7680).contains(&self.virtual_display_width)
+            || !(240..=4320).contains(&self.virtual_display_height)
+            || !(24..=360).contains(&self.virtual_display_refresh_hz)
+        {
+            return Err(
+                "virtual display dimensions must be 320..=7680 x 240..=4320 @ 24..=360Hz".into(),
+            );
+        }
+        if !(18..=35).contains(&self.sw_crf) {
+            return Err("sw_crf must be between 18 and 35".into());
+        }
+        if !(16..=500).contains(&self.sw_vbv_ms) {
+            return Err("sw_vbv_ms must be between 16 and 500".into());
+        }
+        if !(1..=16).contains(&self.max_concurrent_sessions) {
+            return Err("max_concurrent_sessions must be between 1 and 16".into());
+        }
+        if !matches!(self.control_mode.as_str(), "exclusive" | "shared") {
+            return Err(format!(
+                "invalid control_mode '{}': expected exclusive or shared",
+                self.control_mode
+            ));
+        }
+        if !(1..=4).contains(&self.max_video_streams) {
+            return Err("max_video_streams must be between 1 and 4".into());
+        }
+        if !matches!(self.gamepad_emulation.as_str(), "xbox360" | "dualsense") {
+            return Err(format!(
+                "invalid gamepad_emulation '{}': expected xbox360 or dualsense",
+                self.gamepad_emulation
+            ));
+        }
+        if !matches!(
+            self.clipboard_direction.as_str(),
+            "bidirectional" | "client_to_host" | "host_to_client"
+        ) {
+            return Err(format!(
+                "invalid clipboard_direction '{}'",
+                self.clipboard_direction
+            ));
+        }
+        if !(1..=128).contains(&self.clipboard_max_mb) {
+            return Err("clipboard_max_mb must be between 1 and 128".into());
+        }
+        if !(1..=32_768).contains(&self.file_max_mb) {
+            return Err("file_max_mb must be between 1 and 32768".into());
+        }
+        if self.file_rate_limit_mbps > 1000 {
+            return Err("file_rate_limit_mbps must be between 0 and 1000".into());
+        }
+        Ok(())
     }
 }
 

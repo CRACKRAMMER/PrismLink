@@ -177,6 +177,7 @@ pub enum IpcEvent {
         detail: String,
     },
     ShowLauncher,
+    ShowClipboard,
     Error {
         code: String,
         message: String,

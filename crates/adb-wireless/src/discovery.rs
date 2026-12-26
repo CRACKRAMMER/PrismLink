@@ -1,6 +1,7 @@
 //! mDNS discovery for Android Wireless Debugging (`_adb-tls-pairing._tcp` & `_adb-tls-connect._tcp`)
 //! plus optional external `adb` USB wired fallback detection (Desktop only, zero USB driver stack).
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::process::Command;
 use std::time::Duration;
@@ -66,6 +67,29 @@ pub fn discover_adb_services(
     discover_adb_services_filtered(service_type, timeout, true)
 }
 
+fn merge_discovered_service(
+    services: &mut BTreeMap<String, DiscoveredAdbService>,
+    service_type: &str,
+    instance_name: String,
+    addrs: Vec<SocketAddr>,
+) {
+    if addrs.is_empty() {
+        return;
+    }
+    let entry = services
+        .entry(instance_name.clone())
+        .or_insert_with(|| DiscoveredAdbService {
+            service_type: service_type.to_owned(),
+            instance_name,
+            addrs: Vec::new(),
+        });
+    for addr in addrs {
+        if !entry.addrs.contains(&addr) {
+            entry.addrs.push(addr);
+        }
+    }
+}
+
 /// Snapshot-browse for Android Wireless Debugging mDNS services with explicit loopback filtering
 /// (`allow_loopback = false` on Desktop prevents LAN mDNS responders from spoofing `127.0.0.1`).
 pub fn discover_adb_services_filtered(
@@ -79,7 +103,7 @@ pub fn discover_adb_services_filtered(
         .map_err(|e| AdbError::Mdns(e.to_string()))?;
 
     let deadline = std::time::Instant::now() + timeout;
-    let mut found = Vec::new();
+    let mut found: BTreeMap<String, DiscoveredAdbService> = BTreeMap::new();
     while let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) {
         if rem.is_zero() {
             break;
@@ -97,20 +121,108 @@ pub fn discover_adb_services_filtered(
                     .filter(|ip| is_safe_adb_target_ip(*ip, allow_loopback))
                     .map(|ip| SocketAddr::new(ip, port))
                     .collect();
-                if !addrs.is_empty() {
-                    found.push(DiscoveredAdbService {
-                        service_type: service_type.to_owned(),
-                        instance_name: info.get_fullname().to_owned(),
-                        addrs,
-                    });
-                }
+                merge_discovered_service(
+                    &mut found,
+                    service_type,
+                    info.get_fullname().to_owned(),
+                    addrs,
+                );
             }
             Ok(_) => {}
             Err(_) => {}
         }
     }
     let _ = daemon.shutdown();
-    Ok(found)
+    Ok(found.into_values().collect())
+}
+
+/// Browse both `_adb-tls-pairing._tcp` and `_adb-tls-connect._tcp` simultaneously on a single
+/// `ServiceDaemon`, halving discovery wall-clock time and deduplicating per instance name.
+pub fn discover_adb_both_filtered(
+    timeout: Duration,
+    allow_loopback: bool,
+) -> Result<(Vec<DiscoveredAdbService>, Vec<DiscoveredAdbService>), AdbError> {
+    let daemon = ServiceDaemon::new().map_err(|e| AdbError::Mdns(e.to_string()))?;
+    let pairing_rx = daemon
+        .browse(MDNS_ADB_TLS_PAIRING)
+        .map_err(|e| AdbError::Mdns(e.to_string()))?;
+    let connect_rx = daemon
+        .browse(MDNS_ADB_TLS_CONNECT)
+        .map_err(|e| AdbError::Mdns(e.to_string()))?;
+
+    let deadline = std::time::Instant::now() + timeout;
+    let mut pairing: BTreeMap<String, DiscoveredAdbService> = BTreeMap::new();
+    let mut connect: BTreeMap<String, DiscoveredAdbService> = BTreeMap::new();
+
+    while let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) {
+        if rem.is_zero() {
+            break;
+        }
+        let slice = rem.min(Duration::from_millis(40));
+        if let Ok(ServiceEvent::ServiceResolved(info)) = pairing_rx.recv_timeout(slice) {
+            let port = info.get_port();
+            if port != 0 {
+                let addrs: Vec<SocketAddr> = info
+                    .get_addresses()
+                    .iter()
+                    .copied()
+                    .filter(|ip| is_safe_adb_target_ip(*ip, allow_loopback))
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect();
+                merge_discovered_service(
+                    &mut pairing,
+                    MDNS_ADB_TLS_PAIRING,
+                    info.get_fullname().to_owned(),
+                    addrs,
+                );
+            }
+        }
+        while let Ok(ev) = connect_rx.try_recv() {
+            if let ServiceEvent::ServiceResolved(info) = ev {
+                let port = info.get_port();
+                if port != 0 {
+                    let addrs: Vec<SocketAddr> = info
+                        .get_addresses()
+                        .iter()
+                        .copied()
+                        .filter(|ip| is_safe_adb_target_ip(*ip, allow_loopback))
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect();
+                    merge_discovered_service(
+                        &mut connect,
+                        MDNS_ADB_TLS_CONNECT,
+                        info.get_fullname().to_owned(),
+                        addrs,
+                    );
+                }
+            }
+        }
+        while let Ok(ev) = pairing_rx.try_recv() {
+            if let ServiceEvent::ServiceResolved(info) = ev {
+                let port = info.get_port();
+                if port != 0 {
+                    let addrs: Vec<SocketAddr> = info
+                        .get_addresses()
+                        .iter()
+                        .copied()
+                        .filter(|ip| is_safe_adb_target_ip(*ip, allow_loopback))
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect();
+                    merge_discovered_service(
+                        &mut pairing,
+                        MDNS_ADB_TLS_PAIRING,
+                        info.get_fullname().to_owned(),
+                        addrs,
+                    );
+                }
+            }
+        }
+    }
+    let _ = daemon.shutdown();
+    Ok((
+        pairing.into_values().collect(),
+        connect.into_values().collect(),
+    ))
 }
 
 /// Optional Desktop USB wired activation fallback using system-installed `adb` binary if present.

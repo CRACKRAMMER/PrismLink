@@ -137,9 +137,19 @@ class PrismLinkNotificationListener : NotificationListenerService() {
         }
         val pi: PendingIntent = contentIntent ?: return NotificationLaunchResult.NOT_FOUND_OR_NO_INTENT
         return runCatching {
-            val opts = ActivityOptions.makeBasic()
+            val optsBuilder = ActivityOptions.makeBasic()
                 .setLaunchDisplayId(virtualDisplayId)
-                .toBundle()
+            if (android.os.Build.VERSION.SDK_INT >= 36) {
+                optsBuilder.setPendingIntentBackgroundActivityStartMode(
+                    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS,
+                )
+            } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                @Suppress("DEPRECATION")
+                optsBuilder.setPendingIntentBackgroundActivityStartMode(
+                    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
+                )
+            }
+            val opts = optsBuilder.toBundle()
             pi.send(this, 0, null, null, null, null, opts)
             NotificationLaunchResult.LAUNCHED
         }.getOrDefault(NotificationLaunchResult.FAILED)

@@ -88,6 +88,13 @@ object InputCompat {
     @Volatile
     private var touchDownTimeMs: Long = 0L
 
+    private val pointerPropsLocal = ThreadLocal.withInitial {
+        arrayOf(MotionEvent.PointerProperties())
+    }
+    private val pointerCoordsLocal = ThreadLocal.withInitial {
+        arrayOf(MotionEvent.PointerCoords())
+    }
+
     fun injectMotionEvent(
         action: Int,
         x: Float,
@@ -117,24 +124,20 @@ object InputCompat {
             }
             else -> now
         }
-        val props = arrayOf(
-            MotionEvent.PointerProperties().apply {
-                id = 0
-                toolType = if (isTouchGesture) MotionEvent.TOOL_TYPE_FINGER else MotionEvent.TOOL_TYPE_MOUSE
-            },
-        )
-        val coords = arrayOf(
-            MotionEvent.PointerCoords().apply {
-                this.x = x
-                this.y = y
-                pressure = if (isTouchGesture && action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL) {
-                    1.0f
-                } else {
-                    0.0f
-                }
-                size = 1.0f
-            },
-        )
+        val props = pointerPropsLocal.get()!!
+        props[0].clear()
+        props[0].id = 0
+        props[0].toolType = if (isTouchGesture) MotionEvent.TOOL_TYPE_FINGER else MotionEvent.TOOL_TYPE_MOUSE
+        val coords = pointerCoordsLocal.get()!!
+        coords[0].clear()
+        coords[0].x = x
+        coords[0].y = y
+        coords[0].pressure = if (isTouchGesture && action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL) {
+            1.0f
+        } else {
+            0.0f
+        }
+        coords[0].size = 1.0f
         val source = if (isTouchGesture) InputDevice.SOURCE_TOUCHSCREEN else InputDevice.SOURCE_MOUSE
         val effectiveButtons = if (isTouchGesture) 0 else buttonState
         val event = MotionEvent.obtain(
@@ -172,20 +175,16 @@ object InputCompat {
     ): Boolean {
         val (mgr, inject) = resolveManager() ?: return false
         val now = SystemClock.uptimeMillis()
-        val props = arrayOf(
-            MotionEvent.PointerProperties().apply {
-                id = 0
-                toolType = MotionEvent.TOOL_TYPE_MOUSE
-            },
-        )
-        val coords = arrayOf(
-            MotionEvent.PointerCoords().apply {
-                this.x = x
-                this.y = y
-                setAxisValue(MotionEvent.AXIS_HSCROLL, hScroll)
-                setAxisValue(MotionEvent.AXIS_VSCROLL, vScroll)
-            },
-        )
+        val props = pointerPropsLocal.get()!!
+        props[0].clear()
+        props[0].id = 0
+        props[0].toolType = MotionEvent.TOOL_TYPE_MOUSE
+        val coords = pointerCoordsLocal.get()!!
+        coords[0].clear()
+        coords[0].x = x
+        coords[0].y = y
+        coords[0].setAxisValue(MotionEvent.AXIS_HSCROLL, hScroll)
+        coords[0].setAxisValue(MotionEvent.AXIS_VSCROLL, vScroll)
         val event = MotionEvent.obtain(
             now,
             now,

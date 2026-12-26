@@ -45,10 +45,18 @@ async function check(browser, locale) {
     }), true);
   }
   await page.evaluate(() => {
+    let cbId = 0;
     window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: "main" } },
+      transformCallback: () => ++cbId,
+      unregisterCallback: () => {},
       invoke: async cmd => {
         if (cmd === "check_app_update") throw new Error("offline fixture");
+        if (cmd === "plugin:event|listen") return ++cbId;
       },
+    };
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener: () => {},
     };
   });
   await version.click();
@@ -56,7 +64,10 @@ async function check(browser, locale) {
   assert.equal(await page.locator(".pl-toast-error").filter({ hasText: /offline fixture|设置操作失败|Settings Error/ }).count(), 0);
   await card.getByText(/错误详情|Error details/).click();
   await card.getByText("offline fixture").waitFor();
-  await page.evaluate(() => { delete window.__TAURI_INTERNALS__; });
+  await page.evaluate(() => {
+    delete window.__TAURI_INTERNALS__;
+    delete window.__TAURI_EVENT_PLUGIN_INTERNALS__;
+  });
   await version.click();
   await card.getByText(/Up to Date|已是最新版本/).waitFor();
   await page.evaluate(key => {
@@ -97,18 +108,27 @@ async function check(browser, locale) {
 }
 async function checkSmallWindow(browser, locale) {
   const page = await browser.newPage({ viewport: { width: 820, height: 580 }, locale });
+  const errors = [];
+  page.on("pageerror", err => errors.push(err.message));
   await servePreview(page, locale);
   const version = page.locator(".pl-sidebar button[title]").filter({ hasText: /v\d+\./ });
   const card = page.locator("#prismlink-updates-card");
+  await version.waitFor();
   await page.evaluate(() => {
+    let cbId = 0;
     window.__TAURI_INTERNALS__ = {
-      transformCallback: () => 1,
+      metadata: { currentWindow: { label: "main" } },
+      transformCallback: () => ++cbId,
       unregisterCallback: () => {},
       invoke: async cmd => {
         if (cmd === "check_app_update") return new Promise((_, reject) => {
           window.failUpdate = () => reject(new Error("offline fixture"));
         });
+        if (cmd === "plugin:event|listen") return ++cbId;
       },
+    };
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener: () => {},
     };
   });
   for (const moveAway of [false, true]) {
@@ -126,6 +146,7 @@ async function checkSmallWindow(browser, locale) {
       assert.equal(await card.evaluate(el => el.getBoundingClientRect().bottom <= innerHeight + 1), true);
     }
   }
+  assert.deepEqual(errors, []);
   await page.close();
 }
 

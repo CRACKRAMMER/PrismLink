@@ -131,9 +131,9 @@ pub fn yuyv_to_i420_strided(
             width: dw as u32,
             height: dh as u32,
             pts_us,
-            y_plane,
-            u_plane,
-            v_plane,
+            y_plane: y_plane.into(),
+            u_plane: u_plane.into(),
+            v_plane: v_plane.into(),
         };
     }
 
@@ -167,9 +167,9 @@ pub fn yuyv_to_i420_strided(
         width: dw as u32,
         height: dh as u32,
         pts_us,
-        y_plane,
-        u_plane,
-        v_plane,
+        y_plane: y_plane.into(),
+        u_plane: u_plane.into(),
+        v_plane: v_plane.into(),
     }
 }
 
@@ -215,9 +215,9 @@ pub fn nv12_to_i420_strided(
             width: dw as u32,
             height: dh as u32,
             pts_us,
-            y_plane,
-            u_plane,
-            v_plane,
+            y_plane: y_plane.into(),
+            u_plane: u_plane.into(),
+            v_plane: v_plane.into(),
         };
     }
 
@@ -245,9 +245,9 @@ pub fn nv12_to_i420_strided(
         width: dw as u32,
         height: dh as u32,
         pts_us,
-        y_plane,
-        u_plane,
-        v_plane,
+        y_plane: y_plane.into(),
+        u_plane: u_plane.into(),
+        v_plane: v_plane.into(),
     }
 }
 

@@ -13,12 +13,16 @@ describe("PrismDesign integration", () => {
     expect(parseConfig(prismConfig)).toEqual(prismConfig);
   });
 
-  it("keeps the canonical colors and shadows aligned with the CSS fallback and both dark selectors", () => {
+  it("keeps the canonical colors and shadows aligned with tokens.json across light and dark modes", () => {
     const css = readFileSync(new URL("../tokens.css", import.meta.url), "utf8");
     for (const key of Object.keys(cssVariableMapping) as (keyof typeof cssVariableMapping)[]) {
       const variable = cssVariableMapping[key];
       const values = Array.from(css.matchAll(new RegExp(`^\\s*${variable}: ([^;]+);`, "gm")), m => m[1]);
-      expect(values, variable).toEqual([themes.light[key], themes.dark[key], themes.dark[key]]);
+      if (key.startsWith("shadow")) {
+        expect(values, variable).toEqual([themes.light[key], themes.dark[key], themes.dark[key]]);
+      } else {
+        expect(values, variable).toEqual([`light-dark(${themes.light[key]}, ${themes.dark[key]})`]);
+      }
     }
   });
 

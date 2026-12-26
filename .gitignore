@@ -96,3 +96,6 @@ Thumbs.db
 .idea/
 .vscode/
 *.iml
+
+# Local review reports, screenshots and diagnostic evidence
+/review-reports/

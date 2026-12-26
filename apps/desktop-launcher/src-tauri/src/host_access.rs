@@ -161,37 +161,76 @@ async fn native(notice: Notice) {
     notify_desktop(title, &body).await;
 }
 
+async fn sync_access_snapshot(app: &tauri::AppHandle, monitor: &mut Observer) {
+    let response = local_admin_request("GET".into(), "/admin/api/access".into(), None).await;
+    let value = match response {
+        Ok(value) => value,
+        Err(e) if e.starts_with("HTTP 404") => {
+            let Ok(value) =
+                local_admin_request("GET".into(), "/admin/api/overview".into(), None).await
+            else {
+                return;
+            };
+            value
+        }
+        Err(_) => return,
+    };
+    let Ok(snapshot) = serde_json::from_value::<Access>(value) else {
+        return;
+    };
+    for notice in monitor.collect(snapshot, Instant::now()) {
+        let _ = app.emit("prismlink://host-access", &notice);
+        tokio::spawn(native(notice));
+    }
+}
+
 pub async fn watch(app: tauri::AppHandle) {
+    use tokio::io::AsyncBufReadExt;
     let mut monitor = Observer::default();
-    let mut timer = tokio::time::interval(Duration::from_millis(1200));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let path = default_admin_session_path();
     loop {
-        timer.tick().await;
         if !path.is_file() {
+            tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
-        let response = local_admin_request("GET".into(), "/admin/api/access".into(), None).await;
-        let value = match response {
-            Ok(value) => value,
-            Err(e) if e.starts_with("HTTP 404") => {
-                // Compatibility with a still-running older Host until it restarts.
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                let Ok(value) =
-                    local_admin_request("GET".into(), "/admin/api/overview".into(), None).await
-                else {
-                    continue;
-                };
-                value
+        match crate::local_host::connect_admin_sse().await {
+            Ok(mut reader) => {
+                sync_access_snapshot(&app, &mut monitor).await;
+                let mut current_event = String::new();
+                loop {
+                    let mut line = String::new();
+                    let read_res =
+                        tokio::time::timeout(Duration::from_secs(45), reader.read_line(&mut line))
+                            .await;
+                    let Ok(Ok(n)) = read_res else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                    if let Some(ev_name) = trimmed.strip_prefix("event:") {
+                        current_event = ev_name.trim().to_owned();
+                    } else if trimmed.is_empty() && !current_event.is_empty() {
+                        let kind = std::mem::take(&mut current_event);
+                        let _ = app.emit(
+                            "prismlink://host-event",
+                            &serde_json::json!({ "kind": kind }),
+                        );
+                        if matches!(kind.as_str(), "overview" | "approvals" | "ready") {
+                            sync_access_snapshot(&app, &mut monitor).await;
+                        }
+                    }
+                }
             }
-            Err(_) => continue,
-        };
-        let Ok(snapshot) = serde_json::from_value::<Access>(value) else {
-            continue;
-        };
-        for notice in monitor.collect(snapshot, Instant::now()) {
-            let _ = app.emit("prismlink://host-access", &notice);
-            tokio::spawn(native(notice));
+            Err(err) if err.starts_with("HTTP 404") => {
+                // Compatibility with an older running Host without `/admin/api/events`: gentle 5s poll.
+                sync_access_snapshot(&app, &mut monitor).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            Err(_) => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
         }
     }
 }

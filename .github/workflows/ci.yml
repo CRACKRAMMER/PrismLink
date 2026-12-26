@@ -37,7 +37,9 @@ jobs:
       - run: test -f apps/web/dist/theme-init.js
       - run: pnpm --filter @prismlink/desktop-launcher build
       - name: Run Python packaging & release unit tests
-        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+        run: |
+          python3 scripts/sync_tokens.py --check
+          python3 -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Branding & terminology hygiene check
         run: |
           ! rg -n -i "moonlight|sunshine|prismray" \

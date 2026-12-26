@@ -11,14 +11,16 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use clap::Parser;
 use prismlink_peer_daemon::{
-    DEFAULT_PEER_TCP_PORT, DaemonIpcClient, DaemonIpcRequest, DaemonIpcResponse, PeerDaemon,
-    PeerDaemonOptions, default_daemon_ipc_path,
+    DEFAULT_PEER_TCP_PORT, DaemonConfig, DaemonIpcClient, DaemonIpcRequest, DaemonIpcResponse,
+    PeerDaemon, PeerDaemonOptions, default_daemon_config_path, default_daemon_ipc_path,
 };
 use prismlink_plugin_core::PerPeerAcl;
+use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-fn legacy_daemon_data_dir() -> PathBuf {
+pub(crate) fn legacy_daemon_data_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Some(base) = std::env::var_os("LOCALAPPDATA") {
@@ -63,7 +65,40 @@ pub fn initialize_device_identity() -> Result<(), String> {
     )
 }
 
-fn default_device_name() -> String {
+pub(crate) fn default_device_name() -> String {
+    if let Ok(cfg) = DaemonConfig::load_from_path(&default_daemon_config_path())
+        && !cfg.device_name.trim().is_empty()
+    {
+        return cfg.device_name;
+    }
+    let host_settings_path = prismlink_host_core::default_host_settings_path();
+    if let Ok(Some(hs)) =
+        prismlink_host_core::PersistedHostSettings::load_or_default(&host_settings_path)
+    {
+        let trimmed = hs.host_name.trim();
+        if !trimmed.is_empty() && trimmed != "PrismLink-Host" {
+            return trimmed.to_owned();
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        let mut buf = [0u8; 128];
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+                let trimmed = s.trim().trim_end_matches(".local");
+                if !trimmed.is_empty() {
+                    return trimmed.to_owned();
+                }
+            }
+        }
+    }
     std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .ok()
@@ -71,56 +106,82 @@ fn default_device_name() -> String {
         .unwrap_or_else(|| "PrismLink Desktop".to_owned())
 }
 
+#[derive(Debug, Parser)]
+#[command(
+    name = "prismlink daemon",
+    about = "PrismLink 2.0 Persistent User-Session Collaboration Daemon"
+)]
+struct DaemonCli {
+    /// Path to `daemon.toml` configuration file.
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    /// TCP ALPN listen port (default: 48990 or value from daemon.toml).
+    #[arg(long)]
+    port: Option<u16>,
+
+    /// Config & paired_devices.toml directory.
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// Local IPC socket / token file path.
+    #[arg(long)]
+    ipc_path: Option<PathBuf>,
+
+    /// Display name advertised to peers.
+    #[arg(long)]
+    name: Option<String>,
+}
+
 /// Entrypoint for `prismlink daemon [OPTIONS]` running persistently in the user graphical session
 /// with zero GTK/WebKitGTK overhead.
 pub fn run_daemon_cli(args: Vec<OsString>) -> Result<(), String> {
-    let mut tcp_port = DEFAULT_PEER_TCP_PORT;
-    let mut data_dir = prismlink_host_core::default_host_data_dir();
-    let mut ipc_path = default_daemon_ipc_path();
-    let mut device_name = default_device_name();
-
-    let mut i = 1usize;
-    while i < args.len() {
-        let arg = args[i].to_string_lossy();
-        match arg.as_ref() {
-            "--help" | "-h" => {
-                println!(
-                    "PrismLink 2.0 Persistent User-Session Peer Daemon\n\
-                     \n\
-                     USAGE: prismlink daemon [OPTIONS]\n\
-                     \n\
-                     OPTIONS:\n\
-                       --port <PORT>          TCP ALPN listen port (default: {DEFAULT_PEER_TCP_PORT})\n\
-                       --data-dir <DIR>       Config & paired_devices.toml directory\n\
-                       --ipc-path <PATH>      Local IPC socket / token file path\n\
-                       --name <NAME>          Display name advertised to peers"
-                );
-                return Ok(());
-            }
-            "--port" if i + 1 < args.len() => {
-                tcp_port = args[i + 1]
-                    .to_string_lossy()
-                    .parse::<u16>()
-                    .map_err(|e| format!("invalid --port: {e}"))?;
-                i += 2;
-            }
-            "--data-dir" if i + 1 < args.len() => {
-                data_dir = PathBuf::from(&args[i + 1]);
-                i += 2;
-            }
-            "--ipc-path" if i + 1 < args.len() => {
-                ipc_path = PathBuf::from(&args[i + 1]);
-                i += 2;
-            }
-            "--name" if i + 1 < args.len() => {
-                device_name = args[i + 1].to_string_lossy().into_owned();
-                i += 2;
-            }
-            _ => {
-                i += 1;
-            }
+    let cli = DaemonCli::try_parse_from(args).map_err(|e| {
+        if e.use_stderr() {
+            e.to_string()
+        } else {
+            print!("{e}");
+            String::new()
         }
-    }
+    });
+    let cli = match cli {
+        Ok(c) => c,
+        Err(msg) if msg.is_empty() => return Ok(()),
+        Err(msg) => return Err(msg),
+    };
+
+    let config_path = cli.config.unwrap_or_else(default_daemon_config_path);
+    let file_cfg = DaemonConfig::load_from_path(&config_path).map_err(|e| e.to_string())?;
+    let tcp_port = cli.port.unwrap_or(if file_cfg.listen_port == 0 {
+        DEFAULT_PEER_TCP_PORT
+    } else {
+        file_cfg.listen_port
+    });
+    let data_dir = cli
+        .data_dir
+        .unwrap_or_else(prismlink_host_core::default_host_data_dir);
+    let ipc_path = cli.ipc_path.unwrap_or_else(default_daemon_ipc_path);
+    let device_name = cli
+        .name
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let trimmed = file_cfg.device_name.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+        .unwrap_or_else(default_device_name);
+    let collaboration_enabled = file_cfg.collaboration_enabled;
+    let clipboard_enabled = file_cfg.clipboard_enabled;
+    let clipboard_in_app_only = file_cfg.clipboard_in_app_only;
+    let clipboard_lan_auto_fetch_mb = file_cfg.clipboard_lan_auto_fetch_mb;
+    let clipboard_cache_max_bytes = file_cfg.clipboard_cache_max_bytes();
+    let file_save_dir = if file_cfg.file_save_dir.trim().is_empty() {
+        Some(prismlink_host_core::default_host_files_dir())
+    } else {
+        Some(PathBuf::from(file_cfg.file_save_dir.trim()))
+    };
+    let file_rate_limit_mbps = file_cfg.file_rate_limit_mbps;
+    let discovery_mdns = file_cfg.discovery_mdns;
+    let discovery_tailscale = file_cfg.discovery_tailscale;
 
     if data_dir == prismlink_host_core::default_host_data_dir() {
         initialize_device_identity()?;
@@ -139,7 +200,7 @@ pub fn run_daemon_cli(args: Vec<OsString>) -> Result<(), String> {
         .map_err(|e| format!("failed to build daemon tokio runtime: {e}"))?;
 
     #[cfg(target_os = "macos")]
-    {
+    let res: Result<(), String> = {
         use std::sync::Arc;
         use tokio::signal::unix::{SignalKind, signal};
 
@@ -150,7 +211,21 @@ pub fn run_daemon_cli(args: Vec<OsString>) -> Result<(), String> {
             // The collaboration daemon never hosts a media pipeline. The separate
             // Host process advertises its own service and is checked independently.
             opts.supports_remote_host = false;
+            opts.collaboration_enabled_override = if collaboration_enabled {
+                None
+            } else {
+                Some(false)
+            };
             opts.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), tcp_port);
+            opts.config_path = Some(config_path);
+            opts.clipboard_enabled = clipboard_enabled;
+            opts.clipboard_in_app_only = clipboard_in_app_only;
+            opts.clipboard_lan_auto_fetch_mb = clipboard_lan_auto_fetch_mb;
+            opts.clipboard_cache_max_bytes = clipboard_cache_max_bytes;
+            opts.file_save_dir = file_save_dir;
+            opts.file_rate_limit_mbps = file_rate_limit_mbps;
+            opts.discovery_mdns = discovery_mdns;
+            opts.discovery_tailscale = discovery_tailscale;
             let clipboard = Arc::new(crate::collaboration_clipboard::DesktopClipboard::default());
             opts.clipboard_applier = Some(clipboard.clone());
             opts.url_handler = Some(Arc::new(
@@ -201,16 +276,30 @@ pub fn run_daemon_cli(args: Vec<OsString>) -> Result<(), String> {
             crate::collaboration_clipboard::pump_runloop_once(0.01);
         }
         info!("PrismLink 2.0 user-session daemon shutting down cleanly");
-        return Ok(());
-    }
+        Ok(())
+    };
 
     #[cfg(not(target_os = "macos"))]
-    rt.block_on(async move {
+    let res: Result<(), String> = rt.block_on(async move {
         let mut opts = PeerDaemonOptions::for_data_dir(data_dir, device_name);
         // The collaboration daemon never hosts a media pipeline. The separate
         // Host process advertises its own service and is checked independently.
         opts.supports_remote_host = false;
+        opts.collaboration_enabled_override = if collaboration_enabled {
+            None
+        } else {
+            Some(false)
+        };
         opts.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), tcp_port);
+        opts.config_path = Some(config_path);
+        opts.clipboard_enabled = clipboard_enabled;
+        opts.clipboard_in_app_only = clipboard_in_app_only;
+        opts.clipboard_lan_auto_fetch_mb = clipboard_lan_auto_fetch_mb;
+        opts.clipboard_cache_max_bytes = clipboard_cache_max_bytes;
+        opts.file_save_dir = file_save_dir;
+        opts.file_rate_limit_mbps = file_rate_limit_mbps;
+        opts.discovery_mdns = discovery_mdns;
+        opts.discovery_tailscale = discovery_tailscale;
         let clipboard =
             std::sync::Arc::new(crate::collaboration_clipboard::DesktopClipboard::default());
         opts.clipboard_applier = Some(clipboard.clone());
@@ -255,7 +344,8 @@ pub fn run_daemon_cli(args: Vec<OsString>) -> Result<(), String> {
         presence.abort();
         info!("PrismLink 2.0 user-session daemon shutting down cleanly");
         Ok(())
-    })
+    });
+    res
 }
 
 async fn publish_host_availability(weak: std::sync::Weak<PeerDaemon>) {
@@ -282,6 +372,36 @@ fn daemon_spawn_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+fn daemon_config_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DaemonConfigPatch {
+    pub listen_port: Option<u16>,
+    pub device_name: Option<String>,
+    pub collaboration_enabled: Option<bool>,
+    pub clipboard_enabled: Option<bool>,
+    pub clipboard_hotkey: Option<String>,
+    pub clipboard_cache_max_mb: Option<u64>,
+    pub clipboard_lan_auto_fetch_mb: Option<u32>,
+    pub clipboard_in_app_only: Option<bool>,
+    pub file_save_dir: Option<String>,
+    pub file_rate_limit_mbps: Option<u32>,
+    pub discovery_mdns: Option<bool>,
+    pub discovery_tailscale: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DaemonConfigPatchResult {
+    pub config: DaemonConfig,
+    pub daemon_reloaded: bool,
+    pub daemon_reload_error: Option<String>,
+    pub hotkey_status: Option<crate::global_shortcut::HotkeyRegistrationStatus>,
+}
+
 fn parse_host_port(host: &str, port: u16) -> Result<SocketAddr, String> {
     if port == 0 {
         return Err("ADB port must be between 1 and 65535".into());
@@ -302,9 +422,38 @@ fn parse_host_port(host: &str, port: u16) -> Result<SocketAddr, String> {
     Ok(SocketAddr::new(ip, port))
 }
 
+fn shared_ipc_client() -> &'static DaemonIpcClient {
+    static CLIENT: OnceLock<DaemonIpcClient> = OnceLock::new();
+    CLIENT.get_or_init(DaemonIpcClient::default_client)
+}
+
+/// Long-lived Tauri subscriber that forwards `prismlink daemon` push events (`SubscribeEvents`)
+/// to every open WebView (`main` + `clipboard` popup), eliminating idle frontend polling.
+pub async fn watch_daemon_events(app: tauri::AppHandle) {
+    use tauri::Emitter;
+    let mut backoff_ms: u64 = 1000;
+    loop {
+        match shared_ipc_client().subscribe_events().await {
+            Ok(mut stream) => {
+                backoff_ms = 1000;
+                while let Ok(Some(ev)) = stream.next_event().await {
+                    if matches!(ev, prismlink_peer_daemon::DaemonIpcEvent::Heartbeat) {
+                        continue;
+                    }
+                    let _ = app.emit("prismlink:daemon-event", &ev);
+                }
+            }
+            Err(_) => {
+                backoff_ms = (backoff_ms * 2).min(5000);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+    }
+}
+
 /// Ensure a detached user-session `prismlink daemon` is reachable over local IPC.
 async fn daemon_status() -> Result<serde_json::Value, String> {
-    let client = DaemonIpcClient::default_client();
+    let client = shared_ipc_client();
     if let Ok(DaemonIpcResponse::Ok { data }) = client.call(&DaemonIpcRequest::GetStatus).await {
         return Ok(data);
     }
@@ -354,10 +503,10 @@ async fn daemon_status() -> Result<serde_json::Value, String> {
     Err("background PrismLink user-session daemon is not reachable".into())
 }
 
-async fn call_daemon(req: DaemonIpcRequest) -> Result<serde_json::Value, String> {
+pub(crate) async fn call_daemon(req: DaemonIpcRequest) -> Result<serde_json::Value, String> {
     // The status poll starts/reconnects the daemon. Never replay a mutation after
     // a failed call: the daemon may already have acted on it.
-    let client = DaemonIpcClient::default_client();
+    let client = shared_ipc_client();
     match client.call(&req).await.map_err(|e| e.to_string())? {
         DaemonIpcResponse::Ok { data } => Ok(data),
         DaemonIpcResponse::Error { message } => Err(message),
@@ -479,7 +628,7 @@ pub async fn daemon_issue_pin() -> Result<serde_json::Value, String> {
             }
     })
     .collect();
-    addresses.sort_by_key(|ip| (ip.is_ipv6(), *ip));
+    addresses.sort_by_key(|ip| prismlink_net::mdns_ip_sort_key(*ip));
     let mut invitation = call_daemon(DaemonIpcRequest::IssuePairingPin).await?;
     invitation["addresses"] = serde_json::json!(addresses);
     Ok(invitation)
@@ -496,6 +645,202 @@ pub async fn daemon_update_peer_acl(
 #[tauri::command]
 pub async fn daemon_revoke_peer(device_id: String) -> Result<serde_json::Value, String> {
     call_daemon(DaemonIpcRequest::RevokePeer { device_id }).await
+}
+
+#[tauri::command]
+pub async fn daemon_rename_peer(
+    device_id: String,
+    alias: Option<String>,
+) -> Result<serde_json::Value, String> {
+    call_daemon(DaemonIpcRequest::RenamePeer { device_id, alias }).await
+}
+
+fn sync_host_name_to_disk(name: &str) {
+    let trimmed: String = name.trim().chars().take(48).collect();
+    if trimmed.is_empty() {
+        return;
+    }
+    let path = prismlink_host_core::default_host_settings_path();
+    let mut settings = prismlink_host_core::PersistedHostSettings::load_or_default(&path)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if settings.host_name != trimmed {
+        settings.host_name = trimmed;
+        let _ = settings.save_atomic(&path);
+    }
+}
+
+#[tauri::command]
+pub async fn daemon_set_local_device_name(name: String) -> Result<serde_json::Value, String> {
+    let _cfg_guard = daemon_config_lock().lock().await;
+    let trimmed = name.trim().to_owned();
+    let res = call_daemon(DaemonIpcRequest::SetLocalDeviceName {
+        name: trimmed.clone(),
+    })
+    .await?;
+    if !trimmed.is_empty() {
+        sync_host_name_to_disk(&trimmed);
+        // Best-effort live sync to running local host admin API so UI & mDNS stay unified.
+        let _ = crate::local_host::local_admin_request(
+            "PATCH".to_owned(),
+            "/admin/api/settings".to_owned(),
+            Some(serde_json::json!({ "host_name": trimmed }).to_string()),
+        )
+        .await;
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn daemon_reconnect_all() -> Result<serde_json::Value, String> {
+    call_daemon(DaemonIpcRequest::ReconnectAll).await
+}
+
+#[tauri::command]
+pub async fn daemon_get_config() -> Result<DaemonConfig, String> {
+    DaemonConfig::load_from_path(&default_daemon_config_path()).map_err(|e| e.to_string())
+}
+
+fn patch_daemon_config_file(
+    path: &std::path::Path,
+    patch: &DaemonConfigPatch,
+) -> Result<DaemonConfig, String> {
+    let _file_lock = DaemonConfig::lock_for_path(path).map_err(|e| e.to_string())?;
+    let mut cfg = if path.try_exists().map_err(|e| e.to_string())? {
+        // Never overwrite an existing corrupt/unreadable daemon.toml with defaults.
+        DaemonConfig::load_from_path(path).map_err(|e| e.to_string())?
+    } else {
+        DaemonConfig::default()
+    };
+
+    if let Some(v) = patch.listen_port {
+        cfg.listen_port = v;
+    }
+    if let Some(ref v) = patch.device_name {
+        cfg.device_name = v.clone();
+    }
+    if let Some(v) = patch.collaboration_enabled {
+        cfg.collaboration_enabled = v;
+    }
+    if let Some(v) = patch.clipboard_enabled {
+        cfg.clipboard_enabled = v;
+    }
+    if let Some(ref v) = patch.clipboard_hotkey {
+        cfg.clipboard_hotkey = v.clone();
+    }
+    if let Some(v) = patch.clipboard_cache_max_mb {
+        cfg.clipboard_cache_max_mb = v;
+    }
+    if let Some(v) = patch.clipboard_lan_auto_fetch_mb {
+        cfg.clipboard_lan_auto_fetch_mb = v;
+    }
+    if let Some(v) = patch.clipboard_in_app_only {
+        cfg.clipboard_in_app_only = v;
+    }
+    if let Some(ref v) = patch.file_save_dir {
+        cfg.file_save_dir = v.clone();
+    }
+    if let Some(v) = patch.file_rate_limit_mbps {
+        cfg.file_rate_limit_mbps = v;
+    }
+    if let Some(v) = patch.discovery_mdns {
+        cfg.discovery_mdns = v;
+    }
+    if let Some(v) = patch.discovery_tailscale {
+        cfg.discovery_tailscale = v;
+    }
+
+    let normalized = cfg.normalized();
+    normalized.validate()?;
+    normalized.save_to_path(path).map_err(|e| e.to_string())?;
+    Ok(normalized)
+}
+
+#[tauri::command]
+pub async fn daemon_patch_config(
+    app: tauri::AppHandle,
+    patch: DaemonConfigPatch,
+) -> Result<DaemonConfigPatchResult, String> {
+    let _cfg_guard = daemon_config_lock().lock().await;
+    let path = default_daemon_config_path();
+    let hotkey_changed = patch.clipboard_hotkey.is_some();
+    let name_changed = patch.device_name.is_some();
+    let normalized = patch_daemon_config_file(&path, &patch)?;
+
+    let hotkey_status = if hotkey_changed {
+        crate::global_shortcut::register_clipboard_hotkey(app, normalized.clipboard_hotkey.clone());
+        Some(crate::global_shortcut::hotkey_status())
+    } else {
+        None
+    };
+
+    let (daemon_reloaded, daemon_reload_error) =
+        match call_daemon(DaemonIpcRequest::ReloadConfig).await {
+            Ok(_) => (true, None),
+            Err(err) => (false, Some(err)),
+        };
+
+    if name_changed && !normalized.device_name.is_empty() {
+        sync_host_name_to_disk(&normalized.device_name);
+        let _ = call_daemon(DaemonIpcRequest::SetLocalDeviceName {
+            name: normalized.device_name.clone(),
+        })
+        .await;
+        let _ = crate::local_host::local_admin_request(
+            "PATCH".to_owned(),
+            "/admin/api/settings".to_owned(),
+            Some(serde_json::json!({ "host_name": normalized.device_name }).to_string()),
+        )
+        .await;
+    }
+
+    Ok(DaemonConfigPatchResult {
+        config: normalized,
+        daemon_reloaded,
+        daemon_reload_error,
+        hotkey_status,
+    })
+}
+
+#[tauri::command]
+pub async fn daemon_update_config(
+    app: tauri::AppHandle,
+    config: DaemonConfig,
+) -> Result<DaemonConfig, String> {
+    let _cfg_guard = daemon_config_lock().lock().await;
+    let path = default_daemon_config_path();
+    let (normalized, name_changed) = {
+        let _file_lock = DaemonConfig::lock_for_path(&path).map_err(|e| e.to_string())?;
+        let prev = if path.try_exists().map_err(|e| e.to_string())? {
+            Some(DaemonConfig::load_from_path(&path).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        let normalized = config.normalized();
+        normalized.validate()?;
+        normalized.save_to_path(&path).map_err(|e| e.to_string())?;
+        let name_changed = prev
+            .as_ref()
+            .is_none_or(|p| p.device_name != normalized.device_name);
+        (normalized, name_changed)
+    };
+    crate::global_shortcut::register_clipboard_hotkey(app, normalized.clipboard_hotkey.clone());
+    let _ = call_daemon(DaemonIpcRequest::ReloadConfig).await;
+    if name_changed && !normalized.device_name.is_empty() {
+        sync_host_name_to_disk(&normalized.device_name);
+        let _ = call_daemon(DaemonIpcRequest::SetLocalDeviceName {
+            name: normalized.device_name.clone(),
+        })
+        .await;
+        let _ = crate::local_host::local_admin_request(
+            "PATCH".to_owned(),
+            "/admin/api/settings".to_owned(),
+            Some(serde_json::json!({ "host_name": normalized.device_name }).to_string()),
+        )
+        .await;
+    }
+    Ok(normalized)
 }
 
 #[tauri::command]
@@ -558,105 +903,62 @@ pub async fn daemon_plugin_action(
     .await
 }
 
-/// Discover Android Wireless Debugging endpoints on the local LAN (`_adb-tls-pairing._tcp` &
-/// `_adb-tls-connect._tcp`) using zero external `platform-tools` binaries.
-#[tauri::command]
-pub async fn adb_discover_wireless(timeout_ms: Option<u64>) -> Result<serde_json::Value, String> {
-    let dur = Duration::from_millis(timeout_ms.unwrap_or(1500).clamp(250, 8_000));
-    tokio::task::spawn_blocking(move || {
-        // Disallow loopback mDNS responses on Desktop so LAN attackers cannot spoof 127.0.0.1.
-        let pairing = prismlink_adb_wireless::discover_adb_services_filtered(
-            prismlink_adb_wireless::MDNS_ADB_TLS_PAIRING,
-            dur,
-            false,
-        )
-        .map_err(|e| e.to_string())?;
-        let connect = prismlink_adb_wireless::discover_adb_services_filtered(
-            prismlink_adb_wireless::MDNS_ADB_TLS_CONNECT,
-            dur,
-            false,
-        )
-        .map_err(|e| e.to_string())?;
-        Ok::<_, String>(serde_json::json!({
-            "pairing": pairing,
-            "connect": connect,
-        }))
-    })
-    .await
-    .map_err(|e| e.to_string())?
+pub(crate) fn parse_lan_adb_host_port(host: &str, port: u16) -> Result<SocketAddr, String> {
+    parse_host_port(host, port)
 }
 
-/// Pair with an Android device's Wireless Debugging pairing port from Desktop PrismLink.
-#[tauri::command]
-pub async fn adb_pair_wireless(
-    host: String,
-    port: u16,
-    pairing_code: String,
-) -> Result<serde_json::Value, String> {
-    let addr =
-        parse_host_port(&host, port).map_err(|e| format!("invalid ADB pairing address: {e}"))?;
-    let key_path = legacy_daemon_data_dir().join("adb_identity_rsa.pem");
-    let kp = tokio::task::spawn_blocking(move || {
-        prismlink_adb_wireless::AdbRsaKeypair::load_or_create(&key_path).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    let outcome = prismlink_adb_wireless::pair_wireless_adb(
-        addr,
-        pairing_code.trim(),
-        &kp,
-        &format!("prismlink@{}", default_device_name()),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({ "peer_device_guid": outcome.peer_device_guid }))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// One-click LAN activation of Android `privileged-daemon` over Wireless ADB TLS (`_adb-tls-connect._tcp`).
-#[tauri::command]
-pub async fn adb_activate_android_host(
-    host: String,
-    port: u16,
-    apk_path: Option<String>,
-    package_name: Option<String>,
-    binder_token: String,
-) -> Result<serde_json::Value, String> {
-    let _ = apk_path; // Never trust caller-supplied APK paths; always resolve via `pm path` on device.
-    let addr =
-        parse_host_port(&host, port).map_err(|e| format!("invalid ADB connect address: {e}"))?;
-    let pkg = package_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("com.crackrammer.prismlink");
-    if pkg != "com.crackrammer.prismlink" {
-        return Err("unsupported package_name: only com.crackrammer.prismlink is permitted".into());
+    #[test]
+    fn patch_daemon_config_preserves_unrelated_fields_and_rejects_corrupt_toml() {
+        let dir = std::env::temp_dir().join(format!(
+            "prismlink-daemon-patch-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("daemon.toml");
+
+        let initial = DaemonConfig {
+            device_name: "Studio-Renamed-By-CLI".into(),
+            clipboard_enabled: false,
+            ..DaemonConfig::default()
+        };
+        initial.save_to_path(&path).unwrap();
+
+        // Saving only clipboard_hotkey must preserve device_name and clipboard_enabled.
+        let patched = patch_daemon_config_file(
+            &path,
+            &DaemonConfigPatch {
+                clipboard_hotkey: Some("Ctrl+Alt+V".into()),
+                ..DaemonConfigPatch::default()
+            },
+        )
+        .expect("field-level hotkey patch succeeds");
+        assert_eq!(patched.device_name, "Studio-Renamed-By-CLI");
+        assert!(!patched.clipboard_enabled);
+        assert_eq!(patched.clipboard_hotkey, "Ctrl+Alt+V");
+
+        let reloaded = DaemonConfig::load_from_path(&path).unwrap();
+        assert_eq!(reloaded.device_name, "Studio-Renamed-By-CLI");
+        assert_eq!(reloaded.clipboard_hotkey, "Ctrl+Alt+V");
+
+        // Corrupt daemon.toml must fail explicitly and remain untouched on disk.
+        let corrupt = "device_name = [broken toml\n";
+        std::fs::write(&path, corrupt).unwrap();
+        let err = patch_daemon_config_file(
+            &path,
+            &DaemonConfigPatch {
+                clipboard_hotkey: Some("Ctrl+Shift+V".into()),
+                ..DaemonConfigPatch::default()
+            },
+        )
+        .expect_err("corrupt daemon.toml must not be overwritten");
+        assert!(!err.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    let key_path = legacy_daemon_data_dir().join("adb_identity_rsa.pem");
-    let kp = tokio::task::spawn_blocking(move || {
-        prismlink_adb_wireless::AdbRsaKeypair::load_or_create(&key_path).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    let resolved_apk = prismlink_adb_wireless::resolve_prismlink_apk_path_over_adb(addr, &kp)
-        .await
-        .map_err(|e| e.to_string())?;
-    let launch_cmd = prismlink_adb_wireless::build_privileged_daemon_launch_cmd(
-        &resolved_apk,
-        pkg,
-        &binder_token,
-    )
-    .map_err(|e| e.to_string())?;
-    let stdout = prismlink_adb_wireless::run_wireless_adb_shell(addr, &kp, &launch_cmd)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(serde_json::json!({ "output": stdout, "apk_path": resolved_apk }))
-}
-
-/// Optional Desktop USB wired fallback detection (uses host-installed `adb` binary if available).
-#[tauri::command]
-pub async fn adb_detect_usb_devices() -> Result<Vec<String>, String> {
-    tokio::task::spawn_blocking(prismlink_adb_wireless::detect_external_adb_usb_devices)
-        .await
-        .map_err(|e| e.to_string())
 }

@@ -184,5 +184,12 @@ echo "[5/5] Generating UniFFI Kotlin bindings (from $BINDGEN_ABI)..."
 cargo run -p prismlink-client-ffi --features bindgen-cli --bin uniffi-bindgen -- \
   generate --library "apps/android/app/src/main/jniLibs/$BINDGEN_ABI/libprismlink_client_ffi.so" \
   --language kotlin --out-dir apps/android/app/src/main/java
+# Normalize trailing whitespace in generated UniFFI bindings so `git diff --check` stays spotless.
+python3 -c '
+from pathlib import Path
+p = Path("apps/android/app/src/main/java/uniffi/prismlink_client_ffi/prismlink_client_ffi.kt")
+lines = p.read_text(encoding="utf-8").splitlines()
+p.write_text("\n".join(line.rstrip(" \t") for line in lines) + "\n", encoding="utf-8")
+'
 
 echo "Android native libraries (16 KB aligned + real static libopus) and UniFFI Kotlin bindings ready in apps/android/."

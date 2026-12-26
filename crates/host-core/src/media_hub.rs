@@ -963,7 +963,8 @@ impl SharedMediaHub {
                 let ch = usize::from(layout.channels());
                 let spc = 48 * usize::from(frame_ms);
                 let frame_floats = spc * ch;
-                let mut accum: Vec<f32> = Vec::with_capacity(frame_floats * 2);
+                let mut accum: Vec<f32> = Vec::with_capacity(frame_floats * 6);
+                let mut accum_read_pos: usize = 0;
                 let mut seq: u16 = 0;
                 let mut ts_48k: u32 = 0;
 
@@ -983,8 +984,8 @@ impl SharedMediaHub {
                         let remixed = remix_interleaved_f32(&pcm.samples, src_ch, ch);
                         accum.extend_from_slice(&remixed);
                     }
-                    while accum.len() >= frame_floats {
-                        let frame_slice = &accum[..frame_floats];
+                    while accum.len().saturating_sub(accum_read_pos) >= frame_floats {
+                        let frame_slice = &accum[accum_read_pos..accum_read_pos + frame_floats];
                         let peak = frame_slice.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
                         seq = seq.wrapping_add(1);
                         let pkt = if peak < 1e-6 {
@@ -1002,11 +1003,11 @@ impl SharedMediaHub {
                                 opus_payload,
                             }
                         } else {
-                            accum.drain(..frame_floats);
+                            accum_read_pos += frame_floats;
                             ts_48k = ts_48k.wrapping_add(spc as u32);
                             continue;
                         };
-                        accum.drain(..frame_floats);
+                        accum_read_pos += frame_floats;
                         ts_48k = ts_48k.wrapping_add(spc as u32);
 
                         if webrtc.is_enabled() && !pkt.dtx_silence && ch == 2 {
@@ -1017,6 +1018,15 @@ impl SharedMediaHub {
                         for sub_tx in guard.values() {
                             let _ = sub_tx.try_send(pkt.clone());
                         }
+                    }
+                    if accum_read_pos == accum.len() {
+                        accum.clear();
+                        accum_read_pos = 0;
+                    } else if accum_read_pos >= frame_floats * 4 {
+                        let rem = accum.len() - accum_read_pos;
+                        accum.copy_within(accum_read_pos.., 0);
+                        accum.truncate(rem);
+                        accum_read_pos = 0;
                     }
                 }
             })
@@ -1126,7 +1136,19 @@ impl VmicSourceBuffer {
 
 struct ActiveVmicRunner {
     stop_flag: Arc<AtomicBool>,
+    exited_on_error: Arc<AtomicBool>,
     mixer_join: JoinHandle<Instant>,
+}
+
+impl ActiveVmicRunner {
+    fn signal_stop(&self, wake: &std::sync::Condvar) {
+        self.stop_flag.store(true, Ordering::Release);
+        wake.notify_all();
+    }
+
+    fn finish(self) -> Option<Instant> {
+        self.mixer_join.join().ok()
+    }
 }
 
 #[derive(Default)]
@@ -1135,27 +1157,20 @@ struct VmicRunnerState {
     failed_at: Option<Instant>,
 }
 
-impl VmicRunnerState {
-    fn stop(&mut self) {
-        if let Some(runner) = self.active.take() {
-            runner.stop_flag.store(true, Ordering::Release);
-            let _ = runner.mixer_join.join();
-        }
-    }
-}
-
 /// Host-wide on-demand multi-controller voice mixer feeding the single `PrismLink Virtual Microphone`.
 ///
 /// - **On-demand lifecycle**: never opens PipeWire/WASAPI/CoreAudio virtual mic on connect while
-///   clients are muted; starts lazily on the first authorized voice frame, enters silent
-///   idle when nobody is speaking, and destroys the virtual mic cleanly when all voice sessions
-///   disconnect or `virtual_mic_enabled` is toggled off.
+///   clients are muted; starts lazily on the first authorized voice frame, parks at 0 Hz via
+///   `Condvar` after 2s of silence (preserving PipeWire link during brief pauses for 10s grace),
+///   and destroys the virtual mic cleanly when all voice sessions disconnect or `virtual_mic_enabled`
+///   is toggled off — joining the worker thread strictly outside the `runner` mutex.
 /// - **Multi-controller mixing**: sums all active authorized speakers (both Native UDP and WebRTC
 ///   peers) on a synchronized 10ms (480-sample) 48 kHz mono clock with C1-continuous soft-knee
 ///   peak limiting (`soft_limit_sample`) so 2–4 simultaneous speakers never clip or fight over
 ///   duplicate virtual mic devices.
 pub struct SharedVirtualMicMixer {
     sources: Arc<Mutex<HashMap<u64, VmicSourceBuffer>>>,
+    wake: Arc<std::sync::Condvar>,
     runner: Mutex<VmicRunnerState>,
 }
 
@@ -1163,6 +1178,7 @@ impl SharedVirtualMicMixer {
     pub fn new() -> Self {
         Self {
             sources: Arc::new(Mutex::new(HashMap::new())),
+            wake: Arc::new(std::sync::Condvar::new()),
             runner: Mutex::new(VmicRunnerState::default()),
         }
     }
@@ -1181,39 +1197,53 @@ impl SharedVirtualMicMixer {
         let peak = samples_48k_mono.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
         let is_silent = peak < 1e-6;
 
-        // Serialize last-session teardown with first speech. The worker only locks sources.
-        let mut runner = self.runner.lock().unwrap();
-        if runner
-            .active
-            .as_ref()
-            .is_some_and(|r| r.mixer_join.is_finished())
-        {
-            let finished = runner.active.take().unwrap();
-            runner.failed_at = Some(
-                finished
-                    .mixer_join
-                    .join()
-                    .unwrap_or_else(|_| Instant::now()),
-            );
-            self.sources.lock().unwrap().clear();
-        }
-        if runner.active.is_none() {
-            if is_silent
-                || runner
-                    .failed_at
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+        // Reap any already-finished worker outside the runner mutex before checking backoff/starting.
+        let finished = {
+            let mut runner = self.runner.lock().unwrap();
+            if runner
+                .active
+                .as_ref()
+                .is_some_and(|r| r.mixer_join.is_finished())
             {
-                return;
+                let done = runner.active.take();
+                self.sources.lock().unwrap().clear();
+                done
+            } else {
+                None
             }
-            match self.start_runner(audio_backend.clone()) {
-                Ok(active) => {
-                    runner.active = Some(active);
-                    runner.failed_at = None;
-                }
-                Err(error) => {
-                    warn!(%error, "Cannot start virtual microphone mixer");
-                    runner.failed_at = Some(Instant::now());
+        };
+        let finished_failure_at = finished.and_then(|done| {
+            let was_error = done.exited_on_error.load(Ordering::Acquire);
+            let exit_at = done.finish();
+            if was_error {
+                Some(exit_at.unwrap_or_else(Instant::now))
+            } else {
+                None
+            }
+        });
+        {
+            let mut runner = self.runner.lock().unwrap();
+            if let Some(failed_at) = finished_failure_at {
+                runner.failed_at = Some(failed_at);
+            }
+            if runner.active.is_none() {
+                if is_silent
+                    || runner
+                        .failed_at
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+                {
                     return;
+                }
+                match self.start_runner(audio_backend.clone()) {
+                    Ok(active) => {
+                        runner.active = Some(active);
+                        runner.failed_at = None;
+                    }
+                    Err(error) => {
+                        warn!(%error, "Cannot start virtual microphone mixer");
+                        runner.failed_at = Some(Instant::now());
+                        return;
+                    }
                 }
             }
         }
@@ -1227,6 +1257,7 @@ impl SharedVirtualMicMixer {
             .or_insert_with(|| VmicSourceBuffer::new(now));
         if !is_silent || entry.was_active {
             entry.push(samples_48k_mono, now);
+            self.wake.notify_one();
         }
     }
 
@@ -1236,7 +1267,10 @@ impl SharedVirtualMicMixer {
     ) -> std::io::Result<ActiveVmicRunner> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = stop_flag.clone();
+        let exited_on_error = Arc::new(AtomicBool::new(false));
+        let err_bg = exited_on_error.clone();
         let sources_bg = self.sources.clone();
+        let wake_bg = self.wake.clone();
         let mixer_join = thread::Builder::new()
             .name("prismlink-vmic-mixer".into())
             .spawn(move || {
@@ -1247,6 +1281,7 @@ impl SharedVirtualMicMixer {
                         Ok(h) => h,
                         Err(error) => {
                             warn!(%error, "Virtual microphone unavailable");
+                            err_bg.store(true, Ordering::Release);
                             return Instant::now();
                         }
                     };
@@ -1254,6 +1289,7 @@ impl SharedVirtualMicMixer {
                 let tick = Duration::from_millis(10);
                 let mut next_tick = Instant::now() + tick;
                 let mut ts_48k: u32 = 0;
+                let mut idle_since: Option<Instant> = None;
 
                 while !stop_bg.load(Ordering::Acquire) {
                     let now = Instant::now();
@@ -1268,7 +1304,37 @@ impl SharedVirtualMicMixer {
                         next_tick += tick;
                     }
 
-                    if let Some(samples) = mix_voice_frame(&mut sources_bg.lock().unwrap()) {
+                    let maybe_samples = {
+                        let mut guard = sources_bg.lock().unwrap();
+                        let res = mix_voice_frame(&mut guard);
+                        if res.is_none() {
+                            let since = *idle_since.get_or_insert(now);
+                            if since.elapsed() >= Duration::from_secs(2) {
+                                // Park at 0 Hz until voice resumes, stop is signaled, or the 10s
+                                // PipeWire anti-flicker grace window expires.
+                                let rem = Duration::from_secs(10).saturating_sub(since.elapsed());
+                                if rem.is_zero() {
+                                    break;
+                                }
+                                let (guard_after, _) = wake_bg.wait_timeout(guard, rem).unwrap();
+                                next_tick = Instant::now() + tick;
+                                let has_pcm =
+                                    guard_after.values().any(|src| !src.samples.is_empty());
+                                if has_pcm {
+                                    idle_since = None;
+                                } else if stop_bg.load(Ordering::Acquire)
+                                    || since.elapsed() >= Duration::from_secs(10)
+                                {
+                                    break;
+                                }
+                            }
+                        } else {
+                            idle_since = None;
+                        }
+                        res
+                    };
+
+                    if let Some(samples) = maybe_samples {
                         let frame = AudioPcmFrame {
                             timestamp_48k: ts_48k,
                             sample_rate_hz: 48_000,
@@ -1280,6 +1346,7 @@ impl SharedVirtualMicMixer {
                             pcm_tx.try_send(frame)
                         {
                             warn!("Virtual microphone audio thread exited");
+                            err_bg.store(true, Ordering::Release);
                             break;
                         }
                         ts_48k = ts_48k.wrapping_add(VMIC_MIX_FRAME_SAMPLES as u32);
@@ -1290,29 +1357,42 @@ impl SharedVirtualMicMixer {
             })?;
         Ok(ActiveVmicRunner {
             stop_flag,
+            exited_on_error,
             mixer_join,
         })
     }
 
     /// Remove a session from the virtual mic mixer (on disconnect, StopStream, or demotion to Observer).
-    /// Tears down the OS virtual mic cleanly when no active voice sessions remain.
+    /// Tears down the OS virtual mic cleanly outside the runner mutex when no active voice sessions remain.
     pub fn remove_session(&self, session_id: u64) {
-        let mut runner = self.runner.lock().unwrap();
-        let empty = {
-            let mut map = self.sources.lock().unwrap();
-            map.remove(&session_id);
-            map.is_empty()
+        let to_stop = {
+            let mut runner = self.runner.lock().unwrap();
+            let empty = {
+                let mut map = self.sources.lock().unwrap();
+                map.remove(&session_id);
+                map.is_empty()
+            };
+            if empty {
+                runner.active.take().inspect(|r| r.signal_stop(&self.wake))
+            } else {
+                None
+            }
         };
-        if empty {
-            runner.stop();
+        if let Some(r) = to_stop {
+            r.finish();
         }
     }
 
     pub fn stop_all(&self) {
-        let mut runner = self.runner.lock().unwrap();
-        self.sources.lock().unwrap().clear();
-        runner.stop();
-        runner.failed_at = None;
+        let to_stop = {
+            let mut runner = self.runner.lock().unwrap();
+            self.sources.lock().unwrap().clear();
+            runner.failed_at = None;
+            runner.active.take().inspect(|r| r.signal_stop(&self.wake))
+        };
+        if let Some(r) = to_stop {
+            r.finish();
+        }
     }
 }
 

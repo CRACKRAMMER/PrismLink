@@ -47,17 +47,23 @@ import java.net.URLEncoder
 
 internal fun Boolean.tr(zh: String, en: String): String = if (this) zh else en
 
+internal fun AndroidPairedPeer.effectiveName(): String =
+    customAlias?.takeIf { it.isNotBlank() } ?: displayName.ifBlank { deviceId.take(12) }
+
 internal fun collaborationError(zh: Boolean, failure: String): String {
     val reason = failure.lowercase()
     return when {
+        "[err_protocol_upgrade_required]" in reason || "plaintext pin" in reason || "upgrade both devices" in reason || "skipped pake" in reason ->
+            zh.tr("配对协议已升级，请将两端更新至最新版本后重新配对。", "Pairing protocol updated. Update PrismLink on both devices and pair again.")
         "invalid tcp_addr" in reason || "invalid peer address" in reason ->
             zh.tr("请输入对方的 IP 地址，可附加协同端口，例如 192.168.1.5:48990", "Use the peer IP and optional sync port, e.g. 192.168.1.5:48990")
-        "rate" in reason && "limit" in reason -> zh.tr("尝试过于频繁，请稍后生成新协同码", "Too many attempts. Wait before generating a new code.")
-        "mismatch" in reason || "identity" in reason && "expected" in reason ->
+        "[err_rate_limited]" in reason || ("rate" in reason && "limit" in reason) -> zh.tr("尝试过于频繁，请稍后生成新协同码", "Too many attempts. Wait before generating a new code.")
+        "[err_identity_mismatch]" in reason || "peer nodeid mismatch" in reason || "device_id mismatch" in reason || ("identity" in reason && ("not match" in reason || "expected" in reason)) ->
             zh.tr("设备身份与原配对不符，请核对地址。若已更换设备，请使用配对新设备。", "Device identity changed. Check the address or pair a new device.")
         "revoked" in reason || "pinrequired" in reason ->
             zh.tr("需要重新配对。请在对方协同页生成新码。", "Pair again with a new code from the other device’s Sync page.")
-        "pin" in reason -> zh.tr("协同码不正确或已过期。请在对方协同页生成新码，60 秒内输入。", "Wrong or expired code. Generate a new Sync code and enter it within 60 seconds.")
+        "[err_pake_pin_invalid]" in reason || "pake" in reason || "pin" in reason ->
+            zh.tr("协同码不正确或已过期。请在对方协同页生成新码，60 秒内输入。", "Wrong or expired code. Generate a new Sync code and enter it within 60 seconds.")
         "not connected" in reason || "offline" in reason -> zh.tr("设备已离线，请在设备详情中重新连接", "Device offline. Reconnect in device details.")
         "paused" in reason || "daemon unavailable" in reason -> zh.tr("协同服务未就绪，请确认两端都已开启后台协同", "Enable background sync on both devices and try again.")
         "permission denied by" in reason || "permission_denied" in reason || "acl" in reason ->
@@ -149,7 +155,7 @@ private fun DeviceRow(zh: Boolean, peer: AndroidPairedPeer, onRemote: ((AndroidP
     ) {
         Icon(PrismIcons.Monitor, contentDescription = null, tint = colors.accentPrimary)
         Column(Modifier.weight(1f)) {
-            Text(peer.displayName.ifBlank { peer.deviceId.take(12) }, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
+            Text(peer.effectiveName(), maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
             val status = if (peer.connected) zh.tr("在线", "Online") else zh.tr("离线", "Offline")
             val battery = if (peer.connected && peer.batteryPercent.toInt() <= 100) " · ${peer.batteryPercent}%" else ""
             SyncDetail(listOf(status, peer.platformOs).filter { it.isNotBlank() }.joinToString(" · ") + battery)
@@ -199,6 +205,10 @@ internal fun CollaborationScreen(
     val revoked = sync.pairedPeers.filter { it.revoked }
     var pairTarget by remember { mutableStateOf<AndroidPairedPeer?>(null) }
     var reconnecting by remember { mutableStateOf(false) }
+    var showRenameLocalDialog by remember { mutableStateOf(false) }
+    var localNameDraft by remember(sync.peerDeviceName) { mutableStateOf(sync.peerDeviceName) }
+    var renamePeerTarget by remember { mutableStateOf<AndroidPairedPeer?>(null) }
+    var peerAliasDraft by remember { mutableStateOf("") }
     val selected = peers.singleOrNull { it.deviceId == selectedId }
     val running = sync.collaborationRunning
     val scope = rememberCoroutineScope()
@@ -226,6 +236,74 @@ internal fun CollaborationScreen(
         if (!requestPair) pairTarget = null else if (selectedId == null) listState.scrollToItem(0)
     }
     val offers = sync.pendingFiles.filter { selectedId == null || it.deviceId == selectedId }
+    if (showRenameLocalDialog) {
+        AlertDialog(
+            onDismissRequest = { showRenameLocalDialog = false },
+            title = { Text(zh.tr("修改本机显示名称", "Rename this device")) },
+            text = {
+                OutlinedTextField(
+                    value = localNameDraft,
+                    onValueChange = { localNameDraft = it.take(64) },
+                    singleLine = true,
+                    label = { Text(zh.tr("本机名称", "Device name")) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = localNameDraft.trim().isNotEmpty(),
+                    onClick = {
+                        val trimmed = localNameDraft.trim()
+                        showRenameLocalDialog = false
+                        PrismLinkPeerService.setLocalDeviceName(context, trimmed) { ok ->
+                            notice(if (ok) zh.tr("已更新本机名称", "Device name updated") else zh.tr("名称更新失败", "Failed to update name"))
+                        }
+                    },
+                ) { Text(zh.tr("保存", "Save")) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRenameLocalDialog = false }) { Text(zh.tr("取消", "Cancel")) }
+            },
+        )
+    }
+    renamePeerTarget?.let { targetPeer ->
+        AlertDialog(
+            onDismissRequest = { renamePeerTarget = null },
+            title = { Text(zh.tr("修改设备显示名称", "Rename peer")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = peerAliasDraft,
+                        onValueChange = { peerAliasDraft = it.take(64) },
+                        singleLine = true,
+                        label = { Text(zh.tr("显示名称（留空恢复原名）", "Alias (blank resets)")) },
+                        placeholder = { Text(targetPeer.displayName) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (!targetPeer.customAlias.isNullOrBlank()) {
+                        SyncDetail(zh.tr("原始名称：${targetPeer.displayName}", "Original: ${targetPeer.displayName}"))
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val alias = peerAliasDraft.trim().takeIf { it.isNotEmpty() && it != targetPeer.displayName }
+                    renamePeerTarget = null
+                    PrismLinkPeerService.renamePeer(targetPeer.deviceId, alias) { ok ->
+                        notice(
+                            if (ok) {
+                                if (alias != null) zh.tr("已更新设备名称", "Peer renamed")
+                                else zh.tr("已恢复设备原名", "Restored original name")
+                            } else zh.tr("更新失败", "Rename failed"),
+                        )
+                    }
+                }) { Text(zh.tr("保存", "Save")) }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamePeerTarget = null }) { Text(zh.tr("取消", "Cancel")) }
+            },
+        )
+    }
     LazyColumn(
         modifier.fillMaxSize(),
         state = listState,
@@ -244,22 +322,50 @@ internal fun CollaborationScreen(
             if (selected != null) {
                 item {
                     SyncCard {
-                        SyncTitle(selected.displayName)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                SyncTitle(selected.effectiveName())
+                                if (!selected.customAlias.isNullOrBlank() && selected.displayName != selected.effectiveName()) {
+                                    SyncDetail(zh.tr("原名：${selected.displayName}", "Original: ${selected.displayName}"))
+                                }
+                            }
+                            TextButton(onClick = {
+                                peerAliasDraft = selected.customAlias?.takeIf { it.isNotBlank() } ?: selected.displayName
+                                renamePeerTarget = selected
+                            }) { Text(zh.tr("重命名", "Rename")) }
+                        }
                         SyncDetail(selected.deviceId)
                         SyncDetail(if (selected.connected) zh.tr("在线", "Online") else zh.tr("离线 · 可管理本机授权", "Offline · Local permissions available"))
                         if (running && !selected.connected) {
-                            val address = selected.collaborationEndpoints.firstOrNull()
-                            if (address != null) {
-                                SyncDetail(address)
-                                Button(enabled = !reconnecting, onClick = {
-                                    reconnecting = true
-                                    scope.launch {
-                                        try {
-                                            val ok = peerAction(zh, notice) { it.connectPeer(address, selected.deviceId, null, false) }
-                                            if (ok) notice(zh.tr("协同已重新连接", "Sync reconnected"))
-                                        } finally { reconnecting = false }
-                                    }
-                                }) { Text(zh.tr("重新连接协同", "Reconnect sync")) }
+                            val isMigratedLegacy = selected.trustSource == "migrated_v02_known_host"
+                            if (isMigratedLegacy) {
+                                SyncDetail(
+                                    zh.tr(
+                                        "此设备由旧版迁移，尚未建立双向协同证书，请点击下方重新配对。",
+                                        "Migrated from a legacy remote entry; pair again with a sync PIN to enable collaboration.",
+                                    ),
+                                )
+                            } else {
+                                selected.lastDialError?.takeIf { it.isNotBlank() }?.let { err ->
+                                    SyncDetail(zh.tr("最近连接诊断：$err", "Last dial error: $err"))
+                                }
+                                val address = selected.collaborationEndpoints.firstOrNull()
+                                if (address != null) {
+                                    SyncDetail(address)
+                                    Button(enabled = !reconnecting, onClick = {
+                                        reconnecting = true
+                                        scope.launch {
+                                            try {
+                                                val ok = peerAction(zh, notice) { it.connectPeer(address, selected.deviceId, null, false) }
+                                                if (ok) notice(zh.tr("协同已重新连接", "Sync reconnected"))
+                                            } finally { reconnecting = false }
+                                        }
+                                    }) { Text(zh.tr("重新连接协同", "Reconnect sync")) }
+                                }
                             }
                             OutlinedButton(onClick = { repair(selected) }) { Text(zh.tr("使用新码重新配对", "Pair again with a new code")) }
                         }
@@ -311,8 +417,35 @@ internal fun CollaborationScreen(
                         Text(zh.tr("协同启动失败，请检查端口是否被占用", "Cannot start sync. Check the port."), color = LocalPrismColors.current.statusDanger)
                     }
                     if (running) {
-                        OutlinedButton(onClick = { onPairVisible(!requestPair) }, modifier = Modifier.fillMaxWidth()) {
-                            Text(if (requestPair) zh.tr("收起配对", "Close pairing") else zh.tr("配对新设备", "Pair a device"))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            SyncDetail(zh.tr("本机名称：${sync.peerDeviceName}", "This device: ${sync.peerDeviceName}"))
+                            TextButton(onClick = {
+                                localNameDraft = sync.peerDeviceName
+                                showRenameLocalDialog = true
+                            }) { Text(zh.tr("改名", "Rename")) }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { onPairVisible(!requestPair) },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(if (requestPair) zh.tr("收起配对", "Close pairing") else zh.tr("配对新设备", "Pair a device"))
+                            }
+                            if (peers.any { !it.connected }) {
+                                OutlinedButton(onClick = {
+                                    PrismLinkPeerService.reconnectAllPeers()
+                                    notice(zh.tr("已触发离线设备重连", "Reconnecting offline peers"))
+                                }) {
+                                    Text(zh.tr("刷新重连", "Reconnect"))
+                                }
+                            }
                         }
                     } else if (requestPair) {
                         SyncDetail(zh.tr("打开上方的后台协同，即可用协同码配对。", "Turn on sync above to pair with a code."))
@@ -332,7 +465,7 @@ internal fun CollaborationScreen(
                         SyncTitle(zh.tr("已解除配对", "Unpaired devices"))
                         revoked.forEach { peer ->
                             OutlinedButton(onClick = { repair(peer) }) {
-                                Text(zh.tr("重新配对 · ", "Pair again · ") + peer.displayName)
+                                Text(zh.tr("重新配对 · ", "Pair again · ") + peer.effectiveName())
                             }
                         }
                     }
@@ -343,7 +476,7 @@ internal fun CollaborationScreen(
             offers.forEach { file ->
                 item(key = "file-${file.deviceId}-${file.transferId}") {
                     SyncCard {
-                        val sender = peers.find { it.deviceId == file.deviceId }?.displayName ?: file.deviceId.take(12)
+                        val sender = peers.find { it.deviceId == file.deviceId }?.effectiveName() ?: file.deviceId.take(12)
                         SyncTitle(zh.tr("$sender 发来的文件", "File from $sender"))
                         Text(file.filename, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         SyncDetail(android.text.format.Formatter.formatFileSize(context, file.totalBytes.toLong()))
@@ -396,6 +529,7 @@ private fun CollaborationPair(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var addr by remember { mutableStateOf(target?.collaborationEndpoints?.firstOrNull().orEmpty()) }
+    var scannedExpectedDeviceId by remember { mutableStateOf("") }
     var failure by remember { mutableStateOf<String?>(null) }
     var pin by remember { mutableStateOf("") }
     var connecting by remember { mutableStateOf(false) }
@@ -428,10 +562,13 @@ private fun CollaborationPair(
         }
     }
 
-    val collabQrPayload = remember(localPin, sync.lanIp, sync.peerTcpPort, sync.peerDeviceId, localPinExpiresAt) {
+    val collabQrPayload = remember(localPin, sync.lanIp, sync.peerTcpPort, sync.peerDeviceId, sync.peerDeviceName, localPinExpiresAt) {
         if (localPin.length == 6 && sync.lanIp.isNotBlank()) {
             val hid = URLEncoder.encode(sync.peerDeviceId.ifBlank { "android-peer" }, "UTF-8")
-            val name = URLEncoder.encode(Build.MODEL ?: "PrismLink Android", "UTF-8")
+            val name = URLEncoder.encode(
+                sync.peerDeviceName.ifBlank { Build.MODEL ?: "PrismLink Android" },
+                "UTF-8",
+            )
             val addrs = URLEncoder.encode(sync.lanIp, "UTF-8")
             val exp = (localPinExpiresAt / 1000L).coerceAtLeast(0L)
             "prismlink://pair?v=1&hid=$hid&name=$name&addrs=$addrs&tcp=${sync.peerTcpPort}&udp=${sync.peerTcpPort}&pin=$localPin&exp=$exp&scope=collab"
@@ -452,19 +589,31 @@ private fun CollaborationPair(
                 zh = zh,
                 onScanned = { parsed ->
                     showScanner = false
-                    if (parsed.isExpired()) {
+                    if (parsed.scope != "collab") {
+                        pin = ""
+                        scannedExpectedDeviceId = ""
+                        failure = zh.tr(
+                            "这是远程控制二维码，请到「设备」页扫码连接。",
+                            "This is a Remote Control QR code. Scan it from the Devices tab instead.",
+                        )
+                    } else if (parsed.isExpired()) {
+                        pin = ""
+                        scannedExpectedDeviceId = ""
                         failure = zh.tr("扫描的配对二维码已过期", "Scanned pairing QR has expired")
                     } else {
-                        val ip = parsed.addrs.firstOrNull().orEmpty()
-                        val port = if (parsed.scope == "collab") parsed.tcpPort else 48990
-                        if (ip.isNotBlank()) {
+                        val ip = parsed.addrs.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+                        val port = parsed.tcpPort
+                        if (ip.isBlank()) {
+                            pin = ""
+                            scannedExpectedDeviceId = ""
+                            failure = zh.tr("二维码缺少有效地址", "QR code is missing a valid address")
+                        } else {
                             addr = if (ip.contains(':')) "[$ip]:$port" else "$ip:$port"
+                            pin = parsed.pin?.filter(Char::isDigit)?.take(6).orEmpty()
+                            scannedExpectedDeviceId = parsed.hostId.trim()
+                            failure = null
+                            notice(zh.tr("已从二维码填入地址与协同码", "Filled address & code from QR"))
                         }
-                        if (!parsed.pin.isNullOrBlank()) {
-                            pin = parsed.pin
-                        }
-                        failure = null
-                        notice(zh.tr("已从二维码填入地址与协同码", "Filled address & code from QR"))
                     }
                 },
                 onDismiss = { showScanner = false },
@@ -473,7 +622,7 @@ private fun CollaborationPair(
     }
 
     SyncCard {
-        SyncTitle(target?.let { zh.tr("重新配对 · ", "Pair again · ") + it.displayName } ?: zh.tr("协同配对", "Pair for collaboration"))
+        SyncTitle(target?.let { zh.tr("重新配对 · ", "Pair again · ") + it.effectiveName() } ?: zh.tr("协同配对", "Pair for collaboration"))
         SyncDetail(zh.tr("两端都要开启后台协同。在一方生成 6 位协同码或二维码，另一方扫码或填入地址即可配对。", "Generate a code or QR on one device, then scan or enter it on the other."))
         Text(zh.tr("本机协同地址 ", "This device ") + "${sync.lanIp.ifBlank { "—" }}:${sync.peerTcpPort}")
         if (localPin.isNotEmpty()) {
@@ -545,14 +694,14 @@ private fun CollaborationPair(
                     val endpoint = if (ip.contains(':')) "[$ip]:48990" else "$ip:48990"
                     FilterChip(
                         selected = addr == endpoint,
-                        onClick = { addr = endpoint; failure = null },
+                        onClick = { addr = endpoint; pin = ""; scannedExpectedDeviceId = ""; failure = null },
                         label = { Text("${host.displayName} ($ip)", fontSize = 12.sp) },
                     )
                 }
             }
         }
         HorizontalDivider()
-        OutlinedTextField(addr, { addr = it; failure = null }, enabled = !connecting, modifier = Modifier.fillMaxWidth(), singleLine = true,
+        OutlinedTextField(addr, { addr = it; pin = ""; scannedExpectedDeviceId = ""; failure = null }, enabled = !connecting, modifier = Modifier.fillMaxWidth(), singleLine = true,
             label = { Text(zh.tr("对方 IP 地址", "Peer IP address")) }, placeholder = { Text("192.168.1.5:48990") })
         OutlinedTextField(pin, { pin = it.mapNotNull { c -> c.digitToIntOrNull() }.take(6).joinToString(""); failure = null }, enabled = !connecting, modifier = Modifier.fillMaxWidth(), singleLine = true,
             label = { Text(zh.tr("对方协同码", "Peer code")) })
@@ -570,13 +719,16 @@ private fun CollaborationPair(
                 failure = null
                 connecting = true
                 scope.launch {
+                    val expectedId = target?.deviceId ?: scannedExpectedDeviceId.takeIf { it.isNotBlank() }
                     val ok = try {
-                        peerAction(zh, { failure = it }) { it.connectPeer(dest, target?.deviceId, code, false) }
+                        peerAction(zh, { failure = it }) { it.connectPeer(dest, expectedId, code, false) }
                     } finally { connecting = false }
                     if (ok) {
                         pin = ""
                         paired()
                         notice(zh.tr("已连接协同设备", "Device connected"))
+                    } else {
+                        pin = ""
                     }
                 }
             },

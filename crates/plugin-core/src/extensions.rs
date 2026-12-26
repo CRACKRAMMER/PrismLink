@@ -210,6 +210,7 @@ impl RemoteFsPlugin {
                     | "authorized_clients.toml"
                     | "known_hosts.toml"
                     | "host.toml"
+                    | "daemon.toml"
                     | "web_tls_key.pem"
                     | "web_tls_cert.pem"
                     | "admin_session.json"

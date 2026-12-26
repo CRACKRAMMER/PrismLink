@@ -251,6 +251,24 @@ pub struct AndroidConnectConfig {
     pub audio_layout: String,
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AndroidControlPollSnapshot {
+    pub telemetry: Option<AndroidTelemetrySnapshot>,
+    pub permissions: AndroidSessionPermissions,
+    pub control_state: AndroidControlState,
+    pub privacy_black_screen: bool,
+    pub displays: Vec<AndroidDisplayInfo>,
+    pub active_virtual_display_id: Option<u32>,
+    pub remote_clipboard_text: Option<String>,
+    pub chats: Vec<AndroidChatMessage>,
+    pub annotations: Vec<AndroidAnnotationEvent>,
+    pub file_browser_responses: Vec<AndroidFileBrowserResponse>,
+    pub file_transfer_events: Vec<AndroidFileTransferEvent>,
+    pub handoff_events: Vec<AndroidControlHandoffEvent>,
+    pub disconnected: bool,
+    pub disconnect_reason: Option<AndroidDisconnectReason>,
+}
+
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum PrismLinkFfiError {
     #[error("PIN required for host {host_name} ({fingerprint})")]
@@ -1460,6 +1478,342 @@ impl PrismLinkAndroidClient {
             channels: pcm.channels,
             pcm_f32_le,
         })
+    }
+
+    /// Blocking audio PCM receive so the Android audio coroutine parks inside crossbeam instead of
+    /// waking up at 250 Hz via `delay(4)` polling.
+    pub fn poll_audio_pcm_blocking(&self, timeout_ms: u32) -> Option<AndroidAudioFrame> {
+        let Some(sess) = self.session.lock().unwrap().clone() else {
+            if timeout_ms > 0 {
+                std::thread::sleep(Duration::from_millis(u64::from(timeout_ms).min(50)));
+            }
+            return None;
+        };
+        let pcm = if timeout_ms == 0 {
+            sess.audio_rx.try_recv().ok()?
+        } else {
+            sess.audio_rx
+                .recv_timeout(Duration::from_millis(u64::from(timeout_ms).min(50)))
+                .ok()?
+        };
+        let mut pcm_f32_le = Vec::with_capacity(pcm.samples.len().saturating_mul(4));
+        for s in pcm.samples {
+            pcm_f32_le.extend_from_slice(&s.to_le_bytes());
+        }
+        Some(AndroidAudioFrame {
+            sample_rate_hz: pcm.sample_rate_hz,
+            channels: pcm.channels,
+            pcm_f32_le,
+        })
+    }
+
+    /// Batched control-plane snapshot: collapses 13 per-tick UniFFI calls into 1 FFI crossing.
+    pub fn poll_control_snapshot(&self, include_telemetry: bool) -> AndroidControlPollSnapshot {
+        let Some(sess) = self.session.lock().unwrap().clone() else {
+            return AndroidControlPollSnapshot {
+                telemetry: None,
+                permissions: AndroidSessionPermissions {
+                    allow_keyboard_mouse: true,
+                    allow_gamepad: true,
+                    allow_clipboard: true,
+                    allow_file_transfer: true,
+                    allow_remote_power: false,
+                    view_only: false,
+                },
+                control_state: AndroidControlState {
+                    controller_session_id: 0,
+                    controller_name: String::new(),
+                    is_controller: true,
+                    connected_clients: 0,
+                    observer_count: 0,
+                    handoff_available: false,
+                    pending_handoff_request_id: 0,
+                    pending_requester_name: String::new(),
+                },
+                privacy_black_screen: false,
+                displays: Vec::new(),
+                active_virtual_display_id: None,
+                remote_clipboard_text: self.remote_clipboard_queue.lock().unwrap().pop_front(),
+                chats: Vec::new(),
+                annotations: Vec::new(),
+                file_browser_responses: Vec::new(),
+                file_transfer_events: Vec::new(),
+                handoff_events: Vec::new(),
+                disconnected: true,
+                disconnect_reason: None,
+            };
+        };
+
+        let telemetry = if include_telemetry {
+            let mut tel = sess.telemetry.write().unwrap();
+            let r = tel.throttled_readout(Instant::now());
+            let link_label = match tel.link_kind {
+                LinkProfileKind::LanDirect => "LAN Direct",
+                LinkProfileKind::TailscaleP2p => "Tailscale P2P",
+                LinkProfileKind::RelayP2p => "Relay P2P",
+                LinkProfileKind::TailscaleDerp => "Tailscale DERP",
+                LinkProfileKind::RelayTunnel => "Relay Tunnel",
+            }
+            .to_owned();
+            Some(AndroidTelemetrySnapshot {
+                link_label,
+                rtt_ms: r.waterfall.network_rtt_ms,
+                fps: r.fps,
+                bitrate_mbps: r.bitrate_mbps,
+                packet_loss_pct: r.packet_loss_percent,
+                fec_recovered: r.fec_recovered_shards,
+                max_udp_payload_bytes: tel.max_udp_payload_bytes.min(usize::from(u16::MAX)) as u16,
+                aec_backend: sess.aec_backend_name().to_owned(),
+            })
+        } else {
+            None
+        };
+
+        let perms_raw = *sess.session_permissions.read().unwrap();
+        let permissions = AndroidSessionPermissions {
+            allow_keyboard_mouse: perms_raw.allow_keyboard_mouse,
+            allow_gamepad: perms_raw.allow_gamepad,
+            allow_clipboard: perms_raw.allow_clipboard,
+            allow_file_transfer: perms_raw.allow_file_transfer,
+            allow_remote_power: perms_raw.allow_remote_power,
+            view_only: perms_raw.view_only,
+        };
+
+        let st = sess.control_state();
+        let control_state = AndroidControlState {
+            controller_session_id: st.controller_session_id,
+            controller_name: st.controller_name,
+            is_controller: st.your_role == ClientControlRole::Controller,
+            connected_clients: st.connected_clients,
+            observer_count: st.observer_count,
+            handoff_available: st.handoff_available,
+            pending_handoff_request_id: st.pending_handoff_request_id,
+            pending_requester_name: st.pending_requester_name,
+        };
+
+        let privacy_black_screen = sess.privacy_status.read().unwrap().black_screen;
+        let displays = sess
+            .negotiated
+            .displays
+            .iter()
+            .map(|d| AndroidDisplayInfo {
+                display_id: d.display_id,
+                name: d.name.clone(),
+                width: d.width,
+                height: d.height,
+                refresh_mhz: d.refresh_mhz,
+                primary: d.primary,
+            })
+            .collect();
+        let active_virtual_display_id = *sess.active_virtual_display_id.read().unwrap();
+        let remote_clipboard_text = self.remote_clipboard_queue.lock().unwrap().pop_front();
+
+        let mut chats = Vec::new();
+        while let Ok(msg) = sess.chat_rx.try_recv() {
+            chats.push(AndroidChatMessage {
+                message_id: msg.message_id,
+                sender_name: msg.sender_name,
+                from_host: msg.from_host,
+                text: msg.text,
+                timestamp_unix: msg.timestamp_unix,
+            });
+        }
+
+        let mut annotations = Vec::new();
+        while let Ok(ev) = sess.annotation_rx.try_recv() {
+            let action = match ev.action {
+                ClientAnnotationAction::Laser => "laser",
+                ClientAnnotationAction::Undo => "undo",
+                ClientAnnotationAction::Clear => "clear",
+                _ => "stroke",
+            }
+            .to_owned();
+            annotations.push(AndroidAnnotationEvent {
+                stroke_id: ev.stroke_id,
+                action,
+                display_id: ev.display_id,
+                color_argb: ev.color_argb,
+                stroke_width: ev.stroke_width,
+                points: ev
+                    .points
+                    .into_iter()
+                    .map(|(x, y)| AndroidAnnotationPoint { x, y })
+                    .collect(),
+                from_host: ev.from_host,
+            });
+        }
+
+        let mut file_browser_responses = Vec::new();
+        while let Ok(resp) = sess.file_browser_rx.try_recv() {
+            let op = match resp.op {
+                ClientFileBrowserOp::List => "list",
+                ClientFileBrowserOp::Mkdir => "mkdir",
+                ClientFileBrowserOp::Delete => "delete",
+                ClientFileBrowserOp::Download => "download",
+                ClientFileBrowserOp::Unspecified => "unknown",
+            }
+            .to_owned();
+            file_browser_responses.push(AndroidFileBrowserResponse {
+                request_id: resp.request_id,
+                op,
+                ok: resp.ok,
+                current_path: resp.current_path,
+                root_label: resp.root_label,
+                error: resp.error,
+                entries: resp
+                    .entries
+                    .into_iter()
+                    .map(|e| AndroidFileEntry {
+                        name: e.name,
+                        rel_path: e.rel_path,
+                        is_dir: e.is_dir,
+                        size_bytes: e.size_bytes,
+                        modified_unix_secs: e.modified_unix_secs,
+                    })
+                    .collect(),
+            });
+        }
+
+        let mut file_transfer_events = Vec::new();
+        while let Ok(ev) = sess.file_event_rx.try_recv() {
+            file_transfer_events.push(match ev {
+                ClientFileTransferEvent::PendingOffer {
+                    transfer_id,
+                    filename,
+                    total_bytes,
+                } => AndroidFileTransferEvent {
+                    transfer_id,
+                    direction: "download".to_owned(),
+                    filename,
+                    bytes_transferred: 0,
+                    total_bytes,
+                    status: "pending".to_owned(),
+                    detail: String::new(),
+                },
+                ClientFileTransferEvent::Started {
+                    transfer_id,
+                    direction,
+                    filename,
+                    total_bytes,
+                } => AndroidFileTransferEvent {
+                    transfer_id,
+                    direction,
+                    filename,
+                    bytes_transferred: 0,
+                    total_bytes,
+                    status: "active".to_owned(),
+                    detail: String::new(),
+                },
+                ClientFileTransferEvent::Progress {
+                    transfer_id,
+                    direction,
+                    filename,
+                    transferred_bytes,
+                    total_bytes,
+                } => AndroidFileTransferEvent {
+                    transfer_id,
+                    direction,
+                    filename,
+                    bytes_transferred: transferred_bytes,
+                    total_bytes,
+                    status: "active".to_owned(),
+                    detail: String::new(),
+                },
+                ClientFileTransferEvent::Completed {
+                    transfer_id,
+                    direction,
+                    filename,
+                    saved_path,
+                    ..
+                } => AndroidFileTransferEvent {
+                    transfer_id,
+                    direction,
+                    filename,
+                    bytes_transferred: 0,
+                    total_bytes: 0,
+                    status: "completed".to_owned(),
+                    detail: saved_path,
+                },
+                ClientFileTransferEvent::Failed {
+                    transfer_id,
+                    direction,
+                    filename,
+                    reason,
+                } => AndroidFileTransferEvent {
+                    transfer_id,
+                    direction,
+                    filename,
+                    bytes_transferred: 0,
+                    total_bytes: 0,
+                    status: "failed".to_owned(),
+                    detail: reason,
+                },
+            });
+        }
+
+        let mut handoff_events = Vec::new();
+        while let Ok(hev) = sess.control_handoff_rx.try_recv() {
+            handoff_events.push(match hev {
+                ClientControlHandoffEvent::IncomingRequest {
+                    request_id,
+                    requester_name,
+                    reason,
+                    timeout_secs,
+                    ..
+                } => AndroidControlHandoffEvent {
+                    kind: "incoming_request".to_owned(),
+                    request_id,
+                    requester_name,
+                    approved: false,
+                    new_controller_name: String::new(),
+                    reason,
+                    timeout_secs,
+                },
+                ClientControlHandoffEvent::Result {
+                    request_id,
+                    approved,
+                    new_controller_name,
+                    reason,
+                    ..
+                } => AndroidControlHandoffEvent {
+                    kind: "result".to_owned(),
+                    request_id,
+                    requester_name: String::new(),
+                    approved,
+                    new_controller_name,
+                    reason,
+                    timeout_secs: 0,
+                },
+            });
+        }
+
+        let disconnected = sess.is_disconnected();
+        let disconnect_reason = if disconnected {
+            sess.disconnect_reason().map(|r| AndroidDisconnectReason {
+                code: r.code,
+                detail: r.detail,
+                allow_reconnect: r.allow_reconnect,
+            })
+        } else {
+            None
+        };
+
+        AndroidControlPollSnapshot {
+            telemetry,
+            permissions,
+            control_state,
+            privacy_black_screen,
+            displays,
+            active_virtual_display_id,
+            remote_clipboard_text,
+            chats,
+            annotations,
+            file_browser_responses,
+            file_transfer_events,
+            handoff_events,
+            disconnected,
+            disconnect_reason,
+        }
     }
 
     /// Activate the playback reference on open and discard incomplete near-end

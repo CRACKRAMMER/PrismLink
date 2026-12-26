@@ -158,6 +158,8 @@ export const HostCard: React.FC<HostCardProps> = ({
   const zh = locale === "zh-CN";
   const [copiedAddr, setCopiedAddr] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [menuFlipUp, setMenuFlipUp] = useState(false);
+  const [confirmForget, setConfirmForget] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
   const menuTrigger = useRef<HTMLButtonElement | null>(null);
@@ -166,8 +168,49 @@ export const HostCard: React.FC<HostCardProps> = ({
     panel: menuRef,
     anchor: menuTrigger,
     allowSameLayerClick: true,
-    onDismiss: () => setMenuOpen(false),
+    onDismiss: () => {
+      setMenuOpen(false);
+      setConfirmForget(false);
+    },
   });
+
+  const toggleMenu = () => {
+    setMenuOpen((prev) => {
+      const next = !prev;
+      setConfirmForget(false);
+      if (next && typeof window !== "undefined" && menuTrigger.current) {
+        const rect = menuTrigger.current.getBoundingClientRect();
+        setMenuFlipUp(window.innerHeight - rect.bottom < 190 && rect.top > 190);
+      }
+      return next;
+    });
+  };
+
+  const handleMenuKeyDown = (ev: React.KeyboardEvent<HTMLDivElement>) => {
+    const items = Array.from(
+      ev.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+    );
+    if (items.length === 0) return;
+    const cur = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (ev.key === "ArrowDown") {
+      ev.preventDefault();
+      items[(cur + 1 + items.length) % items.length]?.focus();
+    } else if (ev.key === "ArrowUp") {
+      ev.preventDefault();
+      items[(cur - 1 + items.length) % items.length]?.focus();
+    } else if (ev.key === "Home") {
+      ev.preventDefault();
+      items[0]?.focus();
+    } else if (ev.key === "End") {
+      ev.preventDefault();
+      items[items.length - 1]?.focus();
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      setMenuOpen(false);
+      setConfirmForget(false);
+      menuTrigger.current?.focus();
+    }
+  };
 
   const effectivePreset = host.presetOverride ?? activePreset;
   const st = badgeStyle(host.linkKind);
@@ -349,7 +392,7 @@ export const HostCard: React.FC<HostCardProps> = ({
         ref={menuTrigger}
         aria-expanded={menuOpen}
         aria-haspopup="menu"
-        onClick={() => setMenuOpen((v) => !v)}
+        onClick={toggleMenu}
         style={{
           padding: "4px",
           minInlineSize: "28px",
@@ -364,12 +407,15 @@ export const HostCard: React.FC<HostCardProps> = ({
         <div
           ref={menuRef}
           role="menu"
+          onKeyDown={handleMenuKeyDown}
           style={{
             position: "absolute",
-            insetBlockStart: "calc(100% + 4px)",
+            ...(menuFlipUp
+              ? { insetBlockEnd: "calc(100% + 4px)" }
+              : { insetBlockStart: "calc(100% + 4px)" }),
             insetInlineEnd: 0,
             zIndex: 30,
-            minInlineSize: "172px",
+            minInlineSize: "184px",
             padding: "5px",
             borderRadius: "var(--radius-md)",
             border: "1px solid var(--border-strong)",
@@ -425,25 +471,65 @@ export const HostCard: React.FC<HostCardProps> = ({
             </Button>
           )}
           {onRemoveHost && host.paired && (
-            <Button
-              type="button"
-              role="menuitem"
-              className="pl-btn pl-btn-ghost"
-              style={{
-                justifyContent: "flex-start",
-                fontSize: "12px",
-                minBlockSize: "28px",
-                padding: "4px 9px",
-                color: "var(--status-danger)",
-              }}
-              onClick={() => {
-                setMenuOpen(false);
-                onRemoveHost(host);
-              }}
-            >
-              <Trash2 size={13} aria-hidden="true" />
-              <span>{zh ? "忘记此主机" : "Forget Host"}</span>
-            </Button>
+            confirmForget ? (
+              <div
+                style={{
+                  display: "grid",
+                  gap: "6px",
+                  padding: "6px 8px",
+                  marginBlockStart: "2px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "var(--status-danger-soft)",
+                  border: "1px solid var(--status-danger)",
+                }}
+                role="alert"
+              >
+                <span style={{ fontSize: "11.5px", color: "var(--status-danger)", fontWeight: 600 }}>
+                  {zh ? `确认忘记「${displayName}」？` : `Forget "${displayName}"?`}
+                </span>
+                <div style={{ display: "flex", gap: "6px", justifyContent: "flex-end" }}>
+                  <Button
+                    type="button"
+                    role="menuitem"
+                    className="pl-btn"
+                    style={{ fontSize: "11px", minBlockSize: "24px", padding: "2px 8px" }}
+                    onClick={() => setConfirmForget(false)}
+                  >
+                    {zh ? "取消" : "Cancel"}
+                  </Button>
+                  <Button
+                    type="button"
+                    role="menuitem"
+                    className="pl-btn pl-btn-danger"
+                    style={{ fontSize: "11px", minBlockSize: "24px", padding: "2px 8px" }}
+                    onClick={() => {
+                      setConfirmForget(false);
+                      setMenuOpen(false);
+                      onRemoveHost(host);
+                    }}
+                  >
+                    {zh ? "确认忘记" : "Forget"}
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <Button
+                type="button"
+                role="menuitem"
+                className="pl-btn pl-btn-ghost"
+                style={{
+                  justifyContent: "flex-start",
+                  fontSize: "12px",
+                  minBlockSize: "28px",
+                  padding: "4px 9px",
+                  color: "var(--status-danger)",
+                }}
+                onClick={() => setConfirmForget(true)}
+              >
+                <Trash2 size={13} aria-hidden="true" />
+                <span>{zh ? "忘记此主机" : "Forget Host"}</span>
+              </Button>
+            )
           )}
         </div>
       )}

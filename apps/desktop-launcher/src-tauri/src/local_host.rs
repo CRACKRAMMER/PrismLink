@@ -1,13 +1,13 @@
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use prismlink_host_core::{AdminSessionStateFile, default_admin_session_path};
 use serde::Serialize;
 use tauri::State;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 #[cfg(target_os = "linux")]
@@ -103,16 +103,52 @@ fn is_systemd_unit_active(unit: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+#[cfg(target_os = "linux")]
+struct CachedSystemdProbe {
+    checked_at: Instant,
+    value: Option<&'static str>,
+}
+
+#[cfg(target_os = "linux")]
+fn active_unit_cache() -> &'static Mutex<Option<CachedSystemdProbe>> {
+    static CACHE: OnceLock<Mutex<Option<CachedSystemdProbe>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(target_os = "linux")]
+fn available_unit_cache() -> &'static Mutex<Option<CachedSystemdProbe>> {
+    static CACHE: OnceLock<Mutex<Option<CachedSystemdProbe>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn invalidate_systemd_caches() {
+    #[cfg(target_os = "linux")]
+    {
+        *active_unit_cache().lock().unwrap() = None;
+        *available_unit_cache().lock().unwrap() = None;
+    }
+}
+
 fn active_systemd_unit_name() -> Option<&'static str> {
     #[cfg(target_os = "linux")]
     {
-        if is_systemd_unit_active(SYSTEMD_USER_UNIT) {
+        if let Some(c) = active_unit_cache().lock().unwrap().as_ref()
+            && c.checked_at.elapsed() < Duration::from_secs(3)
+        {
+            return c.value;
+        }
+        let val = if is_systemd_unit_active(SYSTEMD_USER_UNIT) {
             Some(SYSTEMD_USER_UNIT)
         } else if is_systemd_unit_active(LEGACY_SYSTEMD_USER_UNIT) {
             Some(LEGACY_SYSTEMD_USER_UNIT)
         } else {
             None
-        }
+        };
+        *active_unit_cache().lock().unwrap() = Some(CachedSystemdProbe {
+            checked_at: Instant::now(),
+            value: val,
+        });
+        val
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -123,13 +159,23 @@ fn active_systemd_unit_name() -> Option<&'static str> {
 fn available_systemd_unit_name() -> Option<&'static str> {
     #[cfg(target_os = "linux")]
     {
-        if has_systemd_unit(SYSTEMD_USER_UNIT) {
+        if let Some(c) = available_unit_cache().lock().unwrap().as_ref()
+            && c.checked_at.elapsed() < Duration::from_secs(10)
+        {
+            return c.value;
+        }
+        let val = if has_systemd_unit(SYSTEMD_USER_UNIT) {
             Some(SYSTEMD_USER_UNIT)
         } else if has_systemd_unit(LEGACY_SYSTEMD_USER_UNIT) {
             Some(LEGACY_SYSTEMD_USER_UNIT)
         } else {
             None
-        }
+        };
+        *available_unit_cache().lock().unwrap() = Some(CachedSystemdProbe {
+            checked_at: Instant::now(),
+            value: val,
+        });
+        val
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -266,35 +312,47 @@ fn verify_local_host_pid(pid: u32) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let out = Command::new("/bin/ps")
-            .args(["-o", "uid=,comm=", "-p", &pid.to_string()])
-            .output()
-            .map_err(|e| format!("Failed verifying local Host PID {pid}: {e}"))?;
-        let raw_line = String::from_utf8_lossy(&out.stdout);
-        let mut parts = raw_line.trim().splitn(2, char::is_whitespace);
-        let target_uid = parts
-            .next()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .ok_or_else(|| {
-                format!("Local PrismLink Host process (pid {pid}) is no longer running")
-            })?;
-        let comm = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-        let id_out = Command::new("/usr/bin/id")
-            .arg("-u")
-            .output()
-            .map_err(|e| format!("Failed reading current UID: {e}"))?;
-        let self_uid = String::from_utf8_lossy(&id_out.stdout)
-            .trim()
-            .parse::<u32>()
-            .map_err(|_| "Unable to determine current UID".to_owned())?;
+        // Direct kernel syscalls (zero fork/exec): `proc_pidinfo(PROC_PIDTBSDINFO)` for owner UID,
+        // `libc::geteuid()` for current user UID, and `proc_pidpath()` for executable verification.
+        let mut bsd_info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let expected_size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut bsd_info as *mut libc::proc_bsdinfo).cast(),
+                expected_size,
+            )
+        };
+        if ret < expected_size {
+            return Err(format!(
+                "Local PrismLink Host process (pid {pid}) is no longer running"
+            ));
+        }
+        let self_uid = unsafe { libc::geteuid() };
+        let target_uid = bsd_info.pbi_uid;
         if target_uid != self_uid {
             return Err(format!(
                 "Refusing to send admin token to pid {pid} owned by UID {target_uid} (expected {self_uid})"
             ));
         }
-        if !comm.contains("prismlink") {
+        let mut path_buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let path_len = unsafe {
+            libc::proc_pidpath(
+                pid as libc::c_int,
+                path_buf.as_mut_ptr().cast(),
+                path_buf.len() as u32,
+            )
+        };
+        if path_len <= 0 {
+            return Err(format!("Failed querying executable path for pid {pid}"));
+        }
+        let exe_path = String::from_utf8_lossy(&path_buf[..path_len as usize]).to_ascii_lowercase();
+        let basename = exe_path.rsplit('/').next().unwrap_or("");
+        if !basename.contains("prismlink") {
             return Err(format!(
-                "Refusing to send admin token to pid {pid}: executable '{comm}' is not prismlink"
+                "Refusing to send admin token to pid {pid}: executable '{basename}' is not prismlink"
             ));
         }
     }
@@ -463,27 +521,135 @@ fn request_local_host_graceful_shutdown_sync(expected_pid: Option<u32>) {
     let _ = stream.flush();
 }
 
-/// Pure Rust loopback proxy to `127.0.0.1:<port>/admin/api/*` using the `0600` local Bearer token.
-/// Zero CORS loosening is ever required on `/admin`.
-async fn proxy_admin_http(
-    method: &str,
-    path: &str,
-    body: Option<&str>,
-) -> Result<serde_json::Value, String> {
-    validate_admin_api_path(path)?;
+#[derive(Clone)]
+struct VerifiedAdminSession {
+    mtime: Option<SystemTime>,
+    verified_at: Instant,
+    session: AdminSessionStateFile,
+}
+
+fn admin_session_cache() -> &'static Mutex<Option<VerifiedAdminSession>> {
+    static CACHE: OnceLock<Mutex<Option<VerifiedAdminSession>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn invalidate_admin_session_cache() {
+    *admin_session_cache().lock().unwrap() = None;
+}
+
+/// Load and verify `admin_session.json`, reusing the verified `(pid, mtime, token)` entry in memory
+/// until the file's mtime changes, 15s elapse, or a connection fails.
+async fn load_verified_admin_session() -> Result<AdminSessionStateFile, String> {
     let session_path = default_admin_session_path();
+    let mtime = std::fs::metadata(&session_path)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    if let Some(cached) = admin_session_cache().lock().unwrap().clone()
+        && cached.mtime == mtime
+        && mtime.is_some()
+        && cached.verified_at.elapsed() < Duration::from_secs(15)
+    {
+        return Ok(cached.session);
+    }
     let session = AdminSessionStateFile::read_from(&session_path)
         .map_err(|_| "Local PrismLink Host is not running or /admin is disabled".to_owned())?;
     let host_pid = session.pid;
     tokio::task::spawn_blocking(move || verify_local_host_pid(host_pid))
         .await
         .map_err(|e| format!("Local Host PID verification task failed: {e}"))??;
+    *admin_session_cache().lock().unwrap() = Some(VerifiedAdminSession {
+        mtime,
+        verified_at: Instant::now(),
+        session: session.clone(),
+    });
+    Ok(session)
+}
+
+/// Open an authenticated loopback SSE stream (`GET /admin/api/events`) to the running local Host.
+pub(crate) async fn connect_admin_sse() -> Result<BufReader<TcpStream>, String> {
+    let session = load_verified_admin_session().await?;
+    let addr = format!("127.0.0.1:{}", session.port);
+    let mut stream =
+        match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                invalidate_admin_session_cache();
+                return Err(format!("Local Host /admin unreachable ({addr}): {e}"));
+            }
+            Err(_) => {
+                invalidate_admin_session_cache();
+                return Err("Timed out connecting to local Host /admin".to_owned());
+            }
+        };
+    let req = format!(
+        "GET /admin/api/events HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {tok}\r\n\
+         Accept: text/event-stream\r\n\
+         Connection: keep-alive\r\n\r\n",
+        port = session.port,
+        tok = session.bearer_token
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    stream.flush().await.map_err(|e| e.to_string())?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut status_line))
+        .await
+        .map_err(|_| "Timed out waiting for SSE headers".to_owned())?
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err("SSE stream closed before headers".into());
+    }
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(500);
+    // Drain remaining HTTP response headers until blank line.
+    loop {
+        let mut hdr = String::new();
+        let h_n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut hdr))
+            .await
+            .map_err(|_| "Timed out draining SSE headers".to_owned())?
+            .map_err(|e| e.to_string())?;
+        if h_n == 0 || hdr == "\r\n" || hdr == "\n" {
+            break;
+        }
+    }
+    if status != 200 {
+        return Err(format!("HTTP {status}: SSE endpoint rejected request"));
+    }
+    Ok(reader)
+}
+
+/// Pure Rust loopback proxy to `127.0.0.1:<port>/admin/api/*` using the `0600` local Bearer token.
+/// Zero CORS loosening is ever required on `/admin`.
+pub(crate) async fn proxy_admin_http(
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    validate_admin_api_path(path)?;
+    let session = load_verified_admin_session().await?;
 
     let addr = format!("127.0.0.1:{}", session.port);
-    let mut stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr))
-        .await
-        .map_err(|_| "Timed out connecting to local Host /admin".to_owned())?
-        .map_err(|e| format!("Local Host /admin unreachable ({addr}): {e}"))?;
+    let mut stream =
+        match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                invalidate_admin_session_cache();
+                return Err(format!("Local Host /admin unreachable ({addr}): {e}"));
+            }
+            Err(_) => {
+                invalidate_admin_session_cache();
+                return Err("Timed out connecting to local Host /admin".to_owned());
+            }
+        };
 
     let payload = body.unwrap_or("");
     let req = format!(
@@ -534,22 +700,19 @@ async fn proxy_admin_http(
 }
 
 pub(crate) async fn live_host_session() -> Option<AdminSessionStateFile> {
-    let session = AdminSessionStateFile::read_from(&default_admin_session_path()).ok()?;
-    let pid = session.pid;
-    let pid_ok = tokio::task::spawn_blocking(move || verify_local_host_pid(pid).is_ok())
-        .await
-        .ok()?;
-    if !pid_ok {
-        return None;
-    }
-    tokio::time::timeout(
+    let session = load_verified_admin_session().await.ok()?;
+    match tokio::time::timeout(
         Duration::from_millis(250),
         TcpStream::connect(("127.0.0.1", session.port)),
     )
     .await
-    .ok()?
-    .ok()?;
-    Some(session)
+    {
+        Ok(Ok(_)) => Some(session),
+        _ => {
+            invalidate_admin_session_cache();
+            None
+        }
+    }
 }
 
 pub async fn query_local_host_status(
@@ -608,6 +771,8 @@ pub async fn start_local_host_inner(
     mgr: &LocalHostManager,
 ) -> Result<LocalHostServiceStatus, String> {
     let _lifecycle_guard = mgr.lifecycle_lock.lock().await;
+    invalidate_systemd_caches();
+    invalidate_admin_session_cache();
     // Already running? Fast return without respawning.
     let current = query_local_host_status(mgr).await?;
     if current.running {
@@ -690,6 +855,8 @@ pub async fn stop_local_host_inner(
     mgr: &LocalHostManager,
 ) -> Result<LocalHostServiceStatus, String> {
     let _lifecycle_guard = mgr.lifecycle_lock.lock().await;
+    invalidate_systemd_caches();
+    invalidate_admin_session_cache();
     let active_unit = tokio::task::spawn_blocking(active_systemd_unit_name)
         .await
         .ok()
@@ -758,56 +925,118 @@ pub async fn stop_local_host(
 pub async fn get_host_autostart() -> Result<bool, String> {
     #[cfg(target_os = "linux")]
     {
-        let enabled = tokio::task::spawn_blocking(|| {
-            let unit = available_systemd_unit_name().unwrap_or(SYSTEMD_USER_UNIT);
-            Command::new(systemctl_bin())
-                .args(["--user", "is-enabled", "--quiet", unit])
+        let unit_enabled = tokio::task::spawn_blocking(|| {
+            if let Some(unit) = available_systemd_unit_name() {
+                return Some(
+                    Command::new(systemctl_bin())
+                        .args(["--user", "is-enabled", "--quiet", unit])
+                        .status()
+                        .is_ok_and(|s| s.success()),
+                );
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(enabled) = unit_enabled {
+            return Ok(enabled);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let plist = home
+                .join("Library/LaunchAgents")
+                .join("com.crackrammer.prismlink.host.plist");
+            if plist.exists() {
+                return Ok(true);
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let reg_exists = tokio::task::spawn_blocking(|| {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            Command::new("reg.exe")
+                .args([
+                    "query",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "PrismLinkHost",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status()
                 .is_ok_and(|s| s.success())
         })
         .await
         .unwrap_or(false);
-        Ok(enabled)
+        if reg_exists {
+            return Ok(true);
+        }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Ok(false)
-    }
+    let path = prismlink_host_core::default_host_settings_path();
+    let from_settings = prismlink_host_core::PersistedHostSettings::load_or_default(&path)
+        .ok()
+        .flatten()
+        .is_some_and(|s| s.autostart_enabled);
+    Ok(from_settings)
 }
 
 #[tauri::command]
 pub async fn set_host_autostart(enabled: bool) -> Result<bool, String> {
+    let settings_path = prismlink_host_core::default_host_settings_path();
+    invalidate_systemd_caches();
+    let mut settings = prismlink_host_core::PersistedHostSettings::load_or_default(&settings_path)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    settings.autostart_enabled = enabled;
+    let start_minimized = settings.start_minimized_tray;
+
     #[cfg(target_os = "linux")]
-    {
-        let unit = tokio::task::spawn_blocking(available_systemd_unit_name)
+    let handled_by_systemd = {
+        if let Some(unit) = tokio::task::spawn_blocking(available_systemd_unit_name)
             .await
             .ok()
             .flatten()
-            .ok_or_else(|| {
-                "systemd user unit prismlink.service is not installed on this system".to_owned()
-            })?;
-        let action = if enabled { "enable" } else { "disable" };
-        let ok = tokio::task::spawn_blocking(move || {
-            Command::new(systemctl_bin())
-                .args(["--user", action, unit])
-                .status()
-                .is_ok_and(|s| s.success())
+        {
+            let action = if enabled { "enable" } else { "disable" };
+            let ok = tokio::task::spawn_blocking(move || {
+                Command::new(systemctl_bin())
+                    .args(["--user", action, unit])
+                    .status()
+                    .is_ok_and(|s| s.success())
+            })
+            .await
+            .unwrap_or(false);
+            if !ok {
+                return Err(format!("systemctl --user {action} {unit} failed"));
+            }
+            true
+        } else {
+            false
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let handled_by_systemd = false;
+
+    settings
+        .save_atomic(&settings_path)
+        .map_err(|e| e.to_string())?;
+    if !handled_by_systemd {
+        tokio::task::spawn_blocking(move || {
+            prismlink_host_core::power::sync_host_autostart(enabled, start_minimized);
         })
         .await
-        .unwrap_or(false);
-        if !ok {
-            return Err(format!("systemctl --user {action} {unit} failed"));
-        }
-        Ok(enabled)
+        .map_err(|e| e.to_string())?;
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = enabled;
-        Err(
-            "System service autostart toggle is currently supported via Linux systemd user units"
-                .to_owned(),
-        )
-    }
+    // Best-effort sync to a live Host daemon if currently running.
+    let body = serde_json::json!({ "autostart_enabled": enabled }).to_string();
+    let _ = proxy_admin_http("PATCH", "/admin/api/settings", Some(&body)).await;
+    Ok(enabled)
 }
 
 #[tauri::command]

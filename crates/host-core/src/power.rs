@@ -97,12 +97,15 @@ fn query_default_speaker_muted() -> Option<bool> {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let script = r#"Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;[Guid("5CDF2C82-841E-4546-9722-0CF74078229A"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]interface IAudioEndpointVolume{int a();int b();int c();int d();int e();int f();int g();int h();int i();int j();int k();int SetMute([MarshalAs(UnmanagedType.Bool)]bool b,Guid g);int GetMute(out bool b);}[Guid("D666063F-1587-4E43-81F1-B948E807363F"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]interface IMMDevice{int Activate(ref Guid id,int clsCtx,IntPtr p,out IAudioEndpointVolume v);}[Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]interface IMMDeviceEnumerator{int a();int GetDefaultAudioEndpoint(int f,int r,out IMMDevice d);}[ComImport,Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]class MMDE{}public class Vol{public static bool IsMuted(){var e=(IMMDeviceEnumerator)(new MMDE());IMMDevice d;e.GetDefaultAudioEndpoint(0,1,out d);var g=typeof(IAudioEndpointVolume).GUID;IAudioEndpointVolume v;d.Activate(ref g,23,IntPtr.Zero,out v);bool m;v.GetMute(out m);return m;}}';[Vol]::IsMuted()"#;
         let out = Command::new(resolve_system_bin(
             &[r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"],
             "powershell.exe",
         ))
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()?;
         if !out.status.success() {
@@ -139,6 +142,8 @@ fn set_default_speaker_muted(muted: bool) -> bool {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let flag = if muted { "$true" } else { "$false" };
         let script = format!(
             r#"Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;[Guid("5CDF2C82-841E-4546-9722-0CF74078229A"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]interface IAudioEndpointVolume{{int a();int b();int c();int d();int e();int f();int g();int h();int i();int j();int k();int SetMute([MarshalAs(UnmanagedType.Bool)]bool b,Guid g);int GetMute(out bool b);}}[Guid("D666063F-1587-4E43-81F1-B948E807363F"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]interface IMMDevice{{int Activate(ref Guid id,int clsCtx,IntPtr p,out IAudioEndpointVolume v);}}[Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]interface IMMDeviceEnumerator{{int a();int GetDefaultAudioEndpoint(int f,int r,out IMMDevice d);}}[ComImport,Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]class MMDE{{}}public class Vol{{public static void SetMuted(bool m){{var e=(IMMDeviceEnumerator)(new MMDE());IMMDevice d;e.GetDefaultAudioEndpoint(0,1,out d);var g=typeof(IAudioEndpointVolume).GUID;IAudioEndpointVolume v;d.Activate(ref g,23,IntPtr.Zero,out v);v.SetMute(m,Guid.Empty);}}}}';[Vol]::SetMuted({flag})"#
@@ -148,6 +153,7 @@ fn set_default_speaker_muted(muted: bool) -> bool {
             "powershell.exe",
         ))
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
         .status()
         .is_ok_and(|s| s.success())
     }
@@ -421,11 +427,14 @@ pub fn sync_host_autostart(enabled: bool, start_minimized_tray: bool) {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let reg = resolve_system_bin(&[r"C:\Windows\System32\reg.exe"], "reg.exe");
         let run_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
         if !enabled {
             let _ = Command::new(&reg)
                 .args(["delete", run_key, "/v", "PrismLinkHost", "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
                 .status();
             return;
         }
@@ -446,6 +455,7 @@ pub fn sync_host_autostart(enabled: bool, start_minimized_tray: bool) {
                 &val,
                 "/f",
             ])
+            .creation_flags(CREATE_NO_WINDOW)
             .status()
         {
             warn!(error = %e, "Failed updating Windows HKCU Run autostart key");

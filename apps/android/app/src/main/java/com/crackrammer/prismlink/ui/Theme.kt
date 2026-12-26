@@ -49,6 +49,7 @@ data class PrismColors(
     val textMuted: Color,
 )
 
+// BEGIN GENERATED COLORS (scripts/sync_tokens.py)
 val ObsidianDarkColors = PrismColors(
     canvasBg = Color(0xFF0B0D13),
     sidebarBg = Color(0xFF0F1119),
@@ -62,11 +63,11 @@ val ObsidianDarkColors = PrismColors(
     statusLan = Color(0xFF10B981),
     statusP2p = Color(0xFF38BDF8),
     statusDerp = Color(0xFFF59E0B),
-    statusOffline = Color(0xFF727B91),
+    statusOffline = Color(0xFF8D96AD),
     statusDanger = Color(0xFFEF4444),
     textPrimary = Color(0xFFF3F4F8),
     textSecondary = Color(0xFFA1A8BA),
-    textMuted = Color(0xFF727B91),
+    textMuted = Color(0xFF8D96AD),
 )
 
 val AlabasterLightColors = PrismColors(
@@ -74,20 +75,21 @@ val AlabasterLightColors = PrismColors(
     sidebarBg = Color(0xFFF1F3F7),
     cardSurface = Color(0xFFFFFFFF),
     elevatedSurface = Color(0xFFECEFF5),
-    hudGlass = Color(0xECFFFFFF),
+    hudGlass = Color(0xE6FFFFFF),
     hairlineBorder = Color(0xFFD8DEE8),
     accentPrimary = Color(0xFF4F46E5),
-    accentSoft = Color(0x184F46E5),
+    accentSoft = Color(0x174F46E5),
     accentFg = Color(0xFFFFFFFF),
     statusLan = Color(0xFF059669),
     statusP2p = Color(0xFF0284C7),
     statusDerp = Color(0xFFD97706),
-    statusOffline = Color(0xFF64748B),
+    statusOffline = Color(0xFF526076),
     statusDanger = Color(0xFFDC2626),
     textPrimary = Color(0xFF0F172A),
     textSecondary = Color(0xFF475569),
-    textMuted = Color(0xFF64748B),
+    textMuted = Color(0xFF526076),
 )
+// END GENERATED COLORS
 
 val LocalPrismColors = staticCompositionLocalOf { ObsidianDarkColors }
 

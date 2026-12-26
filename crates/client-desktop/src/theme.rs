@@ -157,44 +157,44 @@ pub struct HudPalette {
 }
 
 impl HudPalette {
+    // BEGIN GENERATED PALETTE (scripts/sync_tokens.py)
     pub const fn for_theme(theme: HudTheme) -> Self {
         match theme {
             HudTheme::Dark => Self {
-                // Prism Family v2 Dark Tokens (`#090A0F` / `#141722` / `#1E2333` / `#6366F1`)
-                canvas_bg: RgbColor(0x09, 0x0A, 0x0F),
-                surface_bg: RgbColor(0x14, 0x17, 0x22),
-                elevated_bg: RgbColor(0x1E, 0x23, 0x33),
+                canvas_bg: RgbColor(0x0B, 0x0D, 0x13),
+                surface_bg: RgbColor(0x15, 0x18, 0x22),
+                elevated_bg: RgbColor(0x1F, 0x24, 0x33),
                 hairline: RgbColor(0x2D, 0x35, 0x4C),
-                text_primary: RgbColor(0xF5, 0xF7, 0xFB),
-                text_secondary: RgbColor(0xA6, 0xB0, 0xC3),
-                text_muted: RgbColor(0x74, 0x7F, 0x96),
+                text_primary: RgbColor(0xF3, 0xF4, 0xF8),
+                text_secondary: RgbColor(0xA1, 0xA8, 0xBA),
+                text_muted: RgbColor(0x8D, 0x96, 0xAD),
                 accent: RgbColor(0x63, 0x66, 0xF1),
                 accent_fg: RgbColor(0xFF, 0xFF, 0xFF),
                 status_lan: RgbColor(0x10, 0xB9, 0x81),
                 status_p2p: RgbColor(0x38, 0xBD, 0xF8),
                 status_derp: RgbColor(0xF5, 0x9E, 0x0B),
-                status_danger: RgbColor(0xF4, 0x3F, 0x5E),
+                status_danger: RgbColor(0xEF, 0x44, 0x44),
                 glass_alpha: 232,
             },
             HudTheme::Light => Self {
-                // Prism Family v2 Light Tokens (`#F4F6FA` / `#FFFFFF` / `#ECEFF6` / `#4F46E5`)
-                canvas_bg: RgbColor(0xF4, 0xF6, 0xFA),
+                canvas_bg: RgbColor(0xF7, 0xF8, 0xFB),
                 surface_bg: RgbColor(0xFF, 0xFF, 0xFF),
-                elevated_bg: RgbColor(0xEC, 0xEF, 0xF6),
+                elevated_bg: RgbColor(0xEC, 0xEF, 0xF5),
                 hairline: RgbColor(0xD8, 0xDF, 0xEC),
                 text_primary: RgbColor(0x0F, 0x17, 0x2A),
                 text_secondary: RgbColor(0x47, 0x55, 0x69),
-                text_muted: RgbColor(0x64, 0x74, 0x8B),
+                text_muted: RgbColor(0x52, 0x60, 0x76),
                 accent: RgbColor(0x4F, 0x46, 0xE5),
                 accent_fg: RgbColor(0xFF, 0xFF, 0xFF),
                 status_lan: RgbColor(0x05, 0x96, 0x69),
                 status_p2p: RgbColor(0x02, 0x84, 0xC7),
                 status_derp: RgbColor(0xD9, 0x77, 0x06),
-                status_danger: RgbColor(0xE1, 0x1D, 0x48),
+                status_danger: RgbColor(0xDC, 0x26, 0x26),
                 glass_alpha: 242,
             },
         }
     }
+    // END GENERATED PALETTE
 
     pub fn scaled_alpha(self, opacity_percent: u32, dimmed: bool) -> u8 {
         let base = (opacity_percent.clamp(30, 100) as f32 / 100.0) * f32::from(self.glass_alpha);
@@ -256,9 +256,10 @@ mod tests {
     #[test]
     fn hud_palette_v2_tokens_match_prism_family_spec() {
         let dark = HudPalette::for_theme(HudTheme::Dark);
-        assert_eq!(dark.canvas_bg.to_hex(), "#090A0F");
-        assert_eq!(dark.surface_bg.to_hex(), "#141722");
-        assert_eq!(dark.elevated_bg.to_hex(), "#1E2333");
+        assert_eq!(dark.canvas_bg.to_hex(), "#0B0D13");
+        assert_eq!(dark.surface_bg.to_hex(), "#151822");
+        assert_eq!(dark.elevated_bg.to_hex(), "#1F2433");
+        assert_eq!(dark.text_muted.to_hex(), "#8D96AD");
         assert_eq!(dark.accent.to_hex(), "#6366F1");
         assert_eq!(
             dark.link_color(LinkProfileKind::TailscaleDerp).to_hex(),
@@ -266,8 +267,9 @@ mod tests {
         );
 
         let light = HudPalette::for_theme(HudTheme::Light);
-        assert_eq!(light.canvas_bg.to_hex(), "#F4F6FA");
+        assert_eq!(light.canvas_bg.to_hex(), "#F7F8FB");
         assert_eq!(light.surface_bg.to_hex(), "#FFFFFF");
+        assert_eq!(light.text_muted.to_hex(), "#526076");
         assert_eq!(light.accent.to_hex(), "#4F46E5");
 
         assert_eq!(

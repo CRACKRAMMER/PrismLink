@@ -477,6 +477,7 @@ pub mod linux_impl {
                     .with_virtual_camera(virtual_camera)
                     .with_privacy_backend(privacy_guard)
                     .with_session_unlocker(session_unlocker)
+                    .with_daemon_clipboard_bridge(true)
                     .with_health_checks(checks);
             if detected == WaylandSessionBackend::KdePlasma6 {
                 server = server.with_virtual_display(Arc::new(

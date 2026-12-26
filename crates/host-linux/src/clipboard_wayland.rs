@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use prismlink_host_core::{ClipboardBackend, ClipboardLazyFetcher, HostError};
 use prismlink_media_common::{
     ClipboardFormatMeta, ClipboardOfferMeta, ClipboardOsMetadata, is_sensitive_clipboard_metadata,
@@ -607,7 +607,12 @@ fn run_wayland_clipboard_loop(
     let wl_fd = conn.as_fd().as_raw_fd();
     loop {
         // 1. Drain outbound Rust commands (advertise remote lazy offer / direct UTF-8 / shutdown)
-        while let Ok(cmd) = cmd_rx.try_recv() {
+        loop {
+            let cmd = match cmd_rx.try_recv() {
+                Ok(cmd) => cmd,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            };
             match cmd {
                 ClipCmd::AdvertiseRemote { offer, fetcher } => {
                     if let (Some(mgr), Some(dev)) = (&state.manager, &state.device) {

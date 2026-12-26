@@ -12,7 +12,7 @@ use prismlink_media_common::{
     sha256_bytes,
 };
 use prismlink_peer_daemon::PeerDaemon;
-use prismlink_plugin_core::{OsClipboardApplier, PluginContext};
+use prismlink_plugin_core::OsClipboardApplier;
 use tokio::sync::Mutex;
 
 const TEXT: &str = "text/plain;charset=utf-8";
@@ -37,13 +37,32 @@ pub fn pump_until_stopped(stop_flag: &AtomicBool) {
     }
 }
 
-fn system_backend() -> Result<Arc<dyn ClipboardBackend>, String> {
+async fn system_backend() -> Result<Arc<dyn ClipboardBackend>, String> {
     #[cfg(target_os = "linux")]
     {
+        use prismlink_host_linux::clipboard_dbus::{
+            DbusClipboardMode, DbusSessionClipboardBackend,
+        };
         use prismlink_host_linux::clipboard_wayland::WaylandClipboardBackend;
-        let backend = WaylandClipboardBackend::try_new(tokio::runtime::Handle::current())
-            .map_err(|e| e.to_string())?;
-        Ok(Arc::new(backend))
+        let handle = tokio::runtime::Handle::current();
+        let wayland_res =
+            tokio::task::spawn_blocking(move || WaylandClipboardBackend::try_new(handle))
+                .await
+                .map_err(|e| e.to_string())?;
+        match wayland_res {
+            Ok(backend) => Ok(Arc::new(backend)),
+            Err(wl_err) => {
+                tracing::info!(
+                    %wl_err,
+                    "ext-data-control-v1 clipboard unavailable; falling back to D-Bus/CLI clipboard backend"
+                );
+                let fallback =
+                    DbusSessionClipboardBackend::connect(DbusClipboardMode::CommandLineFallback)
+                        .await
+                        .map_err(|e| format!("{wl_err}; fallback failed: {e}"))?;
+                Ok(Arc::new(fallback))
+            }
+        }
     }
     #[cfg(target_os = "windows")]
     {
@@ -96,21 +115,13 @@ impl OsClipboardApplier for DesktopClipboard {
     }
 }
 
-fn authorized(ctx: &PluginContext, key: &str) -> bool {
-    ctx.list_connected_peers()
-        .iter()
-        .any(|p| ctx.require(p.device_id, key).is_ok())
-}
-
 impl DesktopClipboard {
     async fn acquire(&self) -> Result<Arc<dyn ClipboardBackend>, String> {
         let mut guard = self.backend.lock().await;
         if let Some(b) = guard.as_ref() {
             return Ok(b.clone());
         }
-        let b = tokio::task::spawn_blocking(system_backend)
-            .await
-            .map_err(|e| e.to_string())??;
+        let b = system_backend().await?;
         *guard = Some(b.clone());
         Ok(b)
     }
@@ -146,20 +157,9 @@ impl DesktopClipboard {
     }
 
     pub async fn monitor(self: Arc<Self>, daemon: Arc<PeerDaemon>) {
-        let ctx = daemon.plugin_bus().context();
         let mut changes = None;
         loop {
-            let collab_enabled = daemon.status_snapshot().collaboration_enabled;
-            let eligible = collab_enabled
-                && [
-                    "clipboard.send.text",
-                    "clipboard.send.image",
-                    "clipboard.receive.text",
-                    "clipboard.receive.image",
-                ]
-                .iter()
-                .any(|key| authorized(ctx, key));
-            if !collab_enabled || (!eligible && !self.has_remote_offer.load(Ordering::Acquire)) {
+            if !daemon.clipboard_enabled() {
                 changes = None;
                 self.has_remote_offer.store(false, Ordering::Release);
                 let mut guard = self.backend.lock().await;
@@ -167,7 +167,7 @@ impl DesktopClipboard {
                     let _ = tokio::task::spawn_blocking(move || drop(b)).await;
                 }
                 drop(guard);
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
             let backend = match self.acquire().await {
@@ -182,9 +182,7 @@ impl DesktopClipboard {
             match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await {
                 Ok(Ok(offer)) => {
                     self.has_remote_offer.store(false, Ordering::Release);
-                    if eligible
-                        && let Err(error) = Self::forward(&daemon, backend.as_ref(), offer).await
-                    {
+                    if let Err(error) = Self::forward(&daemon, backend.as_ref(), offer).await {
                         tracing::debug!(%error, "Clipboard offer not synchronized");
                     }
                 }
@@ -210,18 +208,17 @@ impl DesktopClipboard {
             format_names: offer.formats.iter().map(|f| f.mime_type.clone()).collect(),
             ..Default::default()
         };
-        if is_sensitive_clipboard_metadata(&meta) || !daemon.status_snapshot().collaboration_enabled
-        {
+        if is_sensitive_clipboard_metadata(&meta) {
             return Ok(());
         }
         let ctx = daemon.plugin_bus().context();
         for f in &offer.formats {
-            let (rule, is_text) = match f.mime_type.as_str() {
-                TEXT | "text/plain" | "UTF8_STRING" => ("clipboard.send.text", true),
-                PNG | "image/jpeg" | "image/webp" | "image/bmp" => ("clipboard.send.image", false),
+            let is_text = match f.mime_type.as_str() {
+                TEXT | "text/plain" | "UTF8_STRING" => true,
+                PNG | "image/jpeg" | "image/webp" | "image/bmp" => false,
                 _ => continue,
             };
-            if !authorized(ctx, rule) || f.byte_len > 64 * 1024 * 1024 {
+            if f.byte_len > 64 * 1024 * 1024 {
                 continue;
             }
             let data = backend
@@ -229,10 +226,7 @@ impl DesktopClipboard {
                 .await
                 .map_err(|e| e.to_string())?;
             // A newer selection can replace the backend cache before this task reads it.
-            if f.byte_len != data.len() as u64
-                || sha256_bytes(&data) != offer.sha256_hash
-                || !authorized(ctx, rule)
-            {
+            if f.byte_len != data.len() as u64 || sha256_bytes(&data) != offer.sha256_hash {
                 return Ok(());
             }
             if is_text {
@@ -242,6 +236,8 @@ impl DesktopClipboard {
                 {
                     return Ok(());
                 }
+                // Always ingest into local 50-item history; `broadcast_local_text` automatically
+                // enforces per-peer ACLs and skips network broadcast when 0 peers are connected.
                 daemon
                     .clipboard()
                     .broadcast_local_text(ctx, text, &meta)

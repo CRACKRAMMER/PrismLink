@@ -683,9 +683,9 @@ fun AndroidSettingsScreen(
                     ) {
                         Text(
                             text = if (zh) {
-                                "「连入自动解锁（SDDM / 锁屏）」已严格改为按单台主机独立开关，不设全局开关。请返回「设备」页点击目标主机右上角的滑块图标开启，并确保被控端在「本机接入 → 已信任设备」中同步授权本手机。"
+                                "「连入自动解锁（SDDM / 锁屏）」已严格改为按单台主机独立开关，不设全局开关。请前往「设备」页点击目标主机右上角的滑块图标开启，并确保对端在「本机被控 → 已授权控制本机的设备」中同步授权本手机。"
                             } else {
-                                "Auto-Unlock (SDDM / lock screen) is configured strictly per host. Tap the sliders icon on any saved host card in Devices, and grant matching permission to this phone under the Host's Trusted Devices."
+                                "Auto-Unlock (SDDM / lock screen) is configured strictly per host. Open the Devices tab, tap the sliders icon on any saved host card, and grant matching permission to this phone under the Host's Authorized Devices."
                             },
                             color = colors.textSecondary,
                             fontSize = 12.5.sp,

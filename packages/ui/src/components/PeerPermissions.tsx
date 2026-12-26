@@ -1,7 +1,12 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { ChevronDown, ShieldCheck } from "lucide-react";
 import { Button, Select, Switch } from "../controls";
-import type { IncomingRemotePolicyDto, PairedPeerDeviceDto, PerPeerAclDto } from "./collaborationTypes";
+import {
+  effectivePeerName,
+  type IncomingRemotePolicyDto,
+  type PairedPeerDeviceDto,
+  type PerPeerAclDto,
+} from "./collaborationTypes";
 import { collaborationFeatures, type Feature } from "./collaborationPolicy";
 
 import { CollaborationPresets, FileOptions, NotificationOptions } from "./CollaborationOptions";
@@ -53,14 +58,6 @@ const features: [Feature, string, string, Option[]][] = [
   ],
 ];
 
-const remote: Option[] = [
-  ["input", "允许控制本机（键鼠输入）", "Control this computer (keyboard & mouse)"],
-  ["gamepad", "手柄", "Gamepad"],
-  ["power", "电源操作", "Power controls"],
-  ["clipboard", "会话剪贴板", "Session clipboard"],
-  ["files", "会话文件传输", "Session file transfers"],
-];
-
 export function PeerPermissions({
   peer,
   zh,
@@ -72,10 +69,10 @@ export function PeerPermissions({
   zh: boolean;
   busy: boolean;
   update: (id: string, acl: PerPeerAclDto) => void;
-  revoke?: (id: string) => void;
+  revoke?: (id: string) => Promise<void> | void;
 }) {
-  const { acl, device_id: id, display_name: name } = peer;
-  const groups = useRef<Record<string, HTMLDetailsElement | null>>({});
+  const { acl, device_id: id } = peer;
+  const name = effectivePeerName(peer);
   const source = peer.trust_source;
   const origin =
     source === "pairing_pin"
@@ -166,6 +163,61 @@ export function PeerPermissions({
           </Button>
         </div>
       )}
+      <div className="pl-co-section-label">
+        <ShieldCheck size={15} />
+        {zh ? "连接审批" : "Connection approval"}
+      </div>
+      <label className="pl-co-toggle">
+        <span>{zh ? "允许此设备远控本机" : "Incoming remote access"}</span>
+        <Select
+          className="pl-select"
+          aria-label={zh ? `${name} 远控接入审批策略` : `Incoming remote access policy for ${name}`}
+          value={acl.incoming_remote_control}
+          disabled={busy}
+          onChange={(e) => {
+            const v = e.currentTarget.value as IncomingRemotePolicyDto;
+            if (v === "unattended") setConfirm(v);
+            else {
+              setConfirm(null);
+              send({ incoming_remote_control: v });
+            }
+          }}
+        >
+          <option value="deny">{zh ? "禁止" : "Deny"}</option>
+          <option value="ask">{zh ? "每次询问" : "Ask every time"}</option>
+          <option value="unattended">{zh ? "无人值守" : "Unattended"}</option>
+        </Select>
+      </label>
+      {confirm === "unattended" && (
+        <div className="pl-co-note" role="alert">
+          <p>
+            {zh
+              ? `允许 ${name} 无需本机确认即可远程访问？`
+              : `Allow ${name} to connect without approval?`}
+          </p>
+          <div className="pl-co-row">
+            <Button type="button" className="pl-btn" onClick={() => setConfirm(null)}>
+              {zh ? "取消" : "Cancel"}
+            </Button>
+            <Button
+              type="button"
+              className="pl-btn pl-btn-danger"
+              disabled={busy}
+              onClick={() => {
+                send({ incoming_remote_control: "unattended" });
+                setConfirm(null);
+              }}
+            >
+              {zh ? "允许无人值守" : "Allow unattended access"}
+            </Button>
+          </div>
+        </div>
+      )}
+      <small>
+        {zh
+          ? "远程控制时默认启用键鼠与手柄输入，剪贴板与文件传输自动遵循下方日常协同权限。"
+          : "Keyboard, mouse and gamepad are enabled by default during remote control; clipboard and files follow daily collaboration below."}
+      </small>
       <div className="pl-co-section-label">{zh ? "日常协同" : "Everyday collaboration"}</div>
       <small>
         {zh
@@ -216,9 +268,6 @@ export function PeerPermissions({
           <details
             key={feature}
             className="pl-co-group"
-            ref={(el) => {
-              groups.current[feature] = el;
-            }}
           >
             <summary>
               <span>{zh ? cn : en}</span>
@@ -338,7 +387,7 @@ export function PeerPermissions({
                           value={acl.clipboard_auto_fetch_lan_mb}
                           onChange={(e) => send({ clipboard_auto_fetch_lan_mb: Number(e.currentTarget.value) })}
                         >
-                          {Array.from(new Set([0, 1, 2, 4, 8, 16, acl.clipboard_auto_fetch_lan_mb]))
+                          {Array.from(new Set([0, 1, 2, 4, 8, 16, 64, acl.clipboard_auto_fetch_lan_mb]))
                             .sort((a, b) => a - b)
                             .map((n) => (
                               <option key={n} value={n}>
@@ -355,105 +404,17 @@ export function PeerPermissions({
           </details>
         );
       })}
-      <div className="pl-co-section-label">
-        <ShieldCheck size={15} />
-        {zh ? "允许此设备远控本机" : "Remote access to this computer"}
-      </div>
-      <label className="pl-co-toggle">
-        <span>{zh ? "连接审批" : "Approval"}</span>
-        <Select
-          className="pl-select"
-          aria-label={`remote-policy-${id}`}
-          value={acl.incoming_remote_control}
-          disabled={busy}
-          onChange={(e) => {
-            const v = e.currentTarget.value as IncomingRemotePolicyDto;
-            if (v === "unattended") setConfirm(v);
-            else {
-              setConfirm(null);
-              send({ incoming_remote_control: v });
-            }
-          }}
-        >
-          <option value="deny">{zh ? "禁止" : "Deny"}</option>
-          <option value="ask">{zh ? "每次询问" : "Ask every time"}</option>
-          <option value="unattended">{zh ? "无人值守" : "Unattended"}</option>
-        </Select>
-      </label>
-      {acl.incoming_remote_control !== "deny" && (
-        <details className="pl-co-group">
-          <summary>
-            <span>{zh ? "远控期间" : "During remote sessions"}</span>
-            <ChevronDown size={15} />
-          </summary>
-          <div className="pl-co-group-body">
-            {acl.rules?.["remote.input"] === false && (
-              <small>
-                {zh
-                  ? "仅查看时禁用下列输入和数据权限。"
-                  : "View-only access disables input and session data sharing."}
-              </small>
-            )}
-            {remote.map(([action, cn, en]) => {
-              const key = "remote." + action;
-              const viewOnly = action !== "input" && acl.rules?.["remote.input"] === false;
-              const blocked = !!acl.rules?.["block." + action];
-              return (
-                <div key={key}>
-                  {toggle(
-                    (zh ? cn : en) + (blocked ? (zh ? " · 始终禁止" : " · Always blocked") : ""),
-                    !viewOnly && !blocked && (acl.rules?.[key] ?? action === "input"),
-                    (v) => setRule(key, v),
-                    viewOnly || blocked,
-                  )}
-                  {blocked && (
-                    <Button
-                      className="pl-btn pl-btn-ghost"
-                      onClick={() => {
-                        const group = groups.current[action];
-                        if (group) {
-                          group.open = true;
-                          group.scrollIntoView({ block: "nearest" });
-                          group.querySelector("summary")?.focus();
-                        }
-                      }}
-                    >
-                      {zh ? "查看统一禁止设置" : "Review block"}
-                    </Button>
-                  )}
-                </div>
-              );
-            })}
-            <Button
-              className="pl-btn"
-              type="button"
-              disabled={busy}
-              onClick={() =>
-                send({
-                  rules: { ...acl.rules, ...Object.fromEntries(remote.map(([k]) => ["remote." + k, false])) },
-                })
-              }
-            >
-              {zh ? "设为仅查看" : "Set to view only"}
-            </Button>
-          </div>
-        </details>
-      )}
       {revoke && (
         <Button type="button" className="pl-btn pl-btn-ghost" disabled={busy} onClick={() => setConfirm("revoke")}>
           {zh ? "解除配对" : "Unpair"}
         </Button>
       )}
-      {confirm && (
+      {confirm === "revoke" && (
         <div className="pl-co-note" role="alert">
           <p>
-            {confirm === "revoke"
-              ? zh
-                ? `解除与 ${name} 的配对将停止所有连接和任务。恢复连接时请在协同中心重新配对，或用新远控码申请审批。`
-                : `Unpairing stops all connections and tasks with ${name}. Pair again in Collaboration or request approval with a fresh remote PIN.`
-              : zh
-                ? `允许 ${name} 无需本机确认即可远程访问？`
-                : `Allow ${name} to connect without approval?`}
+            {zh
+              ? `解除与 ${name} 的配对将停止所有连接和任务。恢复连接时请在协同中心重新配对，或用新远控码申请审批。`
+              : `Unpairing stops all connections and tasks with ${name}. Pair again in Collaboration or request approval with a fresh remote PIN.`}
           </p>
           <div className="pl-co-row">
             <Button type="button" className="pl-btn" onClick={() => setConfirm(null)}>
@@ -464,18 +425,11 @@ export function PeerPermissions({
               className="pl-btn pl-btn-danger"
               disabled={busy}
               onClick={() => {
-                if (confirm === "revoke") revoke?.(id);
-                else send({ incoming_remote_control: "unattended" });
+                void revoke?.(id);
                 setConfirm(null);
               }}
             >
-              {confirm === "revoke"
-                ? zh
-                  ? "确认解除"
-                  : "Unpair now"
-                : zh
-                  ? "允许无人值守"
-                  : "Allow unattended access"}
+              {zh ? "确认解除" : "Unpair now"}
             </Button>
           </div>
         </div>

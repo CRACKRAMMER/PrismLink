@@ -160,6 +160,15 @@ impl ControlArbiter {
             .release(|owner, _| !self.can_use_pad(owner));
     }
 
+    pub(crate) fn attached_pad_count(&self, id: u64) -> u8 {
+        let pool = self.gamepads.lock().unwrap();
+        pool.slots
+            .iter()
+            .flatten()
+            .filter(|pad| pad.owner == id)
+            .count() as u8
+    }
+
     pub(crate) fn pad_feedback(
         &self,
         id: u64,
