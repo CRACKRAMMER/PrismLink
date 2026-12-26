@@ -268,12 +268,12 @@ pub(super) fn android_nav_vector_button(
         rect,
         CornerRadius::same(6),
         fill,
-        Stroke::new(1.0, stroke_col),
+        Stroke::new(1.0_f32, stroke_col),
         egui::StrokeKind::Inside,
     );
     let cx = rect.left() + 6.0 + icon_w * 0.5;
     let cy = rect.center().y;
-    let s = Stroke::new(1.4, fg);
+    let s = Stroke::new(1.4_f32, fg);
     match glyph {
         AndroidNavGlyph::Back => {
             painter.add(egui::Shape::closed_line(
