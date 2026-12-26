@@ -863,7 +863,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, ()> {
         return Err(());
     }
     let mut out = Vec::with_capacity((vals.len() / 4) * 3);
-    for chunk in vals.chunks_exact(4) {
+    for chunk in vals.as_chunks::<4>().0 {
         if chunk[0] == 64 || chunk[1] == 64 {
             return Err(());
         }

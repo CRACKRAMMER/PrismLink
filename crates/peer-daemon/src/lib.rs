@@ -1281,7 +1281,7 @@ fn decode_base64_std(input: &str) -> Result<Vec<u8>, String> {
         return Err("invalid base64 length".into());
     }
     let mut out = Vec::with_capacity((vals.len() / 4) * 3);
-    for chunk in vals.chunks_exact(4) {
+    for chunk in vals.as_chunks::<4>().0 {
         if chunk[0] == 64 || chunk[1] == 64 {
             return Err("invalid base64 padding".into());
         }
