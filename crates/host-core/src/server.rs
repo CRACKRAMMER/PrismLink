@@ -3060,6 +3060,10 @@ async fn handle_client_connection(
     let clip_lazy_fetcher: Arc<dyn ClipboardLazyFetcher> = Arc::new(SessionClipboardLazyFetcher {
         tcp_tx: tcp_tx.clone(),
         pending: pending_clip_fetches.clone(),
+        policy: shared
+            .daemon_clipboard_tracker
+            .as_ref()
+            .map(|tracker| tracker.clipboard_policy()),
         clip_engine: clip_engine.clone(),
     });
     let clipboard_sync_enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -5465,10 +5469,15 @@ async fn handle_client_connection(
                             let tx = tcp_tx.clone();
                             let host_max_bytes =
                                 (hset.clipboard_max_mb.clamp(1, 256) as usize) * 1024 * 1024;
-                            let (max_chunk, max_bps) = {
+                            let (max_chunk, max_bps, announced) = {
                                 let eng = clip_engine.lock().unwrap();
-                                (eng.max_chunk_bytes(), eng.max_transfer_bytes_per_sec())
+                                let announced = eng.active_local_offer()
+                                    .filter(|offer| offer.offer_id == req.offer_id)
+                                    .cloned();
+                                (eng.max_chunk_bytes(), eng.max_transfer_bytes_per_sec(), announced)
                             };
+                            let daemon_policy = shared.daemon_clipboard_tracker.as_ref()
+                                .map(|tracker| tracker.clipboard_policy());
                             let mut live_clipboard_permissions = permissions_rx.clone();
                             let mut live_shutdown = shutdown_rx.clone();
                             tokio::spawn(async move {
@@ -5477,7 +5486,10 @@ async fn handle_client_connection(
                                     biased;
                                     _ = live_shutdown.changed() => return,
                                     _ = live_clipboard_permissions.changed(), if !live_clipboard_permissions.borrow().can_clipboard() => return,
-                                    r = cb.read_local_mime(&req.mime_type) => r,
+                                    r = async {
+                                        let offer = announced.ok_or_else(|| HostError::Clipboard("clipboard offer expired".into()))?;
+                                        cb.read_offered_mime(&offer, &req.mime_type).await
+                                    } => r,
                                 };
                                 match read_res {
                                     Ok(bytes) => {
@@ -5517,11 +5529,6 @@ async fn handle_client_connection(
                                         for (offset, chunk_data, is_last) in
                                             slicer.slice_for_lazy_send(&bytes)
                                         {
-                                            if *live_shutdown.borrow()
-                                                || !live_clipboard_permissions.borrow().can_clipboard()
-                                            {
-                                                break;
-                                            }
                                             let chunk_len = chunk_data.len();
                                             let env = ControlEnvelope {
                                                 payload: Some(
@@ -5539,6 +5546,14 @@ async fn handle_client_connection(
                                             };
                                             {
                                                 let mut w = tx.lock().await;
+                                                // The writer can be queued behind another stream during revocation.
+                                                if *live_shutdown.borrow()
+                                                    || !live_clipboard_permissions.borrow().can_clipboard()
+                                                    || daemon_policy.as_ref().is_some_and(|rx|
+                                                        rx.borrow().is_none() || rx.has_changed().unwrap_or(true))
+                                                {
+                                                    break;
+                                                }
                                                 if write_tcp_mux_frame(
                                                     &mut *w,
                                                     &TcpMuxFrame::new(
@@ -6276,15 +6291,25 @@ async fn handle_client_connection(
 type PendingClipFetches =
     Arc<Mutex<HashMap<(u64, String), Vec<tokio::sync::oneshot::Sender<Result<Bytes, HostError>>>>>>;
 
-struct SessionClipboardLazyFetcher {
-    tcp_tx: Arc<AsyncMutex<tokio::io::WriteHalf<tokio_rustls::server::TlsStream<TcpStream>>>>,
+struct SessionClipboardLazyFetcher<W> {
+    tcp_tx: Arc<AsyncMutex<W>>,
+    policy: Option<tokio::sync::watch::Receiver<Option<u64>>>,
     pending: PendingClipFetches,
     clip_engine: Arc<Mutex<ClipboardSyncEngine>>,
 }
 
 #[async_trait]
-impl ClipboardLazyFetcher for SessionClipboardLazyFetcher {
+impl<W: tokio::io::AsyncWrite + Unpin + Send> ClipboardLazyFetcher
+    for SessionClipboardLazyFetcher<W>
+{
     async fn fetch_mime(&self, offer_id: u64, mime_type: &str) -> Result<Bytes, HostError> {
+        let mut policy = self.policy.clone();
+        if policy
+            .as_mut()
+            .is_some_and(|rx| rx.borrow_and_update().is_none())
+        {
+            return Err(HostError::Clipboard("clipboard sync is disabled".into()));
+        }
         let key = (offer_id, mime_type.to_owned());
         let (tx, rx) = tokio::sync::oneshot::channel();
         // Coalesce concurrent Wayland/Klipper paste requests for the exact `(offer_id, mime_type)`
@@ -6314,14 +6339,26 @@ impl ClipboardLazyFetcher for SessionClipboardLazyFetcher {
             };
             let send_res = {
                 let mut w = self.tcp_tx.lock().await;
-                write_tcp_mux_frame(
-                    &mut *w,
-                    &TcpMuxFrame::new(ChannelId::Clipboard, Bytes::from(env.encode_to_vec())),
-                )
-                .await
+                // Never cancel write_all mid-frame on a shared connection.
+                if policy
+                    .as_ref()
+                    .is_some_and(|rx| rx.has_changed().unwrap_or(true))
+                {
+                    Err("clipboard policy changed".to_owned())
+                } else {
+                    write_tcp_mux_frame(
+                        &mut *w,
+                        &TcpMuxFrame::new(ChannelId::Clipboard, Bytes::from(env.encode_to_vec())),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+                }
             };
-            if let Err(e) = send_res {
-                let msg = e.to_string();
+            if let Err(msg) = send_res {
+                self.clip_engine
+                    .lock()
+                    .unwrap()
+                    .cancel_fetch_request(offer_id, mime_type);
                 if let Some(waiters) = self.pending.lock().unwrap().remove(&key) {
                     for wtx in waiters {
                         let _ = wtx.send(Err(HostError::Clipboard(msg.clone())));
@@ -6331,28 +6368,34 @@ impl ClipboardLazyFetcher for SessionClipboardLazyFetcher {
             }
         }
 
-        match tokio::time::timeout(Duration::from_secs(10), rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(HostError::Clipboard(
-                "clipboard fetch channel closed".into(),
-            )),
-            Err(_) => {
-                let mut map = self.pending.lock().unwrap();
-                if let Some(waiters) = map.get_mut(&key) {
-                    waiters.retain(|w| !w.is_closed());
-                    if waiters.is_empty() {
-                        map.remove(&key);
-                        self.clip_engine
-                            .lock()
-                            .unwrap()
-                            .cancel_fetch_request(offer_id, mime_type);
-                    }
+        let result = tokio::select! {
+            biased;
+            _ = async {
+                match &mut policy {
+                    Some(policy) => { let _ = policy.changed().await; }
+                    None => std::future::pending::<()>().await,
                 }
-                Err(HostError::Clipboard(
-                    "lazy clipboard fetch timed out (10s)".into(),
-                ))
+            } => Err(HostError::Clipboard("clipboard policy changed".into())),
+            response = tokio::time::timeout(Duration::from_secs(10), rx) => match response {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err(HostError::Clipboard("clipboard fetch channel closed".into())),
+                Err(_) => Err(HostError::Clipboard("lazy clipboard fetch timed out (10s)".into())),
+            }
+        };
+        if result.is_err() {
+            let mut map = self.pending.lock().unwrap();
+            if let Some(waiters) = map.get_mut(&key) {
+                waiters.retain(|w| !w.is_closed());
+                if waiters.is_empty() {
+                    map.remove(&key);
+                    self.clip_engine
+                        .lock()
+                        .unwrap()
+                        .cancel_fetch_request(offer_id, mime_type);
+                }
             }
         }
+        result
     }
 }
 
@@ -7269,6 +7312,110 @@ fn video_frame_ids_survive_encoder_and_pacer_replacement_without_hiding_drops() 
     let mut replacement = None;
     assert_eq!(next_wire_frame(&wire, &mut replacement, 640), 7);
     assert_eq!(next_wire_frame(&wire, &mut replacement, 641), 8);
+}
+
+#[tokio::test]
+async fn clipboard_revocation_drops_queued_request_and_allows_fresh_fetch() {
+    let (writer, mut reader) = tokio::io::duplex(1024);
+    let (epoch, policy) = tokio::sync::watch::channel(Some(1));
+    let fetcher = SessionClipboardLazyFetcher {
+        tcp_tx: Arc::new(AsyncMutex::new(writer)),
+        pending: Arc::new(Mutex::new(HashMap::new())),
+        clip_engine: Arc::new(Mutex::new(ClipboardSyncEngine::new())),
+        policy: Some(policy),
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let held = fetcher.tcp_tx.lock().await;
+        let mut queued = fetcher.fetch_mime(8, "text/plain");
+        tokio::select! {
+            biased;
+            _ = &mut queued => panic!("request completed before obtaining the writer"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(fetcher.pending.lock().unwrap().len(), 1);
+        epoch.send_replace(None);
+        epoch.send_replace(Some(2));
+        drop(held);
+        assert!(queued.await.is_err());
+        assert!(fetcher.pending.lock().unwrap().is_empty());
+        let respond = async {
+            let frame = read_tcp_mux_frame_limited(&mut reader, 1024).await.unwrap();
+            assert!(matches!(
+                ControlEnvelope::decode(frame.payload).unwrap().payload,
+                Some(control_envelope::Payload::ClipboardFetchRequest(req)) if req.offer_id == 9
+            ));
+            let data = fetcher
+                .clip_engine
+                .lock()
+                .unwrap()
+                .ingest_lazy_chunk(9, "text/plain", 0, 2, b"ok", true)
+                .unwrap()
+                .unwrap();
+            let mut waiters = fetcher
+                .pending
+                .lock()
+                .unwrap()
+                .remove(&(9, "text/plain".into()))
+                .unwrap();
+            waiters.pop().unwrap().send(Ok(data)).unwrap();
+        };
+        let (fresh, ()) = tokio::join!(fetcher.fetch_mime(9, "text/plain"), respond);
+        assert_eq!(fresh.unwrap().as_ref(), b"ok");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn clipboard_revocation_finishes_shared_frame_and_discards_late_chunks() {
+    use tokio::io::AsyncReadExt;
+    // Force a partial write, then revoke between the first and second header byte.
+    let (writer, mut reader) = tokio::io::duplex(1);
+    let (epoch, policy) = tokio::sync::watch::channel(Some(1));
+    let fetcher = Arc::new(SessionClipboardLazyFetcher {
+        tcp_tx: Arc::new(AsyncMutex::new(writer)),
+        pending: Arc::new(Mutex::new(HashMap::new())),
+        clip_engine: Arc::new(Mutex::new(ClipboardSyncEngine::new())),
+        policy: Some(policy),
+    });
+    let request = {
+        let fetcher = fetcher.clone();
+        tokio::spawn(async move { fetcher.fetch_mime(7, "text/plain").await })
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let first = reader.read_u8().await.unwrap();
+        epoch.send_replace(None);
+        epoch.send_replace(Some(2));
+        let prefix = [first];
+        let mut stream = prefix.as_slice().chain(&mut reader);
+        let frame = read_tcp_mux_frame_limited(&mut stream, 1024).await.unwrap();
+        assert_eq!(frame.channel, ChannelId::Clipboard);
+        assert!(
+            matches!(ControlEnvelope::decode(frame.payload).unwrap().payload,
+            Some(control_envelope::Payload::ClipboardFetchRequest(req)) if req.offer_id == 7)
+        );
+        assert!(request.await.unwrap().is_err());
+        assert!(fetcher.pending.lock().unwrap().is_empty());
+        assert!(
+            fetcher
+                .clip_engine
+                .lock()
+                .unwrap()
+                .ingest_lazy_chunk(7, "text/plain", 0, 1, b"x", true)
+                .is_err()
+        );
+        // A subsequent frame must remain decodable on the same connection.
+        let next = TcpMuxFrame::new(ChannelId::Clipboard, Bytes::from_static(b"next"));
+        let mut writer = fetcher.tcp_tx.lock().await;
+        let (sent, received) = tokio::join!(
+            write_tcp_mux_frame(&mut *writer, &next),
+            read_tcp_mux_frame_limited(&mut reader, 1024)
+        );
+        sent.unwrap();
+        assert_eq!(received.unwrap().payload, next.payload);
+    })
+    .await
+    .unwrap();
 }
 
 #[cfg(test)]

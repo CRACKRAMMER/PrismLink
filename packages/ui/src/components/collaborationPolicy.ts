@@ -92,8 +92,7 @@ export function validFolder(name: string) {
 
 export type Preset = "my_device" | "partner" | "guest" | "basic" | "media" | "private";
 
-// Explicit per-device application only. Initial pairing ALWAYS stays fail-closed (`Ask` +
-// clipboard/notifications off) until the user explicitly selects a scenario preset.
+// Daily presets preserve explicit per-operation restrictions, including migrated denials.
 export function presetPatch(preset: Preset): Partial<PerPeerAclDto> {
   switch (preset) {
     case "my_device":
@@ -131,4 +130,26 @@ export function presetPatch(preset: Preset): Partial<PerPeerAclDto> {
         allow_clipboard: false,
       };
   }
+}
+
+export const remoteActions = ["input", "gamepad", "clipboard", "files", "power"] as const;
+export type RemoteAction = (typeof remoteActions)[number];
+
+export function incomingPolicy(acl: PerPeerAclDto) {
+  return acl.rules?.["block.remote"] ? "deny" : acl.incoming_remote_control;
+}
+
+// Mirror PerPeerAcl::permits and host-core::device_policy::limit. Session and
+// host settings can narrow these local grants further.
+export function remoteRestriction(acl: PerPeerAclDto, action: RemoteAction) {
+  if (incomingPolicy(acl) === "deny") return "denied";
+  if (acl.rules?.["remote." + action] === false) return "off";
+  if (acl.rules?.["remote.input"] === false) return "viewOnly";
+  if (action === "clipboard" || action === "files") {
+    const operations = action === "clipboard" ? ["text", "image"] : ["file"];
+    if (operations.some((op) => !permits(acl, action, "send", op) || !permits(acl, action, "receive", op))) {
+      return "daily";
+    }
+  }
+  return null;
 }

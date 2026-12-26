@@ -140,7 +140,9 @@ object AudioCaptureCompat {
         return true
     }
 
-    @SuppressLint("MissingPermission")
+    // REMOTE_SUBMIX is excluded from the public app AudioSource IntDef. Only the
+    // shell/root process with CAPTURE_AUDIO_OUTPUT uses this playback-only source.
+    @SuppressLint("MissingPermission", "WrongConstant")
     private fun buildAudioRecord(rate: Int, bufferBytes: Int): AudioRecord? {
         val format = AudioFormat.Builder()
             .setSampleRate(rate)

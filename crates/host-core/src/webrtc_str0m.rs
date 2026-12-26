@@ -823,7 +823,9 @@ impl Str0mWebRtcGateway {
                         f.mime_type == "text/plain;charset=utf-8" || f.mime_type == "text/plain"
                     });
                     if has_text
-                        && let Ok(bytes) = cb_ref.read_local_mime("text/plain;charset=utf-8").await
+                        && let Ok(bytes) = cb_ref
+                            .read_offered_mime(&offer, "text/plain;charset=utf-8")
+                            .await
                         && bytes.len() <= max_clip_bytes
                         && let Ok(text) = String::from_utf8(bytes.to_vec())
                     {
@@ -831,7 +833,7 @@ impl Str0mWebRtcGateway {
                     }
                     let has_png = offer.formats.iter().any(|f| f.mime_type == "image/png");
                     if has_png
-                        && let Ok(bytes) = cb_ref.read_local_mime("image/png").await
+                        && let Ok(bytes) = cb_ref.read_offered_mime(&offer, "image/png").await
                         && bytes.len() <= max_clip_bytes.min(8 * 1024 * 1024)
                         && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
                     {

@@ -15,10 +15,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use prismlink_media_common::{ClipboardFormatMeta, ClipboardOfferMeta, sha256_bytes};
+use prismlink_media_common::{ClipboardFormatMeta, ClipboardOfferMeta};
 use prismlink_protocol::DeviceId;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{broadcast, watch};
 
 use crate::{ClipboardBackend, ClipboardLazyFetcher, HostError};
 
@@ -309,16 +309,19 @@ async fn call_daemon_ipc_raw(req: &serde_json::Value) -> Option<serde_json::Valu
 /// via the persistent `subscribe_events` NDJSON push stream (eliminating idle 3s/650ms polling).
 pub struct DaemonClipboardTracker {
     daemon_online: AtomicBool,
+    clipboard_epoch: watch::Sender<Option<u64>>,
     active_v2_peers: RwLock<HashSet<DeviceId>>,
-    clipboard_changed_notify: Notify,
+    clipboard_changed: watch::Sender<()>,
 }
 
 impl DaemonClipboardTracker {
     pub fn spawn() -> Arc<Self> {
         let tracker = Arc::new(Self {
             daemon_online: AtomicBool::new(false),
+            // Standalone hosts have no daemon policy until first contact.
+            clipboard_epoch: watch::Sender::new(Some(0)),
             active_v2_peers: RwLock::new(HashSet::new()),
-            clipboard_changed_notify: Notify::new(),
+            clipboard_changed: watch::Sender::new(()),
         });
         let weak = Arc::downgrade(&tracker);
         tokio::spawn(async move {
@@ -409,7 +412,7 @@ impl DaemonClipboardTracker {
 
         // Initial snapshot sync on subscription connect.
         self.refresh_once().await;
-        self.clipboard_changed_notify.notify_waiters();
+        self.clipboard_changed.send_replace(());
 
         while let Some(ev_line) =
             read_bounded_line_with_timeout(&mut buf_reader, 64 * 1024, Duration::from_secs(75))
@@ -423,7 +426,7 @@ impl DaemonClipboardTracker {
                     self.refresh_once().await;
                 }
                 Some("clipboard_changed") => {
-                    self.clipboard_changed_notify.notify_waiters();
+                    self.clipboard_changed.send_replace(());
                 }
                 _ => {}
             }
@@ -431,7 +434,22 @@ impl DaemonClipboardTracker {
         true
     }
 
+    pub(crate) fn clipboard_policy(&self) -> watch::Receiver<Option<u64>> {
+        self.clipboard_epoch.subscribe()
+    }
+
     async fn refresh_once(&self) {
+        // Invalidate ongoing transfers on a policy change, including a quick off/on.
+        let epoch = call_daemon_ipc_raw(&serde_json::json!({"cmd":"get_status"}))
+            .await
+            .and_then(|status| status["clipboard_epoch"].as_u64());
+        if self.clipboard_epoch.send_if_modified(|current| {
+            let changed = *current != epoch;
+            *current = epoch;
+            changed
+        }) {
+            self.clipboard_changed.send_replace(());
+        }
         let req = serde_json::json!({ "cmd": "list_paired_devices" });
         match call_daemon_ipc_raw(&req).await {
             Some(data) => {
@@ -505,7 +523,6 @@ pub struct DaemonIpcClipboardBridge {
     fallback_factory: Option<ClipboardFallbackFactory>,
     fallback_forwarder_started: Arc<AtomicBool>,
     tx: broadcast::Sender<ClipboardOfferMeta>,
-    latest_payload: Arc<RwLock<Option<(String, Bytes)>>>,
     offer_seq: Arc<AtomicU64>,
 }
 
@@ -543,7 +560,7 @@ impl DaemonIpcClipboardBridge {
                 loop {
                     match rx.recv().await {
                         Ok(offer) => {
-                            if !tr.is_daemon_online() {
+                            if !tr.is_daemon_online() && tr.clipboard_epoch.borrow().is_some() {
                                 let _ = tx_fb.send(offer);
                             }
                         }
@@ -562,7 +579,6 @@ impl DaemonIpcClipboardBridge {
         fallback_factory: Option<ClipboardFallbackFactory>,
     ) -> Arc<Self> {
         let (tx, _) = broadcast::channel(32);
-        let latest_payload = Arc::new(RwLock::new(None));
         let offer_seq = Arc::new(AtomicU64::new(1));
         let bridge = Arc::new(Self {
             tracker: tracker.clone(),
@@ -570,7 +586,6 @@ impl DaemonIpcClipboardBridge {
             fallback_factory,
             fallback_forwarder_started: Arc::new(AtomicBool::new(false)),
             tx: tx.clone(),
-            latest_payload: latest_payload.clone(),
             offer_seq: offer_seq.clone(),
         });
 
@@ -582,17 +597,21 @@ impl DaemonIpcClipboardBridge {
         // Event-driven daemon clipboard pull: woken instantaneously by `ClipboardChanged` push
         // events (with a 15s fallback safety check only while an active WebRTC/V1 subscriber exists).
         let weak = Arc::downgrade(&bridge);
+        // Each bridge observes the latest event independently, including changes during IPC.
+        let mut changed = tracker.clipboard_changed.subscribe();
         tokio::spawn(async move {
             let mut last_blake3: Option<String> = None;
             loop {
-                let Some(b) = weak.upgrade() else { break };
-                let tracker = b.tracker.clone();
-                drop(b);
                 tokio::select! {
-                    _ = tracker.clipboard_changed_notify.notified() => {}
+                    result = changed.changed() => if result.is_err() { break; },
                     _ = tokio::time::sleep(Duration::from_secs(15)) => {}
                 }
                 let Some(b) = weak.upgrade() else { break };
+                let policy = b.tracker.clipboard_policy();
+                let Some(epoch) = *policy.borrow() else {
+                    last_blake3 = None;
+                    continue;
+                };
                 if b.tx.receiver_count() == 0 {
                     continue;
                 }
@@ -601,62 +620,40 @@ impl DaemonIpcClipboardBridge {
                     let _ = b.get_or_init_fallback();
                     continue;
                 }
-                let params = match &last_blake3 {
-                    Some(h) => serde_json::json!({ "if_none_match_blake3": h }),
-                    None => serde_json::json!({}),
-                };
                 let req = serde_json::json!({
                     "cmd": "plugin_action",
                     "plugin_id": "core.clipboard",
                     "action": "read_current",
-                    "params": params
+                    "params": {"clipboard_epoch": epoch, "offer_only":true, "if_none_match_blake3": last_blake3}
                 });
                 let Some(data) = call_daemon_ipc_raw(&req).await else {
                     continue;
                 };
-                if data.is_null()
-                    || data
-                        .get("unchanged")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                {
+                if data.is_null() {
+                    last_blake3 = None;
                     continue;
                 }
-                let Some(hash_hex) = data.get("blake3_hex").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                if last_blake3.as_deref() == Some(hash_hex) {
+                if data["unchanged"].as_bool() == Some(true) {
                     continue;
                 }
-                let mime = data
-                    .get("mime_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("text/plain;charset=utf-8")
-                    .to_owned();
-                let raw = if let Some(b64) = data.get("data_base64").and_then(|v| v.as_str()) {
-                    let Ok(decoded) = decode_base64(b64) else {
-                        continue;
-                    };
-                    decoded
-                } else if let Some(path_str) = data.get("payload_path").and_then(|v| v.as_str()) {
-                    let Ok(staged) = read_and_unlink_staged_clipboard_payload(path_str) else {
-                        continue;
-                    };
-                    staged
-                } else {
+                let (Some(hash), Some(mime), Some(byte_len), Ok(sha)) = (
+                    data["blake3_hex"].as_str(),
+                    data["mime_type"].as_str(),
+                    data["byte_len"].as_u64(),
+                    serde_json::from_value::<[u8; 32]>(data["sha256"].clone()),
+                ) else {
                     continue;
                 };
-                last_blake3 = Some(hash_hex.to_owned());
-                let bytes = Bytes::from(raw);
-                let byte_len = bytes.len() as u64;
-                let sha = sha256_bytes(&bytes);
-                *b.latest_payload.write().unwrap() = Some((mime.clone(), bytes));
+                if policy.has_changed().unwrap_or(true) || last_blake3.as_deref() == Some(hash) {
+                    continue;
+                }
+                last_blake3 = Some(hash.to_owned());
                 let offer_id = b.offer_seq.fetch_add(1, Ordering::AcqRel);
                 let _ = b.tx.send(ClipboardOfferMeta {
                     offer_id,
                     sha256_hash: sha,
                     formats: vec![ClipboardFormatMeta {
-                        mime_type: mime,
+                        mime_type: mime.to_owned(),
                         byte_len,
                     }],
                 });
@@ -674,6 +671,10 @@ impl ClipboardBackend for DaemonIpcClipboardBridge {
         offer: ClipboardOfferMeta,
         fetcher: Arc<dyn ClipboardLazyFetcher>,
     ) -> Result<(), HostError> {
+        let policy = self.tracker.clipboard_policy();
+        let Some(epoch) = *policy.borrow() else {
+            return Err(HostError::Clipboard("clipboard sync is disabled".into()));
+        };
         if self.tracker.is_daemon_online() {
             // Prefer text or PNG format and push directly to daemon's single OS applier.
             let picked = offer
@@ -687,7 +688,11 @@ impl ClipboardBackend for DaemonIpcClipboardBridge {
                 })
                 .map(|f| f.mime_type.clone());
             if let Some(mime) = picked {
+                // A session fetcher must finish any in-progress frame on the shared transport.
                 let bytes = fetcher.fetch_mime(offer.offer_id, &mime).await?;
+                if policy.has_changed().unwrap_or(true) {
+                    return Err(HostError::Clipboard("clipboard policy changed".into()));
+                }
                 if bytes.len() > MAX_BRIDGED_CLIPBOARD_BYTES {
                     return Err(HostError::Clipboard(format!(
                         "bridged clipboard payload ({} bytes) exceeds 64 MiB limit",
@@ -702,7 +707,8 @@ impl ClipboardBackend for DaemonIpcClipboardBridge {
                 // Keep inline IPC safely under the 12 MiB JSON frame cap (8 MiB raw -> ~10.7 MiB base64);
                 // hand off larger payloads — or JSON-escaped text that expands near the cap — via a 0600 private staging file.
                 let mut _staged_guard: Option<StagedPayloadGuard> = None;
-                let build_req = |params: serde_json::Value| {
+                let build_req = |mut params: serde_json::Value| {
+                    params["clipboard_epoch"] = epoch.into();
                     serde_json::json!({
                         "cmd": "plugin_action",
                         "plugin_id": "core.clipboard",
@@ -766,19 +772,27 @@ impl ClipboardBackend for DaemonIpcClipboardBridge {
                         "text/plain;charset=utf-8" | "text/plain" | "UTF8_STRING"
                     ))
         };
+        let mut policy = self.tracker.clipboard_policy();
+        let Some(epoch) = *policy.borrow() else {
+            return Err(HostError::Clipboard("clipboard sync is disabled".into()));
+        };
         if self.tracker.is_daemon_online() {
-            if let Some((cached_mime, data)) = self.latest_payload.read().unwrap().clone()
-                && mime_matches(&cached_mime, mime_type)
-            {
-                return Ok(data);
-            }
+            // The daemon owns the bytes. An old offer never authorizes a later read.
             let req = serde_json::json!({
                 "cmd": "plugin_action",
                 "plugin_id": "core.clipboard",
                 "action": "read_current",
-                "params": {}
+                "params": {"clipboard_epoch":epoch}
             });
             if let Some(data) = call_daemon_ipc_raw(&req).await {
+                // Finish consuming staged files even if revocation raced this IPC response.
+                let checked_bytes = |raw| {
+                    if policy.has_changed().unwrap_or(true) {
+                        Err(HostError::Clipboard("clipboard policy changed".into()))
+                    } else {
+                        Ok(Bytes::from(raw))
+                    }
+                };
                 let actual_mime = data
                     .get("mime_type")
                     .and_then(|v| v.as_str())
@@ -794,17 +808,21 @@ impl ClipboardBackend for DaemonIpcClipboardBridge {
                 if let Some(b64) = data.get("data_base64").and_then(|v| v.as_str())
                     && let Ok(raw) = decode_base64(b64)
                 {
-                    return Ok(Bytes::from(raw));
+                    return checked_bytes(raw);
                 }
                 if let Some(path_str) = data.get("payload_path").and_then(|v| v.as_str()) {
                     let raw = read_and_unlink_staged_clipboard_payload(path_str)?;
-                    return Ok(Bytes::from(raw));
+                    return checked_bytes(raw);
                 }
             }
             return Err(HostError::Clipboard("clipboard content unavailable".into()));
         }
         if let Some(fb) = self.get_or_init_fallback() {
-            fb.read_local_mime(mime_type).await
+            tokio::select! {
+                biased;
+                _ = policy.changed() => Err(HostError::Clipboard("clipboard policy changed".into())),
+                result = fb.read_local_mime(mime_type) => result,
+            }
         } else {
             Err(HostError::Clipboard("clipboard backend unavailable".into()))
         }

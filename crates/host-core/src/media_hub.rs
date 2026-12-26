@@ -1597,16 +1597,20 @@ mod tests {
             created: created.clone(),
         });
         #[derive(Default)]
-        struct WebFrames(Mutex<Vec<(u8, u32)>>);
+        struct WebFrames {
+            frames: Mutex<Vec<(u8, u32)>>,
+            published: std::sync::Condvar,
+        }
         impl WebRtcGatewayHook for WebFrames {
             fn is_enabled(&self) -> bool {
                 true
             }
             fn publish_encoded_video(&self, packet: &EncodedPacket) {
-                self.0
+                self.frames
                     .lock()
                     .unwrap()
                     .push((packet.payload[0], packet.frame_id));
+                self.published.notify_one();
             }
         }
         let web = Arc::new(WebFrames::default());
@@ -1701,8 +1705,19 @@ mod tests {
         }
         assert_eq!(created.load(Ordering::Acquire), 3);
         {
-            let frames = web.0.lock().unwrap();
-            let switch = frames.iter().position(|entry| *entry == (2, 1)).unwrap();
+            // The encoder publishes to WebRTC after waking native subscribers.
+            let (frames, _) = web
+                .published
+                .wait_timeout_while(
+                    web.frames.lock().unwrap(),
+                    Duration::from_secs(1),
+                    |frames| !frames.contains(&(2, 1)),
+                )
+                .unwrap();
+            let switch = frames
+                .iter()
+                .position(|entry| *entry == (2, 1))
+                .expect("WebRTC did not receive the initial IDR after the switch");
             assert!(
                 frames[switch..]
                     .iter()

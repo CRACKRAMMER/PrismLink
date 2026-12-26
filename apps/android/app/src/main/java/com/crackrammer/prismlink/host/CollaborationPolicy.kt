@@ -76,8 +76,7 @@ internal enum class CollaborationPreset {
 }
 
 /**
- * Explicit opt-in per-device scenario preset. Initial pairing remains fail-closed (`Ask`,
- * clipboard/notifications off) and presets never silently escalate to `unattended`.
+ * Daily presets preserve explicit per-operation restrictions, including migrated denials.
  */
 internal fun AndroidPerPeerAcl.applyPreset(preset: CollaborationPreset): AndroidPerPeerAcl = when (preset) {
     CollaborationPreset.MY_DEVICE -> copy(
@@ -141,4 +140,30 @@ internal fun AndroidPerPeerAcl.directionSummary(
         }
         else -> if (zh) "开启 · 无启用项" else "On · None active"
     }
+}
+
+internal val remoteActions = listOf("input", "gamepad", "clipboard", "files", "power")
+internal enum class RemoteRestriction { DENIED, OFF, VIEW_ONLY, DAILY }
+
+internal val AndroidPerPeerAcl.incomingPolicy: String
+    get() = if (rules["block.remote"] == true) "deny" else incomingRemoteControl
+
+internal fun AndroidPerPeerAcl.withIncomingPolicy(value: String) = copy(
+    incomingRemoteControl = value,
+    rules = if (value == "deny") rules else rules - "block.remote",
+)
+
+// Mirror PerPeerAcl::permits and host-core::device_policy::limit.
+internal fun AndroidPerPeerAcl.remoteRestriction(action: String): RemoteRestriction? {
+    if (incomingPolicy == "deny") return RemoteRestriction.DENIED
+    if (rules["remote.$action"] == false) return RemoteRestriction.OFF
+    if (rules["remote.input"] == false) return RemoteRestriction.VIEW_ONLY
+    val operations = when (action) {
+        "clipboard" -> listOf("text", "image")
+        "files" -> listOf("file")
+        else -> return null
+    }
+    return if (operations.any { !permits("$action.send.$it") || !permits("$action.receive.$it") }) {
+        RemoteRestriction.DAILY
+    } else null
 }

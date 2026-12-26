@@ -65,4 +65,22 @@ class CollaborationPolicyTest {
             assertFalse(validSyncFolder(it))
         }
     }
+
+    @Test fun migratedRemoteRestrictionsSurviveDailyPresetsAndRequireExplicitChanges() {
+        val migrated = acl.copy(incomingRemoteControl = "ask", rules = mapOf(
+            "remote.clipboard" to false, "remote.files" to false, "remote.gamepad" to false, "remote.power" to false,
+        )).applyPreset(CollaborationPreset.MY_DEVICE)
+        assertEquals(4, remoteActions.count { migrated.remoteRestriction(it) != null })
+        assertEquals(RemoteRestriction.OFF, migrated.remoteRestriction("clipboard"))
+        val enabled = migrated.copy(rules = migrated.rules + ("remote.clipboard" to true))
+        assertEquals(null, enabled.remoteRestriction("clipboard"))
+        assertEquals(RemoteRestriction.OFF, enabled.remoteRestriction("files"))
+        val partial = enabled.copy(rules = enabled.rules + ("clipboard.receive.image" to false))
+        assertEquals(RemoteRestriction.DAILY, partial.remoteRestriction("clipboard"))
+        assertEquals(RemoteRestriction.VIEW_ONLY, enabled.copy(rules = mapOf("remote.input" to false)).remoteRestriction("clipboard"))
+        val blocked = migrated.copy(rules = migrated.rules + ("block.remote" to true))
+        assertEquals("deny", blocked.incomingPolicy)
+        assertEquals(RemoteRestriction.DENIED, blocked.remoteRestriction("input"))
+        assertEquals(migrated, blocked.withIncomingPolicy("ask"))
+    }
 }

@@ -7,9 +7,19 @@ import {
   type PairedPeerDeviceDto,
   type PerPeerAclDto,
 } from "./collaborationTypes";
-import { collaborationFeatures, type Feature } from "./collaborationPolicy";
+import {
+  collaborationFeatures, incomingPolicy, remoteActions, remoteRestriction, type Feature, type RemoteAction,
+} from "./collaborationPolicy";
 
 import { CollaborationPresets, FileOptions, NotificationOptions } from "./CollaborationOptions";
+
+const remoteLabels: Record<RemoteAction, [string, string]> = {
+  input: ["键鼠与触控", "Keyboard, mouse and touch"],
+  gamepad: ["手柄", "Gamepad"],
+  clipboard: ["远控剪贴板", "Remote clipboard"],
+  files: ["远控文件传输", "Remote file transfers"],
+  power: ["电源操作", "Power controls"],
+};
 
 type Option = [string, string, string];
 const features: [Feature, string, string, Option[]][] = [
@@ -99,6 +109,19 @@ export function PeerPermissions({
     if (!busy) update(id, { ...acl, ...patch });
   };
   const setRule = (key: string, value: boolean) => send({ rules: { ...acl.rules, [key]: value } });
+  const policy = incomingPolicy(acl);
+  const setPolicy = (value: IncomingRemotePolicyDto) => {
+    const rules = { ...acl.rules };
+    if (value !== "deny") delete rules["block.remote"];
+    send({ incoming_remote_control: value, rules });
+  };
+  // Only show per-session toggles for existing overrides. Fresh pairs use daily policy.
+  const overrides = remoteActions.filter((key) => acl.rules?.["remote." + key] !== undefined);
+  const restricted = overrides.filter((key) => remoteRestriction(acl, key));
+  const remoteSummary = policy === "deny" ? (zh ? "已禁止接入" : "Access denied")
+    : acl.rules?.["remote.input"] === false ? (zh ? "仅观看" : "View only")
+    : restricted.length ? (zh ? `${restricted.length} 项受限` : `${restricted.length} restricted`)
+    : (zh ? "已允许所有保留项" : "All retained permissions allowed");
   const toggle = (label: string, checked: boolean, set: (value: boolean) => void, disabled = false) => (
     <label className="pl-co-toggle">
       <span>{label}</span>
@@ -146,11 +169,11 @@ export function PeerPermissions({
           </small>
           <small>
             {zh ? "远控" : "Remote access"} ·{" "}
-            {acl.incoming_remote_control === "deny"
+            {policy === "deny"
               ? zh
                 ? "禁止"
                 : "Denied"
-              : acl.incoming_remote_control === "ask"
+              : policy === "ask"
                 ? zh
                   ? "每次询问"
                   : "Ask every time"
@@ -172,14 +195,14 @@ export function PeerPermissions({
         <Select
           className="pl-select"
           aria-label={zh ? `${name} 远控接入审批策略` : `Incoming remote access policy for ${name}`}
-          value={acl.incoming_remote_control}
+          value={policy}
           disabled={busy}
           onChange={(e) => {
             const v = e.currentTarget.value as IncomingRemotePolicyDto;
             if (v === "unattended") setConfirm(v);
             else {
               setConfirm(null);
-              send({ incoming_remote_control: v });
+              setPolicy(v);
             }
           }}
         >
@@ -204,7 +227,7 @@ export function PeerPermissions({
               className="pl-btn pl-btn-danger"
               disabled={busy}
               onClick={() => {
-                send({ incoming_remote_control: "unattended" });
+                setPolicy("unattended");
                 setConfirm(null);
               }}
             >
@@ -213,11 +236,41 @@ export function PeerPermissions({
           </div>
         </div>
       )}
-      <small>
-        {zh
-          ? "远程控制时默认启用键鼠与手柄输入，剪贴板与文件传输自动遵循下方日常协同权限。"
-          : "Keyboard, mouse and gamepad are enabled by default during remote control; clipboard and files follow daily collaboration below."}
-      </small>
+      {overrides.length === 0 ? (
+        <small>{zh
+          ? "远程控制时，剪贴板需允许双向收发文本和图片，文件传输需允许双向收发文件。"
+          : "Remote clipboard requires two-way text and image sync. Remote file transfer requires two-way file sharing."}</small>
+      ) : (
+        <details className="pl-co-group">
+          <summary>
+            <span>{zh ? "远程控制权限" : "Remote session permissions"}</span>
+            <small>{remoteSummary}</small>
+            <ChevronDown size={15} />
+          </summary>
+          <div className="pl-co-group-body">
+            <small>{zh
+              ? "升级保留了以下远控设置。日常协同模板不会修改这些开关。被控端和会话设置仍然生效。"
+              : "These remote grants were preserved during upgrade. Daily presets leave them unchanged. Host and session limits still apply."}</small>
+            {overrides.map((key) => {
+              const reason = remoteRestriction(acl, key);
+              const hint = reason === "daily"
+                ? key === "clipboard" ? (zh ? "需允许日常双向收发文本和图片" : "Allow text and images both ways in daily sync")
+                  : (zh ? "需允许日常双向收发文件" : "Allow files both ways in daily sync")
+                : reason === "viewOnly" ? (zh ? "仅观看" : "View only")
+                : reason === "denied" ? (zh ? "已禁止接入" : "Access denied")
+                : reason === "off" ? (zh ? "此设备已关闭" : "Off for this device") : "";
+              const name = remoteLabels[key][zh ? 0 : 1];
+              return (
+                <div key={key}>
+                  {toggle(name, acl.rules?.["remote." + key] !== false,
+                    (value) => setRule("remote." + key, value))}
+                  {hint && <small>{hint}</small>}
+                </div>
+              );
+            })}
+          </div>
+        </details>
+      )}
       <div className="pl-co-section-label">{zh ? "日常协同" : "Everyday collaboration"}</div>
       <small>
         {zh

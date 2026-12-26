@@ -204,6 +204,8 @@ pub struct DaemonStatusSnapshot {
     #[serde(default)]
     pub pairing_generation: Option<String>,
     pub collaboration_enabled: bool,
+    #[serde(default)]
+    pub clipboard_epoch: Option<u64>,
     pub device_id: String,
     pub device_name: String,
     pub listen_addr: String,

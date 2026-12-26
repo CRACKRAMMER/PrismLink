@@ -21,6 +21,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.crackrammer.prismlink.host.CollaborationPreset
 import com.crackrammer.prismlink.host.PrismLinkPeerService
+import com.crackrammer.prismlink.host.RemoteRestriction
+import com.crackrammer.prismlink.host.incomingPolicy
+import com.crackrammer.prismlink.host.remoteActions
+import com.crackrammer.prismlink.host.remoteRestriction
+import com.crackrammer.prismlink.host.withIncomingPolicy
 import com.crackrammer.prismlink.host.applyPreset
 import com.crackrammer.prismlink.host.directionSummary
 import com.crackrammer.prismlink.host.validSyncFolder
@@ -393,7 +398,7 @@ internal fun DevicePermissions(zh: Boolean, peer: AndroidPairedPeer, notice: (St
             confirmButton = {
                 TextButton(onClick = {
                     pendingUnattended = false
-                    save(acl.copy(incomingRemoteControl = "unattended"))
+                    save(acl.withIncomingPolicy("unattended"))
                 }) { Text(zh.tr("允许", "Allow")) }
             },
             dismissButton = { TextButton(onClick = { pendingUnattended = false }) { Text(zh.tr("取消", "Cancel")) } },
@@ -410,24 +415,66 @@ internal fun DevicePermissions(zh: Boolean, peer: AndroidPairedPeer, notice: (St
                 Text(zh.tr("我已核对", "Reviewed"))
             }
         }
-        RuleGroup(zh.tr("连接审批（允许远控本机）", "Connection approval"), policies[acl.incomingRemoteControl].orEmpty()) {
+        RuleGroup(zh.tr("连接审批（允许远控本机）", "Connection approval"), policies[acl.incomingPolicy].orEmpty()) {
             policies.forEach { (key, label) ->
                 Row(
                     Modifier.fillMaxWidth().clickable {
-                        if (key == "unattended") pendingUnattended = true else save(acl.copy(incomingRemoteControl = key))
+                        if (key == "unattended") pendingUnattended = true else save(acl.withIncomingPolicy(key))
                     },
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     RadioButton(
-                        selected = acl.incomingRemoteControl == key,
+                        selected = acl.incomingPolicy == key,
                         onClick = {
-                            if (key == "unattended") pendingUnattended = true else save(acl.copy(incomingRemoteControl = key))
+                            if (key == "unattended") pendingUnattended = true else save(acl.withIncomingPolicy(key))
                         },
                     )
                     Text(label)
                 }
             }
-            SyncDetail(zh.tr("远控期间默认启用触控、键鼠与手柄输入，剪贴板与传文件自动遵循下方日常协同权限。", "Touch, keyboard, mouse and gamepad are enabled by default during remote control; clipboard and files follow everyday collaboration below."))
+        }
+        val overrides = remoteActions.filter { acl.rules.containsKey("remote.$it") }
+        val restricted = overrides.count { acl.remoteRestriction(it) != null }
+        val summary = when {
+            acl.incomingPolicy == "deny" -> zh.tr("已禁止接入", "Access denied")
+            acl.rules["remote.input"] == false -> zh.tr("仅观看", "View only")
+            restricted > 0 -> zh.tr("$restricted 项受限", "$restricted restricted")
+            else -> zh.tr("已允许所有保留项", "All retained permissions allowed")
+        }
+        if (overrides.isEmpty()) {
+            SyncDetail(zh.tr(
+                "远程控制时，剪贴板需允许双向收发文本和图片，文件传输需允许双向收发文件。",
+                "Remote clipboard requires two-way text and image sync. Remote file transfer requires two-way file sharing.",
+            ))
+        } else {
+            RuleGroup(zh.tr("远程控制权限", "Remote session permissions"), summary) {
+                SyncDetail(zh.tr(
+                    "升级保留了以下远控设置。日常协同模板不会修改这些开关。被控端和会话设置仍然生效。",
+                    "These remote grants were preserved during upgrade. Daily presets leave them unchanged. Host and session limits still apply.",
+                ))
+                overrides.forEach { action ->
+                    val label = when (action) {
+                        "input" -> zh.tr("键鼠与触控", "Keyboard, mouse and touch")
+                        "gamepad" -> zh.tr("手柄", "Gamepad")
+                        "clipboard" -> zh.tr("远控剪贴板", "Remote clipboard")
+                        "files" -> zh.tr("远控文件传输", "Remote file transfers")
+                        else -> zh.tr("电源操作", "Power controls")
+                    }
+                    val key = "remote.$action"
+                    Toggle(label, acl.rules[key] != false) { rule(key, it) }
+                    when (acl.remoteRestriction(action)) {
+                        RemoteRestriction.DENIED -> SyncDetail(zh.tr("已禁止接入", "Access denied"))
+                        RemoteRestriction.OFF -> SyncDetail(zh.tr("此设备已关闭", "Off for this device"))
+                        RemoteRestriction.VIEW_ONLY -> SyncDetail(zh.tr("仅观看", "View only"))
+                        RemoteRestriction.DAILY -> SyncDetail(if (action == "clipboard") {
+                            zh.tr("需允许日常双向收发文本和图片", "Allow text and images both ways in daily sync")
+                        } else {
+                            zh.tr("需允许日常双向收发文件", "Allow files both ways in daily sync")
+                        })
+                        null -> Unit
+                    }
+                }
+            }
         }
         SyncDetail(zh.tr("日常协同：按需套用场景预设，或展开下方逐项微调（不会自动放开无人值守远控）。", "Everyday collaboration: apply an opt-in preset or fine-tune below (never auto-enables unattended remote access)."))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {

@@ -175,7 +175,8 @@ pub struct PeerDaemon {
     listen_addr: SocketAddr,
     config_path: Option<PathBuf>,
     default_file_save_dir: PathBuf,
-    clipboard_enabled: std::sync::atomic::AtomicBool,
+    // None while disabled. A fresh epoch also invalidates queued IPC from a previous process.
+    clipboard_epoch: tokio::sync::watch::Sender<Option<u64>>,
     discovery_mdns: std::sync::atomic::AtomicBool,
     discovery_tailscale: std::sync::atomic::AtomicBool,
     ipc_events_tx: tokio::sync::broadcast::Sender<DaemonIpcEvent>,
@@ -386,7 +387,7 @@ impl PeerDaemon {
             listen_addr,
             config_path,
             default_file_save_dir,
-            clipboard_enabled: std::sync::atomic::AtomicBool::new(clipboard_enabled),
+            clipboard_epoch: tokio::sync::watch::Sender::new(clipboard_enabled.then(rand::random)),
             discovery_mdns: std::sync::atomic::AtomicBool::new(discovery_mdns),
             discovery_tailscale: std::sync::atomic::AtomicBool::new(discovery_tailscale),
             ipc_events_tx,
@@ -443,8 +444,7 @@ impl PeerDaemon {
     }
 
     pub fn clipboard_enabled(&self) -> bool {
-        self.clipboard_enabled
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.clipboard_epoch.borrow().is_some()
     }
 
     pub fn emit_ipc_event(&self, ev: DaemonIpcEvent) {
@@ -471,9 +471,14 @@ impl PeerDaemon {
         };
         let cfg = DaemonConfig::load_from_path(path)?;
         cfg.validate().map_err(DaemonError::Ipc)?;
-        self.clipboard_enabled
-            .store(cfg.clipboard_enabled, std::sync::atomic::Ordering::Release);
-        self.clipboard.set_global_enabled(cfg.clipboard_enabled);
+        self.clipboard_epoch.send_if_modified(|epoch| {
+            self.clipboard.set_global_enabled(cfg.clipboard_enabled);
+            if epoch.is_some() == cfg.clipboard_enabled {
+                return false;
+            }
+            *epoch = cfg.clipboard_enabled.then(rand::random);
+            true
+        });
         self.clipboard
             .set_global_policy(cfg.clipboard_in_app_only, cfg.clipboard_lan_auto_fetch_mb);
         let save_dir = if cfg.file_save_dir.trim().is_empty() {
@@ -589,6 +594,7 @@ impl PeerDaemon {
     pub fn status_snapshot(&self) -> DaemonStatusSnapshot {
         DaemonStatusSnapshot {
             pairing_generation: self.core.pairing_generation(),
+            clipboard_epoch: *self.clipboard_epoch.borrow(),
             collaboration_enabled: self.core.enabled(),
             device_id: self.device_id().to_string(),
             device_name: self.core.device_name(),
@@ -794,7 +800,11 @@ impl PeerDaemon {
                 }
             }
             (PLUGIN_ID_CLIPBOARD, "read_current") => {
-                if !self.clipboard_enabled() {
+                let epoch = *self.clipboard_epoch.borrow();
+                if epoch.is_none()
+                    || (params.get("clipboard_epoch").is_some()
+                        && params["clipboard_epoch"].as_u64() != epoch)
+                {
                     return Some(DaemonIpcResponse::Ok {
                         data: serde_json::Value::Null,
                     });
@@ -816,6 +826,19 @@ impl PeerDaemon {
                     } else {
                         None
                     };
+                    // Announce only metadata. Fetching the body must go through the
+                    // current policy again, even for previously announced offers.
+                    if params["offer_only"].as_bool() == Some(true) {
+                        let data = bytes_opt.map_or(serde_json::Value::Null, |bytes| {
+                            serde_json::json!({
+                                "mime_type": item.mime_type,
+                                "byte_len": bytes.len(),
+                                "blake3_hex": blake3_hex,
+                                "sha256": prismlink_media_common::sha256_bytes(&bytes),
+                            })
+                        });
+                        return Some(DaemonIpcResponse::Ok { data });
+                    }
                     let (data_b64, payload_path) = match bytes_opt {
                         Some(ref b) if b.len() > 8 * 1024 * 1024 => {
                             match stage_clipboard_bridge_payload(b) {
@@ -846,9 +869,14 @@ impl PeerDaemon {
                 }
             }
             (PLUGIN_ID_CLIPBOARD, "write_current") => {
-                if !self.clipboard_enabled() {
+                let mut policy = self.clipboard_epoch.subscribe();
+                let epoch = *policy.borrow();
+                if epoch.is_none()
+                    || (params.get("clipboard_epoch").is_some()
+                        && params["clipboard_epoch"].as_u64() != epoch)
+                {
                     return Some(DaemonIpcResponse::Error {
-                        message: "clipboard sync is disabled".into(),
+                        message: "clipboard sync is disabled or policy changed".into(),
                     });
                 }
                 let mime = params["mime_type"]
@@ -869,7 +897,13 @@ impl PeerDaemon {
                     Err("missing text, data_base64, or payload_path".to_owned())
                 };
                 match bytes_res {
-                    Ok(bytes) => match self.clipboard.apply_bridged_content(kind, &bytes).await {
+                    Ok(bytes) => match tokio::select! {
+                        biased;
+                        _ = policy.changed() => return Some(DaemonIpcResponse::Error {
+                            message: "clipboard policy changed".into(),
+                        }),
+                        result = self.clipboard.apply_bridged_content(kind, &bytes) => result,
+                    } {
                         Ok(()) => Some(DaemonIpcResponse::Ok {
                             data: serde_json::json!({ "applied": true }),
                         }),

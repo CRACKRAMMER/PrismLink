@@ -304,6 +304,31 @@ pub trait ClipboardBackend: Send + Sync {
 
     async fn read_local_mime(&self, mime_type: &str) -> Result<Bytes, HostError>;
 
+    /// A lazy read may race a new copy. Bind it to the announced MIME and digest,
+    /// including Wayland's multiple aliases for the same UTF-8 text.
+    async fn read_offered_mime(
+        &self,
+        offer: &ClipboardOfferMeta,
+        mime_type: &str,
+    ) -> Result<Bytes, HostError> {
+        let text = |mime: &str| {
+            matches!(
+                mime,
+                "text/plain;charset=utf-8" | "text/plain" | "UTF8_STRING"
+            )
+        };
+        if !offer.formats.iter().any(|format| {
+            format.mime_type == mime_type || (text(&format.mime_type) && text(mime_type))
+        }) {
+            return Err(HostError::Clipboard("clipboard format not offered".into()));
+        }
+        let bytes = self.read_local_mime(mime_type).await?;
+        if prismlink_media_common::sha256_bytes(&bytes) != offer.sha256_hash {
+            return Err(HostError::Clipboard("clipboard offer expired".into()));
+        }
+        Ok(bytes)
+    }
+
     fn subscribe_local_changes(&self) -> broadcast::Receiver<ClipboardOfferMeta>;
 }
 
