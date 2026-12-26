@@ -2,11 +2,28 @@ package com.crackrammer.prismlink.ui.home
 
 import com.crackrammer.prismlink.PairUriParser
 import com.crackrammer.prismlink.ui.collaborationError
+import com.crackrammer.prismlink.ui.requiresNewSyncCode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PairRoutingTest {
+    @Test
+    fun revokedPeersNeedANewCodeButTransientDisconnectsCanReconnect() {
+        for (failure in listOf(
+            "peer rejected control plane handshake (PinRequired): device not paired",
+            "authentication rejected: Device revoked",
+            "[ERR_PIN_REQUIRED]",
+        )) {
+            assertTrue(requiresNewSyncCode(failure))
+            assertTrue(collaborationError(true, failure).contains("重新配对"))
+            assertTrue(collaborationError(false, failure).contains("Pair again"))
+        }
+        for (failure in listOf(null, "", "connection refused", "timed out", "daemon paused", "wrong PIN")) {
+            assertTrue(!requiresNewSyncCode(failure))
+        }
+    }
+
     @Test
     fun routesCollabScopeWithExpectedDeviceIdAndMultiCandidates() {
         val uri = "prismlink://pair?v=1&hid=pl-11223344-55667788-99aabbcc-ddeeff00" +

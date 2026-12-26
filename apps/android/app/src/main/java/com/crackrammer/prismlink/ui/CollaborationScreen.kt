@@ -50,6 +50,12 @@ internal fun Boolean.tr(zh: String, en: String): String = if (this) zh else en
 internal fun AndroidPairedPeer.effectiveName(): String =
     customAlias?.takeIf { it.isNotBlank() } ?: displayName.ifBlank { deviceId.take(12) }
 
+internal fun requiresNewSyncCode(failure: String?): Boolean {
+    val reason = failure?.lowercase() ?: return false
+    return "revoked" in reason || "pinrequired" in reason || "pin_required" in reason ||
+        "device not paired" in reason
+}
+
 internal fun collaborationError(zh: Boolean, failure: String): String {
     val reason = failure.lowercase()
     return when {
@@ -60,7 +66,7 @@ internal fun collaborationError(zh: Boolean, failure: String): String {
         "[err_rate_limited]" in reason || ("rate" in reason && "limit" in reason) -> zh.tr("尝试过于频繁，请稍后生成新协同码", "Too many attempts. Wait before generating a new code.")
         "[err_identity_mismatch]" in reason || "peer nodeid mismatch" in reason || "device_id mismatch" in reason || ("identity" in reason && ("not match" in reason || "expected" in reason)) ->
             zh.tr("设备身份与原配对不符，请核对地址。若已更换设备，请使用配对新设备。", "Device identity changed. Check the address or pair a new device.")
-        "revoked" in reason || "pinrequired" in reason ->
+        requiresNewSyncCode(reason) ->
             zh.tr("需要重新配对。请在对方协同页生成新码。", "Pair again with a new code from the other device’s Sync page.")
         "[err_pake_pin_invalid]" in reason || "pake" in reason || "pin" in reason ->
             zh.tr("协同码不正确或已过期。请在对方协同页生成新码，60 秒内输入。", "Wrong or expired code. Generate a new Sync code and enter it within 60 seconds.")
@@ -340,8 +346,8 @@ internal fun CollaborationScreen(
                         }
                         SyncDetail(selected.deviceId)
                         SyncDetail(if (selected.connected) zh.tr("在线", "Online") else zh.tr("离线 · 可管理本机授权", "Offline · Local permissions available"))
+                        val isMigratedLegacy = selected.trustSource == "migrated_v02_known_host"
                         if (running && !selected.connected) {
-                            val isMigratedLegacy = selected.trustSource == "migrated_v02_known_host"
                             if (isMigratedLegacy) {
                                 SyncDetail(
                                     zh.tr(
@@ -350,13 +356,10 @@ internal fun CollaborationScreen(
                                     ),
                                 )
                             } else {
-                                selected.lastDialError?.takeIf { it.isNotBlank() }?.let { err ->
-                                    SyncDetail(zh.tr("最近连接诊断：$err", "Last dial error: $err"))
-                                }
                                 val address = selected.collaborationEndpoints.firstOrNull()
                                 if (address != null) {
                                     SyncDetail(address)
-                                    Button(enabled = !reconnecting, onClick = {
+                                    Button(enabled = !reconnecting && !requiresNewSyncCode(selected.lastDialError), onClick = {
                                         reconnecting = true
                                         scope.launch {
                                             try {
@@ -389,6 +392,12 @@ internal fun CollaborationScreen(
                             Text(zh.tr("发起远控", "Request remote control"))
                         }
                         if (!selected.remoteHostReady) SyncDetail(zh.tr("未检测到对方被控服务，请确认已开启。", "Host status unavailable. Check that hosting is enabled."))
+                        // Background retry results must not move any of the actions under a tap.
+                        if (running && !selected.connected && !isMigratedLegacy) {
+                            selected.lastDialError?.takeIf { it.isNotBlank() }?.let { err ->
+                                SyncDetail(zh.tr("协同连接 · ", "Sync · ") + collaborationError(zh, err))
+                            }
+                        }
                     }
                 }
                 item(key = "permissions-$selectedId") { DevicePermissions(zh, selected, notice) }
