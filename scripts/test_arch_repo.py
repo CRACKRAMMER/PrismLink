@@ -23,6 +23,24 @@ class ArchRepoTests(unittest.TestCase):
         self.assertEqual(build_repo.normalize_pkgver('0.1.0-1'), '0.1.0pre.1')
         self.assertEqual(build_repo.normalize_pkgver('0.1.0-preview-beta.1'), '0.1.0preview.beta.1')
 
+    def test_stage_defaults_to_matching_template_revisions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tarball = root / 'input.tar.gz'
+            tarball.write_bytes(b'source')
+            for package in build_repo.PACKAGES:
+                template = root / 'packaging' / 'arch' / package / 'PKGBUILD'
+                template.parent.mkdir(parents=True)
+                template.write_text("pkgver=0.3.0\npkgrel=2\nsha256sums=('SKIP')\n")
+            for version, override, expected in [('0.3.0', '', '2'), ('0.3.0', '3', '3'), ('0.3.1', None, '1')]:
+                info = build_repo.stage_pkgbuilds(root, root / 'out', version, override, tarball)
+                self.assertEqual(info['pkgrel'], expected)
+                for package in build_repo.PACKAGES:
+                    self.assertIn(f'pkgrel={expected}\n', (root / 'out' / package / 'PKGBUILD').read_text())
+            template.write_text("pkgver=0.3.0\npkgrel=1\nsha256sums=('SKIP')\n")
+            with self.assertRaisesRegex(ValueError, 'disagree'):
+                build_repo.stage_pkgbuilds(root, root / 'out', '0.3.0', tarball=tarball)
+
     def test_stage_pkgbuilds_renders_tarball_and_hashes(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as tmp:

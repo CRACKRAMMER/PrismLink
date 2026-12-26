@@ -180,6 +180,8 @@ def bump_repo_version(root: Path, new_version: str) -> list[str]:
             text = p.read_text(encoding='utf-8')
             next_text, n = re.subn(r'^(pkgver=)[^\s]+', rf'\g<1>{arch_ver}', text, count=1, flags=re.M)
             if n:
+                if next_text != text:
+                    next_text = re.sub(r'^pkgrel=.*$', 'pkgrel=1', next_text, flags=re.M)
                 next_text = re.sub(r'^_sourcever=.*$', f'_sourcever={clean}', next_text, flags=re.M)
                 p.write_text(next_text, encoding='utf-8')
                 updated.append(rel)
@@ -312,10 +314,12 @@ def build_arch_packages(
     output_dir: Path,
     *,
     pkgver: str,
-    pkgrel: str = '1',
+    pkgrel: str | None = None,
     skip_launcher: bool = False,
 ) -> list[Path]:
     _ = skip_launcher
+    if pkgrel is None:
+        pkgrel = release_versions.arch_pkgrel(root, pkgver)
     if shutil.which('makepkg') is None:
         raise RuntimeError('makepkg not found in PATH')
 
@@ -728,11 +732,12 @@ def main(argv: list[str] | None = None) -> int:
 
     exported: list[Path] = []
     if 'arch' in targets:
-        # Local package revisions must sort below the official pkgrel=1.
+        # Local builds sort below the official revision from the PKGBUILDs.
+        pkgver = release_versions.normalize_pkgver(base_version)
         exported.extend(build_arch_packages(
             ROOT, output_dir,
-            pkgver=release_versions.normalize_pkgver(base_version),
-            pkgrel=f'0.{seq}' if seq is not None else '1',
+            pkgver=pkgver,
+            pkgrel=f'0.{seq}' if seq is not None else release_versions.arch_pkgrel(ROOT, pkgver),
             skip_launcher=args.skip_launcher,
         ))
     if 'linux-tarball' in targets:

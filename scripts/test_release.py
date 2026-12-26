@@ -77,6 +77,19 @@ class ReleaseScriptTests(unittest.TestCase):
         version = build_local_release.read_repo_version(repo_root)
         self.assertEqual(release.validate_version(repo_root, f'v{version}'), version)
 
+    def test_arch_revision_only_resets_when_the_version_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_manifests(root, '0.3.0')
+            templates = list((root / 'packaging/arch').glob('*/PKGBUILD'))
+            self.assertEqual(len(templates), 2)
+            for template in templates:
+                template.write_text(template.read_text().replace('pkgrel=1', 'pkgrel=2'))
+            for version, rel in [('v0.3.0', '2'), ('v0.3.1', '1')]:
+                build_local_release.bump_repo_version(root, version)
+                for template in templates:
+                    self.assertIn(f'pkgrel={rel}\n', template.read_text())
+
     def test_bump_repo_version_round_trip_and_mismatch_detection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

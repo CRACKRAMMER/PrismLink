@@ -15,7 +15,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
-from release_versions import normalize_pkgver  # noqa: E402
+from release_versions import arch_pkgrel, normalize_pkgver  # noqa: E402
 
 PACKAGES = ('prismlink', 'prismlink-relay')
 PKG_FILENAME_RE = re.compile(r'^(?P<name>.+)-[^-]+-[^-]+-[^-]+\.pkg\.tar(?:\.[A-Za-z0-9]+)?$')
@@ -86,12 +86,12 @@ def stage_pkgbuilds(
     repo_root: Path,
     out_dir: Path,
     version: str | None = None,
-    pkgrel: str = '1',
+    pkgrel: str | None = None,
     tarball: Path | None = None,
 ) -> dict[str, str]:
     raw_version = version or read_project_version(repo_root)
     pkgver = normalize_pkgver(raw_version)
-    rel = validate_pkgrel(pkgrel)
+    rel = validate_pkgrel(pkgrel) if pkgrel else arch_pkgrel(repo_root, pkgver)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     tarball_name = f'PrismLink-{pkgver}.tar.gz'
@@ -495,7 +495,7 @@ def main(argv: list[str] | None = None) -> int:
     p_stage.add_argument('--repo-root', type=Path, default=Path(__file__).resolve().parents[2])
     p_stage.add_argument('--out-dir', type=Path, required=True)
     p_stage.add_argument('--version', default=None)
-    p_stage.add_argument('--pkgrel', default='1')
+    p_stage.add_argument('--pkgrel', help='Override the PKGBUILD revision')
     p_stage.add_argument('--tarball', type=Path, default=None)
 
     p_site = sub.add_parser('build-site', help='Generate Pacman DB, dereference symlinks, and render index.html')

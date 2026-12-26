@@ -30,6 +30,23 @@ def normalize_pkgver(raw: str) -> str:
     return cleaned
 
 
+def arch_pkgrel(root: Path, pkgver: str) -> str:
+    """Keep the two official Arch packages in sync, even on a same-version rebuild."""
+    revisions = set()
+    for package in ('prismlink', 'prismlink-relay'):
+        path = root / 'packaging' / 'arch' / package / 'PKGBUILD'
+        template = path.read_text(encoding='utf-8')
+        version = re.search(r'^pkgver=(\S+)$', template, re.M)
+        revision = re.search(r'^pkgrel=([1-9][0-9]*(?:\.[0-9]+)?)$', template, re.M)
+        if not version or not revision:
+            raise ValueError(f'Invalid Arch pkgver or pkgrel in {path}')
+        revisions.add((version[1], revision[1]))
+    if len(revisions) != 1:
+        raise ValueError('Arch PKGBUILDs disagree on pkgver or pkgrel')
+    version, revision = revisions.pop()
+    return revision if version == pkgver else '1'
+
+
 def local_lock_entries(path: Path) -> tuple[str, list[re.Match[str]]]:
     """Locate path packages in Cargo's generated lock format, preserving all other bytes."""
     text = path.read_text(encoding='utf-8')

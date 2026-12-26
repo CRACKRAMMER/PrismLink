@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       pkgrel:
-        description: Arch package release number (pkgrel)
+        description: Optional package release override (defaults to the PKGBUILD revision)
         required: false
-        default: '1'
+        default: ''
         type: string
       publish_pages:
         description: Publish the matching stable release to gh-pages
@@ -82,7 +82,7 @@ jobs:
       - name: Stage Arch source tarball and PKGBUILDs
         id: stage
         env:
-          PKGREL: ${{ inputs.pkgrel || '1' }}
+          PKGREL: ${{ inputs.pkgrel }}
           INPUT_TAG: ${{ inputs.attach_release_tag || '' }}
         run: |
           mkdir -p arch-work/staged arch-work/existing-site arch-out

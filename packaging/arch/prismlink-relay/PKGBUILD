@@ -2,7 +2,7 @@
 pkgname=prismlink-relay
 pkgver=0.3.0
 _sourcever=0.3.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Zero-knowledge rendezvous and encrypted UDP/TCP relay server for PrismLink'
 arch=('x86_64' 'aarch64')
 url='https://github.com/CRACKRAMMER/PrismLink'
